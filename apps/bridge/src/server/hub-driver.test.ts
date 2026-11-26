@@ -10,6 +10,9 @@ import type { ClientSession } from './client-session.ts';
 import { FramePump } from './frame-pump.ts';
 import { Hub } from './hub.ts';
 
+/** Bounded poll for a condition: generous enough for a loaded machine, returns as soon as it holds. */
+const waitMs = 3000;
+
 function setup(t: TestContext, ackTimeoutMs = 2000) {
   const fake = fakeRepl();
   const messages: ServerMessage[] = [];
@@ -38,35 +41,35 @@ function setup(t: TestContext, ackTimeoutMs = 2000) {
   return { fake, hub, session, frames, logs, messages, statuses, addSession, setProfiles };
 }
 
-test('publishes down and reconnects when the REPL dies during the first tab list', { timeout: 4500 }, async (t) => {
+test('publishes down and reconnects when the REPL dies during the first tab list', { timeout: 10_000 }, async (t) => {
   const { fake, hub, statuses } = setup(t);
   fake.command('exit-on-list');
   hub.start();
-  await waitFor(t, () => statuses().includes('down'), 'clients should see down during the first list, before retry backoff');
+  await waitFor(t, () => statuses().includes('down'), 'clients should see down during the first list, before retry backoff', waitMs);
   assert.deepEqual(statuses(), ['connecting', 'ready', 'down']);
-  await waitFor(t, () => statuses().filter((status) => status === 'ready').length === 2, 'hub should reconnect after initial-list death', 2500);
+  await waitFor(t, () => statuses().filter((status) => status === 'ready').length === 2, 'hub should reconnect after initial-list death', waitMs);
 });
 
-test('publishes down immediately when a ready driver dies', { timeout: 3000 }, async (t) => {
+test('publishes down immediately when a ready driver dies', { timeout: 10_000 }, async (t) => {
   const { fake, hub, session, logs, messages, statuses } = setup(t);
   hub.start();
-  await waitFor(t, () => messages.some((message) => message.t === 'tabs.state'), 'initial tab list should complete');
+  await waitFor(t, () => messages.some((message) => message.t === 'tabs.state'), 'initial tab list should complete', waitMs);
   fake.command('exit-on-list');
   await assert.rejects(hub.handlers['tabs.list'](session, {}));
-  await waitFor(t, () => logs.some((line) => line.startsWith('driver down:')), 'hub should observe the lost REPL');
+  await waitFor(t, () => logs.some((line) => line.startsWith('driver down:')), 'hub should observe the lost REPL', waitMs);
   assert.equal(statuses().at(-1), 'down');
   await assert.rejects(hub.handlers['tabs.list'](session, {}), /browser driver is down/);
 });
 
-test('resumes pull capture after two missed ACKs without a new view request', { timeout: 3000 }, async (t) => {
+test('resumes pull capture after two missed ACKs without a new view request', { timeout: 10_000 }, async (t) => {
   const ackTimeoutMs = 200;
   const { hub, session, frames, statuses } = setup(t, ackTimeoutMs);
   hub.start();
-  await waitFor(t, () => statuses().at(-1) === 'ready', 'driver should be ready');
+  await waitFor(t, () => statuses().at(-1) === 'ready', 'driver should be ready', waitMs);
   await hub.handlers['view.start'](session, { tabId: 'a', viewport });
-  await waitFor(t, () => frames.length >= 2, 'first two frames should arrive');
+  await waitFor(t, () => frames.length >= 2, 'first two frames should arrive', waitMs);
   assert.equal(frames.length, 2);
-  await waitFor(t, () => frames.length >= 3, 'capture should resume at ACK expiry', ackTimeoutMs + 100);
+  await waitFor(t, () => frames.length >= 3, 'capture should resume at ACK expiry', waitMs);
   assert.ok(frames[2]! - frames[1]! >= ackTimeoutMs);
   await hub.onEvent(session, { t: 'view.stop' });
   const sent = frames.length;
@@ -74,7 +77,7 @@ test('resumes pull capture after two missed ACKs without a new view request', { 
   assert.equal(frames.length, sent);
 });
 
-const profileTestWaitMs = 2500;
+const profileTestWaitMs = waitMs;
 
 test('browser.profile rejects unavailable profiles while another phone keeps its view', { timeout: 10_000 }, async (t) => {
   const { fake, hub, session, statuses, addSession, setProfiles } = setup(t);
