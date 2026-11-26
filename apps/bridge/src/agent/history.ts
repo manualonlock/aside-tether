@@ -116,13 +116,22 @@ export class SessionHistory {
     const out: (HistoryImage & { mtime: number })[] = [];
     for (const dir of MEDIA_DIRS) {
       const d = join(sdir, dir);
-      if (!existsSync(d)) continue;
-      for (const name of readdirSync(d)) {
+      let entries: string[];
+      try {
+        entries = readdirSync(d);
+      } catch {
+        continue;
+      }
+      for (const name of entries) {
         if (!FILE_NAME.test(name)) continue;
         const p = join(d, name);
-        const st = statSync(p);
-        if (!st.isFile() || st.size > MAX_MEDIA_BYTES || !sniffImage(p)) continue;
-        out.push({ path: `${sessionId}/${dir}/${name}`, name, mtime: st.mtimeMs });
+        try {
+          const st = statSync(p);
+          if (!st.isFile() || st.size > MAX_MEDIA_BYTES || !sniffImage(p)) continue;
+          out.push({ path: `${sessionId}/${dir}/${name}`, name, mtime: st.mtimeMs });
+        } catch {
+          // Entry vanished mid-scan or is a dangling symlink — skip.
+        }
       }
     }
     return out.sort((a, b) => a.mtime - b.mtime);

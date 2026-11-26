@@ -1,4 +1,4 @@
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
@@ -165,6 +165,34 @@ test('SessionHistory invalidates cache when an image is added to artifacts/ or t
       third.turns[0]!.images.map((i) => i.path).sort(),
       [`${sid}/artifacts/late.png`, `${sid}/tmp/shot.png`],
     );
+  } finally {
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test('SessionHistory skips dangling symlinks in artifacts/ and tmp/ on cache invalidation', () => {
+  const home = mkdtempSync(join(tmpdir(), 'beside-hist-'));
+  try {
+    const sid = 'sessDangle1';
+    const dir = writeTranscript(home, sid, makeRows(0, 1));
+    mkdirSync(join(dir, 'artifacts'), { recursive: true });
+    mkdirSync(join(dir, 'tmp'), { recursive: true });
+
+    const history = new SessionHistory(home);
+    const first = history.page(sid, { limit: 8 });
+    assert.equal(first.turns.length, 1);
+    assert.deepEqual(first.turns[0]!.images, []);
+
+    const png = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0, 0, 0, 0]);
+    symlinkSync(join(dir, 'artifacts', 'missing.png'), join(dir, 'artifacts', 'dangling.png'));
+    writeFileSync(join(dir, 'artifacts', 'valid.png'), png);
+    symlinkSync(join(dir, 'tmp', 'missing.png'), join(dir, 'tmp', 'gone.png'));
+
+    const second = history.page(sid, { limit: 8 });
+    assert.equal(second.turns.length, 1);
+    assert.equal(second.turns[0]!.user, first.turns[0]!.user);
+    assert.equal(second.turns[0]!.answer, first.turns[0]!.answer);
+    assert.deepEqual(second.turns[0]!.images, [{ path: `${sid}/artifacts/valid.png`, name: 'valid.png' }]);
   } finally {
     rmSync(home, { recursive: true, force: true });
   }
