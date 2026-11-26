@@ -1,6 +1,7 @@
 import type { AgentEvent, AgentOptions, AgentSessionSummary, HistoryImage, HistoryTurn, RunMeta, TabInfo } from '@beside/protocol';
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'preact/hooks';
 import type { BridgeConnection } from '../net/connection.ts';
+import { LATEST, LATEST_SETTLE_MS, createSender, groupRuns, pinFor, resolveChat, settleSend, type ChatSel, type Composer, type SendMode } from '../state/chat.ts';
 import { findModel, profileLabel, type RunPrefs } from '../state/options.ts';
 import { HistoryTurns, ImageViewer, Markdown, UserMessage } from './History.tsx';
 import { RunOptions, RunOptionsSummary } from './RunOptions.tsx';
@@ -10,19 +11,6 @@ import { IconArrowUp, IconPlus } from './icons.tsx';
 import { TabCards } from './tabs.tsx';
 
 type Snap = 'peek' | 'half' | 'full';
-
-interface Run {
-  runId: string;
-  sessionId?: string;
-  prompt: string;
-  meta?: RunMeta;
-  startedAt: number;
-  doneAt?: number;
-  logs: string[];
-  answer?: string;
-  done: boolean;
-  failed: boolean;
-}
 
 interface Props {
   conn: BridgeConnection;
@@ -43,13 +31,19 @@ interface Props {
  * Agent chat bottom sheet. Collapsing it to `peek` is the "take control" gesture: the canvas
  * underneath is fully interactive. "Hand back" appears once the user actually took control.
  *
- * `selected`: undefined = follow the latest run, null = composing a new session, string = session id.
+ * What the chat talks to is `composer.sel` (see `ChatSel` in state/chat.ts).
  */
 export function ChatSheet({ conn, events, online, opts, prefs, onPrefs, tabs, lastInputAt, onOpenSession, onError }: Props) {
   const [snap, setSnap] = useState<Snap>('peek');
   const [view, setView] = useState<'chat' | 'sessions'>('chat');
-  const [draft, setDraft] = useState('');
-  const [selected, setSelected] = useState<string | null | undefined>(undefined);
+  const [composer, setComposer] = useState<Composer>({ sel: LATEST, draft: '', refs: [] });
+  const { sel, draft, refs } = composer;
+  const setDraft = (draft: string) => setComposer((c) => ({ ...c, draft }));
+  const setRefs = (f: (refs: string[]) => string[]) => setComposer((c) => ({ ...c, refs: f(c.refs) }));
+  const setSel = (sel: ChatSel) => setComposer((c) => ({ ...c, sel }));
+  const sender = useMemo(createSender, []);
+  /** A send is in flight (mirrors `sender.busy` for rendering). */
+  const [busy, setBusy] = useState(false);
   const [opened, setOpened] = useState<{ id: string; title: string; at: number } | null>(null);
   const [history, setHistory] = useState<{ sessionId: string; turns: HistoryTurn[]; hasMore: boolean; loading: boolean; loadedAt: number } | null>(null);
   const [viewing, setViewing] = useState<HistoryImage | null>(null);
@@ -57,23 +51,31 @@ export function ChatSheet({ conn, events, online, opts, prefs, onPrefs, tabs, la
   /** Scroll anchoring: keep the view still when older turns are prepended, else stick to the bottom. */
   const scrollFix = useRef<{ mode: 'bottom' } | { mode: 'keep'; fromBottom: number } | null>(null);
   const [optsOpen, setOptsOpen] = useState(false);
-  const [refs, setRefs] = useState<string[]>([]);
   const [picking, setPicking] = useState(false);
   const drag = useRef<{ y: number; snap: Snap } | null>(null);
 
   const runs = useMemo(() => groupRuns(events), [events]);
-  const latest = runs[runs.length - 1];
-  const sessionId = selected === null ? null : (selected ?? latest?.sessionId ?? null);
-  const sessionRuns = selected === null ? [] : sessionId ? runs.filter((r) => r.sessionId === sessionId || (!r.sessionId && r === latest && selected === undefined)) : runs;
+  const { sessionId, shown: sessionRuns, running, starting, isNew } = resolveChat(sel, runs);
   const hist = history && history.sessionId === sessionId ? history : null;
   // A finished run is part of the transcript once history was (re)loaded after it ended.
   const visible = sessionRuns.filter((r) => !(hist && r.done && r.doneAt !== undefined && r.doneAt <= hist.loadedAt));
-  const running = sessionId ? runs.some((r) => !r.done && r.sessionId === sessionId) : !!latest && !latest.done && !latest.sessionId;
   const runningIds = useMemo(() => new Set(runs.filter((r) => !r.done && r.sessionId).map((r) => r.sessionId!)), [runs]);
-  const isNew = sessionId === null;
   const lastActivity = Math.max(opened?.id === sessionId ? opened.at : 0, ...sessionRuns.map((r) => r.startedAt));
   const showHandBack = !!sessionId && !running && lastInputAt > lastActivity && lastActivity > 0;
   const refTabs = refs.flatMap((id) => tabs.filter((t) => t.id === id));
+
+  // The chat narrows to its own target and then stays there: runs started elsewhere never retarget it.
+  const pin = pinFor(composer, runs);
+  const pinKey = pin && JSON.stringify(pin);
+  useEffect(() => {
+    if (!pin || busy) return;
+    const apply = () => {
+      if (!sender.busy) setComposer((c) => (c.sel === sel ? { ...c, sel: pin.to } : c));
+    };
+    if (!pin.settle) return apply();
+    const t = setTimeout(apply, LATEST_SETTLE_MS);
+    return () => clearTimeout(t);
+  }, [pinKey, busy, sel]);
 
   const loadHistory = async (sid: string, older: boolean) => {
     const cur = history?.sessionId === sid ? history : null;
@@ -127,44 +129,45 @@ export function ChatSheet({ conn, events, online, opts, prefs, onPrefs, tabs, la
     }
   };
 
-  const send = async (mode: 'run' | 'steer' | 'queue') => {
-    const prompt = draft.trim();
-    if (!prompt) return;
-    const tabRefs = refs.length ? refs : undefined;
-    setDraft('');
-    setRefs([]);
-    setOptsOpen(false);
-    if (mode === 'run' && isNew) {
-      const model = findModel(opts?.models ?? [], prefs.model);
-      await call(
-        conn.request('agent.run', {
-          prompt,
+  const send = async (mode: SendMode) => {
+    const sent = composer;
+    const pending = sender.submit(sent, runs, online, mode, (plan) => {
+      if (plan.kind === 'new') {
+        const model = findModel(opts?.models ?? [], prefs.model);
+        return conn.request('agent.run', {
+          prompt: plan.prompt,
           profileId: prefs.profileId ?? undefined,
           model: prefs.model ?? undefined,
           effort: prefs.effort ?? undefined,
           speed: prefs.fast && model?.fastMode ? 'fast' : undefined,
           skills: prefs.skills.length ? prefs.skills : undefined,
-          tabRefs,
-        }),
-      );
-      setSelected(undefined); // follow the run we just started; its session id arrives shortly
-    } else if (mode === 'run') {
-      await call(conn.request('agent.run', { prompt, sessionId: sessionId!, tabRefs }));
-    } else if (sessionId) {
-      await call(conn.request(mode === 'steer' ? 'agent.steer' : 'agent.queue', { sessionId, prompt, tabRefs }));
+          tabRefs: plan.tabRefs,
+        });
+      }
+      if (plan.kind === 'resume') return conn.request('agent.run', { prompt: plan.prompt, sessionId: plan.sessionId, tabRefs: plan.tabRefs });
+      return conn.request(plan.kind === 'steer' ? 'agent.steer' : 'agent.queue', { sessionId: plan.sessionId, prompt: plan.prompt, tabRefs: plan.tabRefs });
+    });
+    setBusy(sender.busy);
+    const res = await pending;
+    setBusy(sender.busy);
+    if (res.status === 'none' || res.status === 'blocked') return; // nothing was sent: the draft stays
+    if (res.status === 'failed') onError(res.error.message); // draft, refs and selection stay as they were
+    else {
+      setComposer((cur) => settleSend(cur, sent, res));
+      setOptsOpen(false);
     }
     if (snap === 'peek') setSnap('half');
   };
 
   const openSession = async (s: AgentSessionSummary) => {
-    setSelected(s.id);
+    setSel({ kind: 'session', id: s.id });
     setView('chat');
     setOpened({ id: s.id, title: s.title, at: Date.now() });
     onOpenSession(s);
   };
 
   const startNew = () => {
-    setSelected(null);
+    setSel({ kind: 'new' });
     setView('chat');
     setOpened(null);
     setOptsOpen(true);
@@ -187,7 +190,7 @@ export function ChatSheet({ conn, events, online, opts, prefs, onPrefs, tabs, la
   };
   const stop = (e: Event) => e.stopPropagation();
 
-  const title = view === 'sessions' ? 'Sessions' : running ? 'Agent working…' : isNew ? 'New session' : sessionId ? (opened?.id === sessionId ? opened.title : 'Agent') : 'Ask Aside';
+  const title = view === 'sessions' ? 'Sessions' : starting ? 'Starting…' : running ? 'Agent working…' : isNew ? 'New session' : sessionId ? (opened?.id === sessionId ? opened.title : 'Agent') : 'Ask Aside';
 
   return (
     <section class={`chat ${snap}`} aria-label="Agent chat">
@@ -267,7 +270,7 @@ export function ChatSheet({ conn, events, online, opts, prefs, onPrefs, tabs, la
             <textarea
               rows={1}
               value={draft}
-              placeholder={running ? 'Steer the agent…' : isNew ? 'What should Aside do?' : sessionId ? 'Follow up…' : 'Ask Aside to do something…'}
+              placeholder={starting ? 'Starting…' : running ? 'Steer the agent…' : isNew ? 'What should Aside do?' : sessionId ? 'Follow up…' : 'Ask Aside to do something…'}
               onFocus={() => snap === 'peek' && setSnap('half')}
               onInput={(e) => {
                 const v = (e.target as HTMLTextAreaElement).value;
@@ -291,11 +294,11 @@ export function ChatSheet({ conn, events, online, opts, prefs, onPrefs, tabs, la
               {isNew && !optsOpen && <RunOptionsSummary opts={opts} prefs={prefs} onClick={() => setOptsOpen(true)} />}
               <span class="spacer" />
               {running && (
-                <button type="button" class="pill small ghost" disabled={!online || !draft.trim()} onClick={() => send('queue')}>
+                <button type="button" class="pill small ghost" disabled={!online || busy || starting || !draft.trim()} onClick={() => send('queue')}>
                   Queue
                 </button>
               )}
-              <button type="submit" class="send" aria-label={running ? 'Steer' : 'Send'} title={running ? 'Steer' : 'Send'} disabled={!online || !draft.trim()}>
+              <button type="submit" class="send" aria-label={running ? 'Steer' : 'Send'} title={starting ? 'Starting…' : running ? 'Steer' : 'Send'} disabled={!online || busy || starting || !draft.trim()}>
                 <IconArrowUp size={18} />
               </button>
             </div>
@@ -321,36 +324,4 @@ function RunCaption({ meta, opts }: { meta?: RunMeta; opts: AgentOptions | null 
       <small>{parts.join(' · ')}</small>
     </div>
   );
-}
-
-function groupRuns(events: AgentEvent[]): Run[] {
-  const byId = new Map<string, Run>();
-  for (const ev of events) {
-    let r = byId.get(ev.runId);
-    if (!r) byId.set(ev.runId, (r = { runId: ev.runId, prompt: '', logs: [], done: false, failed: false, startedAt: ev.ts }));
-    if (ev.sessionId) r.sessionId = ev.sessionId;
-    switch (ev.kind) {
-      case 'started':
-        r.prompt = ev.text ?? '';
-        r.meta = ev.meta;
-        r.startedAt = ev.ts;
-        break;
-      case 'log':
-        r.logs.push(ev.text ?? '');
-        break;
-      case 'answer':
-        r.answer = ev.text;
-        break;
-      case 'error':
-        r.failed = true;
-        r.logs.push(`error: ${ev.text ?? ''}`);
-        break;
-      case 'done':
-        r.done = true;
-        r.doneAt = ev.ts;
-        r.failed ||= ev.exitCode !== 0;
-        break;
-    }
-  }
-  return [...byId.values()];
 }
