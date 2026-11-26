@@ -154,13 +154,17 @@ export class Hub {
       return {};
     },
     'agent.run': async (_s, p) => {
-      if (!p.prompt?.trim()) throw new RequestError('bad_request', 'prompt is empty');
-      const isNew = !p.sessionId;
+      validatePrompt(p.prompt);
+      const isNew = p.sessionId === undefined;
+      if (!isNew) validateSessionId(p.sessionId);
       const opts = isNew ? { profileId: p.profileId, model: p.model, effort: p.effort, speed: p.speed } : {};
       try {
         validateRunOptions({ ...opts, skills: p.skills });
       } catch (e) {
         throw new RequestError('bad_request', (e as OptionError).message);
+      }
+      if (p.sessionId !== undefined && this.agent.isRunning(p.sessionId)) {
+        throw new RequestError('agent_failed', 'session is already running');
       }
       const tabs = this.resolveTabRefs(p.tabRefs);
       const runId = this.agent.run({
@@ -177,22 +181,40 @@ export class Hub {
       return { runId };
     },
     'agent.steer': async (_s, p) => {
+      validateSessionId(p.sessionId);
+      validatePrompt(p.prompt);
       await this.agent.steer(p.sessionId, buildPrompt(p.prompt, { tabs: this.resolveTabRefs(p.tabRefs) }));
       return {};
     },
     'agent.queue': async (_s, p) => {
+      validateSessionId(p.sessionId);
+      validatePrompt(p.prompt);
       await this.agent.queue(p.sessionId, buildPrompt(p.prompt, { tabs: this.resolveTabRefs(p.tabRefs) }));
       return {};
     },
     'agent.stop': async (_s, p) => {
+      validateSessionId(p.sessionId);
       await this.agent.stop(p.sessionId);
       return {};
     },
-    'agent.handback': async (_s, p) => ({ runId: await this.agent.handback(p.sessionId, p.note) }),
-    'agent.sessions': async (_s, p) => this.agent.sessions({ profileId: p.profileId, limit: p.limit, offset: p.offset }),
-    'agent.inspect': async (_s, p) => this.agent.inspect(p.sessionId),
+    'agent.handback': async (_s, p) => {
+      validateSessionId(p.sessionId);
+      if (p.note !== undefined && typeof p.note !== 'string') throw new RequestError('bad_request', 'note must be a string');
+      return { runId: await this.agent.handback(p.sessionId, p.note) };
+    },
+    'agent.sessions': async (_s, p) => {
+      validatePageNumber('limit', p.limit);
+      validatePageNumber('offset', p.offset);
+      return this.agent.sessions({ profileId: p.profileId, limit: p.limit, offset: p.offset });
+    },
+    'agent.inspect': async (_s, p) => {
+      validateSessionId(p.sessionId);
+      return this.agent.inspect(p.sessionId);
+    },
     'agent.history': async (_s, p) => {
-      if (typeof p.sessionId !== 'string') throw new RequestError('bad_request', 'sessionId is required');
+      validateSessionId(p.sessionId);
+      validatePageNumber('before', p.before);
+      validatePageNumber('limit', p.limit);
       return this.history.page(p.sessionId, { before: p.before, limit: p.limit });
     },
     'agent.options': async () => {
@@ -429,6 +451,22 @@ export class Hub {
 
 const clamp01 = (n: number) => (Number.isFinite(n) ? Math.min(1, Math.max(0, n)) : 0);
 const clampInt = (n: number, lo: number, hi: number) => Math.min(hi, Math.max(lo, Math.round(Number(n) || lo)));
+
+function validateSessionId(value: unknown): void {
+  if (typeof value !== 'string' || !/^[A-Za-z0-9_][A-Za-z0-9_-]*$/.test(value)) {
+    throw new RequestError('bad_request', 'invalid sessionId');
+  }
+}
+
+function validatePrompt(value: unknown): void {
+  if (typeof value !== 'string' || !value.trim()) throw new RequestError('bad_request', 'prompt must be a non-empty string');
+}
+
+function validatePageNumber(name: string, value: unknown): void {
+  if (value !== undefined && (typeof value !== 'number' || !Number.isInteger(value) || value < 0)) {
+    throw new RequestError('bad_request', `${name} must be a non-negative integer`);
+  }
+}
 
 function sanitizeViewport(v: Viewport | undefined): Viewport {
   if (!v) throw new RequestError('bad_request', 'viewport is required');

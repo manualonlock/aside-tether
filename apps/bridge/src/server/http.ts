@@ -28,13 +28,27 @@ export function createBridgeServer(hub: Hub, log: (m: string) => void): Server {
   });
 
   const server = createServer((req, res) => {
-    if (req.url === '/healthz') return json(res, 200, { ok: true });
-    if (req.url?.startsWith('/media/')) return serveMedia(hub, req, res);
-    serveStatic(hub.cfg.clientDist, req, res);
+    try {
+      if (req.url === '/healthz') return json(res, 200, { ok: true });
+      if (req.url?.startsWith('/media/')) return serveMedia(hub, req, res);
+      serveStatic(hub.cfg.clientDist, req, res);
+    } catch (e) {
+      if (res.headersSent) return void res.destroy();
+      if (e instanceof URIError || (e instanceof TypeError && 'code' in e && e.code === 'ERR_INVALID_URL')) {
+        return text(res, 400, 'bad request');
+      }
+      log(`http request failed: ${String(e)}`);
+      text(res, 500, 'internal server error');
+    }
   });
 
   server.on('upgrade', (req, socket, head) => {
-    const path = new URL(req.url ?? '/', 'http://x').pathname;
+    let path: string;
+    try {
+      path = new URL(req.url ?? '/', 'http://x').pathname;
+    } catch {
+      return void socket.destroy();
+    }
     if (path !== '/ws') return void socket.destroy();
     const auth = checkUpgrade(req, hub.cfg);
     if (!auth.ok) {
@@ -64,13 +78,13 @@ function serveMedia(hub: Hub, req: IncomingMessage, res: ServerResponse): void {
   const media = hub.history.mediaPath(parts[0]!, parts[1]!, parts[2]!);
   if (!media) return json(res, 404, { error: 'not found' });
   res.writeHead(200, { 'Content-Type': media.mime, 'Cache-Control': 'private, max-age=86400', 'X-Content-Type-Options': 'nosniff' });
-  createReadStream(media.path).pipe(res);
+  pipeFile(media.path, res);
 }
 
 function serveStatic(root: string, req: IncomingMessage, res: ServerResponse): void {
   if (req.method !== 'GET' && req.method !== 'HEAD') return json(res, 405, { error: 'method not allowed' });
-  if (!existsSync(root)) return text(res, 503, 'Client not built yet: run `npm run build`, or use `npm run dev` and open the Vite URL.');
   const pathname = decodeURIComponent(new URL(req.url ?? '/', 'http://x').pathname);
+  if (!existsSync(root)) return text(res, 503, 'Client not built yet: run `npm run build`, or use `npm run dev` and open the Vite URL.');
   let file = normalize(join(root, pathname));
   if (!file.startsWith(root + sep) && file !== root) return text(res, 400, 'bad path');
   if (!existsSync(file) || statSync(file).isDirectory()) file = join(root, 'index.html'); // SPA fallback
@@ -82,7 +96,11 @@ function serveStatic(root: string, req: IncomingMessage, res: ServerResponse): v
     'Referrer-Policy': 'no-referrer',
   });
   if (req.method === 'HEAD') return void res.end();
-  createReadStream(file).pipe(res);
+  pipeFile(file, res);
+}
+
+function pipeFile(path: string, res: ServerResponse): void {
+  createReadStream(path).on('error', () => res.destroy()).pipe(res);
 }
 
 function json(res: ServerResponse, status: number, body: unknown): void {

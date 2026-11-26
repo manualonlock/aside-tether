@@ -1,5 +1,10 @@
-import { test } from 'node:test';
+import { on } from 'node:events';
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { test, type TestContext } from 'node:test';
 import assert from 'node:assert/strict';
+import { AsideAgent, extractSessionId } from './aside-agent.ts';
 import { buildModelList, parseFrontMatter } from './catalog.ts';
 import { OptionError, buildPrompt, validateRunOptions } from './prompt.ts';
 import { toSummary } from './session-store.ts';
@@ -92,4 +97,69 @@ test('driver errors become readable messages', async () => {
   assert.match(toRequestError(new Error('MCP tools/call timed out after 30000ms')).message, /didn't respond within 30 s/);
   assert.equal(toRequestError(new Error('Error: Error: No active browser tab is available to attach.\n at <eval>')).code, 'driver_unavailable');
   assert.equal(toRequestError(new Error('Error: Error: boom\n at <eval> (repl.js:3:1)')).message, 'boom');
+});
+
+
+test('session ID extraction requires a separator on the announcement', () => {
+  const id = 'abcDef0123456789';
+  const lines = ['Session connecting to browser', 'Session restarting browser binding.', 'created new session: ' + id];
+  assert.deepEqual(lines.map(extractSessionId), [null, null, id]);
+  assert.equal(extractSessionId('session id=abc-def_012345'), 'abc-def_012345');
+});
+
+function testAgent(t: TestContext, script: string): AsideAgent {
+  const asideHome = mkdtempSync(join(tmpdir(), 'beside-test-agent-'));
+  const asideBin = join(asideHome, 'fake-aside');
+  writeFileSync(asideBin, '#!/usr/bin/env node\n' + script, { mode: 0o700 });
+  const agent = new AsideAgent({ asideBin, asideHome, profile: null });
+  t.after(() => {
+    agent.shutdown();
+    rmSync(asideHome, { recursive: true, force: true });
+  });
+  return agent;
+}
+
+test('agent replay retains the live run start through 600 log events', { timeout: 5000 }, async (t) => {
+  const agent = testAgent(t, `
+    for (let i = 1; i <= 600; i++) console.error('progress ' + i);
+    setTimeout(() => {}, 5000);
+  `);
+  const done = new Promise<void>((resolve) => {
+    agent.on('event', (event) => { if (event.kind === 'done') resolve(); });
+  });
+  const runId = agent.run({ sessionId: 'testSession01', prompt: 'Keep this prompt', meta: { effort: 'low' } });
+  try {
+    let logCount = 0;
+    for await (const [event] of on(agent, 'event')) {
+      if (event.kind === 'done') assert.fail('Run finished before all progress arrived');
+      if (event.kind === 'log' && ++logCount === 600) break;
+    }
+    const events = agent.replay();
+    assert.equal(events[0]?.kind, 'started');
+    assert.equal(events[0]?.runId, runId);
+    assert.equal(events[0]?.text, 'Keep this prompt');
+    assert.deepEqual(events[0]?.meta, { effort: 'low' });
+    assert.equal(events.at(-1)?.text, 'progress 600');
+    assert.equal(events.length, 500);
+  } finally {
+    agent.shutdown();
+    await done;
+  }
+});
+
+test('agent CLI rejects exit-zero output only when it is a single Error line', async (t) => {
+  const agent = testAgent(t, `
+    const output = process.argv.at(-1);
+    if (output === 'nonzero') {
+      console.error('failed command');
+      process.exitCode = 1;
+    } else {
+      console.log(output);
+    }
+  `);
+  const sessionId = 'testSession01';
+  assert.equal(await agent.steer(sessionId, 'Delivered\nError: quoted'), 'Delivered\nError: quoted\n');
+  assert.equal(await agent.steer(sessionId, 'Error: quoted\nDelivered'), 'Error: quoted\nDelivered\n');
+  await assert.rejects(agent.steer(sessionId, 'Error: session not found'), /session not found/);
+  await assert.rejects(agent.steer(sessionId, 'nonzero'), /failed command/);
 });

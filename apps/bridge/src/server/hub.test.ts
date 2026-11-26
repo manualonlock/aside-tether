@@ -1,0 +1,62 @@
+import assert from 'node:assert/strict';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { test, type TestContext } from 'node:test';
+import { inspect } from 'node:util';
+import type { Config } from '../config.ts';
+import type { ClientSession } from './client-session.ts';
+import { Hub } from './hub.ts';
+
+const sessionId = 'testSession01';
+const client = {} as ClientSession;
+
+function testHub(t: TestContext): Hub {
+  const asideHome = mkdtempSync(join(tmpdir(), 'beside-test-hub-'));
+  const hub = new Hub({ asideBin: join(asideHome, 'unused'), asideHome, asideProfile: null } as Config, () => {});
+  t.after(async () => {
+    await hub.shutdown();
+    rmSync(asideHome, { recursive: true, force: true });
+  });
+  return hub;
+}
+
+const invalidRequests = [
+  ['agent.run', { sessionId, prompt: 5 }],
+  ['agent.run', { sessionId }],
+  ['agent.run', { sessionId: '', prompt: 'Continue' }],
+  ['agent.steer', { sessionId }],
+  ['agent.queue', { sessionId, prompt: '  ' }],
+  ['agent.stop', {}],
+  ['agent.inspect', { sessionId: '-invalid' }],
+  ['agent.handback', {}],
+  ['agent.handback', { sessionId, note: false }],
+  ['agent.history', { sessionId, before: -1 }],
+  ['agent.history', { sessionId, limit: '2' }],
+  ['agent.sessions', { offset: 0.5 }],
+  ['agent.sessions', { limit: Infinity }],
+] as const;
+
+for (const [type, params] of invalidRequests) {
+  test(`rejects invalid parameters before dispatching ${type} ${inspect(params)}`, async (t) => {
+    const hub = testHub(t);
+    const dispatch = () => assert.fail('Invalid request reached its dispatcher');
+    for (const method of ['run', 'steer', 'queue', 'stop', 'inspect', 'handback', 'sessions'] as const) {
+      t.mock.method(hub.agent, method, dispatch);
+    }
+    t.mock.method(hub.history, 'page', dispatch);
+    await assert.rejects(hub.handlers[type](client, params as never), { code: 'bad_request' });
+  });
+}
+
+test('agent.run rejects a second resume for a session still tracked as running', async (t) => {
+  const hub = testHub(t);
+  const run = t.mock.method(hub.agent, 'run', () => 'first-run');
+  t.mock.method(hub.agent, 'isRunning', (id: string) => id === sessionId && run.mock.callCount() > 0);
+
+  const first = hub.handlers['agent.run'](client, { sessionId, prompt: 'First' });
+  const duplicate = hub.handlers['agent.run'](client, { sessionId, prompt: 'Second' });
+  await assert.rejects(duplicate, { code: 'agent_failed', message: /session is already running/i });
+  assert.deepEqual(await first, { runId: 'first-run' });
+  assert.equal(run.mock.callCount(), 1);
+});

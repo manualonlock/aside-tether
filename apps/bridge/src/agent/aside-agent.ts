@@ -13,7 +13,7 @@ interface Run {
   stdout: string;
 }
 
-/** Events kept per run so a reconnecting phone can catch up. */
+/** Replay budget across runs. Every active run keeps its started event. */
 const REPLAY_LIMIT = 500;
 
 /**
@@ -86,8 +86,8 @@ export class AsideAgent extends EventEmitter<{ event: [AgentEvent] }> {
     child.on('close', (code) => {
       const answer = run.stdout.trim();
       if (answer) this.push(run, 'answer', { text: answer });
-      this.push(run, 'done', { exitCode: code ?? -1 });
       this.runs.delete(id);
+      this.push(run, 'done', { exitCode: code ?? -1 });
     });
     return id;
   }
@@ -160,7 +160,11 @@ export class AsideAgent extends EventEmitter<{ event: [AgentEvent] }> {
   private push(run: Run, kind: AgentEvent['kind'], extra: Partial<AgentEvent> = {}): void {
     const ev: AgentEvent = { runId: run.id, sessionId: run.sessionId, seq: ++run.seq, ts: Date.now(), kind, ...extra };
     this.history.push(ev);
-    if (this.history.length > REPLAY_LIMIT) this.history.splice(0, this.history.length - REPLAY_LIMIT);
+    while (this.history.length > REPLAY_LIMIT) {
+      const oldest = this.history.findIndex((e) => e.kind !== 'started' || !this.runs.has(e.runId));
+      if (oldest === -1) break;
+      this.history.splice(oldest, 1);
+    }
     this.emit('event', ev);
   }
 
@@ -175,7 +179,7 @@ export class AsideAgent extends EventEmitter<{ event: [AgentEvent] }> {
       child.on('error', reject);
       child.on('close', (code) => {
         clearTimeout(timer);
-        if (code === 0 && !/^Error:/m.test(out)) resolve(out);
+        if (code === 0 && !/^Error:[^\r\n]*$/.test(out.trim())) resolve(out);
         else reject(new Error((err || out).trim().split('\n').slice(-3).join(' ') || `aside ${args[0]} exited ${code}`));
       });
     });
@@ -184,6 +188,6 @@ export class AsideAgent extends EventEmitter<{ event: [AgentEvent] }> {
 
 /** Session ids look like `mB5mz5LJ0kTh4ae1` (16 chars) or `ses_01HQ7B...`; the CLI prints them on stderr. */
 export function extractSessionId(line: string): string | null {
-  const m = /\bsession(?:\s+id)?\s*[:=]?\s*([A-Za-z0-9_]{10,40})\b/i.exec(line) ?? /\b(ses_[A-Za-z0-9]{6,})\b/.exec(line);
+  const m = /\bsession(?:\s+id)?\s*[:=]\s*([A-Za-z0-9_][A-Za-z0-9_-]{5,63})(?=$|[\s,.;:)\]])/i.exec(line);
   return m?.[1] ?? null;
 }
