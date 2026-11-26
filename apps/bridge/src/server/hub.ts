@@ -26,6 +26,8 @@ type Handlers = { [T in RequestType]: (s: ClientSession, p: RequestParams<T>) =>
 type ValidatedProfile = { profileId: string; order: number };
 
 const AGENT_STATE_POLL_MS = 2_000;
+/** A cached running set younger than this may go into a snapshot; older ones wait for a fresh read. */
+const AGENT_STATE_FRESH_MS = 2 * AGENT_STATE_POLL_MS;
 const NOT_RUNNING_MSG = 'Session is not running — send it as a follow-up';
 
 /**
@@ -44,7 +46,11 @@ export class Hub {
   private sessions = new Set<ClientSession>();
   private closing = false;
   private agentPollTimer: NodeJS.Timeout | null = null;
+  /** Owns the poll's fallback `session list` child: aborted when the poll stops. */
+  private agentPollAbort: AbortController | null = null;
   private lastAgentStateKey: string | null = null;
+  /** Authed sockets whose snapshot had no trustworthy running set yet: their first agent.state follows the refresh. */
+  private awaitingAgentState = new Set<ClientSession>();
   /** Profile the REPL driver is (or will be) connected to; tabs and stream follow it. */
   private browserProfileId: string | null;
   private profileGeneration = 0;
@@ -75,6 +81,7 @@ export class Hub {
       this.broadcast({ t: 'agent.event', event });
       if (event.kind === 'session' || event.kind === 'done') this.triggerAgentStateRefresh();
     });
+    this.agent.on('state', () => this.triggerAgentStateRefresh());
     this.browserProfileId = cfg.asideProfile;
     this.profiles = new ProfileCatalog(cfg.asideBin);
     this.models = new ModelCatalog(cfg.asideHome);
@@ -121,19 +128,27 @@ export class Hub {
 
   remove(s: ClientSession): void {
     this.sessions.delete(s);
+    this.awaitingAgentState.delete(s);
     this.syncAgentPoll();
     this.refreshDemand();
     if (![...this.sessions].some((x) => x.viewing)) void this.driver?.stopStream().catch(() => {});
   }
 
-  /** Everything a freshly authenticated socket needs to render without asking. */
-  snapshot(): ServerMessage[] {
+  /**
+   * Everything a freshly authenticated socket needs to render without asking. Without a fresh
+   * running set (no state.db, cold fallback), `s` gets its first agent.state after the refresh.
+   */
+  snapshot(s?: ClientSession): ServerMessage[] {
     const out: ServerMessage[] = [this.driverStateMessage()];
     if (this.tabs.length) out.push({ t: 'tabs.state', tabs: this.tabs });
     if (this.page) out.push({ t: 'page.state', page: this.page });
     for (const dialog of this.dialogs.values()) out.push({ t: 'dialog.open', dialog });
     for (const event of this.agent.replay()) out.push({ t: 'agent.event', event });
-    const state = this.agent.state({ refreshSync: true });
+    if (s && !this.agent.tryRefreshExternalSync() && !this.agent.externalFresh(AGENT_STATE_FRESH_MS)) {
+      this.awaitingAgentState.add(s);
+      return out;
+    }
+    const state = this.agent.state({ refreshSync: !s });
     if (this.lastAgentStateKey === null) this.lastAgentStateKey = agentStateKey(state);
     out.push({ t: 'agent.state', ...state });
     return out;
@@ -141,13 +156,18 @@ export class Hub {
 
   async refreshAgentState(): Promise<void> {
     if (this.closing) return;
-    await this.agent.refreshExternalRunningIds();
+    await this.agent.refreshExternalRunningIds({ owner: 'poll', signal: this.agentPollAbort?.signal });
     if (this.closing) return;
     this.emitAgentStateIfChanged();
+    if (this.awaitingAgentState.size) {
+      const msg: ServerMessage = { t: 'agent.state', ...this.agent.state() };
+      for (const s of this.awaitingAgentState) s.send(msg);
+      this.awaitingAgentState.clear();
+    }
   }
 
   broadcast(msg: ServerMessage): void {
-    for (const s of this.sessions) if (s.authed) s.send(msg);
+    for (const s of this.sessions) if (s.authed && !(msg.t === 'agent.state' && this.awaitingAgentState.has(s))) s.send(msg);
   }
 
   // ---------------------------------------------------------------- requests
@@ -226,7 +246,7 @@ export class Hub {
         throw new RequestError('agent_failed', NOT_RUNNING_MSG);
       }
       await this.agent.steer(p.sessionId, buildPrompt(p.prompt, { tabs: this.resolveTabRefs(p.tabRefs) }));
-      await this.refreshAgentState();
+      this.triggerAgentStateRefresh();
       return {};
     },
     'agent.queue': async (_s, p) => {
@@ -237,20 +257,20 @@ export class Hub {
         throw new RequestError('agent_failed', NOT_RUNNING_MSG);
       }
       await this.agent.queue(p.sessionId, buildPrompt(p.prompt, { tabs: this.resolveTabRefs(p.tabRefs) }));
-      await this.refreshAgentState();
+      this.triggerAgentStateRefresh();
       return {};
     },
     'agent.stop': async (_s, p) => {
       validateSessionId(p.sessionId);
       await this.agent.stop(p.sessionId);
-      await this.refreshAgentState();
+      this.triggerAgentStateRefresh();
       return {};
     },
     'agent.handback': async (_s, p) => {
       validateSessionId(p.sessionId);
       if (p.note !== undefined && typeof p.note !== 'string') throw new RequestError('bad_request', 'note must be a string');
       const runId = await this.agent.handback(p.sessionId, p.note);
-      await this.refreshAgentState();
+      this.triggerAgentStateRefresh();
       return { runId };
     },
     'agent.sessions': async (_s, p) => {
@@ -563,10 +583,13 @@ export class Hub {
         clearInterval(this.agentPollTimer);
         this.agentPollTimer = null;
       }
+      this.agentPollAbort?.abort();
+      this.agentPollAbort = null;
       if (!hasAuthed) this.lastAgentStateKey = null;
       return;
     }
     if (!this.agentPollTimer) {
+      this.agentPollAbort = new AbortController();
       this.agentPollTimer = setInterval(() => {
         void this.refreshAgentState();
       }, AGENT_STATE_POLL_MS);

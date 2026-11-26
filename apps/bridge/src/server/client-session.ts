@@ -112,7 +112,7 @@ export class ClientSession {
     clearTimeout(this.helloTimer);
     this.authed = true;
     this.send({ t: 'welcome', protocol: PROTOCOL_VERSION, serverVersion: SERVER_VERSION, capabilities: this.hub.capabilities, user: this.user });
-    for (const m of this.hub.snapshot()) this.send(m);
+    for (const m of this.hub.snapshot(this)) this.send(m);
     this.hub.onClientAuthed();
   }
 }

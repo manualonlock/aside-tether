@@ -33,24 +33,31 @@ const VISIBLE_WHERE = [
 export class SessionStore {
   private path: string;
   private db: DatabaseSync | null = null;
+  /** Closed for good (bridge shutdown): late callers must not reopen the handle. */
+  private closed = false;
 
   constructor(asideHome: string) {
     this.path = join(asideHome, 'state.db');
   }
 
   get available(): boolean {
-    return existsSync(this.path);
+    return !this.closed && existsSync(this.path);
+  }
+
+  private open(): DatabaseSync {
+    if (this.closed) throw new Error('session store is closed');
+    return (this.db ??= new DatabaseSync(this.path, { readOnly: true }));
   }
 
   list(opts: { profileId?: string; limit: number; offset: number }): { items: AgentSessionSummary[]; hasMore: boolean } {
-    this.db ??= new DatabaseSync(this.path, { readOnly: true });
+    const db = this.open();
     const where = [...VISIBLE_WHERE];
     const params: (string | number)[] = [];
     if (opts.profileId) {
       where.push("json_extract(browser_binding, '$.profileId') = ?");
       params.push(opts.profileId);
     }
-    const rows = this.db
+    const rows = db
       .prepare(
         `SELECT id, title, status, model, browser_binding, active_tab_target_id,
                 json_extract(trigger, '$.source') AS source, created_at, updated_at
@@ -63,20 +70,21 @@ export class SessionStore {
   }
 
   runningIds(): string[] {
-    this.db ??= new DatabaseSync(this.path, { readOnly: true });
-    const rows = this.db
+    const db = this.open();
+    const rows = db
       .prepare(`SELECT id FROM sessions WHERE ${[...VISIBLE_WHERE, "status = 'running'"].join(' AND ')} ORDER BY updated_at DESC`)
       .all() as unknown as { id: string }[];
     return rows.map((r) => r.id);
   }
 
   status(sessionId: string): string | null {
-    this.db ??= new DatabaseSync(this.path, { readOnly: true });
-    const row = this.db.prepare('SELECT status FROM sessions WHERE id = ?').get(sessionId) as unknown as { status: string } | undefined;
+    const db = this.open();
+    const row = db.prepare('SELECT status FROM sessions WHERE id = ?').get(sessionId) as unknown as { status: string } | undefined;
     return row?.status ?? null;
   }
 
   close(): void {
+    this.closed = true;
     this.db?.close();
     this.db = null;
   }

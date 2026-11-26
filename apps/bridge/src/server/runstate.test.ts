@@ -384,3 +384,277 @@ test('(f) CLI fallback when state.db is absent uses session list --json and reta
   await hub.refreshAgentState();
   assert.deepEqual(hub.agent.state().runningSessionIds, ['sessCliOnly01'], 'fallback error must keep last known set');
 });
+
+// ------------------------------------------------------------------ attempt 2 (review a1 required changes)
+
+async function waitFor(cond: () => boolean, timeoutMs = 4000, what = 'condition'): Promise<void> {
+  const until = Date.now() + timeoutMs;
+  while (!cond()) {
+    if (Date.now() > until) throw new Error(`timed out waiting for ${what}`);
+    await new Promise((r) => setTimeout(r, 15));
+  }
+}
+
+function pidAlive(pid: number): boolean {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+const agentStates = (ws: FakeWebSocket) => ws.sent.filter((m): m is ServerMessageOf<'agent.state'> => m.t === 'agent.state');
+
+test('(g) identified live run stays in runningSessionIds while its Stop is pending; steer passes, duplicate resume is still refused', { timeout: 6000 }, async (t) => {
+  const { hub, db, asideHome } = createFixtureHub(t, {
+    rows: [{ id: 'sessPend00001', status: 'running' }],
+    script: (home) => `
+      const fs = require('node:fs');
+      const path = require('node:path');
+      const home = ${JSON.stringify(home)};
+      const args = process.argv.slice(2);
+      fs.appendFileSync(path.join(home, 'cli.log'), JSON.stringify(args) + '\\n');
+      const wait = (file, then) => { const iv = setInterval(() => { if (fs.existsSync(path.join(home, file))) { clearInterval(iv); then(); } }, 20); };
+      if (args[0] === 'session' && args[1] === 'stop') wait('stop-release', () => process.exit(0));
+      else if (args[0] === 'session' && (args[1] === 'steer' || args[1] === 'queue')) process.exit(0);
+      else { console.error('created new session: sessPend00001'); wait('stop-release', () => process.exit(1)); }
+    `,
+  });
+
+  const sessionKnown = waitForEvent(hub, (e) => e.kind === 'session');
+  const { runId } = await hub.handlers['agent.run']({} as ClientSession, { prompt: 'long task' });
+  await sessionKnown;
+  // Aside already flipped the row (e.g. "stopping"): SQLite no longer reports it as running.
+  db!.prepare("UPDATE sessions SET status = 'idle' WHERE id = 'sessPend00001'").run();
+
+  const stopping = hub.handlers['agent.stop']({} as ClientSession, { sessionId: 'sessPend00001' });
+  await waitFor(() => readFileSync(join(asideHome, 'cli.log'), 'utf8').includes('"stop"'), 3000, 'stop CLI call');
+
+  const st = hub.agent.state({ refreshSync: true });
+  assert.ok(st.runningSessionIds.includes('sessPend00001'), 'identified live run must stay running while its Stop is pending');
+  assert.deepEqual(st.activeRunIds, [runId]);
+
+  await hub.handlers['agent.steer']({} as ClientSession, { sessionId: 'sessPend00001', prompt: 'still there?' });
+  await assert.rejects(
+    hub.handlers['agent.run']({} as ClientSession, { sessionId: 'sessPend00001', prompt: 'follow-up' }),
+    { code: 'agent_failed', message: 'session is already running' },
+  );
+
+  const done = waitForEvent(hub, (e) => e.runId === runId && e.kind === 'done');
+  writeFileSync(join(asideHome, 'stop-release'), '1');
+  await stopping;
+  assert.equal((await done).stopped, true);
+});
+
+test('(h) activeRunIds follows child liveness: exit with delayed stdio close, and a failed spawn', { timeout: 8000 }, async (t) => {
+  const { hub, asideHome } = createFixtureHub(t, {
+    rows: [{ id: 'sessExit00001', status: 'idle' }],
+    script: (home) => `
+      const fs = require('node:fs');
+      const path = require('node:path');
+      const { spawn } = require('node:child_process');
+      console.error('created new session: sessExit00001');
+      // A grandchild inherits stdout/stderr and keeps them open after this process exits.
+      const g = spawn(process.execPath, ['-e', 'setTimeout(() => {}, 1500)'], { stdio: ['ignore', 'inherit', 'inherit'] });
+      fs.writeFileSync(path.join(${JSON.stringify(home)}, 'grandchild.pid'), String(g.pid));
+      setTimeout(() => process.exit(0), 50);
+    `,
+  });
+  t.after(() => {
+    try {
+      const pid = Number(readFileSync(join(asideHome, 'grandchild.pid'), 'utf8'));
+      if (pid && pidAlive(pid)) process.kill(pid, 'SIGKILL');
+    } catch {}
+  });
+
+  const { ws } = connectClient(hub);
+  let doneSeen = false;
+  const done = waitForEvent(hub, (e) => e.kind === 'done').then((e) => ((doneSeen = true), e));
+  const { runId } = await hub.handlers['agent.run']({} as ClientSession, { prompt: 'exit early' });
+  await waitFor(() => existsSync(join(asideHome, 'grandchild.pid')), 3000, 'grandchild');
+  await waitFor(() => !hub.agent.state().activeRunIds.includes(runId), 1000, 'runId to leave activeRunIds after child exit');
+  assert.equal(doneSeen, false, 'stdio still open: output collection (done) must not have finished yet');
+  const last = agentStates(ws).at(-1);
+  assert.ok(last && !last.activeRunIds.includes(runId), 'a state frame must publish the exit before close');
+  await done;
+
+  // A spawn that fails is never a live child.
+  const broken = new Hub({ asideBin: join(asideHome, 'does-not-exist'), asideHome, asideProfile: null, token: 'x' } as Config, () => {});
+  t.after(() => broken.shutdown());
+  const failedDone = waitForEvent(broken, (e) => e.kind === 'done');
+  const { runId: deadRun } = await broken.handlers['agent.run']({} as ClientSession, { prompt: 'nope' });
+  assert.equal(broken.agent.state().activeRunIds.includes(deadRun), false, 'failed spawn must not be in activeRunIds');
+  await failedDone;
+});
+
+test('(i) cold hello without state.db: first agent.state waits for the slow successful fallback', { timeout: 6000 }, async (t) => {
+  const { hub } = createFixtureHub(t, {
+    withDb: false,
+    script: `
+      setTimeout(() => {
+        console.log(JSON.stringify({ sessions: [{ id: 'sessCold00001', title: 'x', status: 'running', createdAt: '', updatedAt: '' }] }));
+        process.exit(0);
+      }, 300);
+    `,
+  });
+  const { ws } = connectClient(hub);
+  await waitFor(() => agentStates(ws).length > 0, 3000, 'first agent.state');
+  assert.deepEqual(agentStates(ws)[0]!.runningSessionIds, ['sessCold00001'], 'first agent.state must carry the fallback result');
+  const types = ws.sent.map((m) => m.t);
+  assert.ok(types.indexOf('agent.state') > types.lastIndexOf('agent.event'), 'replay before state');
+});
+
+test('(j) a stale fallback result never overwrites a newer SQLite read', { timeout: 6000 }, async (t) => {
+  const { hub, asideHome } = createFixtureHub(t, {
+    withDb: false,
+    script: `
+      setTimeout(() => {
+        console.log(JSON.stringify({ sessions: [{ id: 'sessOldList01', title: 'x', status: 'running', createdAt: '', updatedAt: '' }] }));
+        process.exit(0);
+      }, 400);
+    `,
+  });
+  const pending = hub.refreshAgentState();
+  await new Promise((r) => setTimeout(r, 100));
+  const db = createStateDb(asideHome, [{ id: 'sessNewDb0001', status: 'running' }]);
+  t.after(() => db.close());
+  assert.equal(hub.agent.tryRefreshExternalSync(), true);
+  assert.deepEqual(hub.agent.state().runningSessionIds, ['sessNewDb0001']);
+  await pending;
+  assert.deepEqual(hub.agent.state().runningSessionIds, ['sessNewDb0001'], 'older fallback result must be discarded');
+});
+
+test('(k) running-session actions acknowledge without waiting on a slow fallback list', { timeout: 10000 }, async (t) => {
+  const { hub, asideHome } = createFixtureHub(t, {
+    withDb: false,
+    script: (home) => `
+      const fs = require('node:fs');
+      const path = require('node:path');
+      const home = ${JSON.stringify(home)};
+      const args = process.argv.slice(2);
+      if (args[0] === 'session' && args[1] === 'list') {
+        fs.appendFileSync(path.join(home, 'list.pids'), process.pid + '\\n');
+        setTimeout(() => { console.log(JSON.stringify({ sessions: [] })); process.exit(0); }, 3000);
+      } else if (args[0] === 'session') {
+        process.exit(0);
+      } else {
+        console.error('created new session: sessFast00001');
+        const iv = setInterval(() => { if (fs.existsSync(path.join(home, 'release'))) { clearInterval(iv); process.exit(0); } }, 20);
+      }
+    `,
+  });
+  t.after(() => {
+    try {
+      for (const pid of readFileSync(join(asideHome, 'list.pids'), 'utf8').split('\n').map(Number)) if (pid && pidAlive(pid)) process.kill(pid, 'SIGKILL');
+    } catch {}
+  });
+  connectClient(hub);
+  const sessionKnown = waitForEvent(hub, (e) => e.kind === 'session');
+  const { runId } = await hub.handlers['agent.run']({} as ClientSession, { prompt: 'slow world' });
+  await sessionKnown;
+
+  for (const [name, call] of [
+    ['steer', () => hub.handlers['agent.steer']({} as ClientSession, { sessionId: 'sessFast00001', prompt: 'a' })],
+    ['queue', () => hub.handlers['agent.queue']({} as ClientSession, { sessionId: 'sessFast00001', prompt: 'b' })],
+    ['handback', () => hub.handlers['agent.handback']({} as ClientSession, { sessionId: 'sessFast00001' })],
+    ['stop', () => hub.handlers['agent.stop']({} as ClientSession, { sessionId: 'sessFast00001' })],
+  ] as const) {
+    const t0 = Date.now();
+    await (call as () => Promise<unknown>)();
+    assert.ok(Date.now() - t0 < 1500, `${name} must not wait on the fallback list (took ${Date.now() - t0} ms)`);
+  }
+  const done = waitForEvent(hub, (e) => e.runId === runId && e.kind === 'done');
+  writeFileSync(join(asideHome, 'release'), '1');
+  await done;
+});
+
+test('(l) poll-owned fallback child is cancelled on last disconnect and on shutdown', { timeout: 10000 }, async (t) => {
+  const { hub, asideHome } = createFixtureHub(t, {
+    withDb: false,
+    script: (home) => `
+      const fs = require('node:fs');
+      const path = require('node:path');
+      process.on('SIGTERM', () => {}); // a stubborn child
+      fs.appendFileSync(path.join(${JSON.stringify(home)}, 'list.pids'), process.pid + '\\n');
+      setTimeout(() => process.exit(0), 20000);
+    `,
+  });
+  const pids = () => (existsSync(join(asideHome, 'list.pids')) ? readFileSync(join(asideHome, 'list.pids'), 'utf8').split('\n').filter(Boolean).map(Number) : []);
+  t.after(() => {
+    for (const pid of pids()) if (pidAlive(pid)) process.kill(pid, 'SIGKILL');
+  });
+
+  const c1 = connectClient(hub);
+  await waitFor(() => pids().length === 1, 3000, 'first fallback child');
+  const first = pids()[0]!;
+  c1.ws.close();
+  await waitFor(() => !pidAlive(first), 3000, 'fallback child to die after last disconnect');
+
+  connectClient(hub);
+  await waitFor(() => pids().length === 2, 3000, 'second fallback child');
+  const second = pids()[1]!;
+  await hub.shutdown();
+  await waitFor(() => !pidAlive(second), 3000, 'fallback child to die after shutdown');
+});
+
+test('(m) no SessionStore reopen when a run closes after shutdown', { timeout: 6000 }, async (t) => {
+  const { hub } = createFixtureHub(t, {
+    rows: [{ id: 'sessShut00001', status: 'running' }],
+    script: `
+      console.error('created new session: sessShut00001');
+      process.on('SIGTERM', () => setTimeout(() => process.exit(1), 50));
+      setInterval(() => {}, 1000);
+    `,
+  });
+  const sessionKnown = waitForEvent(hub, (e) => e.kind === 'session');
+  await hub.handlers['agent.run']({} as ClientSession, { prompt: 'x' });
+  await sessionKnown;
+  hub.agent.state({ refreshSync: true }); // opens the store
+  const done = waitForEvent(hub, (e) => e.kind === 'done');
+  await hub.shutdown();
+  await done;
+  const store = Reflect.get(hub.agent, 'store') as object;
+  assert.equal(Reflect.get(store, 'db'), null, 'store must stay closed after shutdown');
+});
+
+test('(n) overlapping Stops: first fails, second terminates the run -> done.stopped', { timeout: 6000 }, async (t) => {
+  const { hub, db, asideHome } = createFixtureHub(t, {
+    rows: [{ id: 'sessTwoStop01', status: 'running' }],
+    script: (home) => `
+      const fs = require('node:fs');
+      const path = require('node:path');
+      const home = ${JSON.stringify(home)};
+      const args = process.argv.slice(2);
+      if (args[0] === 'session' && args[1] === 'stop') {
+        let first = true;
+        try { fs.writeFileSync(path.join(home, 'stop1'), '1', { flag: 'wx' }); } catch { first = false; }
+        if (first) {
+          const iv = setInterval(() => { if (fs.existsSync(path.join(home, 'stop2-ok'))) { clearInterval(iv); console.error('Error: busy'); process.exit(1); } }, 10);
+        } else {
+          fs.writeFileSync(path.join(home, 'stop2-ok'), '1');
+          process.exit(0);
+        }
+      } else {
+        console.error('created new session: sessTwoStop01');
+        const iv = setInterval(() => {
+          if (fs.existsSync(path.join(home, 'stop2-ok'))) { clearInterval(iv); setTimeout(() => process.exit(1), 400); }
+        }, 10);
+      }
+    `,
+  });
+  const sessionKnown = waitForEvent(hub, (e) => e.kind === 'session');
+  const { runId } = await hub.handlers['agent.run']({} as ClientSession, { prompt: 'x' });
+  await sessionKnown;
+  db!.prepare("UPDATE sessions SET status = 'idle' WHERE id = 'sessTwoStop01'").run();
+  const done = waitForEvent(hub, (e) => e.runId === runId && e.kind === 'done');
+
+  const a = hub.handlers['agent.stop']({} as ClientSession, { sessionId: 'sessTwoStop01' });
+  await waitFor(() => existsSync(join(asideHome, 'stop1')), 3000, 'first stop to start');
+  const b = hub.handlers['agent.stop']({} as ClientSession, { sessionId: 'sessTwoStop01' });
+  await assert.rejects(a);
+  await b;
+  const ev = await done;
+  assert.equal(ev.exitCode, 1);
+  assert.equal(ev.stopped, true, 'successful overlapping Stop must keep the stopped attribution');
+});

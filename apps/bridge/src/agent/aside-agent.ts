@@ -11,8 +11,16 @@ interface Run {
   sessionId?: string;
   seq: number;
   stdout: string;
-  stopRequested?: boolean;
+  /** CLI child is alive (spawned and not yet exited). Output collection ends later, at `close`. */
+  alive: boolean;
+  /** `session stop` requests in flight for this run, and whether one of them succeeded. */
+  stopsPending: number;
+  stopConfirmed: boolean;
 }
+
+/** Upper bound for a running-set `session list --json` fallback; a stubborn child is SIGKILLed after a grace. */
+const FALLBACK_TIMEOUT_MS = 5_000;
+const KILL_GRACE_MS = 1_000;
 
 /** Replay budget across runs. Every active run keeps its started event. */
 const REPLAY_LIMIT = 500;
@@ -23,14 +31,19 @@ const REPLAY_LIMIT = 500;
  * `answer` when the process exits. Arguments are passed as an argv array (no shell), and the
  * prompt always follows `--`, so user text can never become a flag.
  */
-export class AsideAgent extends EventEmitter<{ event: [AgentEvent] }> {
+export class AsideAgent extends EventEmitter<{ event: [AgentEvent]; state: [] }> {
   private bin: string;
   private profile: string | null;
   private runs = new Map<string, Run>();
   private history: AgentEvent[] = [];
   private store: SessionStore;
   private externalRunningIds: string[] = [];
-  private externalRefreshInFlight: Promise<string[]> | null = null;
+  /** Read order: each SQLite read / fallback start takes a ticket; only a newer ticket may overwrite the set. */
+  private externalTicket = 0;
+  private externalAppliedTicket = 0;
+  private externalAt = 0;
+  private fallbackInFlight: { poll: Promise<string[]> | null; request: Promise<string[]> | null } = { poll: null, request: null };
+  private fallbackCancels = new Set<() => void>();
   private closed = false;
 
   constructor(opts: { asideBin: string; profile: string | null; asideHome: string }) {
@@ -69,7 +82,7 @@ export class AsideAgent extends EventEmitter<{ event: [AgentEvent] }> {
 
     const id = randomUUID();
     const child = spawn(this.bin, args, { stdio: ['ignore', 'pipe', 'pipe'], env: { ...process.env, NO_COLOR: '1', NO_UPDATE_NOTIFIER: '1', CI: '1' } });
-    const run: Run = { id, child, sessionId: opts.sessionId, seq: 0, stdout: '' };
+    const run: Run = { id, child, sessionId: opts.sessionId, seq: 0, stdout: '', alive: child.pid !== undefined, stopsPending: 0, stopConfirmed: false };
     this.runs.set(id, run);
     this.push(run, 'started', { text: opts.display ?? opts.prompt, meta: opts.meta });
 
@@ -86,70 +99,103 @@ export class AsideAgent extends EventEmitter<{ event: [AgentEvent] }> {
       }
       this.push(run, 'log', { text: line });
     });
-    child.on('error', (e) => this.push(run, 'error', { text: e.message }));
+    const exited = () => {
+      if (!run.alive) return;
+      run.alive = false;
+      this.emit('state');
+    };
+    child.on('error', (e) => {
+      if (child.pid === undefined) exited();
+      this.push(run, 'error', { text: e.message });
+    });
+    child.on('exit', exited);
     child.on('close', (code) => {
+      run.alive = false;
       const answer = run.stdout.trim();
       if (answer) this.push(run, 'answer', { text: answer });
       this.runs.delete(id);
       const dbStatus = run.sessionId ? this.readStoreStatus(run.sessionId) : null;
-      const stopped = Boolean(run.stopRequested || dbStatus === 'interrupted');
+      const stopped = run.stopConfirmed || run.stopsPending > 0 || dbStatus === 'interrupted';
       this.push(run, 'done', { exitCode: code ?? -1, ...(stopped ? { stopped: true } : {}) });
     });
     return id;
   }
 
   tryRefreshExternalSync(): boolean {
-    if (!this.store.available) return false;
+    if (this.closed || !this.store.available) return false;
+    const ticket = ++this.externalTicket;
     try {
-      this.externalRunningIds = this.store.runningIds();
+      const ids = this.store.runningIds();
+      this.applyExternal(ticket, ids);
       return true;
     } catch {
       return false;
     }
   }
 
-  async refreshExternalRunningIds(): Promise<string[]> {
-    if (this.closed) return this.externalRunningIds;
+  /** Last successful running-set read (SQLite or CLI) is at most `maxAgeMs` old. */
+  externalFresh(maxAgeMs: number): boolean {
+    return this.externalAt > 0 && Date.now() - this.externalAt <= maxAgeMs;
+  }
+
+  /**
+   * Refresh Aside's running set: SQLite when readable, else a bounded `aside session list --json`.
+   * `owner: 'poll'` is the hub's background refresh; its child dies with `signal`. Request
+   * lookups use their own fallback so cancelling the poll never starves them. On error the last
+   * known set is kept; a result older than a newer read is discarded.
+   */
+  async refreshExternalRunningIds(opts: { owner?: 'poll' | 'request'; signal?: AbortSignal } = {}): Promise<string[]> {
+    if (this.closed || opts.signal?.aborted) return this.externalRunningIds;
     if (this.tryRefreshExternalSync()) return this.externalRunningIds;
-    if (this.externalRefreshInFlight) return this.externalRefreshInFlight;
+    const owner = opts.owner ?? 'request';
+    const inFlight = this.fallbackInFlight[owner];
+    if (inFlight) return inFlight;
+    const ticket = ++this.externalTicket;
     const pending = (async () => {
       try {
-        const out = JSON.parse(await this.cli(['session', 'list', '--json'])) as { sessions?: { id?: unknown; status?: unknown }[] };
+        const out = JSON.parse(await this.cli(['session', 'list', '--json'], FALLBACK_TIMEOUT_MS, opts.signal, true)) as { sessions?: { id?: unknown; status?: unknown }[] };
         if (Array.isArray(out.sessions)) {
-          this.externalRunningIds = out.sessions
-            .filter((s): s is { id: string; status: string } => typeof s?.id === 'string' && s.status === 'running')
-            .map((s) => s.id);
+          this.applyExternal(
+            ticket,
+            out.sessions.filter((s): s is { id: string; status: string } => typeof s?.id === 'string' && s.status === 'running').map((s) => s.id),
+          );
         }
       } catch {
         // Keep the last known set on fallback error (never falsely clear).
       }
       return this.externalRunningIds;
     })();
-    this.externalRefreshInFlight = pending;
+    this.fallbackInFlight[owner] = pending;
     try {
       return await pending;
     } finally {
-      if (this.externalRefreshInFlight === pending) this.externalRefreshInFlight = null;
+      if (this.fallbackInFlight[owner] === pending) this.fallbackInFlight[owner] = null;
     }
   }
 
   state(opts: { refreshSync?: boolean } = {}): { runningSessionIds: string[]; activeRunIds: string[] } {
     if (opts.refreshSync) this.tryRefreshExternalSync();
     const running = new Set<string>(this.externalRunningIds);
+    const active: string[] = [];
     for (const r of this.runs.values()) {
-      if (r.sessionId && !r.stopRequested) running.add(r.sessionId);
+      if (!r.alive) continue;
+      active.push(r.id);
+      if (r.sessionId) running.add(r.sessionId);
     }
     return {
       runningSessionIds: [...running].sort(),
-      activeRunIds: [...this.runs.keys()].sort(),
+      activeRunIds: active.sort(),
     };
   }
 
+  /** This bridge still owns a run on the session (until its output is collected): a resume would duplicate it. */
   isRunning(sessionId: string): boolean {
-    return this.state({ refreshSync: true }).runningSessionIds.includes(sessionId);
+    return [...this.runs.values()].some((r) => r.sessionId === sessionId);
   }
 
+  /** Session is in the running set. A live owned run answers at once; otherwise Aside's set is refreshed first. */
   async isSessionRunning(sessionId: string): Promise<boolean> {
+    if ([...this.runs.values()].some((r) => r.alive && r.sessionId === sessionId)) return true;
     await this.refreshExternalRunningIds();
     return this.state().runningSessionIds.includes(sessionId);
   }
@@ -163,18 +209,15 @@ export class AsideAgent extends EventEmitter<{ event: [AgentEvent] }> {
   }
 
   async stop(sessionId: string): Promise<string> {
-    const affected: Run[] = [];
-    for (const r of this.runs.values()) {
-      if (r.sessionId === sessionId && !r.stopRequested) {
-        r.stopRequested = true;
-        affected.push(r);
-      }
-    }
+    // Per run and per request: a failing Stop never erases another Stop that succeeded or is still pending.
+    const affected = [...this.runs.values()].filter((r) => r.sessionId === sessionId);
+    for (const r of affected) r.stopsPending++;
     try {
-      return await this.cli(['session', 'stop', sessionId]);
-    } catch (e) {
-      for (const r of affected) r.stopRequested = false;
-      throw e;
+      const out = await this.cli(['session', 'stop', sessionId]);
+      for (const r of affected) r.stopConfirmed = true;
+      return out;
+    } finally {
+      for (const r of affected) r.stopsPending--;
     }
   }
 
@@ -223,13 +266,21 @@ export class AsideAgent extends EventEmitter<{ event: [AgentEvent] }> {
 
   shutdown(): void {
     this.closed = true;
+    for (const cancel of [...this.fallbackCancels]) cancel();
     // Runs keep going inside Aside even if the CLI dies; we only stop watching them.
     for (const r of this.runs.values()) r.child.kill('SIGTERM');
     this.store.close();
   }
 
+  private applyExternal(ticket: number, ids: string[]): void {
+    if (this.closed || ticket < this.externalAppliedTicket) return;
+    this.externalAppliedTicket = ticket;
+    this.externalRunningIds = ids;
+    this.externalAt = Date.now();
+  }
+
   private readStoreStatus(sessionId: string): string | null {
-    if (!this.store.available) return null;
+    if (this.closed || !this.store.available) return null;
     try {
       return this.store.status(sessionId);
     } catch {
@@ -248,20 +299,50 @@ export class AsideAgent extends EventEmitter<{ event: [AgentEvent] }> {
     this.emit('event', ev);
   }
 
-  private cli(args: string[], timeoutMs = 30_000): Promise<string> {
+  /**
+   * Runs one CLI command. `cancellable` commands (running-set lookups) settle as soon as they
+   * time out, are aborted or the agent shuts down; their child gets SIGTERM, then SIGKILL.
+   */
+  private cli(args: string[], timeoutMs = 30_000, signal?: AbortSignal, cancellable = false): Promise<string> {
     return new Promise((resolve, reject) => {
       const child = spawn(this.bin, args, { stdio: ['ignore', 'pipe', 'pipe'], env: { ...process.env, NO_COLOR: '1', NO_UPDATE_NOTIFIER: '1', CI: '1' } });
       let out = '';
       let err = '';
-      const timer = setTimeout(() => child.kill('SIGTERM'), timeoutMs);
+      let settled = false;
+      let killTimer: NodeJS.Timeout | null = null;
+      const finish = () => {
+        settled = true;
+        clearTimeout(timer);
+        signal?.removeEventListener('abort', onAbort);
+        this.fallbackCancels.delete(onAbort);
+      };
+      const cancel = (reason: string) => {
+        if (settled) return;
+        finish();
+        child.kill('SIGTERM');
+        killTimer = setTimeout(() => child.kill('SIGKILL'), KILL_GRACE_MS);
+        killTimer.unref();
+        reject(new Error(`aside ${args.join(' ')} ${reason}`));
+      };
+      const onAbort = () => cancel('cancelled');
+      const timer = setTimeout(() => (cancellable ? cancel('timed out') : child.kill('SIGTERM')), timeoutMs);
+      if (cancellable) {
+        timer.unref();
+        this.fallbackCancels.add(onAbort);
+        signal?.addEventListener('abort', onAbort, { once: true });
+      }
       child.stdout.on('data', (d) => (out += d));
       child.stderr.on('data', (d) => (err += d));
+      child.on('exit', () => killTimer && clearTimeout(killTimer));
       child.on('error', (e) => {
-        clearTimeout(timer);
+        if (settled) return;
+        finish();
         reject(e);
       });
       child.on('close', (code) => {
-        clearTimeout(timer);
+        if (killTimer) clearTimeout(killTimer);
+        if (settled) return;
+        finish();
         if (code === 0 && !/^Error:[^\r\n]*$/.test(out.trim())) resolve(out);
         else reject(new Error((err || out).trim().split('\n').slice(-3).join(' ') || `aside ${args[0]} exited ${code}`));
       });
