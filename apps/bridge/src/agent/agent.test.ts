@@ -176,3 +176,13 @@ test('agent CLI rejects exit-zero output only when it is a single Error line', a
   await assert.rejects(agent.steer(sessionId, 'Error: session not found'), /session not found/);
   await assert.rejects(agent.steer(sessionId, 'nonzero'), /failed command/);
 });
+
+test('session list CLI fallback never answers a profile filter with every profile', async (t) => {
+  // No state.db in the test home: the agent lists through `aside session list --json`, which has no profiles.
+  const agent = testAgent(t, `
+    const at = '2026-11-26T10:00:00.000Z';
+    console.log(JSON.stringify({ sessions: ['s1', 's2', 's3'].map((id) => ({ id, title: id, status: 'idle', createdAt: at, updatedAt: at })) }));
+  `);
+  assert.deepEqual((await agent.sessions({})).items.map((s) => s.id), ['s1', 's2', 's3']);
+  await assert.rejects(agent.sessions({ profileId: 'work' }), /profile filter/i);
+});

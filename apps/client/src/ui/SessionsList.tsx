@@ -1,8 +1,9 @@
 import type { AgentOptions, AgentSessionSummary } from '@beside/protocol';
-import { useEffect, useState } from 'preact/hooks';
+import { useEffect, useRef, useState } from 'preact/hooks';
 import type { BridgeConnection } from '../net/connection.ts';
 import { sessionBadge, type RunState } from '../state/agent-events.ts';
 import { profileLabel } from '../state/options.ts';
+import { SessionQueries, mergeSessionPage } from '../state/sessions.ts';
 import { IconEdit } from './icons.tsx';
 
 const PAGE = 30;
@@ -25,21 +26,31 @@ export function SessionsList({ conn, opts, runState, runningIds, onOpen, onNew, 
   const [items, setItems] = useState<AgentSessionSummary[]>([]);
   const [hasMore, setHasMore] = useState(false);
   const [loading, setLoading] = useState(false);
+  const queries = useRef(new SessionQueries()).current;
 
   const load = async (offset: number) => {
+    const q = queries.begin();
     setLoading(true);
     try {
-      const r = await conn.request('agent.sessions', { profileId: filter ?? undefined, limit: PAGE, offset });
-      setItems((cur) => (offset === 0 ? r.items : [...cur, ...r.items]));
+      const r = await conn.request('agent.sessions', { profileId: q.filter ?? undefined, limit: PAGE, offset });
+      if (!queries.current(q)) return; // answers a filter that is no longer selected
+      setItems((cur) => mergeSessionPage(cur, r.items, offset));
       setHasMore(r.hasMore);
     } catch (e) {
+      if (!queries.current(q)) return;
+      if (offset === 0) {
+        // The cards on screen belong to the previous filter: never leave them under this chip.
+        setItems([]);
+        setHasMore(false);
+      }
       onError((e as Error).message);
     } finally {
-      setLoading(false);
+      if (queries.current(q)) setLoading(false);
     }
   };
 
   useEffect(() => {
+    queries.select(filter);
     void load(0);
   }, [filter]);
 

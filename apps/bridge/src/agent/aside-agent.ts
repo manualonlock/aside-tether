@@ -274,6 +274,8 @@ export class AsideAgent extends EventEmitter<{ event: [AgentEvent]; state: [] }>
         /* schema drift or locked db: fall through to the CLI */
       }
     }
+    // `aside session list` has no profiles: a filtered list from it would show every profile under the filter.
+    if (opts.profileId) throw new Error("Profile filter unavailable: Aside's session database could not be read. Choose All to list sessions.");
     const out = JSON.parse(await this.cli(['session', 'list', '--json'])) as { sessions: AgentSessionSummary[] };
     const all = out.sessions.map(({ id, title, status, createdAt, updatedAt }) => ({ id, title, status, createdAt, updatedAt }));
     return { items: all.slice(offset, offset + limit), hasMore: all.length > offset + limit };
