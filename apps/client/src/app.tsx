@@ -3,7 +3,8 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'preact/hooks'
 import { BridgeConnection, type ConnState } from './net/connection.ts';
 import { appendAgentEvent, applyAgentState, type RunState } from './state/agent-events.ts';
 import { useAgentOptions, useRunPrefs } from './state/options.ts';
-import { afterActivate, applied, autoStart, bump, choose, failed, initialView, profileSeen, reduceDialogs, requestProfile, retryAfterClose, startFor, started, stopped, switchRefused, type ViewIntent } from './state/view.ts';
+import { caughtUp, noSwitch, passingThrough, sessionProfilePlan, switchTo, type ProfileSwitches } from './state/profile.ts';
+import { afterActivate, applied, autoStart, bump, choose, failed, initialView, profileSeen, reduceDialogs, retryAfterClose, startFor, started, stopped, switchRefused, type ViewIntent } from './state/view.ts';
 import { ChatSheet } from './ui/ChatSheet.tsx';
 import { DialogModal } from './ui/DialogModal.tsx';
 import { PairScreen } from './ui/PairScreen.tsx';
@@ -73,6 +74,11 @@ function Remote({ token, onUnauthorized }: { token: string; onUnauthorized: () =
     setNeedPick(v.needsPick);
   };
   const profileRef = useRef<string | null>(null);
+  /** This phone's own profile switches: the profile it last asked for, and which reply still counts. */
+  const switches = useRef<ProfileSwitches>(noSwitch);
+  /** What a refused switch goes back to: the intent and bridge profile from before the pending switches. */
+  const switchBase = useRef<{ before: ViewIntent; from: string | null } | null>(null);
+  const driverReady = useRef(false);
   /** The next `driver.state` is the first one on this connection (the welcome snapshot). */
   const firstState = useRef(true);
   const closeTimer = useRef<number | undefined>(undefined);
@@ -157,9 +163,13 @@ function Remote({ token, onUnauthorized }: { token: string; onUnauthorized: () =
       }),
       conn.on('driver.state', (m) => {
         // A bridge that came back on another profile does not get that profile's active tab: the user picks.
-        const seen = profileSeen(view.current, profileRef.current, m.profileId, firstState.current);
+        // While our own switch is pending the bridge may pass through the profile it was sent to
+        // before (A→B→A): that report does not cost the tab wanted in the profile we asked for.
+        const onTheWay = !firstState.current && passingThrough(switches.current, m.profileId);
+        const seen = onTheWay ? { view: view.current, effect: 'none' as const } : profileSeen(view.current, profileRef.current, m.profileId, firstState.current);
         firstState.current = false;
         profileRef.current = m.profileId;
+        driverReady.current = m.status === 'ready';
         setView(seen.view);
         if (seen.effect !== 'none') askPick(seen.effect);
         setDriver({ kind: m.driver, status: m.status, detail: m.detail, touch: m.capabilities.touch, profileId: m.profileId });
@@ -229,24 +239,32 @@ function Remote({ token, onUnauthorized }: { token: string; onUnauthorized: () =
    * Move the bridge to another profile; `tabId` is the tab wanted there (null = its active tab:
    * a new profile has its own tabs).
    * The driver-ready effect restarts the view. A refused switch puts the earlier choice back.
+   * Only the latest request counts: the reply or error of an older one is dropped (`switchTo`).
    */
   const switchProfile = async (profileId: string, tabId: string | null, soft = false) => {
-    const before = view.current;
-    const from = profileRef.current;
-    setView(choose(before, tabId, profileId, soft));
+    // A chain of switches (A→B→A) is refused back to what was there before its first request.
+    if (switches.current.pending === null) switchBase.current = { before: view.current, from: profileRef.current };
+    const { before, from } = switchBase.current!;
+    setView(choose(view.current, tabId, profileId, soft));
     const gen = view.current.gen;
     setBusy('profile');
-    const r = await requestProfile((t, p) => conn.request(t, p), profileId);
+    const r = await switchTo((t, p) => conn.request(t, p), switches, profileId);
+    if (!r) return; // a newer switch was requested: it owns busy, the tab list and the toast
     setBusy(null);
     if (r.tabs) setTabs(r.tabs);
     if (r.error) notify(r.error.message);
-    if (!r.switched) setView(switchRefused(view.current, before, gen, from, profileRef.current));
+    const v = r.switched ? view.current : switchRefused(view.current, before, gen, from, profileRef.current);
+    // Reports passed over while the switch was pending: the bridge may have ended up elsewhere.
+    const now = caughtUp(v, profileRef.current);
+    setView(now);
+    if (now !== v && now.streaming === null && conn.state === 'open' && driverReady.current) restartView();
   };
 
   // Opening a session: follow its profile, then stream the tab the agent works in.
   // Old sessions' tabs are usually closed: then the stream stays where it is, without a notice.
   const openSession = async (s: AgentSessionSummary) => {
-    if (s.profileId && driver.profileId && s.profileId !== driver.profileId) {
+    // Judged against the profile this phone last asked for, not only the one the bridge last reported.
+    if (s.profileId && sessionProfilePlan(s.profileId, switches.current, profileRef.current) === 'switch') {
       setPrefs({ profileId: s.profileId });
       await switchProfile(s.profileId, s.anchorTargetId ?? null, true);
     } else if (s.anchorTargetId && s.anchorTargetId !== streamTab) {

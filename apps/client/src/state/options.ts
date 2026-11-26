@@ -1,6 +1,7 @@
 import type { AgentOptions, ModelInfo } from '@beside/protocol';
 import { useEffect, useState } from 'preact/hooks';
 import type { BridgeConnection, ConnState } from '../net/connection.ts';
+import { resolveProfile } from './profile.ts';
 
 /** Profiles, models and skills from the bridge; skills update live when Aside's folders change. */
 export function useAgentOptions(conn: BridgeConnection, state: ConnState): AgentOptions | null {
@@ -51,7 +52,17 @@ function save(s: Stored): void {
 
 export function useRunPrefs(opts: AgentOptions | null): [RunPrefs, (patch: Partial<RunPrefs>) => void] {
   const [stored, setStored] = useState<Stored>(load);
-  const profileId = stored.lastProfileId ?? opts?.defaultProfileId ?? opts?.profiles[0]?.id ?? null;
+  // A remembered profile counts only while the bridge lists it as connected (state/profile.ts).
+  const { profileId, forget } = resolveProfile(stored.lastProfileId, opts);
+  useEffect(() => {
+    if (!forget) return;
+    // The profile was removed in Aside: drop its id, so it is never sent or saved again.
+    setStored((s) => {
+      const next: Stored = { ...s, lastProfileId: null };
+      save(next);
+      return next;
+    });
+  }, [forget]);
   const per = (profileId && stored.byProfile[profileId]) || null;
   const defaultRef = opts?.defaultModel ? `${opts.defaultModel.provider}/${opts.defaultModel.modelId}` : null;
   const prefs: RunPrefs = {
