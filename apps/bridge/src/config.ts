@@ -1,0 +1,65 @@
+import { randomBytes } from 'node:crypto';
+import { chmodSync, existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { homedir } from 'node:os';
+import { dirname, join, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+export type DriverChoice = 'auto' | 'cdp' | 'repl';
+
+export interface Config {
+  host: string;
+  port: number;
+  token: string;
+  tokenSource: 'env' | 'file' | 'generated';
+  allowedTailscaleUsers: string[];
+  driver: DriverChoice;
+  cdpUrl: string;
+  asideBin: string;
+  asideProfile: string | null;
+  /** Aside account data dir (state.db, models cache, skills). Read-only. */
+  asideHome: string;
+  clientDist: string;
+  jpegQuality: number;
+  maxFps: number;
+}
+
+const here = dirname(fileURLToPath(import.meta.url));
+const TOKEN_FILE = join(homedir(), '.beside', 'token');
+
+export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
+  const { token, tokenSource } = resolveToken(env.BESIDE_TOKEN);
+  const driver = (env.BESIDE_DRIVER ?? 'auto') as DriverChoice;
+  if (!['auto', 'cdp', 'repl'].includes(driver)) throw new Error(`BESIDE_DRIVER must be auto|cdp|repl, got ${driver}`);
+  return {
+    host: env.BESIDE_HOST || '127.0.0.1',
+    port: int(env.BESIDE_PORT, 8787),
+    token,
+    tokenSource,
+    allowedTailscaleUsers: list(env.BESIDE_TAILSCALE_USERS),
+    driver,
+    cdpUrl: env.BESIDE_CDP_URL || 'http://127.0.0.1:9222',
+    asideBin: env.BESIDE_ASIDE_BIN || 'aside',
+    asideProfile: env.BESIDE_ASIDE_PROFILE || null,
+    asideHome: env.BESIDE_ASIDE_HOME || join(homedir(), '.aside', 'u', '0'),
+    clientDist: resolve(here, '../../client/dist'),
+    jpegQuality: clamp(int(env.BESIDE_JPEG_QUALITY, 60), 30, 90),
+    maxFps: clamp(int(env.BESIDE_MAX_FPS, 24), 1, 60),
+  };
+}
+
+function resolveToken(fromEnv: string | undefined): { token: string; tokenSource: Config['tokenSource'] } {
+  if (fromEnv) return { token: fromEnv, tokenSource: 'env' };
+  if (existsSync(TOKEN_FILE)) {
+    const t = readFileSync(TOKEN_FILE, 'utf8').trim();
+    if (t) return { token: t, tokenSource: 'file' };
+  }
+  const t = randomBytes(24).toString('base64url');
+  mkdirSync(dirname(TOKEN_FILE), { recursive: true, mode: 0o700 });
+  writeFileSync(TOKEN_FILE, t + '\n', { mode: 0o600 });
+  chmodSync(TOKEN_FILE, 0o600);
+  return { token: t, tokenSource: 'generated' };
+}
+
+const int = (v: string | undefined, d: number) => (v && Number.isFinite(Number(v)) ? Math.trunc(Number(v)) : d);
+const clamp = (n: number, lo: number, hi: number) => Math.min(hi, Math.max(lo, n));
+const list = (v: string | undefined) => (v ? v.split(',').map((s) => s.trim()).filter(Boolean) : []);

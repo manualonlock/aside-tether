@@ -1,0 +1,23 @@
+{
+  "name": "beside",
+  "private": true,
+  "type": "module",
+  "description": "Pocket remote control for the Aside browser over Tailscale",
+  "workspaces": [
+    "packages/*",
+    "apps/*"
+  ],
+  "engines": {
+    "node": ">=24"
+  },
+  "scripts": {
+    "dev": "npm run dev -w @beside/bridge & npm run dev -w @beside/client & wait",
+    "dev:bridge": "npm run dev -w @beside/bridge",
+    "dev:client": "npm run dev -w @beside/client",
+    "build": "npm run build -w @beside/client",
+    "start": "npm run start -w @beside/bridge",
+    "pair": "npm run --silent pair -w @beside/bridge --",
+    "typecheck": "npm run typecheck --workspaces --if-present",
+    "test": "npm test --workspaces --if-present"
+  }
+}

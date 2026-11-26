@@ -1,0 +1,189 @@
+import { spawn, type ChildProcess } from 'node:child_process';
+import { randomUUID } from 'node:crypto';
+import { EventEmitter } from 'node:events';
+import { createInterface } from 'node:readline';
+import type { AgentEvent, AgentSessionSummary, RunMeta } from '@beside/protocol';
+import { SessionStore } from './session-store.ts';
+
+interface Run {
+  id: string;
+  child: ChildProcess;
+  sessionId?: string;
+  seq: number;
+  stdout: string;
+}
+
+/** Events kept per run so a reconnecting phone can catch up. */
+const REPLAY_LIMIT = 500;
+
+/**
+ * Wraps the `aside` CLI. Per its contract: the answer goes to stdout; session id, thinking and
+ * tool calls go to stderr. We stream stderr line by line as `log` events and emit stdout as the
+ * `answer` when the process exits. Arguments are passed as an argv array (no shell), and the
+ * prompt always follows `--`, so user text can never become a flag.
+ */
+export class AsideAgent extends EventEmitter<{ event: [AgentEvent] }> {
+  private bin: string;
+  private profile: string | null;
+  private runs = new Map<string, Run>();
+  private history: AgentEvent[] = [];
+  private store: SessionStore;
+
+  constructor(opts: { asideBin: string; profile: string | null; asideHome: string }) {
+    super();
+    this.bin = opts.asideBin;
+    this.profile = opts.profile;
+    this.store = new SessionStore(opts.asideHome);
+  }
+
+  /**
+   * New session, or a follow-up turn when sessionId is given. Returns immediately with a runId.
+   * `prompt` is what the CLI receives (may include Beside context); `display` is what the chat shows.
+   * Profile, model, effort and speed only apply to new sessions: a resumed session keeps its own.
+   */
+  run(opts: {
+    prompt: string;
+    display?: string;
+    sessionId?: string;
+    profileId?: string;
+    model?: string;
+    effort?: string;
+    speed?: 'default' | 'fast';
+    meta?: RunMeta;
+  }): string {
+    const args: string[] = [];
+    if (opts.sessionId) args.push('session', 'resume', opts.sessionId);
+    else {
+      args.push('exec');
+      const profile = opts.profileId ?? this.profile;
+      if (profile) args.push('--profile', profile);
+      if (opts.model) args.push('--model', opts.model);
+      if (opts.effort) args.push('--effort', opts.effort);
+      if (opts.speed) args.push('--speed', opts.speed);
+    }
+    args.push('--', opts.prompt);
+
+    const id = randomUUID();
+    const child = spawn(this.bin, args, { stdio: ['ignore', 'pipe', 'pipe'], env: { ...process.env, NO_COLOR: '1', NO_UPDATE_NOTIFIER: '1', CI: '1' } });
+    const run: Run = { id, child, sessionId: opts.sessionId, seq: 0, stdout: '' };
+    this.runs.set(id, run);
+    this.push(run, 'started', { text: opts.display ?? opts.prompt, meta: opts.meta });
+
+    child.stdout!.setEncoding('utf8');
+    child.stdout!.on('data', (d: string) => (run.stdout += d));
+    createInterface({ input: child.stderr! }).on('line', (line) => {
+      if (!line.trim()) return;
+      if (!run.sessionId) {
+        const sid = extractSessionId(line);
+        if (sid) {
+          run.sessionId = sid;
+          this.push(run, 'session');
+        }
+      }
+      this.push(run, 'log', { text: line });
+    });
+    child.on('error', (e) => this.push(run, 'error', { text: e.message }));
+    child.on('close', (code) => {
+      const answer = run.stdout.trim();
+      if (answer) this.push(run, 'answer', { text: answer });
+      this.push(run, 'done', { exitCode: code ?? -1 });
+      this.runs.delete(id);
+    });
+    return id;
+  }
+
+  isRunning(sessionId: string): boolean {
+    return [...this.runs.values()].some((r) => r.sessionId === sessionId);
+  }
+
+  steer(sessionId: string, prompt: string): Promise<string> {
+    return this.cli(['session', 'steer', sessionId, '--', prompt]);
+  }
+
+  queue(sessionId: string, prompt: string): Promise<string> {
+    return this.cli(['session', 'queue', sessionId, '--', prompt]);
+  }
+
+  stop(sessionId: string): Promise<string> {
+    return this.cli(['session', 'stop', sessionId]);
+  }
+
+  /**
+   * Human-in-the-loop return: the user solved the CAPTCHA/2FA/payment step on the phone.
+   * A live run is steered; a finished one (the agent stopped to ask) is resumed.
+   */
+  async handback(sessionId: string, note?: string): Promise<string | null> {
+    const prompt = `The user has completed the manual step in the browser${note ? `: ${note}` : ''}. Check the current page state and continue the task.`;
+    if (this.isRunning(sessionId)) {
+      await this.steer(sessionId, prompt);
+      return null;
+    }
+    return this.run({ prompt, sessionId });
+  }
+
+  /** Session list, newest first. Aside's state.db when readable (has profile/model), else the CLI. */
+  async sessions(opts: { profileId?: string; limit?: number; offset?: number } = {}): Promise<{ items: AgentSessionSummary[]; hasMore: boolean }> {
+    const limit = Math.min(100, Math.max(1, opts.limit ?? 30));
+    const offset = Math.max(0, opts.offset ?? 0);
+    if (this.store.available) {
+      try {
+        return this.store.list({ profileId: opts.profileId, limit, offset });
+      } catch {
+        /* schema drift or locked db: fall through to the CLI */
+      }
+    }
+    const out = JSON.parse(await this.cli(['session', 'list', '--json'])) as { sessions: AgentSessionSummary[] };
+    const all = out.sessions.map(({ id, title, status, createdAt, updatedAt }) => ({ id, title, status, createdAt, updatedAt }));
+    return { items: all.slice(offset, offset + limit), hasMore: all.length > offset + limit };
+  }
+
+  async inspect(sessionId: string): Promise<{ session: AgentSessionSummary; answer: string | null }> {
+    const out = JSON.parse(await this.cli(['session', 'inspect', sessionId, '--json'])) as any;
+    const s = out.session ?? out;
+    return {
+      session: { id: s.id, title: s.title ?? '', status: s.status ?? 'idle', createdAt: s.createdAt ?? '', updatedAt: s.updatedAt ?? '' },
+      answer: out.answer ?? null,
+    };
+  }
+
+  /** Recent events, for a client that just (re)connected. */
+  replay(): AgentEvent[] {
+    return [...this.history];
+  }
+
+  shutdown(): void {
+    // Runs keep going inside Aside even if the CLI dies; we only stop watching them.
+    for (const r of this.runs.values()) r.child.kill('SIGTERM');
+    this.store.close();
+  }
+
+  private push(run: Run, kind: AgentEvent['kind'], extra: Partial<AgentEvent> = {}): void {
+    const ev: AgentEvent = { runId: run.id, sessionId: run.sessionId, seq: ++run.seq, ts: Date.now(), kind, ...extra };
+    this.history.push(ev);
+    if (this.history.length > REPLAY_LIMIT) this.history.splice(0, this.history.length - REPLAY_LIMIT);
+    this.emit('event', ev);
+  }
+
+  private cli(args: string[], timeoutMs = 30_000): Promise<string> {
+    return new Promise((resolve, reject) => {
+      const child = spawn(this.bin, args, { stdio: ['ignore', 'pipe', 'pipe'], env: { ...process.env, NO_COLOR: '1', NO_UPDATE_NOTIFIER: '1', CI: '1' } });
+      let out = '';
+      let err = '';
+      const timer = setTimeout(() => child.kill('SIGTERM'), timeoutMs);
+      child.stdout.on('data', (d) => (out += d));
+      child.stderr.on('data', (d) => (err += d));
+      child.on('error', reject);
+      child.on('close', (code) => {
+        clearTimeout(timer);
+        if (code === 0 && !/^Error:/m.test(out)) resolve(out);
+        else reject(new Error((err || out).trim().split('\n').slice(-3).join(' ') || `aside ${args[0]} exited ${code}`));
+      });
+    });
+  }
+}
+
+/** Session ids look like `mB5mz5LJ0kTh4ae1` (16 chars) or `ses_01HQ7B...`; the CLI prints them on stderr. */
+export function extractSessionId(line: string): string | null {
+  const m = /\bsession(?:\s+id)?\s*[:=]?\s*([A-Za-z0-9_]{10,40})\b/i.exec(line) ?? /\b(ses_[A-Za-z0-9]{6,})\b/.exec(line);
+  return m?.[1] ?? null;
+}

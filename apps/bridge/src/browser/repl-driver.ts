@@ -1,0 +1,475 @@
+import { EventEmitter } from 'node:events';
+import { Codec, type Capabilities, type DialogInfo, type NavAction, type PageState, type TabInfo, type Viewport } from '@beside/protocol';
+import { normalizeUrl, type BrowserDriver, type DriverEvents, type DriverInput, type StreamOptions } from './driver.ts';
+import { McpStdioClient } from './mcp-stdio.ts';
+
+const MARK = '@@BESIDE@@';
+const TAB_POLL_MS = 3000;
+/**
+ * A screenshot normally takes 20-70 ms. Some tabs stop drawing and never answer one; without
+ * Playwright's own timeout the REPL keeps waiting long after our MCP call gives up, and every
+ * queued call (tab switches included) waits behind it.
+ */
+const SHOT_TIMEOUT_MS = 3000;
+/**
+ * Page for "+ New" without a URL. openTab() waits until the page is interactive, and in Aside
+ * about:blank takes 5-30 s to get there (it timed out in testing); a real page takes about 0.6 s.
+ */
+const NEW_TAB_URL = 'https://www.google.com/';
+
+/**
+ * Persistent REPL-side helpers. Installed once per `aside mcp` process; the REPL keeps one
+ * top-level scope, so everything lives on globalThis.__beside and calls stay in block scope.
+ */
+const BOOTSTRAP = `
+globalThis.__beside ??= { pg: null, dialogs: [], dialogSeq: 0, open: new Map() };
+// Tabs Chrome unloaded to save memory ("discarded") hang attachBrowserTab() on Page.enable for
+// 30 s+ and can stall the whole REPL. chrome.tabs.query() (allowed) tells which ones are asleep;
+// listBrowserTabs() ids differ, so match on url + windowId.
+__beside.tabs = async () => {
+  const bt = await listBrowserTabs();
+  let ct = [];
+  try { ct = await chrome.tabs.query({}); } catch {}
+  return bt.map((t) => {
+    const c = ct.find((c) => c.url === t.url && c.windowId === t.windowId);
+    return { targetId: t.targetId, title: (c?.title || t.title || '').trim(), url: t.url, active: !!t.active,
+      faviconUrl: t.faviconUrl, asleep: !!c && (c.status === 'unloaded' || !!c.discarded) };
+  });
+};
+// Every attach races a timeout: a hung attach must not lock the REPL.
+__beside.attach = async (tid, ms = 10000) => {
+  let timer;
+  try {
+    return await Promise.race([attachBrowserTab(tid), new Promise((_, rj) => { timer = setTimeout(() => rj(new Error('ATTACH_TIMEOUT')), ms); })]);
+  } finally { clearTimeout(timer); }
+};
+// The only way to wake a sleeping tab from the REPL is to open its URL again.
+__beside.wake = async (url) => {
+  let p;
+  try { p = await openTab(url); } catch (e) { throw new Error('NO_BROWSER_WINDOW: ' + String(e)); }
+  const id = p.targetId ?? p.url();
+  __beside.open.set(id, p);
+  return { pg: p, id };
+};
+'ready'
+`;
+
+/**
+ * Fallback driver over `aside mcp` (works with a stock Aside, no debugging port).
+ * Pull model: each frame is a REPL call (~65-75 ms on an M-series Mac => ~12 fps).
+ * Inputs share the same serial channel but jump the queue ahead of frame captures.
+ */
+export class ReplDriver extends EventEmitter<DriverEvents> implements BrowserDriver {
+  readonly kind = 'repl' as const;
+  readonly capabilities: Capabilities;
+  private bin: string;
+  private profile: string | null;
+  private mcp: McpStdioClient | null = null;
+  private queue = new ReplQueue();
+  private stream: { tabId: string; viewport: Viewport; quality: number; maxFps: number } | null = null;
+  private demand = false;
+  private loopRunning = false;
+  private tabTimer: NodeJS.Timeout | null = null;
+  private lastTabsJson = '';
+  private lastPageJson = '';
+  private mouseAt: { x: number; y: number } | null = null;
+  /** Screenshot timeouts in a row for the current stream; kept across frame-loop restarts. */
+  private failed = { stream: null as object | null, count: 0, told: false, reloaded: false };
+
+  constructor(opts: { asideBin: string; profile: string | null; maxFps: number }) {
+    super();
+    this.bin = opts.asideBin;
+    this.profile = opts.profile;
+    this.capabilities = { driver: 'repl', touch: false, dialogs: true, mobileEmulation: false, maxFps: Math.min(opts.maxFps, 15), agent: true };
+  }
+
+  async connect(): Promise<void> {
+    const args = ['mcp', ...(this.profile ? ['--profile', this.profile] : [])];
+    const mcp = await McpStdioClient.start(this.bin, args);
+    this.mcp = mcp;
+    mcp.on('exit', (err) => {
+      this.mcp = null;
+      this.stream = null;
+      this.stopTabPolling();
+      this.emit('down', err);
+    });
+    await this.exec(BOOTSTRAP, 'Beside bridge setup');
+    this.startTabPolling();
+  }
+
+  async close(): Promise<void> {
+    this.stopTabPolling();
+    await this.stopStream().catch(() => {});
+    this.mcp?.close();
+    this.mcp = null;
+  }
+
+  listTabs(): Promise<TabInfo[]> {
+    return this.queue.input(() => this.readTabs());
+  }
+
+  /** Unqueued: only call from inside a queue job. */
+  private async readTabs(): Promise<TabInfo[]> {
+    const tabs = await this.json<{ targetId: string; title: string; url: string; active: boolean; faviconUrl?: string; asleep: boolean }[]>(
+      `console.log('${MARK}' + JSON.stringify(await __beside.tabs()))`,
+      'List tabs',
+    );
+    return tabs.map((t) => ({ id: t.targetId, title: t.title, url: t.url, active: t.active, faviconUrl: t.faviconUrl, asleep: t.asleep || undefined }));
+  }
+
+  async createTab(url?: string): Promise<TabInfo> {
+    // chrome.tabs.create is blocked in the REPL; openTab() is the only way. Its tabs belong to the
+    // `aside mcp` session and close when the bridge restarts.
+    const target = JSON.stringify(url ? normalizeUrl(url) : NEW_TAB_URL);
+    const t = await this.queue.input(() =>
+      this.json<{ id: string; url: string; title: string }>(
+        `{ const p = await openTab(${target}); __beside.open.set(p.targetId ?? p.url(), p); console.log('${MARK}' + JSON.stringify({ id: p.targetId ?? p.url(), url: p.url(), title: await p.title() })) }`,
+        'Open tab',
+        45_000,
+      ),
+    );
+    return { ...t, active: true };
+  }
+
+  async closeTab(tabId: string): Promise<void> {
+    await this.act(`{ const p = __beside.open.get(${JSON.stringify(tabId)}) ?? getTabByTargetId(${JSON.stringify(tabId)}); if (p) { await closeTab(p); __beside.open.delete(${JSON.stringify(tabId)}); } }`, 'Close tab');
+    if (this.stream?.tabId === tabId) {
+      this.stream = null;
+      this.emit('streamLost', tabId);
+    }
+  }
+
+  async startStream(opts: StreamOptions): Promise<{ tabId: string }> {
+    const target = opts.tabId ? JSON.stringify(opts.tabId) : 'null';
+    const { id, url, title } = await this.queue.input(() => this.json<{ id: string; url: string; title: string }>(
+      `{
+        const id = ${target};
+        let tid = id;
+        let pg = tid ? __beside.open.get(tid) : null;
+        if (!pg) {
+          const all = await __beside.tabs();
+          // "Active" needs a focused window, and an unfocused profile window has none: prefer the
+          // active awake tab, then any awake tab. Never attach a sleeping tab: reopen its URL.
+          const want = tid ? all.find((t) => t.targetId === tid) : (all.find((t) => t.active && !t.asleep) ?? all.find((t) => !t.asleep) ?? all[0]);
+          if (tid && !want) throw new Error('No open browser tab found for targetId ' + tid);
+          if (!want) ({ pg, id: tid } = await __beside.wake(${JSON.stringify(NEW_TAB_URL)}));
+          else if (want.asleep) ({ pg, id: tid } = await __beside.wake(want.url));
+          else {
+            tid = want.targetId;
+            try { pg = await __beside.attach(tid); }
+            catch (e) { if (String(e).includes('ATTACH_TIMEOUT')) ({ pg, id: tid } = await __beside.wake(want.url)); else throw e; }
+          }
+        }
+        if (__beside.pg !== pg) {
+          __beside.pg = pg;
+          pg.on('dialog', (d) => {
+            const dlgId = 'dlg-' + (++__beside.dialogSeq);
+            __beside.dialogs.push({ id: dlgId, type: d.type(), message: d.message(), defaultPrompt: d.defaultValue(), url: pg.url(), d });
+          });
+        }
+        await pg.setViewportSize({ width: ${opts.viewport.width}, height: ${opts.viewport.height} });
+        try { await pg.bringToFront?.(); } catch {}
+        console.log('${MARK}' + JSON.stringify({ id: tid ?? pg.targetId ?? pg.url(), url: pg.url(), title: await pg.title().catch(() => '') }));
+      }`,
+      'Attach tab for Beside',
+    ));
+    this.stream = { tabId: id, viewport: opts.viewport, quality: opts.quality, maxFps: Math.min(opts.maxFps, this.capabilities.maxFps) };
+    this.mouseAt = null;
+    // Show the new tab's address right away, before its first frame arrives.
+    this.publishPage({ tabId: id, url, title, loading: false, canGoBack: true, canGoForward: true });
+    this.kickLoop();
+    void this.refreshTabs();
+    return { tabId: id };
+  }
+
+  async updateViewport(viewport: Viewport): Promise<void> {
+    if (!this.stream) return;
+    this.stream.viewport = viewport;
+    await this.queue.input(() => this.exec(`await __beside.pg.setViewportSize({ width: ${viewport.width}, height: ${viewport.height} })`, 'Resize'));
+  }
+
+  async stopStream(): Promise<void> {
+    this.stream = null;
+    // Attached user tabs keep the emulated size until reset; there is no "clear" in the REPL API.
+  }
+
+  setFrameDemand(wanted: boolean): void {
+    this.demand = wanted;
+    if (wanted) this.kickLoop();
+  }
+
+  async input(ev: DriverInput): Promise<void> {
+    if (!this.stream) return;
+    switch (ev.type) {
+      case 'touch': {
+        // No touch API in the REPL: emulate with the mouse (tap = click, drag = drag-select).
+        const p = ev.points[0];
+        if (!p) {
+          if (ev.phase === 'end' || ev.phase === 'cancel') return this.act(`await __beside.pg.mouse.up()`, 'Release');
+          return;
+        }
+        const { x, y } = p;
+        if (ev.phase === 'start') return this.act(`{ const m = __beside.pg.mouse; await m.move(${x}, ${y}); await m.down(); }`, 'Tap');
+        if (ev.phase === 'move') return this.queue.coalesce('move', () => this.exec(`await __beside.pg.mouse.move(${x}, ${y})`, 'Drag'));
+        return this.act(`{ const m = __beside.pg.mouse; await m.move(${x}, ${y}); await m.up(); }`, 'Release');
+      }
+      case 'scroll': {
+        const { x, y } = ev;
+        return this.queue.coalesce(
+          'scroll',
+          (d) => {
+            const move = this.mouseAt?.x === x && this.mouseAt?.y === y ? '' : `await __beside.pg.mouse.move(${x}, ${y});`;
+            this.mouseAt = { x, y };
+            return this.exec(`{ ${move} await __beside.pg.mouse.wheel(${d?.dx ?? 0}, ${d?.dy ?? 0}); }`, 'Scroll');
+          },
+          { dx: ev.dx, dy: ev.dy },
+        );
+      }
+      case 'text':
+        return this.act(`await __beside.pg.keyboard.insertText(${JSON.stringify(ev.text)})`, 'Type');
+      case 'key': {
+        const mods = [ev.modifiers & 2 ? 'Control+' : '', ev.modifiers & 1 ? 'Alt+' : '', ev.modifiers & 4 ? 'Meta+' : '', ev.modifiers & 8 ? 'Shift+' : ''].join('');
+        return this.act(`await __beside.pg.keyboard.press(${JSON.stringify(mods + ev.key)})`, 'Key');
+      }
+    }
+  }
+
+  async navigate(action: NavAction, url?: string): Promise<PageState | null> {
+    if (!this.stream) return null;
+    const code = {
+      goto: `await __beside.pg.goto(${JSON.stringify(url ? normalizeUrl(url) : 'about:blank')})`,
+      reload: `await __beside.pg.reload()`,
+      // goBack()/goForward() wait for a load event and time out on bfcache/same-document
+      // navigations; fire-and-forget history calls are enough, the frame loop reports the new URL.
+      back: `await __beside.pg.evaluate(() => history.back())`,
+      forward: `await __beside.pg.evaluate(() => history.forward())`,
+      stop: `await __beside.pg.evaluate(() => window.stop())`,
+    }[action];
+    await this.queue.input(() => this.exec(code, 'Navigate', 45_000));
+    return this.readPageState();
+  }
+
+  async respondDialog(dialogId: string, accept: boolean, promptText?: string): Promise<void> {
+    await this.queue.input(() =>
+      this.exec(
+        `{ const i = __beside.dialogs.findIndex((x) => x.id === ${JSON.stringify(dialogId)});
+           if (i >= 0) { const [x] = __beside.dialogs.splice(i, 1); ${accept ? `await x.d.accept(${JSON.stringify(promptText ?? '')})` : 'await x.d.dismiss()'}; } }`,
+        'Answer dialog',
+      ),
+    );
+    this.emit('dialogClosed', dialogId);
+  }
+
+  // -------------------------------------------------------------------------
+
+  private kickLoop(): void {
+    if (this.loopRunning || !this.stream || !this.demand) return;
+    this.loopRunning = true;
+    void this.frameLoop().finally(() => {
+      this.loopRunning = false;
+    });
+  }
+
+  private async frameLoop(): Promise<void> {
+    const announced = new Set<string>();
+    while (this.stream && this.demand && this.mcp) {
+      const s = this.stream;
+      const started = Date.now();
+      if (this.failed.stream !== s) this.failed = { stream: s, count: 0, told: false, reloaded: false };
+      const failed = this.failed;
+      try {
+        // One round trip returns the frame plus page state and pending dialogs.
+        const out = await this.queue.frame(() =>
+          this.exec(
+            `{ const pg = __beside.pg;
+               const b = await pg.screenshot({ type: 'jpeg', quality: ${s.quality}, timeout: ${SHOT_TIMEOUT_MS} });
+               const meta = { url: pg.url(), title: await pg.title().catch(() => ''), dialogs: __beside.dialogs.map(({ d, ...rest }) => rest) };
+               console.log('${MARK}' + JSON.stringify(meta));
+               console.log('${MARK}' + b.toString('base64')); }`,
+            'Frame',
+            15_000,
+          ),
+        );
+        const parts = marked(out);
+        const meta = JSON.parse(parts[0] ?? '{}') as { url: string; title: string; dialogs: DialogInfo[] };
+        const b64 = parts[1];
+        failed.count = 0;
+        if (b64 && this.stream === s) {
+          this.emit('frame', { data: Buffer.from(b64, 'base64'), codec: Codec.Jpeg, viewport: { width: s.viewport.width, height: s.viewport.height }, ts: started });
+        }
+        // A frame in flight during a tab switch reads the new page: drop its state, not just its picture.
+        if (this.stream === s) this.publishPage({ tabId: s.tabId, url: meta.url, title: meta.title, loading: false, canGoBack: true, canGoForward: true });
+        for (const d of meta.dialogs ?? []) {
+          if (!announced.has(d.id)) {
+            announced.add(d.id);
+            this.emit('dialog', d);
+          }
+        }
+      } catch (err) {
+        if (!this.mcp) return;
+        if (/closed|detached|not found|null/i.test(String(err))) {
+          const id = s.tabId;
+          this.stream = null;
+          this.emit('streamLost', id);
+          return;
+        }
+        // A tab that does not draw. Chrome sometimes stops compositing a background tab, and
+        // only a reload brings it back (resize/repaint do not). Reload once, then just say so.
+        if (/time(d)? ?out/i.test(String(err)) && this.stream === s) {
+          failed.count++;
+          if (!failed.reloaded) {
+            failed.reloaded = true;
+            const ok = await this.queue
+              .input(() => this.exec(`await __beside.pg.reload({ waitUntil: 'domcontentloaded', timeout: 15000 })`, 'Reload tab that stopped drawing', 20_000))
+              .then(() => true, () => false);
+            if (ok && this.stream === s) this.emit('stalled', s.tabId, true);
+            continue;
+          }
+          if (failed.count >= 2 && !failed.told) {
+            failed.told = true;
+            this.emit('stalled', s.tabId, false);
+          }
+          await sleep(1500);
+        } else await sleep(250);
+      }
+      const minGap = 1000 / s.maxFps;
+      const elapsed = Date.now() - started;
+      if (elapsed < minGap) await sleep(minGap - elapsed);
+    }
+  }
+
+  private async readPageState(): Promise<PageState | null> {
+    const s = this.stream;
+    if (!s) return null;
+    const meta = await this.queue.input(() =>
+      this.json<{ url: string; title: string }>(`console.log('${MARK}' + JSON.stringify({ url: __beside.pg.url(), title: await __beside.pg.title() }))`, 'Page state'),
+    );
+    const page = { tabId: s.tabId, url: meta.url, title: meta.title, loading: false, canGoBack: true, canGoForward: true };
+    this.publishPage(page);
+    return page;
+  }
+
+  private publishPage(page: PageState): void {
+    const j = JSON.stringify(page);
+    if (j === this.lastPageJson) return;
+    this.lastPageJson = j;
+    this.emit('page', page);
+  }
+
+  private startTabPolling(): void {
+    this.stopTabPolling();
+    this.tabTimer = setInterval(() => void this.refreshTabs(), TAB_POLL_MS);
+  }
+
+  private stopTabPolling(): void {
+    if (this.tabTimer) clearInterval(this.tabTimer);
+    this.tabTimer = null;
+  }
+
+  private async refreshTabs(): Promise<void> {
+    try {
+      const tabs = await this.queue.frame(() => this.readTabs());
+      const j = JSON.stringify(tabs);
+      if (j !== this.lastTabsJson) {
+        this.lastTabsJson = j;
+        this.emit('tabs', tabs);
+      }
+    } catch {
+      /* transient; next poll retries */
+    }
+  }
+
+  /** Queue an input action on the high-priority lane. */
+  private async act(code: string, title: string): Promise<void> {
+    await this.queue.input(() => this.exec(code, title));
+  }
+
+  private async exec(code: string, title: string, timeoutMs = 30_000): Promise<string> {
+    if (!this.mcp) throw new Error('aside mcp not connected');
+    const r = await this.mcp.callTool('repl', { title, code }, timeoutMs);
+    const text = r.content.filter((c) => c.type === 'text').map((c) => c.text ?? '').join('\n');
+    if (r.isError || /^Error: /m.test(text)) throw new Error(text.slice(0, 500));
+    return text;
+  }
+
+  private async json<T>(code: string, title: string, timeoutMs?: number): Promise<T> {
+    const out = await this.exec(code, title, timeoutMs);
+    const first = marked(out)[0];
+    if (first === undefined) throw new Error(`REPL returned no data for "${title}"`);
+    return JSON.parse(first) as T;
+  }
+}
+
+/** Lines printed with the marker prefix, in order. Everything else (REPL chatter) is ignored. */
+function marked(out: string): string[] {
+  return out
+    .split('\n')
+    .filter((l) => l.startsWith(MARK))
+    .map((l) => l.slice(MARK.length));
+}
+
+const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+
+type Job = { run: () => Promise<any>; resolve: (v: any) => void; reject: (e: unknown) => void; key?: string; acc?: { dx: number; dy: number } };
+
+/**
+ * Serial executor with two lanes: input (high priority) and frame (low). Consecutive
+ * move/scroll inputs coalesce so a fast finger cannot build up REPL latency.
+ */
+class ReplQueue {
+  private hi: Job[] = [];
+  private lo: Job[] = [];
+  private busy = false;
+
+  input<T>(run: () => Promise<T>): Promise<T> {
+    return this.push(this.hi, { run } as Job);
+  }
+
+  frame<T>(run: () => Promise<T>): Promise<T> {
+    return this.push(this.lo, { run } as Job);
+  }
+
+  /** Merge with a queued job of the same key: latest move wins, scroll deltas accumulate. */
+  coalesce(key: string, build: (delta?: { dx: number; dy: number }) => Promise<unknown>, delta?: { dx: number; dy: number }): Promise<void> {
+    const last = this.hi[this.hi.length - 1];
+    if (last && last.key === key) {
+      if (delta && last.acc) {
+        last.acc.dx += delta.dx;
+        last.acc.dy += delta.dy;
+      } else last.run = () => build();
+      return Promise.resolve();
+    }
+    const job = { key } as Job;
+    if (delta) {
+      const acc = { ...delta };
+      job.acc = acc;
+      job.run = () => build(acc);
+    } else job.run = () => build();
+    return this.push<void>(this.hi, job);
+  }
+
+  private push<T>(lane: Job[], job: Job): Promise<T> {
+    return new Promise<T>((resolve, reject) => {
+      job.resolve = resolve;
+      job.reject = reject;
+      lane.push(job);
+      void this.pump();
+    });
+  }
+
+  private async pump(): Promise<void> {
+    if (this.busy) return;
+    this.busy = true;
+    try {
+      for (let job = this.hi.shift() ?? this.lo.shift(); job; job = this.hi.shift() ?? this.lo.shift()) {
+        try {
+          job.resolve(await job.run());
+        } catch (e) {
+          job.reject(e);
+        }
+      }
+    } finally {
+      this.busy = false;
+    }
+  }
+}

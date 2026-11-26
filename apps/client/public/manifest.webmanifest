@@ -1,0 +1,13 @@
+{
+  "id": "/",
+  "name": "Beside",
+  "short_name": "Beside",
+  "description": "Pocket remote for the Aside browser",
+  "start_url": "/",
+  "scope": "/",
+  "display": "standalone",
+  "orientation": "portrait",
+  "background_color": "#e3e9f6",
+  "theme_color": "#e3e9f6",
+  "icons": [{ "src": "/icon.svg", "sizes": "any", "type": "image/svg+xml", "purpose": "any maskable" }]
+}

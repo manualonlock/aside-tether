@@ -1,0 +1,89 @@
+import type { KeyName } from '@beside/protocol';
+import { useEffect, useRef } from 'preact/hooks';
+import type { BridgeConnection } from '../net/connection.ts';
+
+const SENTINEL = '​';
+const KEYS = new Set<string>(['Enter', 'Tab', 'Escape', 'ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight', 'Home', 'End', 'PageUp', 'PageDown', 'Delete']);
+
+/**
+ * Mobile keyboards only open for a focused editable element, and Android IMEs report most keys
+ * as keyCode 229. So we keep an off-screen textarea focused, read committed text from
+ * `beforeinput` / `compositionend`, and forward it as input.text (sent via CDP insertText, so
+ * Cyrillic and emoji arrive intact). Deletes map to Backspace.
+ */
+export function KeyboardProxy({ conn, open, onClose }: { conn: BridgeConnection; open: boolean; onClose: () => void }) {
+  const ref = useRef<HTMLTextAreaElement>(null);
+
+  useEffect(() => {
+    const ta = ref.current!;
+    if (open) {
+      ta.value = SENTINEL;
+      ta.focus({ preventScroll: true });
+    } else ta.blur();
+  }, [open]);
+
+  useEffect(() => {
+    const ta = ref.current!;
+    let composing = false;
+    const reset = () => {
+      ta.value = SENTINEL;
+      ta.setSelectionRange(1, 1);
+    };
+    const key = (k: KeyName) => conn.send({ t: 'input.key', key: k });
+
+    const onBeforeInput = (e: InputEvent) => {
+      if (composing || e.inputType === 'insertCompositionText') return;
+      e.preventDefault();
+      switch (e.inputType) {
+        case 'insertText':
+        case 'insertReplacementText':
+          if (e.data) conn.send({ t: 'input.text', text: e.data });
+          break;
+        case 'insertLineBreak':
+        case 'insertParagraph':
+          key('Enter');
+          break;
+        case 'deleteContentBackward':
+        case 'deleteWordBackward':
+          key('Backspace');
+          break;
+        case 'deleteContentForward':
+          key('Delete');
+          break;
+      }
+      reset();
+    };
+    const onCompStart = () => (composing = true);
+    const onCompEnd = (e: CompositionEvent) => {
+      composing = false;
+      if (e.data) conn.send({ t: 'input.text', text: e.data });
+      reset();
+    };
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (composing) return;
+      if (KEYS.has(e.key)) {
+        e.preventDefault();
+        key(e.key as KeyName);
+      } else if (e.key === 'Backspace' && ta.value === SENTINEL) {
+        // Some keyboards send keydown but no beforeinput when there is nothing to delete.
+        e.preventDefault();
+        key('Backspace');
+      }
+    };
+
+    ta.addEventListener('beforeinput', onBeforeInput);
+    ta.addEventListener('compositionstart', onCompStart);
+    ta.addEventListener('compositionend', onCompEnd);
+    ta.addEventListener('keydown', onKeyDown);
+    ta.addEventListener('blur', onClose);
+    return () => {
+      ta.removeEventListener('beforeinput', onBeforeInput);
+      ta.removeEventListener('compositionstart', onCompStart);
+      ta.removeEventListener('compositionend', onCompEnd);
+      ta.removeEventListener('keydown', onKeyDown);
+      ta.removeEventListener('blur', onClose);
+    };
+  }, [conn, onClose]);
+
+  return <textarea ref={ref} class="kbd-proxy" autocapitalize="off" autocomplete="off" spellcheck={false} aria-label="Remote keyboard" />;
+}

@@ -1,0 +1,116 @@
+# Beside wire protocol v1
+
+There is one WebSocket at `wss://<laptop>.<tailnet>.ts.net/ws` with compression off. Types live in `packages/protocol` and are the source of truth. This document explains them.
+
+- **Text frames** carry JSON objects with a `t` discriminator.
+- **Binary frames** (bridge to phone only) carry video: a 24-byte header followed by the image bytes.
+
+## 1. Session lifecycle
+
+```
+phone                                   bridge
+  │── upgrade /ws ─────────────────────►│  Origin == Host?  Tailscale user allowed?  (else HTTP 403)
+  │── {t:'hello', protocol:1, token} ──►│  within 5 s, else close 4003
+  │◄─ {t:'welcome', capabilities, user} ┤  bad token → close 4001, protocol mismatch → 4002
+  │◄─ driver.state, tabs.state, page.state, dialog.open*, agent.event* (snapshot/replay)
+  │── {t:'view.start', id, viewport} ──►│
+  │◄─ {t:'result', id, ok, data:{streamId, tabId}}
+  │◄─ {t:'view.started', streamId, …}   │
+  │◄═ binary frames (streamId, seq) ════│
+  │── {t:'frame.ack', streamId, seq} ──►│  after paint; cumulative
+  │── input.* ─────────────────────────►│
+  │── {t:'ping', ts} every 10 s ───────►│◄─ {t:'pong', ts, serverTs}  (no traffic for 25 s → reconnect)
+```
+
+| Close code | Meaning | Client action |
+|---|---|---|
+| 4001 | Unauthorized (bad token or no `hello` first) | Clear the token and show the pairing screen |
+| 4002 | Protocol mismatch | Show an "update app" message |
+| 4003 | `hello` timeout | Reconnect |
+| 4004 | Bad message (invalid JSON, binary from the client) | Reconnect and report it |
+| 4005 | Bridge shutting down | Reconnect with backoff |
+
+## 2. Binary video frame
+
+Little-endian.
+
+| Offset | Type | Field | Notes |
+|---:|---|---|---|
+| 0 | u8 | `kind` | `1` = video frame |
+| 1 | u8 | `codec` | `1` jpeg, `2` webp, `3` png |
+| 2 | u16 | `streamId` | Changes on every `view.start`, tab switch or resize. Drop frames from older streams. |
+| 4 | u32 | `seq` | Per-stream counter, echoed in `frame.ack` |
+| 8 | u16 | `viewportWidth` | Remote CSS viewport the frame shows |
+| 10 | u16 | `viewportHeight` | |
+| 12 | u16 | `flags` | bit0 `StreamStart` = first frame of a new stream |
+| 14 | u16 | reserved | 0 |
+| 16 | f64 | `captureTs` | Bridge wall clock in ms, used for the latency readout |
+| 24 | … | payload | Raw image bytes, no base64 |
+
+**Flow control.** The bridge keeps at most 2 unacked frames per socket. While the window is full, only the newest frame is kept and older ones are dropped. `frame.ack {streamId, seq}` acknowledges every seq up to and including `seq`. Send it after the frame is painted.
+
+## 3. Requests (phone to bridge, answered by `result`)
+
+Every request has a string `id` and gets exactly one `{t:'result', id, ok:true, data}` or `{t:'result', id, ok:false, error:{code, message}}` back.
+
+| `t` | Params | `data` |
+|---|---|---|
+| `view.start` | `{tabId?, viewport:{width,height,dpr,mobile}, quality?, maxFps?}` | `{streamId, tabId, fellBack?}`. `fellBack` means the requested tab is gone and the active tab is streamed instead. |
+| `nav` | `{action:'back'\|'forward'\|'reload'\|'stop'\|'goto', url?}` | `PageState \| null` |
+| `tabs.list` | `{}` | `TabInfo[]` |
+| `tabs.activate` | `{tabId}` | `{streamId \| null}` |
+| `tabs.create` | `{url?}` | `TabInfo` |
+| `tabs.close` | `{tabId}` | `{}` |
+| `agent.run` | `{prompt, sessionId?, profileId?, model?, effort?, speed?, skills?, tabRefs?}` | `{runId}`. Output streams as `agent.event`. `profileId`, `model` (`provider/modelId`), `effort` and `speed` apply only to new sessions. `skills` and `tabRefs` are added to the prompt as a delimited context block. A new session in another profile also switches the browser stream to that profile. |
+| `agent.steer` / `agent.queue` | `{sessionId, prompt, tabRefs?}` | `{}` |
+| `agent.stop` | `{sessionId}` | `{}` |
+| `agent.handback` | `{sessionId, note?}` | `{runId \| null}` (`null` when a running session was steered) |
+| `agent.sessions` | `{profileId?, limit?, offset?}` | `{items: AgentSessionSummary[], hasMore}`. Each item includes `profileId`, `model`, `anchorTargetId` and `source`. Newest first, 30 per page by default. |
+| `agent.history` | `{sessionId, before?, limit?}` | `{turns: HistoryTurn[], hasMore}`, newest last, 8 per page. Each turn has the user message, tab attachments, the agent's notes, the step count, the answer (Markdown) and `images` (paths for `/media`). Page backwards with `before` set to the first turn's `index`. |
+| `agent.options` | `{}` | `{profiles, browserProfileId, defaultProfileId, models, defaultModel, skills}` |
+| `browser.profile` | `{profileId}` | `{profileId}`. Restarts the REPL driver on that profile; the stream ends with `driver_lost` and restarts. |
+| `agent.inspect` | `{sessionId}` | `{session, answer}` |
+
+Error codes: `bad_request`, `unauthorized`, `not_found`, `unsupported`, `driver_unavailable`, `agent_failed`, `timeout`, `internal`.
+
+## 4. Fire-and-forget (phone to bridge)
+
+| `t` | Fields | Notes |
+|---|---|---|
+| `hello` | `protocol, token, clientVersion` | Must be the first message |
+| `ping` | `ts` | |
+| `view.resize` | `viewport` | Debounced 300 ms on the client. Starts a new `streamId`. |
+| `view.stop` | | Sent when the app goes to the background |
+| `frame.ack` | `streamId, seq` | |
+| `input.touch` | `streamId, phase:'start'\|'move'\|'end'\|'cancel', points:[{id,x,y}]` | x and y are **normalised 0..1 to the painted frame**. Moves are throttled to 33 ms. |
+| `input.scroll` | `streamId, x, y, dx, dy` | dx and dy are fractions of the frame size. Coalesced every 50 ms. |
+| `input.text` | `text` | Committed IME text (Cyrillic, emoji), up to 10 KB |
+| `input.key` | `key, modifiers?` | `Enter`, `Backspace`, `Delete`, `Tab`, `Escape`, arrows, `Home`, `End`, `PageUp`, `PageDown`. Modifiers: 1 Alt, 2 Ctrl, 4 Meta, 8 Shift. |
+| `dialog.respond` | `dialogId, accept, promptText?` | |
+
+The bridge ignores input whose `streamId` isn't the current one. That way a tap aimed at the previous tab can't land on the new one.
+
+When `capabilities.touch` is `false` (REPL driver), the client sends a tap as `start` followed by `end` on release, and a drag as `input.scroll`.
+
+## 5. Bridge to phone pushes
+
+| `t` | Fields |
+|---|---|
+| `welcome` | `protocol, serverVersion, capabilities, user` |
+| `driver.state` | `driver:'cdp'\|'repl'\|null, status:'connecting'\|'ready'\|'down', detail?, capabilities, profileId` |
+| `agent.skills` | `skills: SkillInfo[]`, pushed when Aside's skill folders change |
+| `view.started` | `streamId, tabId, viewport` |
+| `view.stopped` | `streamId, reason:'client'\|'tab_closed'\|'driver_lost'\|'replaced'` |
+| `tabs.state` | `tabs: TabInfo[]` |
+| `page.state` | `page: {tabId, url, title, loading, canGoBack, canGoForward}` |
+| `dialog.open` / `dialog.closed` | `dialog: {id, type, message, defaultPrompt?, url}` / `dialogId` |
+| `agent.event` | `event: {runId, sessionId?, seq, ts, kind:'started'\|'session'\|'log'\|'answer'\|'done'\|'error', text?, exitCode?, meta?}`. On `started`, `text` is the prompt as the user typed it and `meta` holds the run options. |
+| `error` | `error: {code, message}` (not fatal) |
+
+## 6. Session images over HTTP
+
+`GET /media/<sessionId>/<tmp|artifacts>/<file>` with the header `Authorization: Bearer <token>`. The token goes in the header, never in the URL. The bridge serves only files inside that session's folders whose first bytes show they are PNG, JPEG, WebP or GIF, up to 15 MB. Anything else returns 401 or 404. The client turns the response into a `blob:` URL. Answers that embed `![alt](/…/sessions/<date>_<id>/tmp/x.png)` render those images inline through the same route.
+
+## 7. Versioning
+
+`PROTOCOL_VERSION` is increased for any breaking change. New optional fields and new message types are allowed within the same version. Unknown `t` values must be ignored. Planned for v1 without a version bump: `rtc.offer` / `rtc.answer` / `rtc.ice` for the WebRTC upgrade.

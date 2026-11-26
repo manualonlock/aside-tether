@@ -1,0 +1,218 @@
+import {
+  CloseCode,
+  PROTOCOL_VERSION,
+  decodeFrame,
+  type Capabilities,
+  type ClientEvent,
+  type ErrorBody,
+  type FrameHeader,
+  type RequestParams,
+  type RequestResult,
+  type RequestType,
+  type ServerMessage,
+  type ServerMessageOf,
+  type ServerMessageType,
+} from '@beside/protocol';
+
+export type ConnState = 'connecting' | 'open' | 'reconnecting' | 'unauthorized' | 'closed';
+
+export class RequestFailed extends Error {
+  code: ErrorBody['code'];
+  constructor(err: ErrorBody) {
+    super(err.message);
+    this.code = err.code;
+  }
+}
+
+type Listener<T extends ServerMessageType> = (msg: ServerMessageOf<T>) => void;
+type Pending = { resolve: (v: unknown) => void; reject: (e: Error) => void; timer: number };
+
+const PING_EVERY_MS = 10_000;
+const DEAD_AFTER_MS = 25_000;
+const REQUEST_TIMEOUT_MS = 60_000;
+
+/**
+ * One multiplexed WebSocket to the bridge: JSON control/chat + binary video frames.
+ * Reconnects with jittered backoff and immediately on `online` / tab becoming visible,
+ * which is what flaky mobile + Tailscale links need.
+ */
+export class BridgeConnection {
+  state: ConnState = 'closed';
+  capabilities: Capabilities | null = null;
+  rttMs = 0;
+  onFrame: ((h: FrameHeader, payload: Uint8Array) => void) | null = null;
+
+  private url: string;
+  private token: string;
+  private ws: WebSocket | null = null;
+  private listeners = new Map<string, Set<(m: any) => void>>();
+  private stateListeners = new Set<(s: ConnState) => void>();
+  private pending = new Map<string, Pending>();
+  private nextId = 1;
+  private retry = 0;
+  private retryTimer: number | undefined;
+  private pingTimer: number | undefined;
+  private lastSeen = 0;
+  private stopped = false;
+  private media = new Map<string, Promise<string>>();
+
+  constructor(token: string, url = defaultUrl()) {
+    this.token = token;
+    this.url = url;
+    window.addEventListener('online', this.reconnectNow);
+    document.addEventListener('visibilitychange', () => document.visibilityState === 'visible' && this.reconnectNow());
+  }
+
+  connect(): void {
+    this.stopped = false;
+    this.open();
+  }
+
+  close(): void {
+    this.stopped = true;
+    clearTimeout(this.retryTimer);
+    this.ws?.close();
+  }
+
+  on<T extends ServerMessageType>(t: T, fn: Listener<T>): () => void {
+    let set = this.listeners.get(t);
+    if (!set) this.listeners.set(t, (set = new Set()));
+    set.add(fn);
+    return () => set!.delete(fn);
+  }
+
+  onState(fn: (s: ConnState) => void): () => void {
+    this.stateListeners.add(fn);
+    return () => this.stateListeners.delete(fn);
+  }
+
+  /** Fire-and-forget (input, acks). Dropped silently while disconnected: stale input is worse than none. */
+  send(msg: ClientEvent): void {
+    if (this.ws?.readyState === WebSocket.OPEN && this.state === 'open') this.ws.send(JSON.stringify(msg));
+  }
+
+  request<T extends RequestType>(t: T, params: RequestParams<T>): Promise<RequestResult<T>> {
+    if (this.state !== 'open' || !this.ws) return Promise.reject(new Error('not connected'));
+    const id = String(this.nextId++);
+    return new Promise((resolve, reject) => {
+      const timer = window.setTimeout(() => {
+        this.pending.delete(id);
+        reject(new Error(`${t} timed out`));
+      }, REQUEST_TIMEOUT_MS);
+      this.pending.set(id, { resolve: resolve as (v: unknown) => void, reject, timer });
+      this.ws!.send(JSON.stringify({ ...params, t, id }));
+    });
+  }
+
+  /**
+   * Fetch a session image (`/media/<path>`) with the token in a header, never in the URL, and
+   * return a blob URL. Cached for the page's lifetime.
+   */
+  fetchMedia(path: string): Promise<string> {
+    let p = this.media.get(path);
+    if (!p) {
+      p = fetch(`/media/${path.split('/').map(encodeURIComponent).join('/')}`, { headers: { Authorization: `Bearer ${this.token}` } }).then(async (r) => {
+        if (!r.ok) throw new Error(`image ${r.status}`);
+        return URL.createObjectURL(await r.blob());
+      });
+      p.catch(() => this.media.delete(path));
+      this.media.set(path, p);
+    }
+    return p;
+  }
+
+  // ---------------------------------------------------------------------------
+
+  private open(): void {
+    clearTimeout(this.retryTimer);
+    this.setState(this.retry === 0 ? 'connecting' : 'reconnecting');
+    const ws = new WebSocket(this.url);
+    ws.binaryType = 'arraybuffer';
+    this.ws = ws;
+
+    ws.onopen = () => ws.send(JSON.stringify({ t: 'hello', protocol: PROTOCOL_VERSION, token: this.token, clientVersion: '0.1.0' } satisfies ClientEvent));
+    ws.onmessage = (ev) => {
+      this.lastSeen = performance.now();
+      if (typeof ev.data !== 'string') {
+        const { header, payload } = decodeFrame(ev.data as ArrayBuffer);
+        this.onFrame?.(header, payload);
+        return;
+      }
+      this.dispatch(JSON.parse(ev.data) as ServerMessage);
+    };
+    ws.onclose = (ev) => {
+      if (this.ws !== ws) return;
+      this.ws = null;
+      clearInterval(this.pingTimer);
+      for (const p of this.pending.values()) {
+        clearTimeout(p.timer);
+        p.reject(new Error('connection lost'));
+      }
+      this.pending.clear();
+      if (ev.code === CloseCode.Unauthorized) return this.setState('unauthorized');
+      if (this.stopped) return this.setState('closed');
+      this.scheduleRetry();
+    };
+  }
+
+  private dispatch(msg: ServerMessage): void {
+    if (msg.t === 'welcome') {
+      this.capabilities = msg.capabilities;
+      this.retry = 0;
+      this.lastSeen = performance.now();
+      this.startPings();
+      this.setState('open');
+    } else if (msg.t === 'driver.state') {
+      this.capabilities = msg.capabilities;
+    } else if (msg.t === 'pong') {
+      this.rttMs = Math.round(performance.now() - msg.ts);
+    } else if (msg.t === 'result') {
+      const p = this.pending.get(msg.id);
+      if (p) {
+        this.pending.delete(msg.id);
+        clearTimeout(p.timer);
+        if (msg.ok) p.resolve(msg.data);
+        else p.reject(new RequestFailed(msg.error));
+      }
+      return;
+    }
+    this.listeners.get(msg.t)?.forEach((fn) => fn(msg));
+  }
+
+  private startPings(): void {
+    clearInterval(this.pingTimer);
+    this.pingTimer = window.setInterval(() => {
+      if (performance.now() - this.lastSeen > DEAD_AFTER_MS) {
+        this.ws?.close(); // half-open socket (phone switched networks): force a reconnect
+        return;
+      }
+      this.send({ t: 'ping', ts: performance.now() });
+    }, PING_EVERY_MS);
+  }
+
+  private scheduleRetry(): void {
+    const delay = Math.min(8000, 500 * 2 ** this.retry) * (0.75 + Math.random() * 0.5);
+    this.retry++;
+    this.setState('reconnecting');
+    this.retryTimer = window.setTimeout(() => this.open(), delay);
+  }
+
+  private reconnectNow = (): void => {
+    if (this.stopped || this.state === 'unauthorized') return;
+    if (!this.ws || this.ws.readyState === WebSocket.CLOSED) {
+      this.retry = 0;
+      this.open();
+    }
+  };
+
+  private setState(s: ConnState): void {
+    if (this.state === s) return;
+    this.state = s;
+    this.stateListeners.forEach((fn) => fn(s));
+  }
+}
+
+function defaultUrl(): string {
+  const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
+  return `${proto}//${location.host}/ws`;
+}

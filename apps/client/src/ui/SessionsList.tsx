@@ -1,0 +1,111 @@
+import type { AgentOptions, AgentSessionSummary } from '@beside/protocol';
+import { useEffect, useState } from 'preact/hooks';
+import type { BridgeConnection } from '../net/connection.ts';
+import { profileLabel } from '../state/options.ts';
+import { IconEdit } from './icons.tsx';
+
+const PAGE = 30;
+
+interface Props {
+  conn: BridgeConnection;
+  opts: AgentOptions | null;
+  runningIds: Set<string>;
+  onOpen: (s: AgentSessionSummary) => void;
+  onNew: () => void;
+  onError: (msg: string) => void;
+}
+
+/** Sessions sheet: New session, profile filter, cards with profile + model chips, paging. */
+export function SessionsList({ conn, opts, runningIds, onOpen, onNew, onError }: Props) {
+  const [filter, setFilter] = useState<string | null>(null);
+  const [items, setItems] = useState<AgentSessionSummary[]>([]);
+  const [hasMore, setHasMore] = useState(false);
+  const [loading, setLoading] = useState(false);
+
+  const load = async (offset: number) => {
+    setLoading(true);
+    try {
+      const r = await conn.request('agent.sessions', { profileId: filter ?? undefined, limit: PAGE, offset });
+      setItems((cur) => (offset === 0 ? r.items : [...cur, ...r.items]));
+      setHasMore(r.hasMore);
+    } catch (e) {
+      onError((e as Error).message);
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  useEffect(() => {
+    void load(0);
+  }, [filter]);
+
+  return (
+    <div class="sessions">
+      <button class="new-session" onClick={onNew}>
+        <IconEdit size={20} />
+        <span>
+          <strong>New session</strong>
+          <small>Choose profile, model and skills</small>
+        </span>
+      </button>
+      <div class="chips filter" role="tablist" aria-label="Filter by profile">
+        <button class={`chip ${filter === null ? 'on' : ''}`} role="tab" aria-selected={filter === null} onClick={() => setFilter(null)}>
+          All
+        </button>
+        {opts?.profiles.map((p) => (
+          <button key={p.id} class={`chip ${filter === p.id ? 'on' : ''}`} role="tab" aria-selected={filter === p.id} onClick={() => setFilter(p.id)}>
+            {profileLabel(opts, p.id)}
+          </button>
+        ))}
+      </div>
+      <ul>
+        {items.map((s) => {
+          const running = runningIds.has(s.id) || s.status === 'running';
+          return (
+            <li key={s.id}>
+              <button class="session-card" onClick={() => onOpen(s)}>
+                <span class="session-title">
+                  {running && <span class="live" aria-label="running" />}
+                  <strong>{s.title || s.id}</strong>
+                </span>
+                <span class="chips">
+                  {s.profileId && <span class="chip tiny">{profileLabel(opts, s.profileId)}</span>}
+                  {s.model && (
+                    <span class="chip tiny">
+                      {s.model.modelId}
+                      {s.model.thinkingLevel ? ` · ${s.model.thinkingLevel}` : ''}
+                      {s.model.fastMode ? ' · fast' : ''}
+                    </span>
+                  )}
+                  {s.status !== 'idle' && !running && <span class="chip tiny warn">{s.status}</span>}
+                  {s.source === 'cli' && (
+                    <span class="chip tiny" title="Started from the CLI or Beside; hidden in Aside's sidebar unless `aside settings save-sessions enable`">
+                      CLI
+                    </span>
+                  )}
+                  <small>{relTime(s.updatedAt)}</small>
+                </span>
+              </button>
+            </li>
+          );
+        })}
+      </ul>
+      {hasMore && (
+        <button class="pill ghost more" disabled={loading} onClick={() => load(items.length)}>
+          {loading ? 'Loading…' : 'Load more'}
+        </button>
+      )}
+      {!items.length && !loading && <p class="muted center">No sessions{filter ? ' in this profile' : ''}.</p>}
+    </div>
+  );
+}
+
+export function relTime(iso: string): string {
+  const d = (Date.now() - new Date(iso).getTime()) / 1000;
+  if (!Number.isFinite(d)) return '';
+  if (d < 60) return 'now';
+  if (d < 3600) return `${Math.floor(d / 60)}m`;
+  if (d < 86400) return `${Math.floor(d / 3600)}h`;
+  if (d < 7 * 86400) return `${Math.floor(d / 86400)}d`;
+  return new Date(iso).toLocaleDateString();
+}

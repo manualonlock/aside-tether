@@ -1,0 +1,209 @@
+import { execFile } from 'node:child_process';
+import { EventEmitter } from 'node:events';
+import { existsSync, readFileSync, readdirSync, statSync, watch, type FSWatcher } from 'node:fs';
+import { join } from 'node:path';
+import { promisify } from 'node:util';
+import type { ModelInfo, ModelRef, ProfileInfo, SkillInfo } from '@beside/protocol';
+
+const run = promisify(execFile);
+const CLI_ENV = { ...process.env, NO_COLOR: '1', NO_UPDATE_NOTIFIER: '1', CI: '1' };
+
+// ---------------------------------------------------------------------------
+// Profiles: `aside host profiles --json`
+// ---------------------------------------------------------------------------
+
+export class ProfileCatalog {
+  private bin: string;
+  private cache: { at: number; profiles: ProfileInfo[] } | null = null;
+
+  constructor(bin: string) {
+    this.bin = bin;
+  }
+
+  async list(): Promise<ProfileInfo[]> {
+    if (this.cache && Date.now() - this.cache.at < 60_000) return this.cache.profiles;
+    const { stdout } = await run(this.bin, ['host', 'profiles', '--json'], { timeout: 15_000, env: CLI_ENV });
+    const raw = JSON.parse(stdout) as { profiles?: { profileId: string; label: string; connected: boolean }[] };
+    const profiles = (raw.profiles ?? []).map((p) => ({ id: p.profileId, label: p.label, connected: !!p.connected }));
+    this.cache = { at: Date.now(), profiles };
+    return profiles;
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Models: Aside's own catalog cache (undocumented, read-only)
+// ---------------------------------------------------------------------------
+
+/** Connected provider name (models.json) -> provider-catalog key in cache/models.json. */
+const CATALOG_FOR_PROVIDER: Record<string, string> = {
+  'openai-codex': 'openai-codex',
+  'claude-code': 'anthropic',
+  anthropic: 'anthropic',
+  openai: 'openai',
+};
+
+const ALL_LEVELS = ['off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'];
+
+interface CatalogModel {
+  id: string;
+  name?: string;
+  supportsFastMode?: boolean;
+  thinkingLevelMap?: Record<string, string | null>;
+}
+
+/**
+ * Builds the model picker from `<asideHome>/models.json` (which providers are connected, and for
+ * some the account's allowed model ids) and `<asideHome>/cache/models.json` (per-provider
+ * catalogs + `aside-catalog v2` with display names and thinking levels). Re-read on mtime change.
+ */
+export class ModelCatalog {
+  private home: string;
+  private cache: { key: string; models: ModelInfo[] } | null = null;
+
+  constructor(asideHome: string) {
+    this.home = asideHome;
+  }
+
+  list(): ModelInfo[] {
+    const connectedPath = join(this.home, 'models.json');
+    const catalogPath = join(this.home, 'cache', 'models.json');
+    if (!existsSync(connectedPath) || !existsSync(catalogPath)) return [];
+    const key = `${statSync(connectedPath).mtimeMs}:${statSync(catalogPath).mtimeMs}`;
+    if (this.cache?.key === key) return this.cache.models;
+    try {
+      const models = buildModelList(JSON.parse(readFileSync(connectedPath, 'utf8')), JSON.parse(readFileSync(catalogPath, 'utf8')));
+      this.cache = { key, models };
+      return models;
+    } catch {
+      return this.cache?.models ?? [];
+    }
+  }
+}
+
+/** Pure, exported for tests. */
+export function buildModelList(connected: any, cache: any): ModelInfo[] {
+  const v2: { id: string; name?: string; availableThinkingLevels?: string[]; supportsFastMode?: boolean }[] =
+    cache?.['["models","aside-catalog","v2"]']?.value?.models ?? [];
+  const v2ById = new Map(v2.map((m) => [m.id, m]));
+  const out: ModelInfo[] = [];
+  for (const [provider, info] of Object.entries<any>(connected?.providers ?? {})) {
+    const catalogKey = CATALOG_FOR_PROVIDER[provider] ?? provider;
+    const catalog = cache?.[`["models","provider-catalog","${catalogKey}"]`]?.value;
+    if (!catalog) continue;
+    const byId = new Map<string, CatalogModel>((catalog.models ?? []).map((m: CatalogModel) => [m.id, m]));
+    const visible: string[] = catalog.visibleModelIds ?? [...byId.keys()];
+    const allowed: string[] | undefined = info?.accountModelCatalog?.modelIds;
+    for (const id of visible) {
+      if (allowed && !allowed.includes(id)) continue;
+      const m = byId.get(id);
+      const meta = v2ById.get(id);
+      out.push({
+        ref: `${provider}/${id}`,
+        provider,
+        id,
+        name: meta?.name ?? m?.name ?? id,
+        thinkingLevels: meta?.availableThinkingLevels ?? levelsFromMap(m?.thinkingLevelMap),
+        fastMode: !!(m?.supportsFastMode ?? meta?.supportsFastMode),
+      });
+    }
+  }
+  return out;
+}
+
+function levelsFromMap(map: Record<string, string | null> | undefined): string[] {
+  if (!map) return ['low', 'medium', 'high'];
+  // Keys mapped to null are unsupported; levels absent from the map pass through unchanged.
+  return ALL_LEVELS.filter((l) => (l in map ? map[l] !== null : l !== 'off' && l !== 'minimal'));
+}
+
+/** `aside.settings.get('defaultModel')` lives in settings.json; read it directly. */
+export function readDefaultModel(asideHome: string): ModelRef | null {
+  try {
+    const s = JSON.parse(readFileSync(join(asideHome, 'settings.json'), 'utf8')) as { defaultModel?: ModelRef };
+    return s.defaultModel?.provider && s.defaultModel.modelId ? s.defaultModel : null;
+  } catch {
+    return null;
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Skills: <asideHome>/skills/{builtin,user}/<name>/SKILL.md, watched for changes
+// ---------------------------------------------------------------------------
+
+export class SkillWatcher extends EventEmitter<{ change: [SkillInfo[]] }> {
+  private dirs: { dir: string; source: SkillInfo['source'] }[];
+  private watchers: FSWatcher[] = [];
+  private skills: SkillInfo[] = [];
+  private timer: NodeJS.Timeout | undefined;
+
+  constructor(asideHome: string) {
+    super();
+    this.dirs = [
+      { dir: join(asideHome, 'skills', 'user'), source: 'user' },
+      { dir: join(asideHome, 'skills', 'builtin'), source: 'builtin' },
+    ];
+  }
+
+  start(): void {
+    this.skills = this.scan();
+    for (const { dir } of this.dirs) {
+      if (!existsSync(dir)) continue;
+      try {
+        this.watchers.push(watch(dir, { recursive: true }, () => this.schedule()));
+      } catch {
+        /* recursive watch unsupported: list is still loaded once */
+      }
+    }
+  }
+
+  stop(): void {
+    for (const w of this.watchers) w.close();
+    this.watchers = [];
+  }
+
+  list(): SkillInfo[] {
+    return this.skills;
+  }
+
+  private schedule(): void {
+    clearTimeout(this.timer);
+    this.timer = setTimeout(() => {
+      const next = this.scan();
+      if (JSON.stringify(next) !== JSON.stringify(this.skills)) {
+        this.skills = next;
+        this.emit('change', next);
+      }
+    }, 300);
+  }
+
+  private scan(): SkillInfo[] {
+    const out: SkillInfo[] = [];
+    for (const { dir, source } of this.dirs) {
+      if (!existsSync(dir)) continue;
+      for (const name of readdirSync(dir).sort()) {
+        const file = join(dir, name, 'SKILL.md');
+        if (!existsSync(file)) continue;
+        const fm = parseFrontMatter(readFileSync(file, 'utf8'));
+        // The folder name is the skill's id (what `aside skills show <name>` and the agent use);
+        // front-matter names can be display names like "Image Generation".
+        out.push({ name, description: fm.description ?? '', source });
+      }
+    }
+    return out;
+  }
+}
+
+/** Minimal YAML front matter reader for `name:` and `description:` (quoted or bare). */
+export function parseFrontMatter(md: string): { name?: string; description?: string } {
+  const m = /^---\r?\n([\s\S]*?)\r?\n---/.exec(md);
+  if (!m) return {};
+  const out: Record<string, string> = {};
+  for (const line of m[1]!.split(/\r?\n/)) {
+    const kv = /^(name|description):\s*(.*)$/.exec(line);
+    if (!kv) continue;
+    let v = kv[2]!.trim();
+    if ((v.startsWith('"') && v.endsWith('"')) || (v.startsWith("'") && v.endsWith("'"))) v = v.slice(1, -1).replace(/\\"/g, '"');
+    out[kv[1]!] = v;
+  }
+  return out;
+}

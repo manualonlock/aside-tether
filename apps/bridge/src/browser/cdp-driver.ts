@@ -1,0 +1,314 @@
+import { EventEmitter } from 'node:events';
+import { Codec, type Capabilities, type DialogInfo, type NavAction, type PageState, type TabInfo, type Viewport } from '@beside/protocol';
+import { CdpConnection } from './cdp-client.ts';
+import { KEY_CODES, normalizeUrl, type BrowserDriver, type DriverEvents, type DriverInput, type StreamOptions } from './driver.ts';
+
+interface TargetInfo {
+  targetId: string;
+  type: string;
+  title: string;
+  url: string;
+  attached: boolean;
+}
+
+/** Max captured pixel width; dpr 3 phones would otherwise ask for 1170px JPEGs. */
+const MAX_CAPTURE_WIDTH = 860;
+
+/**
+ * Preferred driver: needs Aside started with --remote-debugging-port (see docs/ARCHITECTURE.md).
+ * Frames are pushed by Page.startScreencast and acked to Chromium immediately; dropping for slow
+ * phones happens per socket in FramePump, so Chromium's pipeline never stalls.
+ */
+export class CdpDriver extends EventEmitter<DriverEvents> implements BrowserDriver {
+  readonly kind = 'cdp' as const;
+  readonly capabilities: Capabilities;
+  private cdpUrl: string;
+  private cdp: CdpConnection | null = null;
+  private targets = new Map<string, TargetInfo>();
+  private activeTargetId: string | null = null;
+  private session: { targetId: string; sessionId: string; viewport: Viewport; quality: number; maxFps: number } | null = null;
+  private activeTouches = new Map<number, { x: number; y: number }>();
+  private dialogSeq = 0;
+  private openDialog: { id: string; sessionId: string } | null = null;
+
+  constructor(opts: { cdpUrl: string; maxFps: number }) {
+    super();
+    this.cdpUrl = opts.cdpUrl;
+    this.capabilities = { driver: 'cdp', touch: true, dialogs: true, mobileEmulation: true, maxFps: opts.maxFps, agent: true };
+  }
+
+  async connect(): Promise<void> {
+    const cdp = await CdpConnection.connect(this.cdpUrl);
+    this.cdp = cdp;
+    cdp.on('event', (method, params, sessionId) => this.onEvent(method, params, sessionId));
+    cdp.on('close', (err) => {
+      this.cdp = null;
+      this.session = null;
+      this.emit('down', err);
+    });
+    await cdp.send('Target.setDiscoverTargets', { discover: true });
+    const { targetInfos } = await cdp.send<{ targetInfos: TargetInfo[] }>('Target.getTargets');
+    for (const t of targetInfos) if (isTab(t)) this.targets.set(t.targetId, t);
+    // /json/list orders page targets by most recent activation; good enough for "active".
+    this.activeTargetId = targetInfos.find(isTab)?.targetId ?? null;
+  }
+
+  async close(): Promise<void> {
+    await this.stopStream().catch(() => {});
+    this.cdp?.close();
+    this.cdp = null;
+  }
+
+  async listTabs(): Promise<TabInfo[]> {
+    return [...this.targets.values()].map((t) => this.toTab(t));
+  }
+
+  async createTab(url?: string): Promise<TabInfo> {
+    const { targetId } = await this.must().send<{ targetId: string }>('Target.createTarget', { url: url ? normalizeUrl(url) : 'about:blank' });
+    const info: TargetInfo = this.targets.get(targetId) ?? { targetId, type: 'page', title: '', url: url ?? 'about:blank', attached: false };
+    this.targets.set(targetId, info);
+    return this.toTab(info);
+  }
+
+  async closeTab(tabId: string): Promise<void> {
+    await this.must().send('Target.closeTarget', { targetId: tabId });
+  }
+
+  async startStream(opts: StreamOptions): Promise<{ tabId: string }> {
+    const cdp = this.must();
+    const targetId = opts.tabId ?? this.activeTargetId ?? (await this.createTab()).id;
+    if (this.session?.targetId !== targetId) {
+      await this.stopStream();
+      const { sessionId } = await cdp.send<{ sessionId: string }>('Target.attachToTarget', { targetId, flatten: true });
+      this.session = { targetId, sessionId, viewport: opts.viewport, quality: opts.quality, maxFps: opts.maxFps };
+      await Promise.all([cdp.send('Page.enable', {}, sessionId), cdp.send('Runtime.enable', {}, sessionId)]);
+    }
+    const s = this.session!;
+    Object.assign(s, { viewport: opts.viewport, quality: opts.quality, maxFps: opts.maxFps });
+    // Background tabs do not paint, so the streamed tab must be the foreground one.
+    await cdp.send('Target.activateTarget', { targetId });
+    this.activeTargetId = targetId;
+    await this.applyEmulation();
+    await this.restartScreencast();
+    void this.emitPageState();
+    this.emit('tabs', await this.listTabs());
+    return { tabId: targetId };
+  }
+
+  async updateViewport(viewport: Viewport): Promise<void> {
+    if (!this.session) return;
+    this.session.viewport = viewport;
+    await this.applyEmulation();
+    await this.restartScreencast();
+  }
+
+  async stopStream(): Promise<void> {
+    const s = this.session;
+    if (!s || !this.cdp) return;
+    this.session = null;
+    this.activeTouches.clear();
+    await Promise.allSettled([
+      this.cdp.send('Page.stopScreencast', {}, s.sessionId),
+      this.cdp.send('Emulation.clearDeviceMetricsOverride', {}, s.sessionId),
+      this.cdp.send('Emulation.setTouchEmulationEnabled', { enabled: false }, s.sessionId),
+    ]);
+    await this.cdp.send('Target.detachFromTarget', { sessionId: s.sessionId }).catch(() => {});
+  }
+
+  setFrameDemand(): void {
+    // Push model: Chromium paces by damage; FramePump drops per viewer.
+  }
+
+  async input(ev: DriverInput): Promise<void> {
+    const s = this.session;
+    if (!s || !this.cdp) return;
+    const send = (method: string, params: object) => this.cdp!.send(method, params, s.sessionId);
+    switch (ev.type) {
+      case 'touch': {
+        if (ev.phase === 'start' || ev.phase === 'move') for (const p of ev.points) this.activeTouches.set(p.id, { x: p.x, y: p.y });
+        if (ev.phase === 'end' || ev.phase === 'cancel') for (const p of ev.points) this.activeTouches.delete(p.id);
+        const type = { start: 'touchStart', move: 'touchMove', end: 'touchEnd', cancel: 'touchCancel' }[ev.phase];
+        const touchPoints = [...this.activeTouches].map(([id, p]) => ({ id, x: p.x, y: p.y, radiusX: 4, radiusY: 4, force: 1 }));
+        await send('Input.dispatchTouchEvent', { type, touchPoints });
+        return;
+      }
+      case 'scroll':
+        await send('Input.dispatchMouseEvent', { type: 'mouseWheel', x: ev.x, y: ev.y, deltaX: ev.dx, deltaY: ev.dy, pointerType: 'mouse' });
+        return;
+      case 'text':
+        // insertText bypasses key mapping: Cyrillic, emoji and IME output arrive intact.
+        await send('Input.insertText', { text: ev.text });
+        return;
+      case 'key': {
+        const k = KEY_CODES[ev.key];
+        const base = { key: ev.key, code: k.code, windowsVirtualKeyCode: k.keyCode, nativeVirtualKeyCode: k.keyCode, modifiers: ev.modifiers };
+        await send('Input.dispatchKeyEvent', { type: k.text ? 'keyDown' : 'rawKeyDown', text: k.text, ...base });
+        await send('Input.dispatchKeyEvent', { type: 'keyUp', ...base });
+        return;
+      }
+    }
+  }
+
+  async navigate(action: NavAction, url?: string): Promise<PageState | null> {
+    const s = this.session;
+    if (!s || !this.cdp) return null;
+    const send = <T = any>(method: string, params: object = {}) => this.cdp!.send<T>(method, params, s.sessionId);
+    switch (action) {
+      case 'goto':
+        if (!url) throw new Error('goto needs url');
+        await send('Page.navigate', { url: normalizeUrl(url) });
+        break;
+      case 'reload':
+        await send('Page.reload');
+        break;
+      case 'stop':
+        await send('Page.stopLoading');
+        break;
+      case 'back':
+      case 'forward': {
+        const h = await send<{ currentIndex: number; entries: { id: number }[] }>('Page.getNavigationHistory');
+        const entry = h.entries[h.currentIndex + (action === 'back' ? -1 : 1)];
+        if (entry) await send('Page.navigateToHistoryEntry', { entryId: entry.id });
+        break;
+      }
+    }
+    return this.emitPageState();
+  }
+
+  async respondDialog(dialogId: string, accept: boolean, promptText?: string): Promise<void> {
+    if (!this.cdp || this.openDialog?.id !== dialogId) return;
+    await this.cdp.send('Page.handleJavaScriptDialog', { accept, promptText }, this.openDialog.sessionId);
+  }
+
+  // -------------------------------------------------------------------------
+
+  private async applyEmulation(): Promise<void> {
+    const s = this.session!;
+    const { width, height, dpr, mobile } = s.viewport;
+    await this.cdp!.send('Emulation.setDeviceMetricsOverride', { width, height, deviceScaleFactor: dpr, mobile }, s.sessionId);
+    await this.cdp!.send('Emulation.setTouchEmulationEnabled', { enabled: true, maxTouchPoints: 5 }, s.sessionId);
+  }
+
+  private async restartScreencast(): Promise<void> {
+    const s = this.session!;
+    const { width, height, dpr } = s.viewport;
+    const scale = Math.min(dpr, MAX_CAPTURE_WIDTH / width);
+    await this.cdp!.send('Page.stopScreencast', {}, s.sessionId).catch(() => {});
+    await this.cdp!.send(
+      'Page.startScreencast',
+      {
+        format: 'jpeg',
+        quality: s.quality,
+        maxWidth: Math.round(width * scale),
+        maxHeight: Math.round(height * scale),
+        // Chromium paints at up to 60 Hz; skip frames to honour maxFps.
+        everyNthFrame: Math.max(1, Math.round(60 / s.maxFps)),
+      },
+      s.sessionId,
+    );
+  }
+
+  private onEvent(method: string, params: any, sessionId: string | undefined): void {
+    const s = this.session;
+    switch (method) {
+      case 'Page.screencastFrame': {
+        if (!s || sessionId !== s.sessionId) return;
+        // Ack first, always: an unacked frame stops Chromium from producing the next one.
+        void this.cdp?.send('Page.screencastFrameAck', { sessionId: params.sessionId }, sessionId).catch(() => {});
+        const m = params.metadata as { deviceWidth: number; deviceHeight: number; timestamp?: number };
+        this.emit('frame', {
+          data: Buffer.from(params.data as string, 'base64'),
+          codec: Codec.Jpeg,
+          viewport: { width: Math.round(m.deviceWidth), height: Math.round(m.deviceHeight) },
+          ts: m.timestamp ? m.timestamp * 1000 : Date.now(),
+        });
+        return;
+      }
+      case 'Target.targetCreated':
+      case 'Target.targetInfoChanged': {
+        const t = params.targetInfo as TargetInfo;
+        if (!isTab(t)) return;
+        this.targets.set(t.targetId, t);
+        if (s?.targetId === t.targetId && method === 'Target.targetInfoChanged') void this.emitPageState();
+        void this.listTabs().then((tabs) => this.emit('tabs', tabs));
+        return;
+      }
+      case 'Target.targetDestroyed': {
+        const id = params.targetId as string;
+        if (!this.targets.delete(id)) return;
+        if (this.activeTargetId === id) this.activeTargetId = this.targets.keys().next().value ?? null;
+        if (s?.targetId === id) {
+          this.session = null;
+          this.emit('streamLost', id);
+        }
+        void this.listTabs().then((tabs) => this.emit('tabs', tabs));
+        return;
+      }
+      case 'Target.detachedFromTarget':
+        if (s && params.sessionId === s.sessionId) {
+          this.session = null;
+          this.emit('streamLost', s.targetId);
+        }
+        return;
+      case 'Page.frameStartedLoading':
+      case 'Page.frameStoppedLoading':
+      case 'Page.navigatedWithinDocument':
+        if (s && sessionId === s.sessionId) void this.emitPageState(method === 'Page.frameStartedLoading');
+        return;
+      case 'Page.javascriptDialogOpening': {
+        if (!sessionId) return;
+        const dialog: DialogInfo = {
+          id: `dlg-${++this.dialogSeq}`,
+          type: params.type,
+          message: params.message,
+          defaultPrompt: params.defaultPrompt,
+          url: params.url,
+        };
+        this.openDialog = { id: dialog.id, sessionId };
+        this.emit('dialog', dialog);
+        return;
+      }
+      case 'Page.javascriptDialogClosed':
+        if (this.openDialog && this.openDialog.sessionId === sessionId) {
+          this.emit('dialogClosed', this.openDialog.id);
+          this.openDialog = null;
+        }
+        return;
+    }
+  }
+
+  private async emitPageState(loading = false): Promise<PageState | null> {
+    const s = this.session;
+    if (!s || !this.cdp) return null;
+    try {
+      const h = await this.cdp.send<{ currentIndex: number; entries: { url: string; title: string }[] }>('Page.getNavigationHistory', {}, s.sessionId);
+      const cur = h.entries[h.currentIndex];
+      const t = this.targets.get(s.targetId);
+      const page: PageState = {
+        tabId: s.targetId,
+        url: cur?.url ?? t?.url ?? '',
+        title: t?.title || cur?.title || '',
+        loading,
+        canGoBack: h.currentIndex > 0,
+        canGoForward: h.currentIndex < h.entries.length - 1,
+      };
+      this.emit('page', page);
+      return page;
+    } catch {
+      return null;
+    }
+  }
+
+  private toTab(t: TargetInfo): TabInfo {
+    return { id: t.targetId, title: t.title, url: t.url, active: t.targetId === this.activeTargetId };
+  }
+
+  private must(): CdpConnection {
+    if (!this.cdp) throw new Error('CDP not connected');
+    return this.cdp;
+  }
+}
+
+function isTab(t: TargetInfo): boolean {
+  return t.type === 'page' && !/^(devtools|chrome-extension|chrome):/.test(t.url);
+}

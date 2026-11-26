@@ -1,0 +1,115 @@
+import { CloseCode, PROTOCOL_VERSION, isRequestType, type ClientEvent, type ErrorCode, type RequestMessage, type ServerMessage } from '@beside/protocol';
+import WebSocket from 'ws';
+import { tokenMatches } from './auth.ts';
+import { FramePump } from './frame-pump.ts';
+import type { Hub } from './hub.ts';
+
+export class RequestError extends Error {
+  code: ErrorCode;
+  constructor(code: ErrorCode, message: string) {
+    super(message);
+    this.code = code;
+  }
+}
+
+const HELLO_TIMEOUT_MS = 5000;
+
+/** Turn driver/CLI failures into messages a phone user can act on. */
+export function toRequestError(e: unknown): RequestError {
+  const msg = (e as Error)?.message ?? String(e);
+  if (/NO_BROWSER_WINDOW|No active browser tab is available|No browser window/i.test(msg)) {
+    return new RequestError('driver_unavailable', 'No Aside window is open in this profile. Open Aside on the laptop or switch profile.');
+  }
+  const timeout = /MCP (\S+) timed out after (\d+)ms/.exec(msg);
+  if (timeout) return new RequestError('timeout', `Aside didn't respond within ${Math.round(Number(timeout[2]) / 1000)} s. Try again.`);
+  if (/aside mcp (is not running|not connected|exited)/.test(msg)) return new RequestError('driver_unavailable', 'The browser connection is restarting. Try again in a moment.');
+  return new RequestError('internal', msg.replace(/^(Error: )+/, '').split('\n')[0]!.slice(0, 300));
+}
+const SERVER_VERSION = '0.1.0';
+
+/** One phone WebSocket. Unauthenticated until a valid `hello` arrives. */
+export class ClientSession {
+  readonly user: string | null;
+  readonly pump: FramePump;
+  authed = false;
+  viewing = false;
+  private ws: WebSocket;
+  private hub: Hub;
+  private helloTimer: NodeJS.Timeout;
+
+  constructor(ws: WebSocket, hub: Hub, user: string | null) {
+    this.ws = ws;
+    this.hub = hub;
+    this.user = user;
+    this.pump = new FramePump({ send: (b) => ws.send(b, { binary: true }), bufferedAmount: () => ws.bufferedAmount });
+    this.helloTimer = setTimeout(() => ws.close(CloseCode.HelloTimeout, 'hello timeout'), HELLO_TIMEOUT_MS);
+    ws.on('message', (data, isBinary) => {
+      if (isBinary) return void ws.close(CloseCode.BadMessage, 'binary not accepted');
+      void this.onText(data.toString());
+    });
+    ws.on('close', () => {
+      clearTimeout(this.helloTimer);
+      hub.remove(this);
+    });
+    hub.add(this);
+  }
+
+  send(msg: ServerMessage): void {
+    if (this.ws.readyState === WebSocket.OPEN) this.ws.send(JSON.stringify(msg));
+  }
+
+  close(reason: 'shutdown'): void {
+    this.ws.close(CloseCode.ServerShutdown, reason);
+  }
+
+  private async onText(text: string): Promise<void> {
+    let msg: { t?: unknown; id?: unknown };
+    try {
+      msg = JSON.parse(text);
+    } catch {
+      return void this.ws.close(CloseCode.BadMessage, 'invalid json');
+    }
+    if (typeof msg?.t !== 'string') return void this.ws.close(CloseCode.BadMessage, 'missing t');
+
+    if (!this.authed) {
+      if (msg.t !== 'hello') return void this.ws.close(CloseCode.Unauthorized, 'hello first');
+      return this.onHello(msg as Extract<ClientEvent, { t: 'hello' }>);
+    }
+
+    if (msg.t === 'ping') {
+      const ts = Number((msg as { ts?: unknown }).ts) || 0;
+      return this.send({ t: 'pong', ts, serverTs: Date.now() });
+    }
+
+    if (isRequestType(msg.t)) {
+      const req = msg as RequestMessage;
+      if (typeof req.id !== 'string') return this.send({ t: 'error', error: { code: 'bad_request', message: `${req.t} needs a string id` } });
+      try {
+        const handler = this.hub.handlers[req.t] as (s: ClientSession, p: unknown) => Promise<unknown>;
+        const data = await handler(this, req);
+        this.send({ t: 'result', id: req.id, ok: true, data: data ?? null });
+      } catch (e) {
+        const err = e instanceof RequestError ? e : toRequestError(e);
+        this.send({ t: 'result', id: req.id, ok: false, error: { code: err.code, message: err.message } });
+      }
+      return;
+    }
+
+    try {
+      await this.hub.onEvent(this, msg as ClientEvent);
+    } catch (e) {
+      // Input errors are not fatal; surface them without tearing down the socket.
+      const err = e instanceof RequestError ? e : toRequestError(e);
+      this.send({ t: 'error', error: { code: err.code, message: err.message } });
+    }
+  }
+
+  private onHello(hello: Extract<ClientEvent, { t: 'hello' }>): void {
+    if (hello.protocol !== PROTOCOL_VERSION) return void this.ws.close(CloseCode.ProtocolMismatch, `server speaks protocol ${PROTOCOL_VERSION}`);
+    if (!tokenMatches(hello.token, this.hub.cfg.token)) return void this.ws.close(CloseCode.Unauthorized, 'bad token');
+    clearTimeout(this.helloTimer);
+    this.authed = true;
+    this.send({ t: 'welcome', protocol: PROTOCOL_VERSION, serverVersion: SERVER_VERSION, capabilities: this.hub.capabilities, user: this.user });
+    for (const m of this.hub.snapshot()) this.send(m);
+  }
+}

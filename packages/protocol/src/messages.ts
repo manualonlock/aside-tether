@@ -1,0 +1,366 @@
+/**
+ * JSON text frames. Every message is an object with a `t` discriminator.
+ * Requests carry a client-chosen `id` and are answered by exactly one `result`.
+ * Everything else is fire-and-forget (input, acks) or a server push (state, events).
+ * Full spec: docs/PROTOCOL.md.
+ */
+
+export const PROTOCOL_VERSION = 1;
+
+/** WebSocket close codes used by the bridge (4000-4999 is the app range). */
+export const CloseCode = {
+  Unauthorized: 4001,
+  ProtocolMismatch: 4002,
+  HelloTimeout: 4003,
+  BadMessage: 4004,
+  ServerShutdown: 4005,
+} as const;
+
+// ---------------------------------------------------------------------------
+// Shared shapes
+// ---------------------------------------------------------------------------
+
+/** Remote viewport the phone wants the tab emulated at (CSS px). */
+export interface Viewport {
+  width: number;
+  height: number;
+  /** Device scale factor to emulate; frames are captured at width*dpr (capped by the bridge). */
+  dpr: number;
+  mobile: boolean;
+}
+
+/** Point normalised to the frame: (0,0) top-left, (1,1) bottom-right. */
+export interface NormPoint {
+  x: number;
+  y: number;
+}
+
+export interface TouchPoint extends NormPoint {
+  /** Stable per-finger id (PointerEvent.pointerId). */
+  id: number;
+}
+
+export interface TabInfo {
+  id: string;
+  title: string;
+  url: string;
+  active: boolean;
+  faviconUrl?: string;
+  /** Unloaded by Chrome to save memory; streaming it reopens the URL in a fresh tab. */
+  asleep?: boolean;
+}
+
+export interface PageState {
+  tabId: string;
+  url: string;
+  title: string;
+  loading: boolean;
+  canGoBack: boolean;
+  canGoForward: boolean;
+}
+
+export type DriverKind = 'cdp' | 'repl';
+
+export interface Capabilities {
+  driver: DriverKind;
+  /** Real touch events (CDP). false = bridge maps touches to mouse; client sends drags as scroll. */
+  touch: boolean;
+  /** JS alert/confirm/prompt interception. */
+  dialogs: boolean;
+  /** Mobile emulation incl. UA/touch/dpr (CDP) vs. viewport resize only (REPL). */
+  mobileEmulation: boolean;
+  maxFps: number;
+  agent: boolean;
+}
+
+export interface DialogInfo {
+  id: string;
+  type: 'alert' | 'confirm' | 'prompt' | 'beforeunload';
+  message: string;
+  defaultPrompt?: string;
+  url: string;
+}
+
+export type AgentSessionStatus = 'idle' | 'running' | 'aborted' | 'interrupted' | (string & {});
+
+/** A model as Aside stores it on a session. */
+export interface ModelRef {
+  provider: string;
+  modelId: string;
+  thinkingLevel?: string;
+  fastMode?: boolean;
+}
+
+export interface AgentSessionSummary {
+  id: string;
+  title: string;
+  status: AgentSessionStatus;
+  createdAt: string;
+  updatedAt: string;
+  /** Browser profile the session is bound to (`browserBinding.profileId`). */
+  profileId?: string;
+  model?: ModelRef;
+  /** Tab the agent works in; opening the session streams this tab. */
+  anchorTargetId?: string;
+  /** Where the session was started: sidepanel, cli, tasks-page, ... */
+  source?: string;
+}
+
+export interface ProfileInfo {
+  id: string;
+  label: string;
+  connected: boolean;
+}
+
+/** One selectable model from Aside's own catalog, limited to connected providers. */
+export interface ModelInfo {
+  /** Value for `aside exec -m`: `provider/modelId`. */
+  ref: string;
+  provider: string;
+  id: string;
+  name: string;
+  /** Effort levels this model accepts (subset of off|minimal|low|medium|high|xhigh|max). */
+  thinkingLevels: string[];
+  fastMode: boolean;
+}
+
+export interface SkillInfo {
+  name: string;
+  description: string;
+  source: 'builtin' | 'user';
+}
+
+export interface AgentOptions {
+  profiles: ProfileInfo[];
+  /** Profile the browser stream currently shows. */
+  browserProfileId: string | null;
+  defaultProfileId: string | null;
+  models: ModelInfo[];
+  defaultModel: ModelRef | null;
+  skills: SkillInfo[];
+}
+
+/** An image the agent saved during a session; fetch it from `GET /media/<path>` with the token. */
+export interface HistoryImage {
+  /** `<sessionId>/<tmp|artifacts>/<file>` */
+  path: string;
+  name: string;
+}
+
+/** One user turn of a session transcript, as stored by Aside. */
+export interface HistoryTurn {
+  /** Position in the session; pass as `before` to page further back. */
+  index: number;
+  startedAt: number;
+  user: string | null;
+  /** Tabs attached to the message in Aside. */
+  attachments: { title: string; url: string }[];
+  /** The agent's progress notes before the final answer. */
+  notes: string[];
+  /** Tool calls the agent made in this turn. */
+  steps: number;
+  answer: string | null;
+  images: HistoryImage[];
+}
+
+/** Options chosen for a run; echoed on the `started` event so the chat can caption it. */
+export interface RunMeta {
+  profileId?: string;
+  model?: string;
+  effort?: string;
+  speed?: 'default' | 'fast';
+  skills?: string[];
+  tabRefs?: { id: string; title: string; url: string }[];
+}
+
+export type AgentEventKind =
+  /** A CLI run started; `text` is the prompt. */
+  | 'started'
+  /** The run's Aside session id became known. */
+  | 'session'
+  /** One stderr line from the CLI: thinking, tool calls, status. */
+  | 'log'
+  /** The final answer (stdout). */
+  | 'answer'
+  /** The run's process exited; see exitCode. */
+  | 'done'
+  | 'error';
+
+export interface AgentEvent {
+  runId: string;
+  sessionId?: string;
+  /** Monotonic per run, lets a reconnecting client de-duplicate replayed events. */
+  seq: number;
+  ts: number;
+  kind: AgentEventKind;
+  text?: string;
+  exitCode?: number;
+  /** On `started`: the options the run was launched with. */
+  meta?: RunMeta;
+}
+
+export type NavAction = 'back' | 'forward' | 'reload' | 'stop' | 'goto';
+
+export type KeyName =
+  | 'Enter'
+  | 'Backspace'
+  | 'Delete'
+  | 'Tab'
+  | 'Escape'
+  | 'ArrowUp'
+  | 'ArrowDown'
+  | 'ArrowLeft'
+  | 'ArrowRight'
+  | 'Home'
+  | 'End'
+  | 'PageUp'
+  | 'PageDown';
+
+/** Bitset: 1 Alt, 2 Ctrl, 4 Meta, 8 Shift (same as CDP Input.dispatchKeyEvent). */
+export type Modifiers = number;
+
+// ---------------------------------------------------------------------------
+// Requests (client -> bridge, answered by `result`)
+// ---------------------------------------------------------------------------
+
+/** Request type -> [params, result data]. */
+export interface RequestMap {
+  /** `fellBack`: the requested tab no longer exists, so the active tab is streamed instead. */
+  'view.start': [{ tabId?: string; viewport: Viewport; quality?: number; maxFps?: number }, { streamId: number; tabId: string; fellBack?: boolean }];
+  'nav': [{ action: NavAction; url?: string }, PageState | null];
+  'tabs.list': [{}, TabInfo[]];
+  /** `tabId` is the tab now streamed: a sleeping tab is reopened under a new id. */
+  'tabs.activate': [{ tabId: string }, { streamId: number | null; tabId?: string }];
+  'tabs.create': [{ url?: string }, TabInfo];
+  'tabs.close': [{ tabId: string }, {}];
+  /**
+   * New session (no sessionId) or follow-up. profileId/model/effort/speed only apply to new
+   * sessions; skills and tabRefs are added to the prompt as context for any run.
+   */
+  'agent.run': [
+    {
+      prompt: string;
+      sessionId?: string;
+      profileId?: string;
+      model?: string;
+      effort?: string;
+      speed?: 'default' | 'fast';
+      skills?: string[];
+      tabRefs?: string[];
+    },
+    { runId: string },
+  ];
+  'agent.steer': [{ sessionId: string; prompt: string; tabRefs?: string[] }, {}];
+  'agent.queue': [{ sessionId: string; prompt: string; tabRefs?: string[] }, {}];
+  'agent.stop': [{ sessionId: string }, {}];
+  /** Human finished the manual step (2FA, CAPTCHA...): continue the session. */
+  'agent.handback': [{ sessionId: string; note?: string }, { runId: string | null }];
+  'agent.sessions': [{ profileId?: string; limit?: number; offset?: number }, { items: AgentSessionSummary[]; hasMore: boolean }];
+  'agent.options': [{}, AgentOptions];
+  /** Transcript turns, newest last. Page backwards with `before` = the first turn's index. */
+  'agent.history': [{ sessionId: string; before?: number; limit?: number }, { turns: HistoryTurn[]; hasMore: boolean }];
+  /** Point the browser stream and tab list at another profile (REPL driver restarts). */
+  'browser.profile': [{ profileId: string }, { profileId: string }];
+  'agent.inspect': [{ sessionId: string }, { session: AgentSessionSummary; answer: string | null }];
+}
+
+export type RequestType = keyof RequestMap;
+export type RequestParams<T extends RequestType> = RequestMap[T][0];
+export type RequestResult<T extends RequestType> = RequestMap[T][1];
+
+export type RequestMessage = {
+  [T in RequestType]: { t: T; id: string } & RequestParams<T>;
+}[RequestType];
+
+// ---------------------------------------------------------------------------
+// Fire-and-forget (client -> bridge)
+// ---------------------------------------------------------------------------
+
+export type ClientEvent =
+  | { t: 'hello'; protocol: number; token: string; clientVersion: string }
+  | { t: 'ping'; ts: number }
+  | { t: 'view.resize'; viewport: Viewport }
+  | { t: 'view.stop' }
+  /** Ack after the frame was decoded and painted; acks every seq <= this one. */
+  | { t: 'frame.ack'; streamId: number; seq: number }
+  /** Touch phases. Moves are throttled client-side (~33 ms, latest wins). */
+  | { t: 'input.touch'; streamId: number; phase: 'start' | 'move' | 'end' | 'cancel'; points: TouchPoint[] }
+  /** Wheel/scroll at a point; dx/dy are fractions of the frame size (dpr independent). */
+  | { t: 'input.scroll'; streamId: number; x: number; y: number; dx: number; dy: number }
+  /** UTF-8 text committed by the phone keyboard/IME; inserted as-is (Cyrillic, emoji ok). */
+  | { t: 'input.text'; text: string }
+  | { t: 'input.key'; key: KeyName; modifiers?: Modifiers }
+  | { t: 'dialog.respond'; dialogId: string; accept: boolean; promptText?: string };
+
+export type ClientMessage = RequestMessage | ClientEvent;
+
+// ---------------------------------------------------------------------------
+// Bridge -> client
+// ---------------------------------------------------------------------------
+
+export interface ErrorBody {
+  code: ErrorCode;
+  message: string;
+}
+
+export type ErrorCode =
+  | 'bad_request'
+  | 'unauthorized'
+  | 'not_found'
+  | 'unsupported'
+  | 'driver_unavailable'
+  | 'agent_failed'
+  | 'timeout'
+  | 'internal';
+
+export type ServerMessage =
+  | { t: 'welcome'; protocol: number; serverVersion: string; capabilities: Capabilities; user: string | null }
+  | { t: 'pong'; ts: number; serverTs: number }
+  | { t: 'result'; id: string; ok: true; data: unknown }
+  | { t: 'result'; id: string; ok: false; error: ErrorBody }
+  | { t: 'error'; error: ErrorBody }
+  | { t: 'view.started'; streamId: number; tabId: string; viewport: Viewport }
+  | { t: 'view.stopped'; streamId: number; reason: 'client' | 'tab_closed' | 'driver_lost' | 'replaced' }
+  | { t: 'tabs.state'; tabs: TabInfo[] }
+  | { t: 'page.state'; page: PageState }
+  | { t: 'dialog.open'; dialog: DialogInfo }
+  | { t: 'dialog.closed'; dialogId: string }
+  | { t: 'agent.event'; event: AgentEvent }
+  /** Sent on connect and whenever the browser driver changes; capabilities supersede the ones in `welcome`. */
+  | {
+      t: 'driver.state';
+      driver: DriverKind | null;
+      status: 'connecting' | 'ready' | 'down';
+      detail?: string;
+      capabilities: Capabilities;
+      /** Browser profile the stream shows (REPL driver); null for CDP or unknown. */
+      profileId: string | null;
+    }
+  /** Aside's skill folders changed. */
+  | { t: 'agent.skills'; skills: SkillInfo[] };
+
+export type ServerMessageType = ServerMessage['t'];
+export type ServerMessageOf<T extends ServerMessageType> = Extract<ServerMessage, { t: T }>;
+
+const REQUEST_TYPES: ReadonlySet<string> = new Set<RequestType>([
+  'view.start',
+  'nav',
+  'tabs.list',
+  'tabs.activate',
+  'tabs.create',
+  'tabs.close',
+  'agent.run',
+  'agent.steer',
+  'agent.queue',
+  'agent.stop',
+  'agent.handback',
+  'agent.sessions',
+  'agent.inspect',
+  'agent.options',
+  'agent.history',
+  'browser.profile',
+]);
+
+export function isRequestType(t: string): t is RequestType {
+  return REQUEST_TYPES.has(t);
+}

@@ -1,0 +1,441 @@
+import {
+  BinKind,
+  FrameFlags,
+  encodeFrame,
+  type Capabilities,
+  type ClientEvent,
+  type DialogInfo,
+  type PageState,
+  type RequestParams,
+  type RequestResult,
+  type RequestType,
+  type ServerMessage,
+  type TabInfo,
+  type Viewport,
+} from '@beside/protocol';
+import { AsideAgent } from '../agent/aside-agent.ts';
+import { ModelCatalog, ProfileCatalog, SkillWatcher, readDefaultModel } from '../agent/catalog.ts';
+import { SessionHistory } from '../agent/history.ts';
+import { OptionError, buildPrompt, validateRunOptions } from '../agent/prompt.ts';
+import type { Config } from '../config.ts';
+import type { BrowserDriver, RawFrame } from '../browser/driver.ts';
+import { connectDriver } from '../browser/select.ts';
+import { RequestError, type ClientSession } from './client-session.ts';
+
+type Handlers = { [T in RequestType]: (s: ClientSession, p: RequestParams<T>) => Promise<RequestResult<T>> };
+
+/**
+ * Process-wide state: one browser driver, one agent wrapper, many phone sockets.
+ * All viewers share the single stream (last view.start/resize decides the viewport);
+ * each socket gets its own FramePump so one slow phone cannot slow the others.
+ */
+export class Hub {
+  readonly cfg: Config;
+  readonly agent: AsideAgent;
+  readonly history: SessionHistory;
+  private log: (m: string) => void;
+  private driver: BrowserDriver | null = null;
+  private driverStatus: 'connecting' | 'ready' | 'down' = 'connecting';
+  private driverDetail: string | undefined;
+  private sessions = new Set<ClientSession>();
+  private closing = false;
+  /** Profile the REPL driver is (or will be) connected to; tabs and stream follow it. */
+  private browserProfileId: string | null;
+  private switchingProfile = false;
+  private readyWaiters: (() => void)[] = [];
+  private profiles: ProfileCatalog;
+  private models: ModelCatalog;
+  private skills: SkillWatcher;
+
+  private streamId = 0;
+  private seq = 0;
+  private streamTabId: string | null = null;
+  private viewport: Viewport | null = null;
+  private frameViewport = { width: 0, height: 0 };
+  private freshStream = false;
+
+  private tabs: TabInfo[] = [];
+  private page: PageState | null = null;
+  private dialogs = new Map<string, DialogInfo>();
+
+  constructor(cfg: Config, log: (m: string) => void) {
+    this.cfg = cfg;
+    this.log = log;
+    this.agent = new AsideAgent({ asideBin: cfg.asideBin, profile: cfg.asideProfile, asideHome: cfg.asideHome });
+    this.agent.on('event', (event) => this.broadcast({ t: 'agent.event', event }));
+    this.browserProfileId = cfg.asideProfile;
+    this.profiles = new ProfileCatalog(cfg.asideBin);
+    this.models = new ModelCatalog(cfg.asideHome);
+    this.skills = new SkillWatcher(cfg.asideHome);
+    this.history = new SessionHistory(cfg.asideHome);
+    this.skills.on('change', (skills) => this.broadcast({ t: 'agent.skills', skills }));
+  }
+
+  start(): void {
+    this.skills.start();
+    void this.connectLoop();
+  }
+
+  async shutdown(): Promise<void> {
+    this.closing = true;
+    this.skills.stop();
+    for (const s of this.sessions) s.close('shutdown');
+    this.agent.shutdown();
+    await this.driver?.close().catch(() => {});
+  }
+
+  get capabilities(): Capabilities {
+    return this.driver?.capabilities ?? { driver: 'repl', touch: false, dialogs: false, mobileEmulation: false, maxFps: 0, agent: true };
+  }
+
+  // ---------------------------------------------------------------- sessions
+
+  add(s: ClientSession): void {
+    this.sessions.add(s);
+  }
+
+  remove(s: ClientSession): void {
+    this.sessions.delete(s);
+    this.refreshDemand();
+    if (![...this.sessions].some((x) => x.viewing)) void this.driver?.stopStream().catch(() => {});
+  }
+
+  /** Everything a freshly authenticated socket needs to render without asking. */
+  snapshot(): ServerMessage[] {
+    const out: ServerMessage[] = [this.driverStateMessage()];
+    if (this.tabs.length) out.push({ t: 'tabs.state', tabs: this.tabs });
+    if (this.page) out.push({ t: 'page.state', page: this.page });
+    for (const dialog of this.dialogs.values()) out.push({ t: 'dialog.open', dialog });
+    for (const event of this.agent.replay()) out.push({ t: 'agent.event', event });
+    return out;
+  }
+
+  broadcast(msg: ServerMessage): void {
+    for (const s of this.sessions) if (s.authed) s.send(msg);
+  }
+
+  // ---------------------------------------------------------------- requests
+
+  readonly handlers: Handlers = {
+    'view.start': async (s, p) => {
+      const d = this.mustDriver();
+      this.viewport = sanitizeViewport(p.viewport);
+      s.viewing = true;
+      const opts = {
+        viewport: this.viewport,
+        quality: clampInt(p.quality ?? this.cfg.jpegQuality, 30, 90),
+        maxFps: clampInt(p.maxFps ?? this.cfg.maxFps, 1, this.cfg.maxFps),
+      };
+      let fellBack = false;
+      let tabId: string;
+      try {
+        ({ tabId } = await d.startStream({ ...opts, tabId: p.tabId }));
+      } catch (e) {
+        // A deep-linked or remembered tab may be gone (closed, other profile): use the active tab.
+        if (!p.tabId) throw e;
+        ({ tabId } = await d.startStream(opts));
+        fellBack = true;
+      }
+      this.beginStream(tabId);
+      return { streamId: this.streamId, tabId, fellBack };
+    },
+    nav: async (_s, p) => this.mustDriver().navigate(p.action, p.url),
+    'tabs.list': async () => (this.tabs = await this.mustDriver().listTabs()),
+    'tabs.activate': async (_s, p) => {
+      const d = this.mustDriver();
+      if (![...this.sessions].some((x) => x.viewing) || !this.viewport) return { streamId: null };
+      const { tabId } = await d.startStream({ tabId: p.tabId, viewport: this.viewport, quality: this.cfg.jpegQuality, maxFps: this.cfg.maxFps });
+      this.beginStream(tabId);
+      return { streamId: this.streamId, tabId };
+    },
+    'tabs.create': async (_s, p) => this.mustDriver().createTab(p.url),
+    'tabs.close': async (_s, p) => {
+      await this.mustDriver().closeTab(p.tabId);
+      return {};
+    },
+    'agent.run': async (_s, p) => {
+      if (!p.prompt?.trim()) throw new RequestError('bad_request', 'prompt is empty');
+      const isNew = !p.sessionId;
+      const opts = isNew ? { profileId: p.profileId, model: p.model, effort: p.effort, speed: p.speed } : {};
+      try {
+        validateRunOptions({ ...opts, skills: p.skills });
+      } catch (e) {
+        throw new RequestError('bad_request', (e as OptionError).message);
+      }
+      const tabs = this.resolveTabRefs(p.tabRefs);
+      const runId = this.agent.run({
+        ...opts,
+        sessionId: p.sessionId,
+        prompt: buildPrompt(p.prompt, { skills: p.skills, tabs }),
+        display: p.prompt,
+        meta: { ...opts, skills: p.skills, tabRefs: tabs.length ? tabs.map(({ id, title, url }) => ({ id, title, url })) : undefined },
+      });
+      // Tabs follow the profile the agent works in, so the user can watch and take over.
+      if (isNew && p.profileId && p.profileId !== this.browserProfileId && this.driver?.kind !== 'cdp') {
+        void this.switchProfile(p.profileId).catch((e) => this.log(`profile switch failed: ${(e as Error).message}`));
+      }
+      return { runId };
+    },
+    'agent.steer': async (_s, p) => {
+      await this.agent.steer(p.sessionId, buildPrompt(p.prompt, { tabs: this.resolveTabRefs(p.tabRefs) }));
+      return {};
+    },
+    'agent.queue': async (_s, p) => {
+      await this.agent.queue(p.sessionId, buildPrompt(p.prompt, { tabs: this.resolveTabRefs(p.tabRefs) }));
+      return {};
+    },
+    'agent.stop': async (_s, p) => {
+      await this.agent.stop(p.sessionId);
+      return {};
+    },
+    'agent.handback': async (_s, p) => ({ runId: await this.agent.handback(p.sessionId, p.note) }),
+    'agent.sessions': async (_s, p) => this.agent.sessions({ profileId: p.profileId, limit: p.limit, offset: p.offset }),
+    'agent.inspect': async (_s, p) => this.agent.inspect(p.sessionId),
+    'agent.history': async (_s, p) => {
+      if (typeof p.sessionId !== 'string') throw new RequestError('bad_request', 'sessionId is required');
+      return this.history.page(p.sessionId, { before: p.before, limit: p.limit });
+    },
+    'agent.options': async () => {
+      const profiles = await this.profiles.list().catch(() => []);
+      return {
+        profiles,
+        browserProfileId: this.driver?.kind === 'cdp' ? null : this.browserProfileId,
+        defaultProfileId: this.cfg.asideProfile ?? profiles[0]?.id ?? null,
+        models: this.models.list(),
+        defaultModel: readDefaultModel(this.cfg.asideHome),
+        skills: this.skills.list(),
+      };
+    },
+    'browser.profile': async (_s, p) => {
+      try {
+        validateRunOptions({ profileId: p.profileId });
+      } catch (e) {
+        throw new RequestError('bad_request', (e as OptionError).message);
+      }
+      await this.switchProfile(p.profileId);
+      return { profileId: p.profileId };
+    },
+  };
+
+  /** Resolve tab ids the phone referenced against the current tab list (unknown ids are dropped). */
+  private resolveTabRefs(ids: string[] | undefined): TabInfo[] {
+    if (!Array.isArray(ids) || !ids.length) return [];
+    return ids.slice(0, 10).flatMap((id) => this.tabs.filter((t) => t.id === id));
+  }
+
+  /**
+   * Point the REPL driver at another browser profile: restart `aside mcp --profile <id>` and wait
+   * until it is ready. The current stream ends with `driver_lost`; clients restart their view.
+   */
+  async switchProfile(profileId: string): Promise<void> {
+    if (this.driver?.kind === 'cdp') throw new RequestError('unsupported', 'profile switching needs the REPL driver');
+    if (profileId === this.browserProfileId && this.driverStatus === 'ready') return;
+    this.browserProfileId = profileId;
+    this.log(`switching browser profile -> ${profileId}`);
+    const ready = new Promise<void>((resolve, reject) => {
+      const timer = setTimeout(() => reject(new RequestError('timeout', 'browser did not come back after the profile switch')), 30_000);
+      this.readyWaiters.push(() => {
+        clearTimeout(timer);
+        resolve();
+      });
+    });
+    if (this.driver) {
+      this.switchingProfile = true;
+      await this.driver.close().catch(() => {});
+    }
+    await ready;
+  }
+
+  // ---------------------------------------------------------------- events
+
+  async onEvent(s: ClientSession, msg: ClientEvent): Promise<void> {
+    const d = this.driver;
+    switch (msg.t) {
+      case 'view.resize':
+        if (!d || !s.viewing) return;
+        this.viewport = sanitizeViewport(msg.viewport);
+        await d.updateViewport(this.viewport);
+        this.beginStream(this.streamTabId ?? '');
+        return;
+      case 'view.stop':
+        s.viewing = false;
+        s.send({ t: 'view.stopped', streamId: this.streamId, reason: 'client' });
+        if (![...this.sessions].some((x) => x.viewing)) await d?.stopStream();
+        this.refreshDemand();
+        return;
+      case 'frame.ack':
+        s.pump.ack(msg.streamId, msg.seq);
+        this.refreshDemand();
+        return;
+      case 'input.touch':
+        if (!d || msg.streamId !== this.streamId) return;
+        await d.input({ type: 'touch', phase: msg.phase, points: msg.points.map((p) => ({ id: p.id, ...this.toCss(p.x, p.y) })) });
+        return;
+      case 'input.scroll': {
+        if (!d || msg.streamId !== this.streamId) return;
+        const at = this.toCss(msg.x, msg.y);
+        await d.input({ type: 'scroll', ...at, dx: Math.round(msg.dx * this.frameViewport.width), dy: Math.round(msg.dy * this.frameViewport.height) });
+        return;
+      }
+      case 'input.text':
+        if (d && typeof msg.text === 'string' && msg.text.length <= 10_000) await d.input({ type: 'text', text: msg.text });
+        return;
+      case 'input.key':
+        if (d) await d.input({ type: 'key', key: msg.key, modifiers: msg.modifiers ?? 0 });
+        return;
+      case 'dialog.respond':
+        if (d) await d.respondDialog(msg.dialogId, !!msg.accept, msg.promptText);
+        return;
+      case 'hello':
+      case 'ping':
+        return; // handled by the session
+    }
+  }
+
+  // ---------------------------------------------------------------- driver
+
+  private async connectLoop(): Promise<void> {
+    let delay = 1000;
+    while (!this.closing) {
+      this.setDriverState('connecting');
+      try {
+        const d = await connectDriver(this.cfg, this.log, this.browserProfileId);
+        this.wire(d);
+        this.driver = d;
+        this.setDriverState('ready');
+        this.tabs = await d.listTabs().catch(() => []);
+        this.broadcast({ t: 'tabs.state', tabs: this.tabs });
+        await new Promise<void>((resolve) => d.once('down', (err) => {
+          this.log(`driver down: ${err.message}`);
+          resolve();
+        }));
+        this.driver = null;
+        this.endStream('driver_lost');
+        delay = 1000;
+        if (this.switchingProfile) {
+          this.switchingProfile = false;
+          continue; // reconnect right away with the new profile
+        }
+      } catch (e) {
+        this.setDriverState('down', (e as Error).message);
+        this.log(`driver connect failed: ${(e as Error).message} (retry in ${delay / 1000}s)`);
+      }
+      await new Promise((r) => setTimeout(r, delay));
+      delay = Math.min(delay * 2, 30_000);
+    }
+  }
+
+  private wire(d: BrowserDriver): void {
+    d.on('frame', (f) => this.onFrame(f));
+    d.on('tabs', (tabs) => {
+      this.tabs = tabs;
+      this.broadcast({ t: 'tabs.state', tabs });
+    });
+    d.on('page', (page) => {
+      this.page = page;
+      this.broadcast({ t: 'page.state', page });
+    });
+    d.on('dialog', (dialog) => {
+      this.dialogs.set(dialog.id, dialog);
+      this.broadcast({ t: 'dialog.open', dialog });
+    });
+    d.on('dialogClosed', (id) => {
+      this.dialogs.delete(id);
+      this.broadcast({ t: 'dialog.closed', dialogId: id });
+    });
+    d.on('streamLost', () => this.endStream('tab_closed'));
+    d.on('stalled', (_tabId, reloaded) => {
+      const message = reloaded
+        ? 'This tab had stopped drawing, so it was reloaded.'
+        : 'This tab is not drawing, so there is no picture. Reload it or pick another tab.';
+      this.broadcast({ t: 'error', error: { code: 'timeout', message } });
+    });
+  }
+
+  private setDriverState(status: 'connecting' | 'ready' | 'down', detail?: string): void {
+    this.driverStatus = status;
+    this.driverDetail = detail;
+    this.broadcast(this.driverStateMessage());
+    if (status === 'ready') this.readyWaiters.splice(0).forEach((fn) => fn());
+  }
+
+  private driverStateMessage(): ServerMessage {
+    return {
+      t: 'driver.state',
+      driver: this.driver?.kind ?? null,
+      status: this.driverStatus,
+      detail: this.driverDetail,
+      capabilities: this.capabilities,
+      profileId: this.driver?.kind === 'cdp' ? null : this.browserProfileId,
+    };
+  }
+
+  private beginStream(tabId: string): void {
+    this.streamId = (this.streamId + 1) & 0xffff;
+    this.seq = 0;
+    this.streamTabId = tabId;
+    this.freshStream = true;
+    for (const s of this.sessions) {
+      if (!s.viewing) continue;
+      s.pump.reset(this.streamId);
+      s.send({ t: 'view.started', streamId: this.streamId, tabId, viewport: this.viewport! });
+    }
+    this.refreshDemand();
+  }
+
+  private endStream(reason: 'tab_closed' | 'driver_lost'): void {
+    for (const s of this.sessions) {
+      if (!s.viewing) continue;
+      s.viewing = false;
+      s.send({ t: 'view.stopped', streamId: this.streamId, reason });
+    }
+    this.streamTabId = null;
+  }
+
+  private onFrame(f: RawFrame): void {
+    this.frameViewport = f.viewport;
+    const bytes = encodeFrame(
+      {
+        kind: BinKind.VideoFrame,
+        codec: f.codec,
+        streamId: this.streamId,
+        seq: ++this.seq,
+        viewportWidth: f.viewport.width,
+        viewportHeight: f.viewport.height,
+        flags: this.freshStream ? FrameFlags.StreamStart : 0,
+        captureTs: f.ts,
+      },
+      f.data,
+    );
+    this.freshStream = false;
+    for (const s of this.sessions) if (s.viewing) s.pump.offer(this.streamId, this.seq, bytes);
+    this.refreshDemand();
+  }
+
+  private refreshDemand(): void {
+    this.driver?.setFrameDemand([...this.sessions].some((s) => s.viewing && s.pump.hasCapacity()));
+  }
+
+  private toCss(nx: number, ny: number): { x: number; y: number } {
+    const { width, height } = this.frameViewport.width ? this.frameViewport : (this.viewport ?? { width: 0, height: 0 });
+    return { x: Math.round(clamp01(nx) * width), y: Math.round(clamp01(ny) * height) };
+  }
+
+  private mustDriver(): BrowserDriver {
+    if (!this.driver) throw new RequestError('driver_unavailable', `browser driver is ${this.driverStatus}${this.driverDetail ? `: ${this.driverDetail}` : ''}`);
+    return this.driver;
+  }
+}
+
+const clamp01 = (n: number) => (Number.isFinite(n) ? Math.min(1, Math.max(0, n)) : 0);
+const clampInt = (n: number, lo: number, hi: number) => Math.min(hi, Math.max(lo, Math.round(Number(n) || lo)));
+
+function sanitizeViewport(v: Viewport | undefined): Viewport {
+  if (!v) throw new RequestError('bad_request', 'viewport is required');
+  return {
+    width: clampInt(v.width, 240, 1600),
+    height: clampInt(v.height, 320, 2400),
+    dpr: Math.min(3, Math.max(1, Number(v.dpr) || 2)),
+    mobile: v.mobile !== false,
+  };
+}
