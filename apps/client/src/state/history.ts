@@ -86,19 +86,22 @@ export function failLoad(h: HistoryState | null, req: HistoryRequest): HistorySt
 export type TranscriptItem = { kind: 'turn'; turn: HistoryTurn } | { kind: 'run'; run: Run };
 
 /**
- * The transcript turn a run produced, among the unclaimed ones. The bridge stamps `started` right
- * after spawning Aside, so the run's turn is the first that started within `[startedAt, doneAt]`; a
- * turn up to `slack` earlier counts only when its prompt shows it is this run's (an earlier turn from
- * outside Beside is not). A run whose `started` rolled out of the event buffer has no start time: its
- * turn is the last one that started before it ended.
+ * The transcript turns a run produced, among the unclaimed ones. The bridge stamps `started` right
+ * after spawning Aside, so the run's first turn is the first that started within `[startedAt, doneAt]`;
+ * a turn up to `slack` earlier counts only when its prompt shows it is this run's (an earlier turn from
+ * outside Beside is not). A steer is written inside the same Aside turn, which the bridge splits at the
+ * steer's message, so every further unclaimed turn that started before the run ended (and before the
+ * next run started) is the run's too. A run whose `started` rolled out of the event buffer has no start
+ * time: its turn is the last one that started before it ended.
  */
-function ownTurn(turns: HistoryTurn[], claimed: Set<number>, run: Run, slack: number): HistoryTurn | undefined {
+function ownTurns(turns: HistoryTurn[], claimed: Set<number>, run: Run, until: number, slack: number): HistoryTurn[] {
   const free = turns.filter((t) => !claimed.has(t.index) && t.startedAt <= (run.doneAt ?? Infinity));
-  if (run.headless) return free[free.length - 1];
-  const own = free.find((t) => t.startedAt >= run.startedAt);
-  if (own) return own;
+  if (run.headless) return free.slice(-1);
   const prompt = run.prompt.trim();
-  return prompt ? free.find((t) => t.startedAt >= run.startedAt - slack && !!t.user?.includes(prompt)) : undefined;
+  const first =
+    free.find((t) => t.startedAt >= run.startedAt) ??
+    (prompt ? free.find((t) => t.startedAt >= run.startedAt - slack && !!t.user?.includes(prompt)) : undefined);
+  return first ? free.filter((t) => t === first || (t.index > first.index && t.startedAt < until)) : [];
 }
 
 /**
@@ -106,24 +109,27 @@ function ownTurn(turns: HistoryTurn[], claimed: Set<number>, run: Run, slack: nu
  *
  * The transcript wins (run hidden, its turn shown) only when the run finished successfully, its turn
  * has an answer, and that turn came from a reply to a request sent after the run was seen done (a turn
- * cached mid-run, or kept from an earlier page, does not count). Otherwise the run is shown and its
- * turn hidden: a running run (its prompt is not drawn twice), a failed or stopped run (its error
- * stays), or an answer Aside has not flushed yet.
+ * cached mid-run, or kept from an earlier page, does not count); a steered run's turns are all shown.
+ * Otherwise the run is shown and its turns hidden: a running run (its prompt is not drawn twice), a
+ * failed or stopped run (its error stays), or an answer Aside has not flushed yet.
  */
 export function reconcile(hist: HistoryState | null, runs: Run[], slack = RUN_SLACK_MS): TranscriptItem[] {
   const turns = hist?.turns ?? [];
   const hidden = new Set<number>();
   const shownRuns: Run[] = [];
   const claimed = new Set<number>();
-  for (const run of [...runs].sort((a, b) => a.startedAt - b.startedAt)) {
-    const t = ownTurn(turns, claimed, run, slack);
-    if (t) claimed.add(t.index);
+  const sorted = [...runs].sort((a, b) => a.startedAt - b.startedAt);
+  sorted.forEach((run, i) => {
+    const own = ownTurns(turns, claimed, run, sorted[i + 1]?.startedAt ?? Infinity, slack);
+    for (const t of own) claimed.add(t.index);
+    // The answer is on the last of them (a steered run's answer follows the steer).
+    const t = own[own.length - 1];
     const doneBy = hist?.doneBy[run.runId];
     const fresh = !!t && doneBy !== undefined && (hist!.fetched[t.index] ?? 0) >= doneBy;
-    if (t && run.done && !run.failed && t.answer !== null && fresh) continue;
-    if (t) hidden.add(t.index);
+    if (t && run.done && !run.failed && t.answer !== null && fresh) return;
+    for (const o of own) hidden.add(o.index);
     shownRuns.push(run);
-  }
+  });
   const items: TranscriptItem[] = turns.filter((t) => !hidden.has(t.index)).map((turn) => ({ kind: 'turn', turn }));
   for (const run of shownRuns) {
     // Before the first turn that started after it (turns and runs share the laptop clock).

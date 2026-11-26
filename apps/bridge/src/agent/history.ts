@@ -162,9 +162,14 @@ export function groupTurns(rows: Row[]): HistoryTurn[] {
         break;
       }
       case 'user': {
-        // Older transcripts have no lifecycle rows: a second user message starts a new turn.
+        // Older transcripts have no lifecycle rows: a second user message starts a new turn. In a
+        // lifecycle turn it is a steer: the split-off part keeps the lifecycle rule (no note promoted).
         let t = cur ?? open(ts);
-        if (t.user !== null) t = open(ts);
+        if (t.user !== null) {
+          const lifecycle = t.lifecycle;
+          t = open(ts);
+          if (lifecycle) t.lifecycle = true;
+        }
         const text = typeof r.content === 'string' ? r.content : textOf(r.content);
         t.user = text.trim() || null;
         break;

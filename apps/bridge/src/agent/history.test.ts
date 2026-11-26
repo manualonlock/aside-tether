@@ -62,6 +62,32 @@ test('a lifecycle turn without final-started keeps its notes, even when finished
   assert.deepEqual(old.map((t) => [t.answer, t.notes]), [['A', ['note']]]);
 });
 
+test('a steer inside a lifecycle turn: the split-off turn keeps the lifecycle rule (no note promoted)', () => {
+  // Real Aside shape: started … assistant… | steering | user | assistant… | [final-started | assistant] | finished
+  const steered = (ok: boolean) =>
+    groupTurns([
+      { role: 'turn-lifecycle', event: 'started', timestamp: 1000 },
+      { role: 'user', content: 'book a table', timestamp: 1001 },
+      { role: 'assistant', content: [{ type: 'text', text: 'Opening the site' }, { type: 'toolCall' }] },
+      { role: 'turn-lifecycle', event: 'steering', timestamp: 1500 },
+      { role: 'user', content: 'for four people', timestamp: 1501 },
+      { role: 'assistant', content: [{ type: 'text', text: 'Changing party size' }, { type: 'toolCall' }] },
+      ...(ok
+        ? [{ role: 'turn-lifecycle', event: 'final-started' }, { role: 'assistant', content: [{ type: 'text', text: 'Booked for four.' }] }]
+        : []),
+      { role: 'turn-lifecycle', event: 'finished' },
+    ] as Parameters<typeof groupTurns>[0]);
+  assert.deepEqual(steered(true).map((t) => [t.user, t.answer, t.notes]), [
+    ['book a table', null, ['Opening the site']],
+    ['for four people', 'Booked for four.', ['Changing party size']],
+  ]);
+  // Stopped or failed after the steer: neither part gets a progress note as its answer.
+  assert.deepEqual(steered(false).map((t) => [t.user, t.answer, t.notes]), [
+    ['book a table', null, ['Opening the site']],
+    ['for four people', null, ['Changing party size']],
+  ]);
+});
+
 test('old transcripts without lifecycle rows split on user messages', () => {
   const turns = groupTurns([
     { role: 'user', content: 'a', timestamp: 1 },

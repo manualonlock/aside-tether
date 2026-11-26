@@ -226,6 +226,33 @@ test('M2/M4: a turn that started just before the run (not from Beside) is not ta
   assert.deepEqual(kinds(reconcile(c.state, runs)), ['turn:0', 'turn:1']);
 });
 
+test('M2: a steered run owns both transcript turns of its lifecycle turn (prompt and steer)', () => {
+  // groupTurns splits a steered Aside turn at the steer's `user` row: part 1 (the run's prompt, no
+  // answer) and part 2 (the steer text with the final answer). Both belong to the run.
+  const earlier = turn(0, T - 10 * MIN);
+  const part1 = turn(1, T + 100, { user: 'p', answer: null, notes: ['Opening the site'] });
+  const part2 = (answer: string | null) => turn(2, T + 1500, { user: 'for four people', answer, notes: ['Changing party size'] });
+  const c = chat();
+  // While the run is going: one run, neither part drawn.
+  c.load(false, { turns: [earlier, part1, part2(null)], hasMore: false }, okRun(false));
+  assert.deepEqual(kinds(reconcile(c.state, okRun(false))), ['turn:0', 'run:r1']);
+  const runs = okRun();
+  // Done, but the refreshed answer has not arrived: the run stays, both parts hidden.
+  assert.deepEqual(kinds(reconcile(c.state, runs)), ['turn:0', 'run:r1']);
+  c.load(false, { turns: [earlier, part1, part2(null)], hasMore: false }, runs);
+  assert.deepEqual(kinds(reconcile(c.state, runs)), ['turn:0', 'run:r1']);
+  // The refreshed answer arrives on the last part: both parts shown, the run (and its answer) once.
+  c.load(false, { turns: [earlier, part1, part2('Booked for four.')], hasMore: false }, runs);
+  assert.deepEqual(kinds(reconcile(c.state, runs)), ['turn:0', 'turn:1', 'turn:2']);
+});
+
+test('M2: a stopped steered run keeps both parts hidden behind it', () => {
+  const runs = groupRuns([ev('started', T, { text: 'p' }), ev('done', T + 3000, { exitCode: 1, stopped: true })]);
+  const c = chat();
+  c.load(false, { turns: [turn(0, T + 100, { user: 'p', answer: null }), turn(1, T + 1500, { user: 'steer', answer: null })], hasMore: false }, runs);
+  assert.deepEqual(kinds(reconcile(c.state, runs)), ['run:r1']);
+});
+
 test('M2: a finished run whose started event rolled out of the event buffer is not shown next to its turn', () => {
   // Two 60 s runs with 600 log lines each: the buffer (1000 events) drops r1's `started` first.
   let events: AgentEvent[] = [];
