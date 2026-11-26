@@ -67,6 +67,7 @@ export class Hub {
   private viewport: Viewport | null = null;
   private frameViewport = { width: 0, height: 0 };
   private freshStream = false;
+  private inputTransitions = 0;
   private demandTimer: NodeJS.Timeout | undefined;
 
   private tabs: TabInfo[] = [];
@@ -172,7 +173,7 @@ export class Hub {
 
   // ---------------------------------------------------------------- requests
 
-  readonly handlers: Handlers = {
+  readonly handlers: Handlers = this.withInputTransitions({
     'view.start': async (s, p) => {
       const d = this.mustDriver();
       this.viewport = sanitizeViewport(p.viewport);
@@ -303,7 +304,7 @@ export class Hub {
       await this.switchProfile(await this.validateProfile(p.profileId));
       return { profileId: p.profileId };
     },
-  };
+  });
 
   /** Resolve tab ids the phone referenced against the current tab list (unknown ids are dropped). */
   private resolveTabRefs(ids: string[] | undefined): TabInfo[] {
@@ -374,9 +375,11 @@ export class Hub {
     switch (msg.t) {
       case 'view.resize':
         if (!d || !s.viewing) return;
-        this.viewport = sanitizeViewport(msg.viewport);
-        await d.updateViewport(this.viewport);
-        this.beginStream(this.streamTabId ?? '');
+        await this.pauseInput(async () => {
+          this.viewport = sanitizeViewport(msg.viewport);
+          await d.updateViewport(this.viewport);
+          this.beginStream(this.streamTabId ?? '');
+        });
         return;
       case 'view.stop':
         s.viewing = false;
@@ -389,20 +392,22 @@ export class Hub {
         this.refreshDemand();
         return;
       case 'input.touch':
-        if (!d || msg.streamId !== this.streamId) return;
+        if (!d || !this.acceptsInput(s, msg.streamId)) return;
         await d.input({ type: 'touch', phase: msg.phase, points: msg.points.map((p) => ({ id: p.id, ...this.toCss(p.x, p.y) })) });
         return;
       case 'input.scroll': {
-        if (!d || msg.streamId !== this.streamId) return;
+        if (!d || !this.acceptsInput(s, msg.streamId)) return;
         const at = this.toCss(msg.x, msg.y);
         await d.input({ type: 'scroll', ...at, dx: Math.round(msg.dx * this.frameViewport.width), dy: Math.round(msg.dy * this.frameViewport.height) });
         return;
       }
       case 'input.text':
-        if (d && typeof msg.text === 'string' && msg.text.length <= 10_000) await d.input({ type: 'text', text: msg.text });
+        if (d && this.acceptsInput(s, msg.streamId) && typeof msg.text === 'string' && msg.text.length <= 10_000) {
+          await d.input({ type: 'text', text: msg.text });
+        }
         return;
       case 'input.key':
-        if (d) await d.input({ type: 'key', key: msg.key, modifiers: msg.modifiers ?? 0 });
+        if (d && this.acceptsInput(s, msg.streamId)) await d.input({ type: 'key', key: msg.key, modifiers: msg.modifiers ?? 0 });
         return;
       case 'dialog.respond':
         if (d) await d.respondDialog(msg.dialogId, !!msg.accept, msg.promptText);
@@ -410,6 +415,27 @@ export class Hub {
       case 'hello':
       case 'ping':
         return; // handled by the session
+    }
+  }
+
+  private acceptsInput(s: ClientSession, streamId: number | undefined): boolean {
+    return s.viewing && this.inputTransitions === 0 && this.streamTabId !== null && !this.freshStream && streamId === this.streamId;
+  }
+
+  private withInputTransitions(handlers: Handlers): Handlers {
+    return {
+      ...handlers,
+      'view.start': (s, p) => this.pauseInput(() => handlers['view.start'](s, p)),
+      'tabs.activate': (s, p) => this.pauseInput(() => handlers['tabs.activate'](s, p)),
+    };
+  }
+
+  private async pauseInput<T>(action: () => Promise<T>): Promise<T> {
+    this.inputTransitions++;
+    try {
+      return await action();
+    } finally {
+      this.inputTransitions--;
     }
   }
 

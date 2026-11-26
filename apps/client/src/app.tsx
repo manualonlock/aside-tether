@@ -198,6 +198,7 @@ function Remote({ token, onUnauthorized }: { token: string; onUnauthorized: () =
         page={page}
         tabCount={tabs.length}
         status={status}
+        keyboardOpen={kbd}
         onKeyboard={() => setKbd((k) => !k)}
         onTabs={() => {
           setShowTabs(true);
@@ -209,9 +210,8 @@ function Remote({ token, onUnauthorized }: { token: string; onUnauthorized: () =
         <FrameCanvas
           conn={conn}
           touch={driver.touch}
-          resetKey={`${driver.profileId}:${driver.status}:${streamTab ?? ''}`}
           onStats={setStats}
-          onFirstFrame={(id) => setSwitching((w) => (w && (w.streamId === null || id >= w.streamId) ? null : w))}
+          onFirstFrame={(id) => setSwitching((w) => (w && (w.streamId === null || id === w.streamId) ? null : w))}
         />
         {switching && conState === 'open' && driver.status === 'ready' && <div class="overlay delayed">Opening tab…</div>}
         {conState !== 'open' && <div class="overlay">{conState === 'reconnecting' ? 'Reconnecting…' : 'Connecting…'}</div>}

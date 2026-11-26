@@ -1,17 +1,19 @@
 import type { PageState } from '@beside/protocol';
 import { useEffect, useState } from 'preact/hooks';
+import { preserveKeyboardFocus } from '../viewport/keyboard-toggle.ts';
 import { IconBack, IconKeyboard, IconReload } from './icons.tsx';
 
 interface Props {
   page: PageState | null;
   tabCount: number;
   status: { tone: 'ok' | 'warn' | 'bad'; label: string };
+  keyboardOpen: boolean;
   onNav: (action: 'back' | 'forward' | 'reload' | 'goto', url?: string) => void;
   onTabs: () => void;
   onKeyboard: () => void;
 }
 
-export function TopBar({ page, tabCount, status, onNav, onTabs, onKeyboard }: Props) {
+export function TopBar({ page, tabCount, status, keyboardOpen, onNav, onTabs, onKeyboard }: Props) {
   const [url, setUrl] = useState(page?.url ?? '');
   const [editing, setEditing] = useState(false);
   useEffect(() => {
@@ -52,7 +54,14 @@ export function TopBar({ page, tabCount, status, onNav, onTabs, onKeyboard }: Pr
       <button class="icon" aria-label="Reload" onClick={() => onNav('reload')}>
         <IconReload size={19} />
       </button>
-      <button class="icon" aria-label="Keyboard" onClick={onKeyboard}>
+      <button
+        class="icon"
+        aria-label="Keyboard"
+        aria-pressed={keyboardOpen}
+        onPointerDown={(event) => preserveKeyboardFocus(keyboardOpen, event)}
+        onMouseDown={(event) => preserveKeyboardFocus(keyboardOpen, event)}
+        onClick={onKeyboard}
+      >
         <IconKeyboard />
       </button>
       <button class="icon tabs" aria-label={`${tabCount} tabs`} onClick={onTabs}>

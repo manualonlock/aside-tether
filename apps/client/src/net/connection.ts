@@ -40,6 +40,8 @@ export class BridgeConnection {
   state: ConnState = 'closed';
   capabilities: Capabilities | null = null;
   rttMs = 0;
+  /** Set by the canvas only after a frame has been painted. */
+  paintedStreamId: number | null = null;
   onFrame: ((h: FrameHeader, payload: Uint8Array) => void) | null = null;
 
   private url: string;
@@ -132,6 +134,7 @@ export class BridgeConnection {
 
     ws.onopen = () => ws.send(JSON.stringify({ t: 'hello', protocol: PROTOCOL_VERSION, token: this.token, clientVersion: '0.1.0' } satisfies ClientEvent));
     ws.onmessage = (ev) => {
+      if (this.ws !== ws) return;
       this.lastSeen = performance.now();
       if (typeof ev.data !== 'string') {
         const { header, payload } = decodeFrame(ev.data as ArrayBuffer);

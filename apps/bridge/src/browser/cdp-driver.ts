@@ -1,7 +1,7 @@
 import { EventEmitter } from 'node:events';
 import { Codec, type Capabilities, type DialogInfo, type NavAction, type PageState, type TabInfo, type Viewport } from '@beside/protocol';
 import { CdpConnection } from './cdp-client.ts';
-import { KEY_CODES, normalizeUrl, type BrowserDriver, type DriverEvents, type DriverInput, type StreamOptions } from './driver.ts';
+import { KEY_CODES, normalizeUrl, type BrowserDriver, type DriverEvents, type DriverInput, type RawFrame, type StreamOptions } from './driver.ts';
 
 interface TargetInfo {
   targetId: string;
@@ -27,6 +27,7 @@ export class CdpDriver extends EventEmitter<DriverEvents> implements BrowserDriv
   private targets = new Map<string, TargetInfo>();
   private activeTargetId: string | null = null;
   private session: { targetId: string; sessionId: string; viewport: Viewport; quality: number; maxFps: number } | null = null;
+  private pendingCapture: { starting: boolean; latest: RawFrame | null } | null = null;
   private activeTouches = new Map<number, { x: number; y: number }>();
   private dialogSeq = 0;
   private openDialog: { id: string; sessionId: string } | null = null;
@@ -103,6 +104,7 @@ export class CdpDriver extends EventEmitter<DriverEvents> implements BrowserDriv
   }
 
   async stopStream(): Promise<void> {
+    this.pendingCapture = null;
     const s = this.session;
     if (!s || !this.cdp) return;
     this.session = null;
@@ -115,8 +117,11 @@ export class CdpDriver extends EventEmitter<DriverEvents> implements BrowserDriv
     await this.cdp.send('Target.detachFromTarget', { sessionId: s.sessionId }).catch(() => {});
   }
 
-  setFrameDemand(): void {
-    // Push model: Chromium paces by damage; FramePump drops per viewer.
+  setFrameDemand(wanted: boolean): void {
+    const pending = this.pendingCapture;
+    if (!wanted || !pending || pending.starting) return;
+    this.pendingCapture = null;
+    if (pending.latest) this.emit('frame', pending.latest);
   }
 
   async input(ev: DriverInput): Promise<void> {
@@ -185,6 +190,11 @@ export class CdpDriver extends EventEmitter<DriverEvents> implements BrowserDriv
   private async applyEmulation(): Promise<void> {
     const s = this.session!;
     const { width, height, dpr, mobile } = s.viewport;
+    // The new viewport retires the client's pointers, including on a same-tab resize.
+    if (this.activeTouches.size) {
+      this.activeTouches.clear();
+      await this.cdp!.send('Input.dispatchTouchEvent', { type: 'touchCancel', touchPoints: [] }, s.sessionId);
+    }
     await this.cdp!.send('Emulation.setDeviceMetricsOverride', { width, height, deviceScaleFactor: dpr, mobile }, s.sessionId);
     await this.cdp!.send('Emulation.setTouchEmulationEnabled', { enabled: true, maxTouchPoints: 5 }, s.sessionId);
   }
@@ -194,18 +204,27 @@ export class CdpDriver extends EventEmitter<DriverEvents> implements BrowserDriv
     const { width, height, dpr } = s.viewport;
     const scale = Math.min(dpr, MAX_CAPTURE_WIDTH / width);
     await this.cdp!.send('Page.stopScreencast', {}, s.sessionId).catch(() => {});
-    await this.cdp!.send(
-      'Page.startScreencast',
-      {
-        format: 'jpeg',
-        quality: s.quality,
-        maxWidth: Math.round(width * scale),
-        maxHeight: Math.round(height * scale),
-        // Chromium paints at up to 60 Hz; skip frames to honour maxFps.
-        everyNthFrame: Math.max(1, Math.round(60 / s.maxFps)),
-      },
-      s.sessionId,
-    );
+    // A static tab can send its first frame before the hub announces the new stream.
+    const pending = { starting: true, latest: null };
+    this.pendingCapture = pending;
+    try {
+      await this.cdp!.send(
+        'Page.startScreencast',
+        {
+          format: 'jpeg',
+          quality: s.quality,
+          maxWidth: Math.round(width * scale),
+          maxHeight: Math.round(height * scale),
+          // Chromium paints at up to 60 Hz; skip frames to honour maxFps.
+          everyNthFrame: Math.max(1, Math.round(60 / s.maxFps)),
+        },
+        s.sessionId,
+      );
+      pending.starting = false;
+    } catch (err) {
+      if (this.pendingCapture === pending) this.pendingCapture = null;
+      throw err;
+    }
   }
 
   private onEvent(method: string, params: any, sessionId: string | undefined): void {
@@ -216,12 +235,14 @@ export class CdpDriver extends EventEmitter<DriverEvents> implements BrowserDriv
         // Ack first, always: an unacked frame stops Chromium from producing the next one.
         void this.cdp?.send('Page.screencastFrameAck', { sessionId: params.sessionId }, sessionId).catch(() => {});
         const m = params.metadata as { deviceWidth: number; deviceHeight: number; timestamp?: number };
-        this.emit('frame', {
+        const frame: RawFrame = {
           data: Buffer.from(params.data as string, 'base64'),
           codec: Codec.Jpeg,
           viewport: { width: Math.round(m.deviceWidth), height: Math.round(m.deviceHeight) },
           ts: m.timestamp ? m.timestamp * 1000 : Date.now(),
-        });
+        };
+        if (this.pendingCapture) this.pendingCapture.latest = frame;
+        else this.emit('frame', frame);
         return;
       }
       case 'Target.targetCreated':

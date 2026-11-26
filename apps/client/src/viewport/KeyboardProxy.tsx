@@ -29,7 +29,14 @@ export function KeyboardProxy({ conn, open, onClose }: { conn: BridgeConnection;
       ta.value = SENTINEL;
       ta.setSelectionRange(1, 1);
     };
-    const key = (k: KeyName) => conn.send({ t: 'input.key', key: k });
+    const key = (k: KeyName) => {
+      const streamId = conn.paintedStreamId;
+      if (streamId !== null) conn.send({ t: 'input.key', streamId, key: k });
+    };
+    const text = (value: string) => {
+      const streamId = conn.paintedStreamId;
+      if (streamId !== null) conn.send({ t: 'input.text', streamId, text: value });
+    };
 
     const onBeforeInput = (e: InputEvent) => {
       if (composing || e.inputType === 'insertCompositionText') return;
@@ -37,7 +44,7 @@ export function KeyboardProxy({ conn, open, onClose }: { conn: BridgeConnection;
       switch (e.inputType) {
         case 'insertText':
         case 'insertReplacementText':
-          if (e.data) conn.send({ t: 'input.text', text: e.data });
+          if (e.data) text(e.data);
           break;
         case 'insertLineBreak':
         case 'insertParagraph':
@@ -56,7 +63,7 @@ export function KeyboardProxy({ conn, open, onClose }: { conn: BridgeConnection;
     const onCompStart = () => (composing = true);
     const onCompEnd = (e: CompositionEvent) => {
       composing = false;
-      if (e.data) conn.send({ t: 'input.text', text: e.data });
+      if (e.data) text(e.data);
       reset();
     };
     const onKeyDown = (e: KeyboardEvent) => {

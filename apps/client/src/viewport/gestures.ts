@@ -20,7 +20,7 @@ const TAP_SLOP_PX = 8;
  *  touch=true  (CDP): every finger is forwarded as touch start/move/end; the page scrolls natively.
  *  touch=false (REPL): taps become a click (start+end on release); drags become scroll deltas.
  */
-export function attachGestures(el: HTMLElement, conn: BridgeConnection, rect: () => DrawnRect, touch: () => boolean): () => void {
+export function attachGestures(el: HTMLElement, conn: BridgeConnection, rect: () => DrawnRect, touch: () => boolean) {
   const active = new Map<number, { x: number; y: number }>();
   let downAt: { x: number; y: number } | null = null;
   let scrolling = false;
@@ -57,6 +57,7 @@ export function attachGestures(el: HTMLElement, conn: BridgeConnection, rect: ()
   };
 
   const onDown = (e: PointerEvent) => {
+    if (rect().streamId === -1) return;
     el.setPointerCapture(e.pointerId);
     const p = norm(e);
     active.set(e.pointerId, p);
@@ -101,8 +102,9 @@ export function attachGestures(el: HTMLElement, conn: BridgeConnection, rect: ()
 
   const onWheel = (e: WheelEvent) => {
     e.preventDefault();
-    const p = norm(e);
     const r = rect();
+    if (r.streamId === -1) return;
+    const p = norm(e);
     queueScroll(p.x, p.y, e.deltaX / (r.w || 1), e.deltaY / (r.h || 1));
   };
 
@@ -113,13 +115,23 @@ export function attachGestures(el: HTMLElement, conn: BridgeConnection, rect: ()
   el.addEventListener('pointerup', up);
   el.addEventListener('pointercancel', cancel);
   el.addEventListener('wheel', onWheel, { passive: false });
-  return () => {
+  const reset = () => {
+    active.clear();
+    downAt = null;
+    scrolling = false;
+    lastMoveSent = 0;
+    clearTimeout(moveTimer);
+    moveTimer = undefined;
+    clearTimeout(scrollTimer);
+    scrollTimer = undefined;
+    pendingScroll = { dx: 0, dy: 0, x: 0, y: 0 };
+  };
+  const detach = () => {
     el.removeEventListener('pointerdown', onDown);
     el.removeEventListener('pointermove', onMove);
     el.removeEventListener('pointerup', up);
     el.removeEventListener('pointercancel', cancel);
     el.removeEventListener('wheel', onWheel);
-    clearTimeout(moveTimer);
-    clearTimeout(scrollTimer);
   };
+  return { reset, detach };
 }

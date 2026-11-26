@@ -84,11 +84,11 @@ Error codes: `bad_request`, `unauthorized`, `not_found`, `unsupported`, `driver_
 | `frame.ack` | `streamId, seq` | |
 | `input.touch` | `streamId, phase:'start'\|'move'\|'end'\|'cancel', points:[{id,x,y}]` | x and y are **normalised 0..1 to the painted frame**. Moves are throttled to 33 ms. |
 | `input.scroll` | `streamId, x, y, dx, dy` | dx and dy are fractions of the frame size. Coalesced every 50 ms. |
-| `input.text` | `text` | Committed IME text (Cyrillic, emoji), up to 10 KB |
-| `input.key` | `key, modifiers?` | `Enter`, `Backspace`, `Delete`, `Tab`, `Escape`, arrows, `Home`, `End`, `PageUp`, `PageDown`. Modifiers: 1 Alt, 2 Ctrl, 4 Meta, 8 Shift. |
+| `input.text` | `streamId?, text` | Committed IME text (Cyrillic, emoji), up to 10 KB |
+| `input.key` | `streamId?, key, modifiers?` | `Enter`, `Backspace`, `Delete`, `Tab`, `Escape`, arrows, `Home`, `End`, `PageUp`, `PageDown`. Modifiers: 1 Alt, 2 Ctrl, 4 Meta, 8 Shift. |
 | `dialog.respond` | `dialogId, accept, promptText?` | |
 
-The bridge ignores input whose `streamId` isn't the current one. That way a tap aimed at the previous tab can't land on the new one.
+Send the painted frame's `streamId` with every input event. The bridge ignores input with a missing or stale stream ID and pauses input during tab and viewport changes until the new stream has a frame.
 
 When `capabilities.touch` is `false` (REPL driver), the client sends a tap as `start` followed by `end` on release, and a drag as `input.scroll`.
 

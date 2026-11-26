@@ -290,8 +290,8 @@ export type ClientEvent =
   /** Wheel/scroll at a point; dx/dy are fractions of the frame size (dpr independent). */
   | { t: 'input.scroll'; streamId: number; x: number; y: number; dx: number; dy: number }
   /** UTF-8 text committed by the phone keyboard/IME; inserted as-is (Cyrillic, emoji ok). */
-  | { t: 'input.text'; text: string }
-  | { t: 'input.key'; key: KeyName; modifiers?: Modifiers }
+  | { t: 'input.text'; streamId?: number; text: string }
+  | { t: 'input.key'; streamId?: number; key: KeyName; modifiers?: Modifiers }
   | { t: 'dialog.respond'; dialogId: string; accept: boolean; promptText?: string };
 
 export type ClientMessage = RequestMessage | ClientEvent;
