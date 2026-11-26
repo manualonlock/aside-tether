@@ -68,7 +68,7 @@ test('prompt: unchanged without context, delimited preamble with skills and tabs
 
 test('run options: rejects values that are not plain identifiers', () => {
   validateRunOptions({ model: 'openai-codex/gpt-5.6-sol', effort: 'high', speed: 'fast', profileId: 'c4cb80f3-2b92', skills: ['nshift-relogin'] });
-  for (const bad of [{ model: '--help' }, { model: 'a/b c' }, { effort: 'turbo' }, { speed: 'slow' }, { profileId: '../x' }, { skills: ['$(x)'] }]) {
+  for (const bad of [{ model: '--help' }, { model: 'a/b c' }, { effort: 'turbo' }, { speed: 'slow' }, { profileId: '../x' }, { profileId: 5 }, { profileId: null }, { profileId: ['p1'] }, { skills: ['$(x)'] }]) {
     assert.throws(() => validateRunOptions(bad as never), OptionError, JSON.stringify(bad));
   }
 });
