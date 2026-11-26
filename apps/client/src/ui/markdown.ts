@@ -6,7 +6,7 @@
 export function renderMarkdown(src: string): string {
   // Aside wraps cited text in <citation refs="…">…</citation>; keep the text, drop the tag.
   src = src.replace(/<citation\b[^>]*>([\s\S]*?)<\/citation>/g, '$1');
-  const esc = src.replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c]!);
+  const esc = escapeHtml(src);
   const out: string[] = [];
   let list = null as { tag: 'ul' | 'ol'; items: string[] } | null;
   let para: string[] = [];
@@ -42,6 +42,10 @@ export function renderMarkdown(src: string): string {
   return out.join('');
 }
 
+function escapeHtml(text: string): string {
+  return text.replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c]!);
+}
+
 /** Session-local image path -> `<sessionId>/<tmp|artifacts>/<file>` for /media, else null. */
 export function mediaPathOf(src: string): string | null {
   const m = /\/sessions\/[^/]+_([A-Za-z0-9_-]{6,64})\/(tmp|artifacts)\/([A-Za-z0-9._-]+)$/.exec(src);
@@ -59,25 +63,33 @@ export function inlineImageNames(src: string): Set<string> {
 }
 
 function inline(s: string): string {
-  // Finished fragments (code, links) are parked as placeholders so later rules can't touch them.
+  // Park finished HTML as placeholders so later rules only see Markdown text.
+  const placeholder = /\u0000(\d+)\u0000/g;
   const parked: string[] = [];
+  const codeSources: string[] = [];
   const park = (html: string) => `\u0000${parked.push(html) - 1}\u0000`;
   return s
-    .replace(/`([^`]+)`/g, (_, c: string) => park(`<code>${c}</code>`))
+    .replace(/`([^`]+)`/g, (source, c: string) => {
+      codeSources.push(source);
+      return park(`<code>${c}</code>`);
+    })
     // ![alt](/…/sessions/<date>_<id>/tmp/x.png): an image the agent saved; loaded later with auth.
     .replace(/!\[([^\]]*)\]\(([^)\s]+)\)/g, (all, alt: string, src: string) => {
       const media = mediaPathOf(src);
-      return media ? `<button type="button" class="inline-img" data-media="${media}" aria-label="Open image ${alt}"><span class="muted small">${alt || 'image'}</span></button>` : all;
+      if (!media) return all;
+      // Image alt text is already escaped. Restore the literal source for any parked code spans.
+      const escapedAlt = alt.replace(placeholder, (token, i: string) => codeSources[Number(i)] ?? token);
+      return park(`<button type="button" class="inline-img" data-media="${escapeHtml(media)}" aria-label="Open image ${escapedAlt}"><span class="muted small">${escapedAlt || 'image'}</span></button>`);
     })
     .replace(/\[([^\]]+)\]\((https?:\/\/[^\s)]+)\)/g, (_, text: string, href: string) => park(link(href, text)))
-    // Bare URLs become short links (host + path), like Aside's link mentions.
-    .replace(/https?:\/\/(?:(?!&(?:quot|#39|lt|gt);)[^\s<])+/g, (url: string) => {
+    // Bare URLs become short links (host + path) and stop at parked fragments.
+    .replace(/https?:\/\/(?:(?!&(?:quot|#39|lt|gt);)[^\s<\u0000])+/g, (url: string) => {
       const trail = /[.,;:!?)\]]+$/.exec(url)?.[0] ?? '';
       const href = url.slice(0, url.length - trail.length);
       return park(link(href, shortUrl(href))) + trail;
     })
     .replace(/\*\*([^*]+)\*\*/g, '<strong>$1</strong>')
-    .replace(/\u0000(\d+)\u0000/g, (_, i: string) => parked[Number(i)]!);
+    .replace(placeholder, (_, i: string) => parked[Number(i)]!);
 }
 
 const link = (href: string, text: string) => `<a href="${href}" target="_blank" rel="noopener noreferrer">${text}</a>`;
