@@ -99,18 +99,24 @@ export interface ChatView<R> {
   isNew: boolean;
 }
 
-export function resolveChat<R extends RunLike>(sel: ChatSel, runs: R[]): ChatView<R> {
-  if (sel.kind === 'latest') return resolveChat(latestTarget(runs), runs);
+/** `live`: sessions the bridge reports running (`agent.state.runningSessionIds`), started here or not. */
+export function resolveChat<R extends RunLike>(sel: ChatSel, runs: R[], live?: ReadonlySet<string>): ChatView<R> {
+  if (sel.kind === 'latest') return resolveChat(latestTarget(runs), runs, live);
   if (sel.kind === 'new') return { sessionId: null, shown: [], running: false, starting: false, isNew: true };
   if (sel.kind === 'run') {
     const own = runs.find((r) => r.runId === sel.runId);
     // Its events fell out of the buffer: still starting, unless it was seen to end without a session.
     if (!own) return sel.ended ? resolveChat({ kind: 'new' }, runs) : { sessionId: null, shown: [], running: true, starting: true, isNew: false };
-    if (own.sessionId) return resolveChat({ kind: 'session', id: own.sessionId }, runs);
+    if (own.sessionId) return resolveChat({ kind: 'session', id: own.sessionId }, runs, live);
     return { sessionId: null, shown: [own], running: !own.done, starting: !own.done, isNew: own.done };
   }
   const shown = runs.filter((r) => r.sessionId === sel.id);
-  return { sessionId: sel.id, shown, running: shown.some((r) => !r.done), starting: false, isNew: false };
+  return { sessionId: sel.id, shown, running: shown.some((r) => !r.done) || !!live?.has(sel.id), starting: false, isNew: false };
+}
+
+/** The chat header offers Stop: its session is running (a local run, or Aside per agent.state). */
+export function canStop(v: Pick<ChatView<unknown>, 'sessionId' | 'running'>): boolean {
+  return v.running && v.sessionId !== null;
 }
 
 /** What follow-latest shows: the newest run (its session once known), or a new session when there is none. */
@@ -169,12 +175,12 @@ export type Sendable =
 export type SendPlan = { kind: 'none' } | { kind: 'blocked'; reason: 'offline' | 'busy' | 'starting' } | Sendable;
 
 /** What a submit would send. `none` and `blocked` send nothing and must leave the draft alone. */
-export function planSend(c: Composer, runs: RunLike[], ctx: { online: boolean; busy: boolean }, mode: SendMode): SendPlan {
+export function planSend(c: Composer, runs: RunLike[], ctx: { online: boolean; busy: boolean; live?: ReadonlySet<string> }, mode: SendMode): SendPlan {
   const prompt = c.draft.trim();
   if (!prompt) return { kind: 'none' };
   if (!ctx.online) return { kind: 'blocked', reason: 'offline' };
   if (ctx.busy) return { kind: 'blocked', reason: 'busy' };
-  const v = resolveChat(c.sel, runs);
+  const v = resolveChat(c.sel, runs, ctx.live);
   if (v.starting) return { kind: 'blocked', reason: 'starting' };
   const tabRefs = c.refs.length ? c.refs : undefined;
   if (v.sessionId === null) return { kind: 'new', prompt, tabRefs };
@@ -194,8 +200,9 @@ export function createSender() {
     get busy() {
       return busy;
     },
-    async submit(c: Composer, runs: RunLike[], online: boolean, mode: SendMode, request: (plan: Sendable) => Promise<{ runId?: string }>): Promise<SendResult> {
-      const plan = planSend(c, runs, { online, busy }, mode);
+    /** `live`: sessions running per agent.state (see `resolveChat`). */
+    async submit(c: Composer, runs: RunLike[], online: boolean, mode: SendMode, request: (plan: Sendable) => Promise<{ runId?: string }>, live?: ReadonlySet<string>): Promise<SendResult> {
+      const plan = planSend(c, runs, { online, busy, live }, mode);
       if (plan.kind === 'none') return { status: 'none' };
       if (plan.kind === 'blocked') return { status: 'blocked', reason: plan.reason };
       busy = true; // before the first await: a second submit in the same tick is refused

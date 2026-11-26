@@ -2,7 +2,7 @@ import type { AgentEvent, AgentOptions, AgentSessionSummary, HistoryImage, Histo
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'preact/hooks';
 import type { BridgeConnection } from '../net/connection.ts';
 import type { RunState } from '../state/agent-events.ts';
-import { LATEST, LATEST_SETTLE_MS, compose, createSender, groupRuns, pinFor, resolveChat, runOutcome, settleSend, type ChatSel, type Composer, type SendMode } from '../state/chat.ts';
+import { LATEST, LATEST_SETTLE_MS, canStop, compose, createSender, groupRuns, pinFor, resolveChat, runOutcome, settleSend, type ChatSel, type Composer, type SendMode } from '../state/chat.ts';
 import { findModel, profileLabel, type RunPrefs } from '../state/options.ts';
 import { HistoryTurns, ImageViewer, Markdown, UserMessage } from './History.tsx';
 import { RunOptions, RunOptionsSummary } from './RunOptions.tsx';
@@ -65,7 +65,9 @@ export function ChatSheet({ conn, events, runState, online, opts, prefs, onPrefs
   const drag = useRef<{ y: number; snap: Snap } | null>(null);
 
   const runs = useMemo(() => groupRuns(events, runState?.detached), [events, runState]);
-  const { sessionId, shown: sessionRuns, running, starting, isNew } = resolveChat(sel, runs);
+  const live = runState?.runningSessionIds;
+  const chat = resolveChat(sel, runs, live);
+  const { sessionId, shown: sessionRuns, running, starting, isNew } = chat;
   const hist = history && history.sessionId === sessionId ? history : null;
   // A finished run is part of the transcript once history was (re)loaded after it ended.
   const visible = sessionRuns.filter((r) => !(hist && r.done && r.doneAt !== undefined && r.doneAt <= hist.loadedAt));
@@ -122,6 +124,17 @@ export function ChatSheet({ conn, events, runState, online, opts, prefs, onPrefs
     return () => clearTimeout(t);
   }, [lastDone]);
 
+  // A session running in Aside without a run of ours has no `done`: reload once it stops running.
+  const untracked = !!sessionId && !!live?.has(sessionId) && !sessionRuns.some((r) => !r.done);
+  const wasUntracked = useRef<string | null>(null);
+  useEffect(() => {
+    const prev = wasUntracked.current;
+    wasUntracked.current = untracked ? sessionId : null;
+    if (!prev || untracked || prev !== sessionId) return;
+    const t = setTimeout(() => void loadHistory(prev, false), 800); // let Aside flush messages.jsonl
+    return () => clearTimeout(t);
+  }, [untracked, sessionId]);
+
   useLayoutEffect(() => {
     const el = logRef.current;
     const fix = scrollFix.current;
@@ -156,7 +169,7 @@ export function ChatSheet({ conn, events, runState, online, opts, prefs, onPrefs
       }
       if (plan.kind === 'resume') return conn.request('agent.run', { prompt: plan.prompt, sessionId: plan.sessionId, tabRefs: plan.tabRefs });
       return conn.request(plan.kind === 'steer' ? 'agent.steer' : 'agent.queue', { sessionId: plan.sessionId, prompt: plan.prompt, tabRefs: plan.tabRefs });
-    });
+    }, live);
     setBusy(sender.busy);
     const res = await pending;
     setBusy(sender.busy);
@@ -211,13 +224,13 @@ export function ChatSheet({ conn, events, runState, online, opts, prefs, onPrefs
               Hand back
             </button>
           )}
-          {view === 'chat' && running && sessionId && (
+          {view === 'chat' && canStop(chat) && (
             <button
               class="pill small danger"
               onPointerDown={stop}
               onClick={() => {
                 setUserStopped((s) => new Set([...s, ...sessionRuns.filter((r) => !r.done).map((r) => r.runId)]));
-                void call(conn.request('agent.stop', { sessionId }));
+                void call(conn.request('agent.stop', { sessionId: sessionId! }));
               }}
             >
               Stop
