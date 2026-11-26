@@ -230,7 +230,10 @@ function Remote({ token, onUnauthorized }: { token: string; onUnauthorized: () =
       t = window.setTimeout(() => conn.send({ t: 'view.resize', viewport: viewport() }), 300);
     });
     ro.observe(stageRef.current!);
-    return () => ro.disconnect();
+    return () => {
+      ro.disconnect();
+      clearTimeout(t); // unmounted (e.g. a rejected pairing): the stage is gone
+    };
   }, [conn]);
 
   const agentOpts = useAgentOptions(conn, conState);
