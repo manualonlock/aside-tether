@@ -1,6 +1,6 @@
 import type { AgentOptions } from '@beside/protocol';
 import { useMemo, useState } from 'preact/hooks';
-import { findModel, profileLabel, type RunPrefs } from '../state/options.ts';
+import { effortForModel, findModel, profileLabel, type RunPrefs } from '../state/options.ts';
 import { IconChevronDown } from './icons.tsx';
 
 interface Props {
@@ -70,9 +70,7 @@ export function RunOptions({ opts, prefs, onChange }: Props) {
           onChange={(e) => {
             const ref = (e.target as HTMLSelectElement).value;
             const m = findModel(models, ref);
-            // Keep the effort if the new model supports it, else fall back to medium/first.
-            const effort = m && prefs.effort && !m.thinkingLevels.includes(prefs.effort) ? (m.thinkingLevels.includes('medium') ? 'medium' : m.thinkingLevels[0]) : prefs.effort;
-            onChange({ model: ref, effort: effort ?? null });
+            onChange({ model: ref, effort: effortForModel(m, prefs.effort) });
           }}
         >
           {!model && prefs.model && <option value={prefs.model}>{prefs.model}</option>}

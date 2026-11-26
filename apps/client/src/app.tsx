@@ -4,6 +4,7 @@ import { BridgeConnection, type ConnState } from './net/connection.ts';
 import { appendAgentEvent, applyAgentState, type RunState } from './state/agent-events.ts';
 import { useAgentOptions, useRunPrefs } from './state/options.ts';
 import { caughtUp, noSwitch, passingThrough, sessionProfilePlan, switchTo, type ProfileSwitches } from './state/profile.ts';
+import { tokenFromHash } from './state/token.ts';
 import { afterActivate, applied, autoStart, bump, choose, failed, initialView, profileSeen, reduceDialogs, retryAfterClose, startFor, started, stopped, switchRefused, type ViewIntent } from './state/view.ts';
 import { ChatSheet } from './ui/ChatSheet.tsx';
 import { DialogModal } from './ui/DialogModal.tsx';
@@ -16,13 +17,13 @@ import { KeyboardProxy } from './viewport/KeyboardProxy.tsx';
 const TOKEN_KEY = 'beside.token';
 
 function readToken(): string | null {
-  const m = /[#&]token=([^&]+)/.exec(location.hash);
-  if (m) {
-    const t = decodeURIComponent(m[1]!);
+  const { found, token: t } = tokenFromHash(location.hash);
+  if (found) history.replaceState(null, '', location.pathname + location.search); // keep the secret out of history
+  if (t) {
     safe(() => localStorage.setItem(TOKEN_KEY, t));
-    history.replaceState(null, '', location.pathname + location.search); // keep the secret out of history
     return t;
   }
+  // A malformed hash token is ignored: fall back to the stored one (or the pair screen).
   return safe(() => localStorage.getItem(TOKEN_KEY)) ?? null;
 }
 

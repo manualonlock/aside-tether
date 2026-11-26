@@ -34,11 +34,34 @@ const KEY = 'beside.runPrefs.v1';
 
 type Stored = { lastProfileId: string | null; byProfile: Record<string, Omit<RunPrefs, 'profileId'>> };
 
-function load(): Stored {
+const isObject = (v: unknown): v is Record<string, unknown> => typeof v === 'object' && v !== null && !Array.isArray(v);
+
+/** Stored prefs from `beside.runPrefs.v1`; a missing or corrupt value (e.g. 'null') gives empty prefs. */
+export function parseRunPrefs(raw: string | null): Stored {
+  const empty: Stored = { lastProfileId: null, byProfile: {} };
+  let v: unknown;
   try {
-    return JSON.parse(localStorage.getItem(KEY) ?? '') as Stored;
+    v = JSON.parse(raw ?? '');
   } catch {
-    return { lastProfileId: null, byProfile: {} };
+    return empty;
+  }
+  if (!isObject(v) || !isObject(v.byProfile)) return empty;
+  const lastProfileId = v.lastProfileId === null || typeof v.lastProfileId === 'string' ? v.lastProfileId : undefined;
+  if (lastProfileId === undefined) return empty;
+  const byProfile: Stored['byProfile'] = {};
+  for (const [id, per] of Object.entries(v.byProfile)) if (isObject(per)) byProfile[id] = per as Stored['byProfile'][string];
+  return { lastProfileId, byProfile };
+}
+
+function load(): Stored {
+  return parseRunPrefs(safeGet());
+}
+
+function safeGet(): string | null {
+  try {
+    return localStorage.getItem(KEY);
+  } catch {
+    return null;
   }
 }
 
@@ -86,6 +109,15 @@ export function useRunPrefs(opts: AgentOptions | null): [RunPrefs, (patch: Parti
     });
   };
   return [prefs, update];
+}
+
+/**
+ * Effort to keep when the model changes: `ultrabrowse` is offered for every model, so an explicit
+ * choice of it stays; another level the new model lacks falls back to medium, else its first level.
+ */
+export function effortForModel(m: ModelInfo | null, effort: string | null): string | null {
+  if (!m || !effort || effort === 'ultrabrowse' || m.thinkingLevels.includes(effort)) return effort;
+  return m.thinkingLevels.includes('medium') ? 'medium' : (m.thinkingLevels[0] ?? null);
 }
 
 /** Model entry for a stored ref, or null if the catalog no longer lists it. */
