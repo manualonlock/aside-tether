@@ -1,0 +1,170 @@
+import assert from 'node:assert/strict';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { test, type TestContext } from 'node:test';
+import vm from 'node:vm';
+import type { ServerMessage, Viewport } from '@beside/protocol';
+import type { Config } from '../config.ts';
+import type { ClientSession } from '../server/client-session.ts';
+import { FramePump } from '../server/frame-pump.ts';
+import { Hub } from '../server/hub.ts';
+import type { BrowserDriver } from './driver.ts';
+import { McpStdioClient } from './mcp-stdio.ts';
+import { ReplDriver } from './repl-driver.ts';
+
+const viewport: Viewport = { width: 390, height: 700, dpr: 2, mobile: true };
+const CLOSED = 'Target page, context or browser has been closed';
+
+/** Playwright-shaped page of the fake browser below. */
+class FakePage {
+  closed = false;
+  targetId: string;
+  private onDialog: ((d: object) => void)[] = [];
+  constructor(targetId: string) {
+    this.targetId = targetId;
+  }
+  on(_event: 'dialog', fn: (d: object) => void): void {
+    this.onDialog.push(fn);
+  }
+  /** The page calls confirm(): Playwright hands every listener a Dialog. */
+  confirm(message: string): void {
+    const dialog = { type: () => 'confirm', message: () => message, defaultValue: () => '', accept: async () => this.alive(), dismiss: async () => this.alive() };
+    for (const fn of this.onDialog) fn(dialog);
+  }
+  url = () => `https://example.com/${this.targetId}`;
+  isClosed = () => this.closed;
+  async title(): Promise<string> {
+    return this.targetId;
+  }
+  async setViewportSize(): Promise<void> {
+    this.alive();
+  }
+  async bringToFront(): Promise<void> {}
+  async screenshot(): Promise<Buffer> {
+    this.alive();
+    return Buffer.from('jpeg');
+  }
+  private alive(): void {
+    if (this.closed) throw new Error(`page: ${CLOSED}`);
+  }
+}
+
+/**
+ * A ReplDriver whose `aside mcp` is an in-process REPL: the driver's real snippets run in one
+ * persistent scope against a fake browser with the REPL globals Beside uses.
+ */
+async function replDriver(t: TestContext): Promise<{ driver: ReplDriver; pages: Map<string, FakePage> }> {
+  const pages = new Map<string, FakePage>(['A', 'B'].map((id) => [id, new FakePage(id)]));
+  let out: string[] = [];
+  let opened = 0;
+  const ctx = vm.createContext({
+    Buffer,
+    setTimeout,
+    clearTimeout,
+    console: { log: (line: string) => out.push(line) },
+    chrome: { tabs: { query: async () => [] } },
+    listBrowserTabs: async () =>
+      [...pages.values()].filter((p) => !p.closed).map((p) => ({ targetId: p.targetId, title: p.targetId, url: p.url(), active: p.targetId === 'A', windowId: 1 })),
+    attachBrowserTab: async (id: string) => pages.get(id),
+    getTabByTargetId: (id: string) => pages.get(id),
+    openTab: async () => {
+      const p = new FakePage(`new-${++opened}`);
+      pages.set(p.targetId, p);
+      return p;
+    },
+    closeTab: async (p: FakePage) => {
+      p.closed = true;
+    },
+  });
+  const mcp = {
+    async callTool(_name: string, args: { code: string }) {
+      out = [];
+      try {
+        await vm.runInContext(`(async () => { ${args.code}\n})()`, ctx);
+        return { content: [{ type: 'text', text: out.join('\n') }] };
+      } catch (e) {
+        return { content: [{ type: 'text', text: `Error: ${(e as Error).message}` }], isError: true };
+      }
+    },
+    on() {},
+    once() {},
+    close() {},
+  };
+  // connect() installs the real helpers; only the spawn of the CLI is replaced.
+  t.mock.method(McpStdioClient, 'start', async () => mcp as unknown as McpStdioClient);
+  const driver = new ReplDriver({ asideBin: 'unused', profile: null, maxFps: 15 });
+  await driver.connect();
+  t.after(() => driver.close());
+  return { driver, pages };
+}
+
+async function until(what: string, ok: () => boolean, poke = () => {}): Promise<void> {
+  for (let i = 0; i < 200; i++) {
+    if (ok()) return;
+    poke();
+    await new Promise((r) => setTimeout(r, 10));
+  }
+  assert.fail(`timed out waiting for ${what}`);
+}
+
+test('B-033 REPL: a tab the phone opened and the laptop closed is reported as gone, not attached from the cache', async (t) => {
+  const { driver, pages } = await replDriver(t);
+  const tab = await driver.createTab('https://example.com/new'); // cached in __beside.open
+  await driver.startStream({ tabId: tab.id, viewport, quality: 60, maxFps: 15 });
+  pages.get(tab.id)!.closed = true; // closed on the laptop
+
+  await assert.rejects(driver.startStream({ tabId: tab.id, viewport, quality: 60, maxFps: 15 }), /No open browser tab found for targetId new-1/);
+  // Tabs that are open still attach, cached or not.
+  assert.deepEqual(await driver.startStream({ tabId: 'B', viewport, quality: 60, maxFps: 15 }), { tabId: 'B' });
+});
+
+test('B-013 REPL: close a tab with an open dialog, start another tab, reconnect: the dead dialog is not announced again', async (t) => {
+  const { driver, pages } = await replDriver(t);
+  const asideHome = mkdtempSync(join(tmpdir(), 'beside-test-repl-tabs-'));
+  const hub = new Hub({ asideBin: join(asideHome, 'unused'), asideHome, asideProfile: null, jpegQuality: 60, maxFps: 24 } as Config, () => {});
+  const internals = hub as unknown as { driver: BrowserDriver; driverStatus: string; wire(d: BrowserDriver): void };
+  internals.wire(driver);
+  internals.driver = driver;
+  internals.driverStatus = 'ready';
+  t.after(async () => {
+    await hub.shutdown();
+    rmSync(asideHome, { recursive: true, force: true });
+  });
+  const sent: ServerMessage[] = [];
+  const phone = { authed: true, viewing: false, pump: new FramePump({ send: () => {}, bufferedAmount: () => 0 }), send: (m: ServerMessage) => sent.push(m), close: () => {} } as unknown as ClientSession;
+  hub.add(phone);
+  const openDialogs = () => hub.snapshot().flatMap((m) => (m.t === 'dialog.open' ? [m.dialog.message] : []));
+  let frames = 0;
+  driver.on('frame', () => frames++);
+  // The fake phone never acks, so the hub stops asking for frames: ask the way an ack would.
+  const wantFrames = () => driver.setFrameDemand(true);
+  const nextFrame = async () => {
+    const seen = frames;
+    await until('a frame', () => frames > seen, wantFrames);
+  };
+
+  await hub.handlers['view.start'](phone, { tabId: 'A', viewport });
+  pages.get('A')!.confirm('Leave A?');
+  await until('the dialog of tab A', () => openDialogs().length === 1, wantFrames);
+
+  // A plain switch keeps it: it is still open in tab A and can be answered by id.
+  await hub.handlers['tabs.activate'](phone, { tabId: 'B' });
+  await nextFrame();
+  assert.deepEqual(openDialogs(), ['Leave A?']);
+
+  // Tab A is closed while tab B is streamed, then the stream moves on to a new tab.
+  await hub.handlers['tabs.close'](phone, { tabId: 'A' });
+  pages.get('B')!.confirm('Leave B?');
+  await until('the dialog of tab B', () => openDialogs().includes('Leave B?'), wantFrames);
+  await hub.handlers['tabs.close'](phone, { tabId: 'B' }); // streamed tab closed: the hub clears its dialogs
+  assert.deepEqual(openDialogs(), []);
+  // The user takes a moment: the frame loop of the closed tab has ended, the next one starts from nothing.
+  await until('the frame loop to stop', () => !(driver as unknown as { loopRunning: boolean }).loopRunning);
+  const tab = await hub.handlers['tabs.create'](phone, {});
+  await hub.handlers['view.start'](phone, { tabId: tab.id, viewport });
+  await nextFrame();
+  await nextFrame();
+
+  assert.deepEqual(openDialogs(), [], 'a phone that reconnects now gets no dialog of a closed tab in its snapshot');
+});

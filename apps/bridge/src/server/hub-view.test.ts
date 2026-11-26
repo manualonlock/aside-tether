@@ -168,3 +168,60 @@ test('B-013 a normally answered dialog is announced closed exactly once', async 
   assert.equal(b.sent.filter((m) => m.t === 'dialog.closed').length, 1);
   assert.ok(!hub.snapshot().some((m) => m.t === 'dialog.open'));
 });
+
+test('B-033 a cached tab that was closed on the laptop is "gone": not_found, not a raw driver error', async (t) => {
+  const { hub, driver, phone } = testHub(t);
+  const p = phone();
+  // What Playwright says when the REPL still holds the page object of a tab closed on the laptop.
+  driver.startStream = async (opts) => {
+    driver.starts.push(opts.tabId);
+    throw new Error('Error: page.setViewportSize: Target page, context or browser has been closed');
+  };
+  await assert.rejects(hub.handlers['view.start'](p, { tabId: 'cached', viewport }), { code: 'not_found', message: 'That tab is no longer open.' });
+  assert.deepEqual(driver.starts, ['cached'], 'no attach of another tab');
+  assert.equal(p.viewing, false);
+});
+
+/** A driver whose attaches finish when the test says so, in any order. */
+function deferStarts(driver: FakeDriver): Map<string, { resolve(): void; reject(e: Error): void }> {
+  const held = new Map<string, { resolve(): void; reject(e: Error): void }>();
+  driver.startStream = (opts) =>
+    new Promise((resolve, reject) => held.set(opts.tabId!, { resolve: () => resolve({ tabId: opts.tabId! }), reject }));
+  return held;
+}
+const gone = () => new Error('No open browser tab found for targetId gone');
+const big: Viewport = { width: 820, height: 1100, dpr: 2, mobile: true };
+
+test('B-033 overlapping starts: a failed start does not undo the viewport and viewing state of the one that succeeds', async (t) => {
+  const { hub, driver, phone } = testHub(t);
+  const held = deferStarts(driver);
+  const p = phone();
+  const a = hub.handlers['view.start'](p, { tabId: 'gone', viewport });
+  const b = hub.handlers['view.start'](p, { tabId: 'B', viewport: big });
+  held.get('gone')!.reject(gone());
+  await assert.rejects(a, { code: 'not_found' });
+  held.get('B')!.resolve();
+  assert.deepEqual(await b, { streamId: 1, tabId: 'B' });
+  assert.equal(p.viewing, true, 'the phone that started B is watching');
+  assert.deepEqual(p.sent, [{ t: 'view.started', streamId: 1, tabId: 'B', viewport: big }]);
+});
+
+test('B-033 overlapping starts of two phones: the announced viewport is the one of the start that succeeded', async (t) => {
+  const { hub, driver, phone } = testHub(t);
+  const held = deferStarts(driver);
+  const one = phone();
+  const two = phone();
+  const a = hub.handlers['view.start'](one, { tabId: 'gone', viewport });
+  const b = hub.handlers['view.start'](two, { tabId: 'B', viewport: big });
+  held.get('B')!.resolve();
+  await b;
+  held.get('gone')!.reject(gone());
+  await assert.rejects(a, { code: 'not_found' });
+  assert.equal(one.viewing, false);
+  assert.equal(two.viewing, true);
+  assert.deepEqual(two.sent, [{ t: 'view.started', streamId: 1, tabId: 'B', viewport: big }]);
+  // A later tab switch reuses the hub's viewport: it must still be B's, not the failed start's snapshot.
+  driver.startStream = async (opts) => ({ tabId: opts.tabId! });
+  await hub.handlers['tabs.activate'](two, { tabId: 'A' });
+  assert.deepEqual(two.sent.at(-1), { t: 'view.started', streamId: 2, tabId: 'A', viewport: big });
+});

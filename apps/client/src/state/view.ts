@@ -1,13 +1,14 @@
-import type { DialogInfo } from '@beside/protocol';
+import type { DialogInfo, RequestParams, RequestResult, RequestType, Viewport } from '@beside/protocol';
 
 /**
  * Pure tab-intent logic for the stream (no preact, no DOM, type-only imports: `node --test` runs it).
  *
  * Rule: the phone only asks the bridge for the tab the user chose. When that tab is gone (closed,
  * bridge restarted) it asks the user to pick one; it never lets another tab take its place.
- * A start without a tab id means "the laptop's active tab" and is used only while there is no
- * remembered tab for the current profile: the first pairing without `?tab=`, or right after a
- * profile switch.
+ * A start without a tab id means "the laptop's active tab" and is used only while no tab is
+ * remembered: the first pairing without `?tab=`, or right after a profile switch made while the
+ * phone was connected. A remembered tab is never traded for the active one: when the bridge comes
+ * back on another profile (restart), the user picks.
  */
 export interface ViewIntent {
   /** Tab the user chose (deep link, picker, New, session anchor); null = none yet. */
@@ -36,24 +37,57 @@ export function bump(v: ViewIntent): ViewIntent {
   return { ...v, gen: v.gen + 1 };
 }
 
-const remembered = (v: ViewIntent, profile: string | null) => v.want !== null && (v.profile === null || profile === null || v.profile === profile);
+/** `want` belongs to the profile the bridge is on (unknown profiles, and CDP without profiles, count as the same). */
+const sameProfile = (v: ViewIntent, profile: string | null) => v.profile === null || profile === null || v.profile === profile;
 
 /**
  * What an automatic (re)start asks for: reconnect, wake, driver ready.
- * `{tabId}` = exactly the wanted tab, `{}` = the active tab (nothing remembered for this profile),
- * null = nothing: the wanted tab is gone and the user has to pick.
+ * `{tabId}` = exactly the wanted tab, `{}` = the active tab (no tab is remembered at all),
+ * null = nothing: the wanted tab is gone and the user has to pick, or it belongs to a profile the
+ * bridge is not on (a switch to it is under way, or `profileSeen` asks for a pick).
  */
 export function autoStart(v: ViewIntent, profile: string | null): { tabId?: string } | null {
-  if (!remembered(v, profile)) return {};
-  return v.needsPick ? null : { tabId: v.want! };
+  if (v.want === null) return {};
+  return v.needsPick || !sameProfile(v, profile) ? null : { tabId: v.want };
 }
 
 /**
  * The retry one second after `view.stopped: tab_closed`: the same tab once more, unless the user
- * chose something since (`gen` moved on) or a stream is already running again.
+ * chose something since (`gen` moved on) or a stream is already running again. It names the
+ * remembered tab or is skipped; it never asks for "the active tab".
  */
-export function retryAfterClose(v: ViewIntent, genAtStop: number, profile: string | null): { tabId?: string } | null {
-  return v.gen !== genAtStop || v.streaming !== null ? null : autoStart(v, profile);
+export function retryAfterClose(v: ViewIntent, genAtStop: number, profile: string | null): { tabId: string } | null {
+  if (v.gen !== genAtStop || v.streaming !== null || v.want === null) return null;
+  return autoStart(v, profile) as { tabId: string } | null;
+}
+
+/**
+ * The bridge reported its browser profile (`driver.state`); `was` is the one reported before.
+ * `first` = the first report on this connection. Then a remembered tab of another profile means
+ * the bridge came back on another profile (restart): that is recovery, the user picks a tab.
+ * A change reported later was made by somebody on purpose while this phone was connected (tab
+ * sheet, agent run, another phone): the old profile's tab is forgotten and the new profile starts
+ * on its active tab. A profile this phone chose itself (`choose`) already matches.
+ */
+export function profileSeen(v: ViewIntent, was: string | null, now: string | null, first: boolean): { view: ViewIntent; effect: 'pick' | 'wait' | 'none' } {
+  if (v.want === null || sameProfile(v, now)) return { view: v, effect: 'none' };
+  if (first) return v.needsPick ? { view: v, effect: 'none' } : { view: { ...v, needsPick: true }, effect: v.soft ? 'wait' : 'pick' };
+  if (was === now) return { view: v, effect: 'none' }; // a status report, not a switch
+  return { view: { ...v, want: null, profile: now, soft: false, needsPick: false }, effect: 'none' };
+}
+
+/** `conn.request`. */
+export type Ask = <T extends RequestType>(t: T, params: RequestParams<T>) => Promise<RequestResult<T>>;
+
+/**
+ * `view.start` for the user choice numbered `mine`. Once a newer choice exists nothing is sent
+ * (a start that reaches the bridge moves the stream, whatever happens to its reply) and a reply
+ * that is already on its way no longer counts. Returns the streamed tab id, or null when superseded.
+ */
+export async function startFor(ask: Ask, gen: () => number, mine: number, tabId: string | undefined, viewport: () => Viewport): Promise<string | null> {
+  if (gen() !== mine) return null;
+  const r = await ask('view.start', { tabId, viewport: viewport() });
+  return gen() === mine ? r.tabId : null;
 }
 
 /** A `view.start` / `tabs.activate` reply named the streamed tab; a reply to an older choice changes nothing. */

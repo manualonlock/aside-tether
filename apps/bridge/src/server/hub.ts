@@ -183,24 +183,24 @@ export class Hub {
   readonly handlers: Handlers = this.withInputTransitions({
     'view.start': async (s, p) => {
       const d = this.mustDriver();
-      const before = { viewport: this.viewport, viewing: s.viewing };
-      this.viewport = sanitizeViewport(p.viewport);
-      s.viewing = true;
+      const viewport = sanitizeViewport(p.viewport);
       let tabId: string;
       try {
         // Exactly the tab that was asked for. Only a start without tabId means "the active tab";
         // a tab that is gone (closed, other profile, bridge restarted) is never replaced by another.
         ({ tabId } = await d.startStream({
           tabId: p.tabId,
-          viewport: this.viewport,
+          viewport,
           quality: clampInt(p.quality ?? this.cfg.jpegQuality, 30, 90),
           maxFps: clampInt(p.maxFps ?? this.cfg.maxFps, 1, this.cfg.maxFps),
         }));
       } catch (e) {
-        this.viewport = before.viewport;
-        s.viewing = before.viewing;
         throw p.tabId ? tabGone(e) : e;
       }
+      // Only a start that succeeded decides the viewport and who is watching: starts can overlap,
+      // and one that fails must leave what another one set (or is about to set) alone.
+      this.viewport = viewport;
+      s.viewing = true;
       this.lostView.delete(s);
       this.beginStream(tabId);
       return { streamId: this.streamId, tabId };
@@ -688,7 +688,8 @@ const agentStateKey = (s: { runningSessionIds: string[]; activeRunIds: string[] 
 
 /** A driver error that means "this tab id does not exist (any more)" becomes `not_found`; others pass through. */
 function tabGone(e: unknown): unknown {
-  return /No open browser tab found|No target with given id|No tab with (given )?id/i.test((e as Error)?.message ?? '')
+  // "has been closed": the REPL still held the page object of a tab that was closed on the laptop.
+  return /No open browser tab found|No target with given id|No tab with (given )?id|Target page, context or browser has been closed/i.test((e as Error)?.message ?? '')
     ? new RequestError('not_found', 'That tab is no longer open.')
     : e;
 }

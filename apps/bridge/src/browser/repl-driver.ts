@@ -193,6 +193,8 @@ export class ReplDriver extends EventEmitter<DriverEvents> implements BrowserDri
         const id = ${target};
         let tid = id;
         let pg = tid ? __beside.open.get(tid) : null;
+        // A tab Beside opened and the laptop closed: the cached page is dead, look the tab up again.
+        if (pg?.isClosed?.()) { __beside.open.delete(tid); pg = null; }
         if (${restoring}) pg = await __beside.attach(tid);
         else if (!pg) {
           const all = await __beside.tabs();
@@ -336,6 +338,8 @@ export class ReplDriver extends EventEmitter<DriverEvents> implements BrowserDri
                  try { b = await pg.screenshot({ type: 'jpeg', quality: ${s.quality}, timeout: ${SHOT_TIMEOUT_MS} }); }
                  catch (e) { if (!__beside.hasDialog(pg)) throw e; }
                }
+               // A dialog of a tab that is closed cannot be answered any more: never announce it (again).
+               __beside.dialogs = __beside.dialogs.filter((x) => !x.pg?.isClosed?.());
                const meta = { ...await __beside.pageState(pg), dialogs: __beside.dialogs.map(({ d, pg, ...rest }) => rest) };
                console.log('${MARK}' + JSON.stringify(meta));
                if (b) console.log('${MARK}' + b.toString('base64')); }`,

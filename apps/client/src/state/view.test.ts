@@ -1,7 +1,23 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import type { DialogInfo } from '@beside/protocol';
-import { afterActivate, applied, autoStart, bump, choose, failed, initialView, reduceDialogs, retryAfterClose, started, stopped, type ViewIntent } from './view.ts';
+import type { DialogInfo, Viewport } from '@beside/protocol';
+import {
+  afterActivate,
+  applied,
+  autoStart,
+  bump,
+  choose,
+  failed,
+  initialView,
+  profileSeen,
+  reduceDialogs,
+  retryAfterClose,
+  startFor,
+  started,
+  stopped,
+  type Ask,
+  type ViewIntent,
+} from './view.ts';
 
 const P = 'profile-1';
 
@@ -43,8 +59,7 @@ test('B-033 a start without tab id happens only while nothing is remembered for 
   assert.deepEqual(autoStart(initialView(null), P), {});
   // Deep link: exactly that tab, whatever the profile turns out to be.
   assert.deepEqual(autoStart(initialView('deep'), P), { tabId: 'deep' });
-  // After a profile switch the old profile's tab is not "remembered" for the new one.
-  assert.deepEqual(autoStart(streamingTab('A'), 'profile-2'), {});
+  // After a profile switch in the tab sheet nothing is remembered for the new profile.
   assert.deepEqual(autoStart(choose(streamingTab('A'), null, 'profile-2'), 'profile-2'), {});
   // A driver without profiles (CDP) keeps the wanted tab.
   assert.deepEqual(autoStart(streamingTab('A'), null), { tabId: 'A' });
@@ -152,4 +167,105 @@ test('B-013 dialogs: a reconnect starts from nothing, open replaces by id, close
   list = reduceDialogs(list, { type: 'connected' });
   assert.deepEqual(list, []);
   assert.deepEqual(reduceDialogs(list, { type: 'open', dialog: dlg('dlg-3') }).map((d) => d.id), ['dlg-3']);
+});
+
+test('B-033 reconnect to a bridge that came back on another default profile: pick a tab, no start without a tab id', () => {
+  // Tab b1 of profile B was streamed. The bridge restarted; its welcome snapshot reports profile A.
+  let v = stopped(started(initialView(null), 'b1', 'B'));
+  assert.equal(autoStart(v, 'A'), null, 'never "the active tab" while a tab is remembered');
+  assert.equal(retryAfterClose(v, v.gen, 'A'), null);
+
+  const seen = profileSeen(v, 'B', 'A', true);
+  assert.equal(seen.effect, 'pick');
+  v = seen.view;
+  assert.equal(v.needsPick, true);
+  assert.equal(v.want, 'b1');
+  // The driver goes connecting -> ready on profile A: a status report is not a profile switch.
+  assert.deepEqual(profileSeen(v, 'A', 'A', false), { view: v, effect: 'none' });
+  assert.equal(autoStart(v, 'A'), null);
+  assert.equal(retryAfterClose(v, v.gen, 'A'), null);
+  // Another reconnect while the pick is pending changes nothing either.
+  assert.deepEqual(profileSeen(v, 'A', 'A', true), { view: v, effect: 'none' });
+
+  v = choose(v, 'a1', 'A'); // the pick ends it
+  assert.deepEqual(autoStart(v, 'A'), { tabId: 'a1' });
+});
+
+test('B-033 a profile switched while the phone is connected is not recovery: that profile starts on its active tab', () => {
+  // Tab sheet: the phone chose the profile before the bridge reports it.
+  let v = choose(streamingTab('A'), null, 'profile-2');
+  assert.deepEqual(profileSeen(v, P, 'profile-2', false), { view: v, effect: 'none' });
+  assert.deepEqual(autoStart(v, 'profile-2'), {});
+
+  // An agent run or another phone switched it: the old profile's tab is forgotten, no picker.
+  const seen = profileSeen(stopped(streamingTab('A')), P, 'profile-2', false);
+  assert.equal(seen.effect, 'none');
+  assert.equal(seen.view.want, null);
+  assert.deepEqual(autoStart(seen.view, 'profile-2'), {});
+
+  // A session in another profile: its tab waits for the switch; nothing is started on the old profile.
+  v = stopped(choose(streamingTab('A'), 'anchor', 'profile-2', true));
+  assert.equal(autoStart(v, P), null);
+  assert.deepEqual(profileSeen(v, P, 'profile-2', false), { view: v, effect: 'none' });
+  assert.deepEqual(autoStart(v, 'profile-2'), { tabId: 'anchor' });
+});
+
+test('B-033 the retry after a close names the remembered tab or is skipped', () => {
+  assert.equal(retryAfterClose(initialView(null), 0, P), null, 'nothing remembered: no start without a tab id from the timer');
+  const v = stopped(streamingTab('A'));
+  assert.deepEqual(retryAfterClose(v, v.gen, P), { tabId: 'A' });
+  assert.equal(retryAfterClose(v, v.gen, 'profile-2'), null);
+});
+
+const viewport: Viewport = { width: 390, height: 700, dpr: 2, mobile: true };
+
+/** The client request path (`conn.request`) with replies the test releases by hand. */
+function heldRequests() {
+  const sent: { t: string; tabId?: string }[] = [];
+  const held = new Map<string, (data: unknown) => void>();
+  const ask = ((t: string, params: { tabId?: string }) => {
+    sent.push(params.tabId === undefined ? { t } : { t, tabId: params.tabId });
+    return new Promise((resolve) => held.set(t, resolve));
+  }) as Ask;
+  return { ask, sent, release: (t: string, data: unknown) => held.get(t)!(data) };
+}
+
+test('B-039 New tab still opening, the user picks B: the late tabs.create reply sends no view.start', async () => {
+  const { ask, sent, release } = heldRequests();
+  let v = streamingTab('A');
+  const gen = () => v.gen;
+
+  // "New": the app numbers the choice, asks for the tab and starts it when the reply is in.
+  v = bump(v);
+  const newGen = v.gen;
+  const newTab = ask('tabs.create', {}).then((t) => startFor(ask, gen, newGen, t.id, () => viewport));
+
+  // The sheet is still open: the user picks B, and the bridge streams B.
+  v = choose(v, 'B', P);
+  const pick = ask('tabs.activate', { tabId: 'B' });
+  release('tabs.activate', { streamId: 2, tabId: 'B' });
+  v = started(applied(v, v.gen, (await pick).tabId!, P), 'B', P);
+
+  // Only now the bridge answers tabs.create.
+  release('tabs.create', { id: 'new', url: 'https://example.com/', title: '', active: true });
+  await new Promise((r) => setImmediate(r));
+  assert.deepEqual(sent, [{ t: 'tabs.create' }, { t: 'tabs.activate', tabId: 'B' }], 'no attach is sent for the superseded New tab');
+  assert.equal(await newTab, null);
+  assert.equal(v.want, 'B');
+});
+
+test('B-039 a start of the latest choice is sent, and its reply counts only while it is the latest', async () => {
+  const { ask, sent, release } = heldRequests();
+  let v = choose(streamingTab('A'), 'B', P);
+  const gen = () => v.gen;
+
+  const start = startFor(ask, gen, v.gen, 'B', () => viewport);
+  assert.deepEqual(sent, [{ t: 'view.start', tabId: 'B' }]);
+  release('view.start', { streamId: 3, tabId: 'B2' });
+  assert.equal(await start, 'B2', 'the id the bridge streams (a woken tab comes back under a new one)');
+
+  const late = startFor(ask, gen, v.gen, 'B', () => viewport);
+  v = choose(v, 'C', P); // the user moved on while the reply was on its way
+  release('view.start', { streamId: 4, tabId: 'B' });
+  assert.equal(await late, null);
 });

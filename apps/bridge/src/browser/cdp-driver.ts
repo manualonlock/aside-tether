@@ -79,8 +79,9 @@ export class CdpDriver extends EventEmitter<DriverEvents> implements BrowserDriv
     const cdp = this.must();
     const targetId = opts.tabId ?? this.activeTargetId ?? (await this.createTab()).id;
     if (this.session?.targetId !== targetId) {
-      await this.stopStream();
+      // Attach first: a target that is gone must not cost the stream that is running.
       const { sessionId } = await cdp.send<{ sessionId: string }>('Target.attachToTarget', { targetId, flatten: true });
+      await this.stopStream();
       this.session = { targetId, sessionId, viewport: opts.viewport, quality: opts.quality, maxFps: opts.maxFps };
       await Promise.all([cdp.send('Page.enable', {}, sessionId), cdp.send('Runtime.enable', {}, sessionId)]);
     }
@@ -109,6 +110,7 @@ export class CdpDriver extends EventEmitter<DriverEvents> implements BrowserDriv
     if (!s || !this.cdp) return;
     this.session = null;
     this.activeTouches.clear();
+    this.dropDialog(s.sessionId);
     await Promise.allSettled([
       this.cdp.send('Page.stopScreencast', {}, s.sessionId),
       this.cdp.send('Emulation.clearDeviceMetricsOverride', {}, s.sessionId),
@@ -261,12 +263,14 @@ export class CdpDriver extends EventEmitter<DriverEvents> implements BrowserDriv
         if (this.activeTargetId === id) this.activeTargetId = this.targets.keys().next().value ?? null;
         if (s?.targetId === id) {
           this.session = null;
+          this.dropDialog(s.sessionId);
           this.emit('streamLost', id);
         }
         void this.listTabs().then((tabs) => this.emit('tabs', tabs));
         return;
       }
       case 'Target.detachedFromTarget':
+        this.dropDialog(params.sessionId);
         if (s && params.sessionId === s.sessionId) {
           this.session = null;
           this.emit('streamLost', s.targetId);
@@ -297,6 +301,14 @@ export class CdpDriver extends EventEmitter<DriverEvents> implements BrowserDriv
         }
         return;
     }
+  }
+
+  /** A dialog of a session that was detached can no longer be answered: it is gone for the phones too. */
+  private dropDialog(sessionId: string): void {
+    if (this.openDialog?.sessionId !== sessionId) return;
+    const { id } = this.openDialog;
+    this.openDialog = null;
+    this.emit('dialogClosed', id);
   }
 
   private async emitPageState(loading = false): Promise<PageState | null> {
