@@ -55,7 +55,7 @@ Every request has a string `id` and gets exactly one `{t:'result', id, ok:true, 
 
 | `t` | Params | `data` |
 |---|---|---|
-| `view.start` | `{tabId?, viewport:{width,height,dpr,mobile}, quality?, maxFps?}` | `{streamId, tabId}`. With `tabId` exactly that tab is streamed; if it is gone the request fails with `not_found` and no other tab is attached. Without `tabId` the laptop's active tab is streamed: the client does that only while it has no remembered tab (first pairing without `?tab=`, right after a profile switch). |
+| `view.start` | `{tabId?, viewport:{width,height,dpr,mobile}, quality?, maxFps?, join?}` | `{streamId, tabId, joined?}`. With `tabId` exactly that tab is streamed; if it is gone the request fails with `not_found` and no other tab is attached. Without `tabId` the laptop's active tab is streamed: the client does that only while it has no remembered tab (first pairing without `?tab=`, right after a profile switch). `join: true` marks an automatic start (reconnect, wake, driver ready, retry): while another device views a stream, this one joins it unchanged (same tab and viewport, nothing re-attached) and the reply is `joined: true` with that stream's `tabId`. Without `join` (a tab the user chose) the shared stream moves for every viewer. The viewport belongs to the device that last started the stream without `join`; when it stops viewing or disconnects, a remaining viewer's last reported size takes over. |
 | `nav` | `{action:'back'\|'forward'\|'reload'\|'stop'\|'goto', url?}` | `PageState \| null` |
 | `tabs.list` | `{}` | `TabInfo[]` |
 | `tabs.activate` | `{tabId}` | `{streamId \| null, tabId?}`. `null`: nobody is viewing, nothing was started. A socket whose stream was ended by the bridge (`view.stopped: tab_closed` / `driver_lost`) views again on the picked tab. A tab that is gone fails with `not_found`. |
@@ -79,7 +79,7 @@ Error codes: `bad_request`, `unauthorized`, `not_found`, `unsupported`, `driver_
 |---|---|---|
 | `hello` | `protocol, token, clientVersion` | Must be the first message |
 | `ping` | `ts` | |
-| `view.resize` | `viewport` | Debounced 300 ms on the client. Starts a new `streamId`. |
+| `view.resize` | `viewport` | Debounced 300 ms on the client. Starts a new `streamId`. Applied only from the device that owns the viewport; another viewer's size is kept for when the viewport is handed to it. |
 | `view.stop` | | Sent when the app goes to the background |
 | `frame.ack` | `streamId, seq` | |
 | `input.touch` | `streamId, phase:'start'\|'move'\|'end'\|'cancel', points:[{id,x,y}]` | x and y are **normalised 0..1 to the painted frame**. Moves are throttled to 33 ms. |
@@ -99,7 +99,7 @@ When `capabilities.touch` is `false` (REPL driver), the client sends a tap as `s
 | `welcome` | `protocol, serverVersion, capabilities, user` |
 | `driver.state` | `driver:'cdp'\|'repl'\|null, status:'connecting'\|'ready'\|'down', detail?, capabilities, profileId` |
 | `agent.skills` | `skills: SkillInfo[]`, pushed when Aside's skill folders change |
-| `view.started` | `streamId, tabId, viewport` |
+| `view.started` | `streamId, tabId, viewport, byOther?` — `byOther: true`: another device moved the shared stream to this tab |
 | `view.stopped` | `streamId, reason:'client'\|'tab_closed'\|'driver_lost'\|'replaced'` |
 | `tabs.state` | `tabs: TabInfo[]` |
 | `page.state` | `page: {tabId, url, title, loading, canGoBack, canGoForward}` |

@@ -1,4 +1,4 @@
-import { CloseCode, PROTOCOL_VERSION, isRequestType, type ClientEvent, type ErrorCode, type RequestMessage, type ServerMessage } from '@beside/protocol';
+import { CloseCode, PROTOCOL_VERSION, isRequestType, type ClientEvent, type ErrorCode, type RequestMessage, type ServerMessage, type Viewport } from '@beside/protocol';
 import WebSocket from 'ws';
 import { tokenMatches } from './auth.ts';
 import { FramePump } from './frame-pump.ts';
@@ -33,6 +33,8 @@ export class ClientSession {
   readonly pump: FramePump;
   authed = false;
   viewing = false;
+  /** Last size this phone reported (view.start / view.resize); used when the viewport is handed to it. */
+  viewport: Viewport | null = null;
   private ws: WebSocket;
   private hub: Hub;
   private helloTimer: NodeJS.Timeout;

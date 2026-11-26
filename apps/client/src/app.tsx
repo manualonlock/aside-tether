@@ -5,7 +5,7 @@ import { appendAgentEvent, applyAgentState, type RunState } from './state/agent-
 import { useAgentOptions, useRunPrefs } from './state/options.ts';
 import { caughtUp, noSwitch, passingThrough, sessionProfilePlan, switchTo, type ProfileSwitches } from './state/profile.ts';
 import { tokenFromHash } from './state/token.ts';
-import { afterActivate, applied, autoStart, bump, choose, failed, initialView, profileSeen, reduceDialogs, retryAfterClose, startFor, started, stopped, switchRefused, type ViewIntent } from './state/view.ts';
+import { afterActivate, applied, autoStart, bump, choose, failed, initialView, profileSeen, reduceDialogs, retryAfterClose, startFor, started, stopped, switchRefused, type StartKind, type ViewIntent } from './state/view.ts';
 import { ChatSheet } from './ui/ChatSheet.tsx';
 import { DialogModal } from './ui/DialogModal.tsx';
 import { PairScreen } from './ui/PairScreen.tsx';
@@ -133,11 +133,13 @@ function Remote({ token, onUnauthorized }: { token: string; onUnauthorized: () =
 
   /** `gen` ties the start to the user choice it belongs to; automatic restarts use the current one. */
   const startView = useCallback(
-    async (tabId?: string, gen = view.current.gen) => {
+    async (tabId?: string, gen = view.current.gen, kind: StartKind = 'explicit') => {
       try {
         // Not sent at all once the user chose something else (a New tab that opened too late).
-        const streamed = await startFor((t, p) => conn.request(t, p), () => view.current.gen, gen, tabId, viewport);
+        const streamed = await startFor((t, p) => conn.request(t, p), () => view.current.gen, gen, tabId, viewport, kind);
         if (streamed === null) return; // the user chose something else meanwhile
+        // An automatic start joined the stream another device views, on another tab.
+        if (kind === 'auto' && tabId !== undefined && streamed !== tabId) notify('Another device is using the browser. Showing its tab.');
         setView(applied(view.current, gen, streamed, profileRef.current));
         setStreamTab(streamed);
       } catch (e) {
@@ -149,7 +151,7 @@ function Remote({ token, onUnauthorized }: { token: string; onUnauthorized: () =
 
   const restartView = () => {
     const plan = autoStart(view.current, profileRef.current);
-    if (plan) void startView(plan.tabId);
+    if (plan) void startView(plan.tabId, undefined, 'auto');
   };
 
   useEffect(() => {
@@ -181,6 +183,7 @@ function Remote({ token, onUnauthorized }: { token: string; onUnauthorized: () =
       conn.on('view.started', (m) => {
         setView(started(view.current, m.tabId, profileRef.current));
         setStreamTab(m.tabId);
+        if (m.byOther) notify('Another device switched the tab.');
         setSwitching((w) => (w ? { ...w, streamId: m.streamId } : w));
       }),
       conn.on('view.stopped', (m) => {
@@ -191,7 +194,7 @@ function Remote({ token, onUnauthorized }: { token: string; onUnauthorized: () =
         clearTimeout(closeTimer.current);
         closeTimer.current = window.setTimeout(() => {
           const plan = retryAfterClose(view.current, gen, profileRef.current);
-          if (plan) void startView(plan.tabId);
+          if (plan) void startView(plan.tabId, undefined, 'auto');
         }, 1000);
       }),
       conn.on('dialog.open', (m) => setDialogs((d) => reduceDialogs(d, { type: 'open', dialog: m.dialog }))),

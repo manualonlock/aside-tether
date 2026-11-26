@@ -32,7 +32,9 @@ const NOT_RUNNING_MSG = 'Session is not running — send it as a follow-up';
 
 /**
  * Process-wide state: one browser driver, one agent wrapper, many phone sockets.
- * All viewers share the single stream (last view.start/resize decides the viewport);
+ * All viewers share the single stream. An explicit view.start moves it; an automatic one (`join`)
+ * joins a stream another phone views. The viewport belongs to the phone that last started it
+ * explicitly and passes to a remaining viewer when that phone stops viewing;
  * each socket gets its own FramePump so one slow phone cannot slow the others.
  */
 export class Hub {
@@ -65,6 +67,8 @@ export class Hub {
   private seq = 0;
   private streamTabId: string | null = null;
   private viewport: Viewport | null = null;
+  /** Phone whose size `viewport` is; only its resizes apply. */
+  private viewportOwner: ClientSession | null = null;
   private frameViewport = { width: 0, height: 0 };
   private freshStream = false;
   private inputTransitions = 0;
@@ -143,6 +147,7 @@ export class Hub {
     this.wantsView.delete(s);
     this.refreshDemand();
     if (![...this.sessions].some((x) => x.viewing)) void this.driver?.stopStream().catch(() => {});
+    void this.handOverViewport(s).catch(() => {});
   }
 
   /**
@@ -187,7 +192,18 @@ export class Hub {
     'view.start': async (s, p) => {
       const d = this.mustDriver();
       const viewport = sanitizeViewport(p.viewport);
+      s.viewport = viewport;
       this.wantsView.add(s);
+      if (p.join && this.streamTabId !== null && this.viewport && [...this.sessions].some((x) => x !== s && x.viewing)) {
+        // An automatic start (reconnect, wake) does not take the stream from a phone that views it:
+        // it joins that stream as it is (tab and viewport).
+        s.viewing = true;
+        this.lostView.delete(s);
+        s.pump.reset(this.streamId);
+        s.send({ t: 'view.started', streamId: this.streamId, tabId: this.streamTabId, viewport: this.viewport });
+        this.refreshDemand();
+        return { streamId: this.streamId, tabId: this.streamTabId, joined: true };
+      }
       let tabId: string;
       try {
         // Exactly the tab that was asked for. Only a start without tabId means "the active tab";
@@ -213,7 +229,8 @@ export class Hub {
       }
       s.viewing = true;
       this.lostView.delete(s);
-      this.beginStream(tabId);
+      this.viewportOwner = s;
+      this.beginStream(tabId, s);
       return { streamId: this.streamId, tabId };
     },
     nav: async (_s, p) => this.mustDriver().navigate(p.action, p.url),
@@ -227,7 +244,7 @@ export class Hub {
         .startStream({ tabId: p.tabId, viewport: this.viewport, quality: this.cfg.jpegQuality, maxFps: this.cfg.maxFps })
         .catch((e) => Promise.reject(tabGone(e)));
       if (this.lostView.delete(s)) s.viewing = true;
-      this.beginStream(tabId);
+      this.beginStream(tabId, s);
       return { streamId: this.streamId, tabId };
     },
     'tabs.create': async (_s, p) => this.mustDriver().createTab(p.url),
@@ -398,20 +415,26 @@ export class Hub {
   async onEvent(s: ClientSession, msg: ClientEvent): Promise<void> {
     const d = this.driver;
     switch (msg.t) {
-      case 'view.resize':
-        if (!d || !s.viewing) return;
+      case 'view.resize': {
+        const viewport = sanitizeViewport(msg.viewport);
+        s.viewport = viewport;
+        // Another phone owns the viewport: this size is kept for when it is handed over.
+        if (!d || !s.viewing || (this.viewportOwner && this.viewportOwner !== s)) return;
+        this.viewportOwner = s;
         await this.pauseInput(async () => {
-          this.viewport = sanitizeViewport(msg.viewport);
+          this.viewport = viewport;
           await d.updateViewport(this.viewport);
           this.beginStream(this.streamTabId ?? '');
         });
         return;
+      }
       case 'view.stop':
         s.viewing = false;
         this.lostView.delete(s);
         this.wantsView.delete(s);
         s.send({ t: 'view.stopped', streamId: this.streamId, reason: 'client' });
         if (![...this.sessions].some((x) => x.viewing)) await d?.stopStream();
+        else await this.handOverViewport(s);
         this.refreshDemand();
         return;
       case 'frame.ack':
@@ -570,7 +593,9 @@ export class Hub {
     };
   }
 
-  private beginStream(tabId: string): void {
+  /** `by`: the phone that moved the stream; the others are told when it is now another tab. */
+  private beginStream(tabId: string, by?: ClientSession): void {
+    const byOther = by !== undefined && this.streamTabId !== null && tabId !== this.streamTabId;
     this.streamId = (this.streamId + 1) & 0xffff;
     this.seq = 0;
     if (tabId !== this.streamTabId) {
@@ -582,9 +607,27 @@ export class Hub {
     for (const s of this.sessions) {
       if (!s.viewing) continue;
       s.pump.reset(this.streamId);
-      s.send({ t: 'view.started', streamId: this.streamId, tabId, viewport: this.viewport! });
+      s.send({ t: 'view.started', streamId: this.streamId, tabId, viewport: this.viewport!, ...(byOther && s !== by ? { byOther: true as const } : {}) });
     }
     this.refreshDemand();
+  }
+
+  /**
+   * `left` stopped viewing. If it owned the viewport, a phone that still watches gets it (its last
+   * reported size) and the stream restarts at that size.
+   */
+  private async handOverViewport(left: ClientSession): Promise<void> {
+    if (this.viewportOwner !== left) return;
+    const next = [...this.sessions].find((x) => x.viewing && x.viewport);
+    this.viewportOwner = next ?? null;
+    const d = this.driver;
+    if (!next?.viewport || !d || this.streamTabId === null || sameViewport(next.viewport, this.viewport)) return;
+    const viewport = next.viewport;
+    await this.pauseInput(async () => {
+      this.viewport = viewport;
+      await d.updateViewport(viewport);
+      this.beginStream(this.streamTabId ?? '');
+    });
   }
 
   private endStream(reason: 'tab_closed' | 'driver_lost'): void {
@@ -723,6 +766,10 @@ function validatePageNumber(name: string, value: unknown): void {
   if (value !== undefined && (typeof value !== 'number' || !Number.isInteger(value) || value < 0)) {
     throw new RequestError('bad_request', `${name} must be a non-negative integer`);
   }
+}
+
+function sameViewport(a: Viewport, b: Viewport | null): boolean {
+  return !!b && a.width === b.width && a.height === b.height && a.dpr === b.dpr && a.mobile === b.mobile;
 }
 
 function sanitizeViewport(v: Viewport | undefined): Viewport {

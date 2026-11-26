@@ -230,8 +230,13 @@ export interface RequestMap {
   /**
    * With `tabId`: exactly that tab, or the error `not_found` when it is gone (never another tab).
    * Without: the laptop's active tab. `fellBack` is no longer set.
+   * `join`: an automatic start (reconnect, wake): while another device views a stream, this one
+   * joins it (its tab and viewport stay) and the reply has `joined: true` and that stream's tab.
    */
-  'view.start': [{ tabId?: string; viewport: Viewport; quality?: number; maxFps?: number }, { streamId: number; tabId: string; fellBack?: boolean }];
+  'view.start': [
+    { tabId?: string; viewport: Viewport; quality?: number; maxFps?: number; join?: boolean },
+    { streamId: number; tabId: string; fellBack?: boolean; joined?: boolean },
+  ];
   'nav': [{ action: NavAction; url?: string }, PageState | null];
   'tabs.list': [{}, TabInfo[]];
   /**
@@ -327,7 +332,8 @@ export type ServerMessage =
   | { t: 'result'; id: string; ok: true; data: unknown }
   | { t: 'result'; id: string; ok: false; error: ErrorBody }
   | { t: 'error'; error: ErrorBody }
-  | { t: 'view.started'; streamId: number; tabId: string; viewport: Viewport }
+  /** `byOther`: another device moved the shared stream to this tab. */
+  | { t: 'view.started'; streamId: number; tabId: string; viewport: Viewport; byOther?: true }
   | { t: 'view.stopped'; streamId: number; reason: 'client' | 'tab_closed' | 'driver_lost' | 'replaced' }
   | { t: 'tabs.state'; tabs: TabInfo[] }
   | { t: 'page.state'; page: PageState }

@@ -346,3 +346,20 @@ test('B-033 a tab list that cannot be read after the switch is not a refused swi
   const ok = await requestProfile(bridge('none'), 'profile-2');
   assert.deepEqual({ switched: ok.switched, tabs: ok.tabs?.map((x) => x.id), error: ok.error }, { switched: true, tabs: ['b1'], error: undefined });
 });
+
+test('B-031 automatic starts (reconnect, wake, driver ready, retry) ask to join; user choices move the stream', async () => {
+  const params: unknown[] = [];
+  const ask = ((_t: string, p: unknown) => {
+    params.push(p);
+    return Promise.resolve({ streamId: 1, tabId: 'A' });
+  }) as Ask;
+  const gen = () => 0;
+  await startFor(ask, gen, 0, 'A', () => viewport, 'auto');
+  await startFor(ask, gen, 0, 'B', () => viewport, 'explicit');
+  await startFor(ask, gen, 0, 'B', () => viewport);
+  assert.deepEqual(params, [
+    { tabId: 'A', viewport, join: true },
+    { tabId: 'B', viewport },
+    { tabId: 'B', viewport },
+  ]);
+});

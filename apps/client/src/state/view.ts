@@ -80,13 +80,26 @@ export function profileSeen(v: ViewIntent, was: string | null, now: string | nul
 export type Ask = <T extends RequestType>(t: T, params: RequestParams<T>) => Promise<RequestResult<T>>;
 
 /**
+ * `auto`: a start nobody asked for (reconnect, wake, driver ready, retry). It joins a stream another
+ * device is viewing instead of moving it. `explicit`: the user chose a tab; it moves the shared stream.
+ */
+export type StartKind = 'auto' | 'explicit';
+
+/**
  * `view.start` for the user choice numbered `mine`. Once a newer choice exists nothing is sent
  * (a start that reaches the bridge moves the stream, whatever happens to its reply) and a reply
  * that is already on its way no longer counts. Returns the streamed tab id, or null when superseded.
  */
-export async function startFor(ask: Ask, gen: () => number, mine: number, tabId: string | undefined, viewport: () => Viewport): Promise<string | null> {
+export async function startFor(
+  ask: Ask,
+  gen: () => number,
+  mine: number,
+  tabId: string | undefined,
+  viewport: () => Viewport,
+  kind: StartKind = 'explicit',
+): Promise<string | null> {
   if (gen() !== mine) return null;
-  const r = await ask('view.start', { tabId, viewport: viewport() });
+  const r = await ask('view.start', kind === 'auto' ? { tabId, viewport: viewport(), join: true } : { tabId, viewport: viewport() });
   return gen() === mine ? r.tabId : null;
 }
 
