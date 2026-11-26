@@ -12,7 +12,7 @@ export function validateRunOptions(o: { model?: string; effort?: string; speed?:
   if (o.model !== undefined && !MODEL_REF.test(o.model)) throw new OptionError(`invalid model "${o.model}"`);
   if (o.effort !== undefined && !EFFORTS.has(o.effort)) throw new OptionError(`invalid effort "${o.effort}"`);
   if (o.speed !== undefined && o.speed !== 'default' && o.speed !== 'fast') throw new OptionError(`invalid speed "${o.speed}"`);
-  if (o.profileId !== undefined && !PROFILE.test(o.profileId)) throw new OptionError('invalid profileId');
+  if (o.profileId !== undefined && (typeof o.profileId !== 'string' || !PROFILE.test(o.profileId))) throw new OptionError('invalid profileId');
   if (o.skills !== undefined && (!Array.isArray(o.skills) || o.skills.length > 20 || !o.skills.every((s) => SKILL.test(s)))) {
     throw new OptionError('invalid skills');
   }

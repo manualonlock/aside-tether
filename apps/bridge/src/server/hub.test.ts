@@ -26,6 +26,13 @@ const invalidRequests = [
   ['agent.run', { sessionId }],
   ['agent.run', { sessionId: '', prompt: 'Continue' }],
   ['agent.run', { prompt: 'Start', profileId: '--help' }],
+  ['agent.run', { prompt: 'Start', profileId: 5 }],
+  ['agent.run', { prompt: 'Start', profileId: null }],
+  ['agent.run', { prompt: 'Start', profileId: ['p1'] }],
+  ['browser.profile', {}],
+  ['browser.profile', { profileId: '' }],
+  ['browser.profile', { profileId: 5 }],
+  ['browser.profile', { profileId: null }],
   ['agent.steer', { sessionId }],
   ['agent.queue', { sessionId, prompt: '  ' }],
   ['agent.stop', {}],
@@ -46,6 +53,7 @@ for (const [type, params] of invalidRequests) {
       t.mock.method(hub.agent, method, dispatch);
     }
     t.mock.method(hub.history, 'page', dispatch);
+    t.mock.method((hub as unknown as { profiles: { list: () => unknown } }).profiles, 'list', dispatch);
     await assert.rejects(hub.handlers[type](client, params as never), { code: 'bad_request' });
   });
 }
