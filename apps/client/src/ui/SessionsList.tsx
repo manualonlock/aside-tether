@@ -1,6 +1,7 @@
 import type { AgentOptions, AgentSessionSummary } from '@beside/protocol';
 import { useEffect, useState } from 'preact/hooks';
 import type { BridgeConnection } from '../net/connection.ts';
+import { sessionBadge, type RunState } from '../state/agent-events.ts';
 import { profileLabel } from '../state/options.ts';
 import { IconEdit } from './icons.tsx';
 
@@ -9,14 +10,17 @@ const PAGE = 30;
 interface Props {
   conn: BridgeConnection;
   opts: AgentOptions | null;
-  runningIds: Set<string>;
+  /** The bridge's run state (live dots follow it); null until the first agent.state. */
+  runState: RunState | null;
+  /** Sessions of this phone's own live runs, used before the first agent.state. */
+  runningIds: ReadonlySet<string>;
   onOpen: (s: AgentSessionSummary) => void;
   onNew: () => void;
   onError: (msg: string) => void;
 }
 
 /** Sessions sheet: New session, profile filter, cards with profile + model chips, paging. */
-export function SessionsList({ conn, opts, runningIds, onOpen, onNew, onError }: Props) {
+export function SessionsList({ conn, opts, runState, runningIds, onOpen, onNew, onError }: Props) {
   const [filter, setFilter] = useState<string | null>(null);
   const [items, setItems] = useState<AgentSessionSummary[]>([]);
   const [hasMore, setHasMore] = useState(false);
@@ -60,7 +64,7 @@ export function SessionsList({ conn, opts, runningIds, onOpen, onNew, onError }:
       </div>
       <ul>
         {items.map((s) => {
-          const running = runningIds.has(s.id) || s.status === 'running';
+          const { live: running, chip } = sessionBadge(s, runState, runningIds);
           return (
             <li key={s.id}>
               <button class="session-card" onClick={() => onOpen(s)}>
@@ -77,7 +81,7 @@ export function SessionsList({ conn, opts, runningIds, onOpen, onNew, onError }:
                       {s.model.fastMode ? ' · fast' : ''}
                     </span>
                   )}
-                  {s.status !== 'idle' && !running && <span class="chip tiny warn">{s.status}</span>}
+                  {chip && <span class="chip tiny warn">{chip}</span>}
                   {s.source === 'cli' && (
                     <span class="chip tiny" title="Started from the CLI or Beside; hidden in Aside's sidebar unless `aside settings save-sessions enable`">
                       CLI

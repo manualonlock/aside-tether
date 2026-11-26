@@ -1,7 +1,8 @@
 import type { AgentEvent, AgentOptions, AgentSessionSummary, HistoryImage, HistoryTurn, RunMeta, TabInfo } from '@beside/protocol';
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'preact/hooks';
 import type { BridgeConnection } from '../net/connection.ts';
-import { LATEST, LATEST_SETTLE_MS, compose, createSender, groupRuns, pinFor, resolveChat, settleSend, type ChatSel, type Composer, type SendMode } from '../state/chat.ts';
+import type { RunState } from '../state/agent-events.ts';
+import { LATEST, LATEST_SETTLE_MS, compose, createSender, groupRuns, pinFor, resolveChat, runOutcome, settleSend, type ChatSel, type Composer, type SendMode } from '../state/chat.ts';
 import { findModel, profileLabel, type RunPrefs } from '../state/options.ts';
 import { HistoryTurns, ImageViewer, Markdown, UserMessage } from './History.tsx';
 import { RunOptions, RunOptionsSummary } from './RunOptions.tsx';
@@ -15,6 +16,8 @@ type Snap = 'peek' | 'half' | 'full';
 interface Props {
   conn: BridgeConnection;
   events: AgentEvent[];
+  /** The bridge's last agent.state (null until the first one). */
+  runState: RunState | null;
   online: boolean;
   opts: AgentOptions | null;
   prefs: RunPrefs;
@@ -33,7 +36,7 @@ interface Props {
  *
  * What the chat talks to is `composer.sel` (see `ChatSel` in state/chat.ts).
  */
-export function ChatSheet({ conn, events, online, opts, prefs, onPrefs, tabs, lastInputAt, onOpenSession, onError }: Props) {
+export function ChatSheet({ conn, events, runState, online, opts, prefs, onPrefs, tabs, lastInputAt, onOpenSession, onError }: Props) {
   const [snap, setSnap] = useState<Snap>('peek');
   const [view, setView] = useState<'chat' | 'sessions'>('chat');
   const [composer, setComposer] = useState<Composer>({ sel: LATEST, draft: '', refs: [] });
@@ -45,13 +48,15 @@ export function ChatSheet({ conn, events, online, opts, prefs, onPrefs, tabs, la
     setComposer((c) => compose(c, runs));
     setPicking(true);
   };
-  const setSel = (sel: ChatSel) => setComposer((c) => ({ ...c, sel }));
+  const setSel = (sel: ChatSel) => setComposer((c) => ({ ...c, sel, error: undefined }));
   const sender = useMemo(createSender, []);
   /** A send is in flight (mirrors `sender.busy` for rendering). */
   const [busy, setBusy] = useState(false);
   const [opened, setOpened] = useState<{ id: string; title: string; at: number } | null>(null);
   const [history, setHistory] = useState<{ sessionId: string; turns: HistoryTurn[]; hasMore: boolean; loading: boolean; loadedAt: number } | null>(null);
   const [viewing, setViewing] = useState<HistoryImage | null>(null);
+  /** Runs this phone pressed Stop on: they end as "Stopped.", not as a failure. */
+  const [userStopped, setUserStopped] = useState<ReadonlySet<string>>(new Set());
   const logRef = useRef<HTMLDivElement>(null);
   /** Scroll anchoring: keep the view still when older turns are prepended, else stick to the bottom. */
   const scrollFix = useRef<{ mode: 'bottom' } | { mode: 'keep'; fromBottom: number } | null>(null);
@@ -59,7 +64,7 @@ export function ChatSheet({ conn, events, online, opts, prefs, onPrefs, tabs, la
   const [picking, setPicking] = useState(false);
   const drag = useRef<{ y: number; snap: Snap } | null>(null);
 
-  const runs = useMemo(() => groupRuns(events), [events]);
+  const runs = useMemo(() => groupRuns(events, runState?.detached), [events, runState]);
   const { sessionId, shown: sessionRuns, running, starting, isNew } = resolveChat(sel, runs);
   const hist = history && history.sessionId === sessionId ? history : null;
   // A finished run is part of the transcript once history was (re)loaded after it ended.
@@ -156,11 +161,9 @@ export function ChatSheet({ conn, events, online, opts, prefs, onPrefs, tabs, la
     const res = await pending;
     setBusy(sender.busy);
     if (res.status === 'none' || res.status === 'blocked') return; // nothing was sent: the draft stays
-    if (res.status === 'failed') onError(res.error.message); // draft, refs and selection stay as they were
-    else {
-      setComposer((cur) => settleSend(cur, sent, res));
-      setOptsOpen(false);
-    }
+    // A rejection keeps draft, refs and selection, and shows the bridge's error in the composer.
+    setComposer((cur) => settleSend(cur, sent, res));
+    if (res.status === 'sent') setOptsOpen(false);
     if (snap === 'peek') setSnap('half');
   };
 
@@ -209,7 +212,14 @@ export function ChatSheet({ conn, events, online, opts, prefs, onPrefs, tabs, la
             </button>
           )}
           {view === 'chat' && running && sessionId && (
-            <button class="pill small danger" onPointerDown={stop} onClick={() => call(conn.request('agent.stop', { sessionId }))}>
+            <button
+              class="pill small danger"
+              onPointerDown={stop}
+              onClick={() => {
+                setUserStopped((s) => new Set([...s, ...sessionRuns.filter((r) => !r.done).map((r) => r.runId)]));
+                void call(conn.request('agent.stop', { sessionId }));
+              }}
+            >
               Stop
             </button>
           )}
@@ -227,7 +237,7 @@ export function ChatSheet({ conn, events, online, opts, prefs, onPrefs, tabs, la
       </div>
 
       {view === 'sessions' ? (
-        <SessionsList conn={conn} opts={opts} runningIds={runningIds} onOpen={openSession} onNew={startNew} onError={onError} />
+        <SessionsList conn={conn} opts={opts} runState={runState} runningIds={runningIds} onOpen={openSession} onNew={startNew} onError={onError} />
       ) : (
         <div
           class="log"
@@ -254,7 +264,8 @@ export function ChatSheet({ conn, events, online, opts, prefs, onPrefs, tabs, la
                 </details>
               )}
               {r.answer && <Markdown conn={conn} text={r.answer} class="bubble agent md" onImage={setViewing} />}
-              {r.failed && !r.answer && <p class="bubble agent err">Run failed. Check the steps above.</p>}
+              {runOutcome(r, userStopped) === 'stopped' && !r.answer && <p class="bubble agent muted">Stopped.</p>}
+              {runOutcome(r, userStopped) === 'failed' && <p class="bubble agent err">Run failed. Check the steps above.</p>}
             </article>
           ))}
           {isNew && !optsOpen && <p class="muted small center">New session in {profileLabel(opts, prefs.profileId) || 'the default profile'}.</p>}
@@ -270,6 +281,11 @@ export function ChatSheet({ conn, events, online, opts, prefs, onPrefs, tabs, la
           }}
         >
           {isNew && optsOpen && <RunOptions opts={opts} prefs={prefs} onChange={onPrefs} />}
+          {composer.error && (
+            <p class="send-error small" role="alert">
+              {composer.error}
+            </p>
+          )}
           <div class="composer-card">
             <TabCards tabs={refTabs} open={tabs} onRemove={(id) => setRefs((r) => r.filter((x) => x !== id))} />
             <textarea

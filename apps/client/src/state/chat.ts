@@ -15,13 +15,18 @@ export interface Run {
   answer?: string;
   done: boolean;
   failed: boolean;
+  /** Ended by a stop request or interruption (`done.stopped`): not a failure. */
+  stopped: boolean;
+  /** Ended without a `done` this phone saw: the bridge no longer runs it (see `applyAgentState`). */
+  detached: boolean;
 }
 
-export function groupRuns(events: AgentEvent[]): Run[] {
+/** `detached`: runs the bridge's `agent.state` shows have ended without a `done`, with when that was seen. */
+export function groupRuns(events: AgentEvent[], detached?: ReadonlyMap<string, number>): Run[] {
   const byId = new Map<string, Run>();
   for (const ev of events) {
     let r = byId.get(ev.runId);
-    if (!r) byId.set(ev.runId, (r = { runId: ev.runId, prompt: '', logs: [], done: false, failed: false, startedAt: ev.ts }));
+    if (!r) byId.set(ev.runId, (r = { runId: ev.runId, prompt: '', logs: [], done: false, failed: false, stopped: false, detached: false, startedAt: ev.ts }));
     if (ev.sessionId) r.sessionId = ev.sessionId;
     switch (ev.kind) {
       case 'started':
@@ -42,11 +47,28 @@ export function groupRuns(events: AgentEvent[]): Run[] {
       case 'done':
         r.done = true;
         r.doneAt = ev.ts;
-        r.failed ||= ev.exitCode !== 0;
+        r.stopped = !!ev.stopped;
+        r.failed ||= ev.exitCode !== 0 && !ev.stopped;
         break;
     }
   }
+  if (detached?.size)
+    for (const r of byId.values()) {
+      const at = detached.get(r.runId);
+      if (r.done || at === undefined) continue;
+      r.done = r.detached = true;
+      r.doneAt = at;
+    }
   return [...byId.values()];
+}
+
+export type RunOutcome = 'running' | 'stopped' | 'failed' | 'done';
+
+/** How a run's end reads. `userStopped`: runs this phone pressed Stop on (older bridges send no `stopped`). */
+export function runOutcome(r: Pick<Run, 'runId' | 'done' | 'failed' | 'stopped' | 'answer'>, userStopped?: ReadonlySet<string>): RunOutcome {
+  if (!r.done) return 'running';
+  if (r.stopped || userStopped?.has(r.runId)) return 'stopped';
+  return r.failed && !r.answer ? 'failed' : 'done';
 }
 
 /**
@@ -102,6 +124,8 @@ export interface Composer {
   sel: ChatSel;
   draft: string;
   refs: string[];
+  /** The bridge rejected the last send (shown inline; the draft stays). */
+  error?: string;
 }
 
 /**
@@ -128,7 +152,7 @@ export function pinFor(c: Composer, runs: RunLike[]): { to: ChatSel; settle: boo
  * that arrives afterwards, even inside the settle window, cannot take the draft.
  */
 export function compose(c: Composer, seen: RunLike[], patch: { draft?: string; refs?: string[] } = {}): Composer {
-  return { sel: c.sel.kind === 'latest' ? latestTarget(seen) : c.sel, draft: patch.draft ?? c.draft, refs: patch.refs ?? c.refs };
+  return { sel: c.sel.kind === 'latest' ? latestTarget(seen) : c.sel, draft: patch.draft ?? c.draft, refs: patch.refs ?? c.refs, error: c.error };
 }
 
 /** Bind to the run this chat started, unless the user moved to another conversation meanwhile. */
@@ -188,10 +212,12 @@ export function createSender() {
 }
 
 /**
- * Composer state after a submit. Only a request that succeeded changes anything: it clears the draft
- * and refs that were sent (unless edited meanwhile) and binds a new-session chat to its run.
+ * Composer state after a submit. A request that succeeded clears the draft and refs that were sent
+ * (unless edited meanwhile) and binds a new-session chat to its run; one the bridge rejected keeps
+ * them and records its error for the chat it was sent from.
  */
 export function settleSend(cur: Composer, sent: Composer, res: SendResult): Composer {
+  if (res.status === 'failed') return cur.sel === sent.sel ? { ...cur, error: res.error.message } : cur;
   if (res.status !== 'sent') return cur;
   return {
     sel: res.kind === 'new' && res.runId ? afterRunStarted(cur.sel, sent.sel, res.runId) : cur.sel,

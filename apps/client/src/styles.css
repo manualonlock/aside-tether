@@ -276,3 +276,4 @@ code { font: 0.88em ui-monospace, 'SF Mono', Menlo, monospace; padding: 1px 5px;
 a.pill { text-decoration: none; }
 .inline-img { display: block; width: 100%; margin: 6px 0; padding: 0; border-radius: 12px; overflow: hidden; background: var(--panel-2); min-height: 48px; }
 .inline-img img { display: block; width: 100%; height: auto; max-height: 50dvh; object-fit: contain; }
+.composer .send-error { margin: 0 12px; color: var(--bad); }

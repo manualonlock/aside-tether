@@ -1,7 +1,7 @@
 import type { AgentEvent, AgentSessionSummary, DialogInfo, DriverKind, PageState, TabInfo, Viewport } from '@beside/protocol';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'preact/hooks';
 import { BridgeConnection, type ConnState } from './net/connection.ts';
-import { appendAgentEvent } from './state/agent-events.ts';
+import { appendAgentEvent, applyAgentState, type RunState } from './state/agent-events.ts';
 import { useAgentOptions, useRunPrefs } from './state/options.ts';
 import { afterActivate, applied, autoStart, bump, choose, failed, initialView, profileSeen, reduceDialogs, requestProfile, retryAfterClose, startFor, started, stopped, switchRefused, type ViewIntent } from './state/view.ts';
 import { ChatSheet } from './ui/ChatSheet.tsx';
@@ -80,6 +80,10 @@ function Remote({ token, onUnauthorized }: { token: string; onUnauthorized: () =
   const [lastInputAt, setLastInputAt] = useState(0);
   const [dialogs, setDialogs] = useState<DialogInfo[]>([]);
   const [events, setEvents] = useState<AgentEvent[]>([]);
+  // agent.state is judged against the events received before it, so both are tracked eagerly.
+  const eventsRef = useRef<AgentEvent[]>([]);
+  const [runState, setRunState] = useState<RunState | null>(null);
+  const runStateRef = useRef<RunState | null>(null);
   const [stats, setStats] = useState({ fps: 0, latencyMs: 0 });
   const [showTabs, setShowTabs] = useState(false);
   // Tab switch in progress: the old picture is cleared and an overlay waits for the first frame.
@@ -180,7 +184,8 @@ function Remote({ token, onUnauthorized }: { token: string; onUnauthorized: () =
       }),
       conn.on('dialog.open', (m) => setDialogs((d) => reduceDialogs(d, { type: 'open', dialog: m.dialog }))),
       conn.on('dialog.closed', (m) => setDialogs((d) => reduceDialogs(d, { type: 'closed', dialogId: m.dialogId }))),
-      conn.on('agent.event', (m) => setEvents((evs) => appendAgentEvent(evs, m.event))),
+      conn.on('agent.event', (m) => setEvents((eventsRef.current = appendAgentEvent(eventsRef.current, m.event)))),
+      conn.on('agent.state', (m) => setRunState((runStateRef.current = applyAgentState(runStateRef.current, eventsRef.current, m, Date.now())))),
       conn.on('error', (m) => notify(m.error.message)),
     ];
     conn.connect();
@@ -287,6 +292,7 @@ function Remote({ token, onUnauthorized }: { token: string; onUnauthorized: () =
       <ChatSheet
         conn={conn}
         events={events}
+        runState={runState}
         online={conState === 'open'}
         opts={agentOpts}
         prefs={prefs}
