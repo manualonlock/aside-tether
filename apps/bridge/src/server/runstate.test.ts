@@ -788,3 +788,46 @@ test('(r) steer/queue never act on a lookup sampled before a completed Stop', { 
     'no action CLI call may follow a lookup that predates the completed Stop',
   );
 });
+
+// ------------------------------------------------------------------ P1c-stale-steer (review a3 item 1)
+
+test('(s) after a completed Stop, a failed status lookup never lets the cached running set authorize steer/queue', { timeout: 10000 }, async (t) => {
+  const { hub, asideHome } = createFixtureHub(t, {
+    withDb: false,
+    script: (home) => `
+      const fs = require('node:fs');
+      const path = require('node:path');
+      const home = ${JSON.stringify(home)};
+      const args = process.argv.slice(2);
+      fs.appendFileSync(path.join(home, 'cli.log'), JSON.stringify(args) + '\\n');
+      if (args[1] === 'list') {
+        if (fs.readFileSync(path.join(home, 'mode'), 'utf8').trim() === 'fail') { console.error('cli unavailable'); process.exit(1); }
+        console.log(JSON.stringify({ sessions: [{ id: 'sessStale0001', status: 'running' }] }));
+        process.exit(0);
+      } else if (args[1] === 'stop') {
+        fs.writeFileSync(path.join(home, 'mode'), 'fail');
+        process.exit(0);
+      } else process.exit(0);
+    `,
+  });
+  const logPath = join(asideHome, 'cli.log');
+  const modePath = join(asideHome, 'mode');
+  writeFileSync(modePath, 'ok');
+  const actions = () => cliCalls(logPath).filter((a) => a[1] === 'steer' || a[1] === 'queue');
+
+  await hub.refreshAgentState();
+  assert.deepEqual(hub.agent.state().runningSessionIds, ['sessStale0001'], 'seeded cached running status');
+
+  await hub.handlers['agent.stop']({} as ClientSession, { sessionId: 'sessStale0001' });
+  const notRunning = { code: 'agent_failed', message: 'Session is not running — send it as a follow-up' };
+  await assert.rejects(hub.handlers['agent.steer']({} as ClientSession, { sessionId: 'sessStale0001', prompt: 'after stop' }), notRunning);
+  await assert.rejects(hub.handlers['agent.queue']({} as ClientSession, { sessionId: 'sessStale0001', prompt: 'after stop' }), notRunning);
+  assert.deepEqual(actions(), [], 'no steer/queue CLI call may follow a failed post-Stop lookup');
+  assert.ok(cliCalls(logPath).filter((a) => a[1] === 'list').length >= 3, 'each action attempted a fresh lookup');
+  assert.deepEqual(hub.agent.state().runningSessionIds, ['sessStale0001'], 'agent.state keeps the last known set on lookup failure');
+
+  // A successful read taken after the Stop authorizes again.
+  writeFileSync(modePath, 'ok');
+  await hub.handlers['agent.steer']({} as ClientSession, { sessionId: 'sessStale0001', prompt: 'confirmed running' });
+  assert.deepEqual(actions().map((a) => a[1]), ['steer']);
+});

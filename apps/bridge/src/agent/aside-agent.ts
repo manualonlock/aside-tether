@@ -46,6 +46,9 @@ export class AsideAgent extends EventEmitter<{ event: [AgentEvent]; state: [] }>
   /** Completed `session stop` requests; the in-flight request lookup is only joined when it started after the last one. */
   private stopEpoch = 0;
   private requestLookupEpoch = 0;
+  /** stopEpoch at the start of the newest applied successful read, and per session the epoch its last Stop completed at. */
+  private externalReadEpoch = 0;
+  private sessionStopEpoch = new Map<string, number>();
   private fallbackCancels = new Set<() => void>();
   /** Cancelled lookup children that have not exited yet (SIGTERM sent, SIGKILL scheduled): shutdown waits for them. */
   private terminating = new Set<Promise<void>>();
@@ -132,7 +135,7 @@ export class AsideAgent extends EventEmitter<{ event: [AgentEvent]; state: [] }>
     const ticket = ++this.externalTicket;
     try {
       const ids = this.store.runningIds();
-      this.applyExternal(ticket, ids);
+      this.applyExternal(ticket, ids, this.stopEpoch);
       return true;
     } catch {
       return false;
@@ -159,6 +162,7 @@ export class AsideAgent extends EventEmitter<{ event: [AgentEvent]; state: [] }>
     if (inFlight && (owner === 'poll' || this.requestLookupEpoch === this.stopEpoch)) return inFlight;
     if (owner === 'request') this.requestLookupEpoch = this.stopEpoch;
     const ticket = ++this.externalTicket;
+    const startEpoch = this.stopEpoch;
     const pending = (async () => {
       try {
         const out = JSON.parse(await this.cli(['session', 'list', '--json'], FALLBACK_TIMEOUT_MS, opts.signal, true)) as { sessions?: { id?: unknown; status?: unknown }[] };
@@ -166,6 +170,7 @@ export class AsideAgent extends EventEmitter<{ event: [AgentEvent]; state: [] }>
           this.applyExternal(
             ticket,
             out.sessions.filter((s): s is { id: string; status: string } => typeof s?.id === 'string' && s.status === 'running').map((s) => s.id),
+            startEpoch,
           );
         }
       } catch {
@@ -209,7 +214,10 @@ export class AsideAgent extends EventEmitter<{ event: [AgentEvent]; state: [] }>
       const epoch = this.stopEpoch;
       await this.refreshExternalRunningIds();
       if (this.closed) return false;
-      if (epoch === this.stopEpoch) return this.state().runningSessionIds.includes(sessionId);
+      if (epoch !== this.stopEpoch) continue;
+      if ([...this.runs.values()].some((r) => r.alive && r.sessionId === sessionId)) return true;
+      // The cached set (kept on lookup failure) only authorizes when read after this session's last completed Stop.
+      return this.externalRunningIds.includes(sessionId) && this.externalReadEpoch >= (this.sessionStopEpoch.get(sessionId) ?? 0);
     }
     return false;
   }
@@ -235,6 +243,7 @@ export class AsideAgent extends EventEmitter<{ event: [AgentEvent]; state: [] }>
     } finally {
       for (const r of affected) r.stopsPending--;
       this.stopEpoch++;
+      this.sessionStopEpoch.set(sessionId, this.stopEpoch);
     }
   }
 
@@ -309,10 +318,11 @@ export class AsideAgent extends EventEmitter<{ event: [AgentEvent]; state: [] }>
     void gone.then(() => this.terminating.delete(gone));
   }
 
-  private applyExternal(ticket: number, ids: string[]): void {
+  private applyExternal(ticket: number, ids: string[], startEpoch: number): void {
     if (this.closed || ticket < this.externalAppliedTicket) return;
     this.externalAppliedTicket = ticket;
     this.externalRunningIds = ids;
+    this.externalReadEpoch = startEpoch;
     this.externalAt = Date.now();
   }
 
