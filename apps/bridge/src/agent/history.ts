@@ -140,9 +140,10 @@ export class SessionHistory {
 
 /** Pure, exported for tests. */
 export function groupTurns(rows: Row[]): HistoryTurn[] {
-  const turns: (HistoryTurn & { final?: boolean })[] = [];
+  type Open = HistoryTurn & { final?: boolean; lifecycle?: boolean; finished?: boolean };
+  const turns: Open[] = [];
   // `as` keeps TS from narrowing to null: `open()` reassigns it inside a closure.
-  let cur = null as (HistoryTurn & { final?: boolean }) | null;
+  let cur = null as Open | null;
   const open = (ts: number) => {
     cur = { index: turns.length, startedAt: ts, user: null, attachments: [], notes: [], steps: 0, answer: null, images: [] };
     turns.push(cur);
@@ -152,8 +153,9 @@ export function groupTurns(rows: Row[]): HistoryTurn[] {
     const ts = r.timestamp ?? cur?.startedAt ?? 0;
     switch (r.role) {
       case 'turn-lifecycle':
-        if (r.event === 'started') open(ts);
+        if (r.event === 'started') open(ts).lifecycle = true;
         else if (r.event === 'final-started' && cur) cur.final = true;
+        else if (r.event === 'finished' && cur) cur.finished = true;
         break;
       case 'user-message-metadata': {
         const t = cur ?? open(ts);
@@ -181,10 +183,14 @@ export function groupTurns(rows: Row[]): HistoryTurn[] {
       }
     }
   }
-  // Turns that never reached "final" (interrupted, old format): the last note is the answer.
+  // Turns that never reached "final": the last note is the answer for old-format transcripts and for
+  // turns that finished. A lifecycle turn that never finished (failed, stopped, still running) keeps
+  // its notes as notes, so a progress note is not shown as the agent's reply.
   for (const t of turns) {
-    if (t.answer === null && t.notes.length) t.answer = t.notes.pop()!;
+    if (t.answer === null && t.notes.length && (!t.lifecycle || t.finished)) t.answer = t.notes.pop()!;
     delete t.final;
+    delete t.lifecycle;
+    delete t.finished;
   }
   return turns
     .filter((t) => t.user !== null || t.answer !== null)

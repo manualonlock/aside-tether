@@ -30,8 +30,29 @@ test('transcript rows group into turns with notes, steps and final answer', () =
     answer: 'Done **now**',
     images: [],
   });
-  assert.equal(turns[1]!.answer, 'partial');
-  assert.deepEqual(turns[1]!.notes, []);
+  // Interrupted / still running (no `finished`): the progress note is not presented as the answer.
+  assert.equal(turns[1]!.answer, null);
+  assert.deepEqual(turns[1]!.notes, ['partial']);
+});
+
+test('the last note becomes the answer only for finished lifecycle turns and old transcripts', () => {
+  const turns = groupTurns([
+    { role: 'turn-lifecycle', event: 'started', timestamp: 1000 },
+    { role: 'user', content: 'finished without final' },
+    { role: 'assistant', content: [{ type: 'text', text: 'Checking page' }, { type: 'toolCall' }] },
+    { role: 'assistant', content: [{ type: 'text', text: 'All done' }] },
+    { role: 'turn-lifecycle', event: 'finished' },
+    { role: 'turn-lifecycle', event: 'started', timestamp: 2000 },
+    { role: 'user', content: 'will fail' },
+    { role: 'assistant', content: [{ type: 'text', text: 'Checking page' }, { type: 'toolCall' }] },
+    { role: 'assistant', content: [{ type: 'text', text: 'Reading fixture content' }, { type: 'toolCall' }] },
+  ]);
+  assert.deepEqual(turns.map((t) => [t.user, t.answer, t.notes]), [
+    ['finished without final', 'All done', ['Checking page']],
+    ['will fail', null, ['Checking page', 'Reading fixture content']],
+  ]);
+  const old = groupTurns([{ role: 'user', content: 'a', timestamp: 1 }, { role: 'assistant', content: [{ type: 'text', text: 'note' }, { type: 'text', text: 'A' }] }]);
+  assert.deepEqual(old.map((t) => [t.answer, t.notes]), [['A', ['note']]]);
 });
 
 test('old transcripts without lifecycle rows split on user messages', () => {

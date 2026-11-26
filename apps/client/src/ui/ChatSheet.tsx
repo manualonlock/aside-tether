@@ -1,8 +1,9 @@
-import type { AgentEvent, AgentOptions, AgentSessionSummary, HistoryImage, HistoryTurn, RunMeta, TabInfo } from '@beside/protocol';
+import type { AgentEvent, AgentOptions, AgentSessionSummary, HistoryImage, RunMeta, TabInfo } from '@beside/protocol';
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'preact/hooks';
 import type { BridgeConnection } from '../net/connection.ts';
 import type { RunState } from '../state/agent-events.ts';
 import { LATEST, LATEST_SETTLE_MS, canStop, compose, createSender, groupRuns, pinFor, resolveChat, runOutcome, settleSend, type ChatSel, type Composer, type SendMode } from '../state/chat.ts';
+import { applyPage, beginLoad, failLoad, reconcile, type HistoryState } from '../state/history.ts';
 import { findModel, profileLabel, type RunPrefs } from '../state/options.ts';
 import { HistoryTurns, ImageViewer, Markdown, UserMessage } from './History.tsx';
 import { RunOptions, RunOptionsSummary } from './RunOptions.tsx';
@@ -53,7 +54,9 @@ export function ChatSheet({ conn, events, runState, online, opts, prefs, onPrefs
   /** A send is in flight (mirrors `sender.busy` for rendering). */
   const [busy, setBusy] = useState(false);
   const [opened, setOpened] = useState<{ id: string; title: string; at: number } | null>(null);
-  const [history, setHistory] = useState<{ sessionId: string; turns: HistoryTurn[]; hasMore: boolean; loading: boolean; loadedAt: number } | null>(null);
+  const [history, setHistory] = useState<HistoryState | null>(null);
+  /** Sequence of `agent.history` requests: a reply is applied only if it answers the latest one. */
+  const historySeq = useRef(0);
   const [viewing, setViewing] = useState<HistoryImage | null>(null);
   /** Runs this phone pressed Stop on: they end as "Stopped.", not as a failure. */
   const [userStopped, setUserStopped] = useState<ReadonlySet<string>>(new Set());
@@ -69,8 +72,11 @@ export function ChatSheet({ conn, events, runState, online, opts, prefs, onPrefs
   const chat = resolveChat(sel, runs, live);
   const { sessionId, shown: sessionRuns, running, starting, isNew } = chat;
   const hist = history && history.sessionId === sessionId ? history : null;
-  // A finished run is part of the transcript once history was (re)loaded after it ended.
-  const visible = sessionRuns.filter((r) => !(hist && r.done && r.doneAt !== undefined && r.doneAt <= hist.loadedAt));
+  /** The session on screen now, read after an `await` (late replies for another session are dropped). */
+  const shownSession = useRef(sessionId);
+  shownSession.current = sessionId;
+  // Each transcript turn or live run once: a finished run gives way to its transcript turn (see `reconcile`).
+  const items = reconcile(hist, sessionRuns);
   const runningIds = useMemo(() => new Set(runs.filter((r) => !r.done && r.sessionId).map((r) => r.sessionId!)), [runs]);
   const lastActivity = Math.max(opened?.id === sessionId ? opened.at : 0, ...sessionRuns.map((r) => r.startedAt));
   const showHandBack = !!sessionId && !running && lastInputAt > lastActivity && lastActivity > 0;
@@ -92,21 +98,22 @@ export function ChatSheet({ conn, events, runState, online, opts, prefs, onPrefs
   const loadHistory = async (sid: string, older: boolean) => {
     const cur = history?.sessionId === sid ? history : null;
     if (older && (!cur || !cur.hasMore || cur.loading)) return;
-    setHistory((h) => (h?.sessionId === sid ? { ...h, loading: true } : { sessionId: sid, turns: [], hasMore: false, loading: true, loadedAt: 0 }));
+    if (shownSession.current !== sid) return;
+    const req = { sessionId: sid, seq: ++historySeq.current, older };
+    const settled = sessionRuns.filter((r) => r.done).map((r) => r.runId);
+    setHistory((h) => beginLoad(h, req, settled));
     try {
       const before = older ? cur!.turns[0]?.index : undefined;
       const r = await conn.request('agent.history', { sessionId: sid, before, limit: 8 });
+      if (shownSession.current !== sid || historySeq.current !== req.seq) return; // the chat moved on
       const el = logRef.current;
-      scrollFix.current = older && el ? { mode: 'keep', fromBottom: el.scrollHeight - el.scrollTop } : { mode: 'bottom' };
-      setHistory((h) => ({
-        sessionId: sid,
-        turns: older && h?.sessionId === sid ? [...r.turns, ...h.turns] : r.turns,
-        hasMore: r.hasMore,
-        loading: false,
-        loadedAt: older && h?.sessionId === sid ? h.loadedAt : Date.now(),
-      }));
+      // Older turns keep the view still; a refresh sticks to the bottom only if the user was there.
+      const nearBottom = !el || !cur?.turns.length || el.scrollHeight - el.scrollTop - el.clientHeight < 80;
+      scrollFix.current = older && el ? { mode: 'keep', fromBottom: el.scrollHeight - el.scrollTop } : nearBottom ? { mode: 'bottom' } : null;
+      setHistory((h) => applyPage(h, req, r, shownSession.current));
     } catch (e) {
-      setHistory((h) => (h?.sessionId === sid ? { ...h, loading: false } : h));
+      if (shownSession.current !== sid || historySeq.current !== req.seq) return;
+      setHistory((h) => failLoad(h, req));
       onError((e as Error).message);
     }
   };
@@ -265,22 +272,25 @@ export function ChatSheet({ conn, events, runState, online, opts, prefs, onPrefs
             </button>
           )}
           {hist?.loading && !hist.turns.length && <p class="muted small center">Loading conversation…</p>}
-          {hist && <HistoryTurns conn={conn} turns={hist.turns} tabs={tabs} onImage={setViewing} />}
-          {visible.map((r) => (
-            <article key={r.runId}>
-              <UserMessage text={r.prompt} refs={r.meta?.tabRefs ?? []} open={tabs} />
-              <RunCaption meta={r.meta} opts={opts} />
-              {r.logs.length > 0 && (
-                <details class="steps" open={!r.done}>
-                  <summary>{r.done ? `${r.logs.length} step${r.logs.length === 1 ? '' : 's'}` : r.logs[r.logs.length - 1]}</summary>
-                  <pre>{r.logs.slice(-80).join('\n')}</pre>
-                </details>
-              )}
-              {r.answer && <Markdown conn={conn} text={r.answer} class="bubble agent md" onImage={setViewing} />}
-              {runOutcome(r, userStopped) === 'stopped' && !r.answer && <p class="bubble agent muted">Stopped.</p>}
-              {runOutcome(r, userStopped) === 'failed' && <p class="bubble agent err">Run failed. Check the steps above.</p>}
-            </article>
-          ))}
+          {items.map((item) => {
+            if (item.kind === 'turn') return <HistoryTurns key={`turn-${item.turn.index}`} conn={conn} turns={[item.turn]} tabs={tabs} onImage={setViewing} />;
+            const r = item.run;
+            return (
+              <article key={`run-${r.runId}`}>
+                <UserMessage text={r.prompt} refs={r.meta?.tabRefs ?? []} open={tabs} />
+                <RunCaption meta={r.meta} opts={opts} />
+                {r.logs.length > 0 && (
+                  <details class="steps" open={!r.done}>
+                    <summary>{r.done ? `${r.logs.length} step${r.logs.length === 1 ? '' : 's'}` : r.logs[r.logs.length - 1]}</summary>
+                    <pre>{r.logs.slice(-80).join('\n')}</pre>
+                  </details>
+                )}
+                {r.answer && <Markdown conn={conn} text={r.answer} class="bubble agent md" onImage={setViewing} />}
+                {runOutcome(r, userStopped) === 'stopped' && !r.answer && <p class="bubble agent muted">Stopped.</p>}
+                {runOutcome(r, userStopped) === 'failed' && <p class="bubble agent err">Run failed. Check the steps above.</p>}
+              </article>
+            );
+          })}
           {isNew && !optsOpen && <p class="muted small center">New session in {profileLabel(opts, prefs.profileId) || 'the default profile'}.</p>}
         </div>
       )}
