@@ -88,7 +88,7 @@ Error codes: `bad_request`, `unauthorized`, `not_found`, `unsupported`, `driver_
 | `input.key` | `streamId?, key, modifiers?` | `Enter`, `Backspace`, `Delete`, `Tab`, `Escape`, arrows, `Home`, `End`, `PageUp`, `PageDown`. Modifiers: 1 Alt, 2 Ctrl, 4 Meta, 8 Shift. |
 | `dialog.respond` | `dialogId, accept, promptText?` | |
 
-Send the painted frame's `streamId` with every input event. The bridge ignores input with a missing or stale stream ID and pauses input during tab and viewport changes until the new stream has a frame.
+Send the painted frame's `streamId` with every input event. The bridge ignores input with a missing or stale stream ID and pauses input during tab and viewport changes until the new stream has a frame. Text and keys carry no coordinates, so they stay valid across a same-tab viewport change (e.g. the phone keyboard resizing the stage): the bridge accepts any stream ID since the last tab attach (`view.start`/`tabs.activate` to another tab) once that tab has a frame, and pauses them only while such an attach is in flight.
 
 When `capabilities.touch` is `false` (REPL driver), the client sends a tap as `start` followed by `end` on release, and a drag as `input.scroll`.
 

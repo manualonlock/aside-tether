@@ -117,9 +117,10 @@ export class CdpDriver extends EventEmitter<DriverEvents> implements BrowserDriv
     await this.cdp.send('Target.detachFromTarget', { sessionId: s.sessionId }).catch(() => {});
   }
 
-  setFrameDemand(wanted: boolean): void {
+  setFrameDemand(_wanted: boolean): void {
+    // The hub has opened the new stream; FramePump parks or drops per viewer, so never hold on.
     const pending = this.pendingCapture;
-    if (!wanted || !pending || pending.starting) return;
+    if (!pending || pending.starting) return;
     this.pendingCapture = null;
     if (pending.latest) this.emit('frame', pending.latest);
   }

@@ -75,6 +75,7 @@ export function FrameCanvas({ conn, touch, onStats, onFirstFrame }: Props) {
         rectRef.current.streamId = h.streamId;
         paint(bmp);
         conn.paintedStreamId = h.streamId;
+        conn.keyboard.painted(h.streamId);
         if (isFirst) firstRef.current?.(h.streamId);
         painted++;
         latencySum += Date.now() - h.captureTs;
@@ -119,15 +120,22 @@ export function FrameCanvas({ conn, touch, onStats, onFirstFrame }: Props) {
       ctx.fillRect(0, 0, canvas.clientWidth, canvas.clientHeight);
     };
     const offs = [
-      conn.on('view.started', ({ streamId }) => {
+      conn.on('view.started', ({ streamId, tabId }) => {
+        conn.keyboard.started(streamId, tabId);
         clear();
         gate.start(streamId);
       }),
       conn.on('view.stopped', ({ streamId }) => {
-        if (gate.forFrame(streamId)) clear();
+        if (gate.forFrame(streamId)) {
+          conn.keyboard.stopped();
+          clear();
+        }
       }),
       conn.onState((state) => {
-        if (state !== 'open') clear();
+        if (state !== 'open') {
+          conn.keyboard.stopped();
+          clear();
+        }
       }),
     ];
     const ro = new ResizeObserver(() => last && paint(last));
@@ -136,6 +144,7 @@ export function FrameCanvas({ conn, touch, onStats, onFirstFrame }: Props) {
       conn.onFrame = null;
       offs.forEach((off) => off());
       ro.disconnect();
+      conn.keyboard.stopped();
       clear();
       gestures.detach();
     };

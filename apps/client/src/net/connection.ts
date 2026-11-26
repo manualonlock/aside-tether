@@ -13,6 +13,7 @@ import {
   type ServerMessageOf,
   type ServerMessageType,
 } from '@beside/protocol';
+import { KeyboardStream } from '../viewport/keyboard-stream.ts';
 
 export type ConnState = 'connecting' | 'open' | 'reconnecting' | 'unauthorized' | 'closed';
 
@@ -42,6 +43,8 @@ export class BridgeConnection {
   rttMs = 0;
   /** Set by the canvas only after a frame has been painted. */
   paintedStreamId: number | null = null;
+  /** Stream stamped on keyboard input; survives a same-tab restart. */
+  readonly keyboard = new KeyboardStream();
   onFrame: ((h: FrameHeader, payload: Uint8Array) => void) | null = null;
 
   private url: string;

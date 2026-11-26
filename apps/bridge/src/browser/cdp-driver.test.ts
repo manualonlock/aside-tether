@@ -52,3 +52,26 @@ test('keeps the first new CDP frame until the hub opens the new stream', async (
   driver.setFrameDemand(true);
   assert.deepEqual(frames, ['new view']);
 });
+
+test('releases the held CDP frame once the stream is open even without frame demand', async () => {
+  const viewport = { width: 390, height: 700, dpr: 2, mobile: true };
+  const driver = new CdpDriver({ cdpUrl: 'unused', maxFps: 24 });
+  const frames: string[] = [];
+  driver.on('frame', (frame) => frames.push(frame.data.toString()));
+  const onEvent = (driver as unknown as { onEvent(method: string, params: object, sessionId: string): void }).onEvent.bind(driver);
+  const screencastFrame = (data: string) =>
+    onEvent('Page.screencastFrame', { sessionId: 1, data: Buffer.from(data).toString('base64'), metadata: { deviceWidth: 700, deviceHeight: 390 } }, 'session');
+  const cdp = {
+    async send(method: string) {
+      if (method === 'Page.startScreencast') screencastFrame('first');
+    },
+  } as unknown as CdpConnection;
+  Object.assign(driver, { cdp, session: { targetId: 'tab', sessionId: 'session', viewport, quality: 60, maxFps: 24 } });
+
+  await driver.updateViewport({ ...viewport, width: 700, height: 390 });
+  assert.deepEqual(frames, []);
+  // The hub opened the stream while every viewer's socket was still backed up.
+  driver.setFrameDemand(false);
+  screencastFrame('second');
+  assert.deepEqual(frames, ['first', 'second'], 'frames must keep reaching the hub, which drops per viewer');
+});

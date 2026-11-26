@@ -30,11 +30,11 @@ export function KeyboardProxy({ conn, open, onClose }: { conn: BridgeConnection;
       ta.setSelectionRange(1, 1);
     };
     const key = (k: KeyName) => {
-      const streamId = conn.paintedStreamId;
+      const streamId = conn.keyboard.id;
       if (streamId !== null) conn.send({ t: 'input.key', streamId, key: k });
     };
     const text = (value: string) => {
-      const streamId = conn.paintedStreamId;
+      const streamId = conn.keyboard.id;
       if (streamId !== null) conn.send({ t: 'input.text', streamId, text: value });
     };
 

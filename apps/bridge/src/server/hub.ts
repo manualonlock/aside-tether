@@ -68,6 +68,11 @@ export class Hub {
   private frameViewport = { width: 0, height: 0 };
   private freshStream = false;
   private inputTransitions = 0;
+  /** Tab attaches in flight; a same-tab viewport change does not unbind the keyboard. */
+  private attachTransitions = 0;
+  /** First stream ID of the current tab attach and whether that tab has produced a frame. */
+  private keyboardStreamId = 0;
+  private keyboardReady = false;
   private demandTimer: NodeJS.Timeout | undefined;
 
   private tabs: TabInfo[] = [];
@@ -402,12 +407,12 @@ export class Hub {
         return;
       }
       case 'input.text':
-        if (d && this.acceptsInput(s, msg.streamId) && typeof msg.text === 'string' && msg.text.length <= 10_000) {
+        if (d && this.acceptsKeyboard(s, msg.streamId) && typeof msg.text === 'string' && msg.text.length <= 10_000) {
           await d.input({ type: 'text', text: msg.text });
         }
         return;
       case 'input.key':
-        if (d && this.acceptsInput(s, msg.streamId)) await d.input({ type: 'key', key: msg.key, modifiers: msg.modifiers ?? 0 });
+        if (d && this.acceptsKeyboard(s, msg.streamId)) await d.input({ type: 'key', key: msg.key, modifiers: msg.modifiers ?? 0 });
         return;
       case 'dialog.respond':
         if (d) await d.respondDialog(msg.dialogId, !!msg.accept, msg.promptText);
@@ -422,20 +427,28 @@ export class Hub {
     return s.viewing && this.inputTransitions === 0 && this.streamTabId !== null && !this.freshStream && streamId === this.streamId;
   }
 
+  /** Keys carry no coordinates, so any stream of the current tab attach may type (wrap-aware). */
+  private acceptsKeyboard(s: ClientSession, streamId: number | undefined): boolean {
+    if (!s.viewing || this.attachTransitions !== 0 || this.streamTabId === null || !this.keyboardReady || streamId === undefined) return false;
+    return ((this.streamId - streamId) & 0xffff) <= ((this.streamId - this.keyboardStreamId) & 0xffff);
+  }
+
   private withInputTransitions(handlers: Handlers): Handlers {
     return {
       ...handlers,
-      'view.start': (s, p) => this.pauseInput(() => handlers['view.start'](s, p)),
-      'tabs.activate': (s, p) => this.pauseInput(() => handlers['tabs.activate'](s, p)),
+      'view.start': (s, p) => this.pauseInput(() => handlers['view.start'](s, p), true),
+      'tabs.activate': (s, p) => this.pauseInput(() => handlers['tabs.activate'](s, p), true),
     };
   }
 
-  private async pauseInput<T>(action: () => Promise<T>): Promise<T> {
+  private async pauseInput<T>(action: () => Promise<T>, attach = false): Promise<T> {
     this.inputTransitions++;
+    if (attach) this.attachTransitions++;
     try {
       return await action();
     } finally {
       this.inputTransitions--;
+      if (attach) this.attachTransitions--;
     }
   }
 
@@ -537,6 +550,10 @@ export class Hub {
   private beginStream(tabId: string): void {
     this.streamId = (this.streamId + 1) & 0xffff;
     this.seq = 0;
+    if (tabId !== this.streamTabId) {
+      this.keyboardStreamId = this.streamId;
+      this.keyboardReady = false;
+    }
     this.streamTabId = tabId;
     this.freshStream = true;
     for (const s of this.sessions) {
@@ -573,6 +590,7 @@ export class Hub {
       f.data,
     );
     this.freshStream = false;
+    this.keyboardReady = true;
     for (const s of this.sessions) if (s.viewing) s.pump.offer(this.streamId, this.seq, bytes);
     this.refreshDemand();
   }

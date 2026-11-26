@@ -79,21 +79,48 @@ test('routes keyboard input only to the current painted stream', async () => {
   assert.equal(delivered.length, 4, 'a stopped viewer must not send input');
 });
 
-test('keeps input paused until overlapping viewport changes finish', async () => {
+test('keeps keyboard input across a same-tab resize but not across a tab switch', async () => {
   const { hub, client, driver, delivered, frame, streamId, send } = await setup();
+  const types = () => delivered.splice(0).map((event) => event.type);
   const resize = Promise.withResolvers<void>();
   driver.updateViewport = () => resize.promise;
   const resizing = hub.onEvent(client, { t: 'view.resize', viewport });
   await send(inputsFor(streamId));
-  assert.equal(delivered.length, 0);
+  assert.deepEqual(types(), ['text', 'key'], 'the phone keyboard resizing the stage must not drop typing');
+
+  resize.resolve();
+  await resizing;
+  const resized = (streamId + 1) & 0xffff;
+  await send(inputsFor(streamId));
+  assert.deepEqual(types(), ['text', 'key'], 'touch waits for the resized frame, keyboard does not');
+  frame();
+  await send([...inputsFor(streamId), ...inputsFor(resized)]);
+  assert.deepEqual(types(), ['text', 'key', 'text', 'key', 'touch', 'scroll']);
+
+  const { streamId: switched } = await hub.handlers['tabs.activate'](client, { tabId: 'right' });
+  frame();
+  await send([...inputsFor(streamId), ...inputsFor(resized)]);
+  assert.deepEqual(types(), [], 'input bound to the previous tab must be dropped');
+  await send(inputsFor(switched!));
+  assert.deepEqual(types(), ['text', 'key', 'touch', 'scroll']);
+});
+
+test('keeps touch paused until overlapping viewport changes finish', async () => {
+  const { hub, client, driver, delivered, frame, streamId, send } = await setup();
+  const types = () => delivered.splice(0).map((event) => event.type);
+  const resize = Promise.withResolvers<void>();
+  driver.updateViewport = () => resize.promise;
+  const resizing = hub.onEvent(client, { t: 'view.resize', viewport });
+  await send(inputsFor(streamId).slice(2));
+  assert.deepEqual(types(), []);
 
   const { streamId: next } = await hub.handlers['view.start'](client, { tabId: 'right', viewport });
   frame();
-  await send(inputsFor(next));
-  assert.equal(delivered.length, 0, 'an earlier viewport operation is still in flight');
+  await send([...inputsFor(streamId), ...inputsFor(next)]);
+  assert.deepEqual(types(), ['text', 'key'], 'an earlier viewport operation still pauses touch; the old tab gets nothing');
   resize.resolve();
   await resizing;
   frame();
   await send(inputsFor((next + 1) & 0xffff));
-  assert.deepEqual(delivered.map((event) => event.type), ['text', 'key', 'touch', 'scroll']);
+  assert.deepEqual(types(), ['text', 'key', 'touch', 'scroll']);
 });
