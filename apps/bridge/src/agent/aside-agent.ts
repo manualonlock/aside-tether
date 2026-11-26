@@ -43,7 +43,12 @@ export class AsideAgent extends EventEmitter<{ event: [AgentEvent]; state: [] }>
   private externalAppliedTicket = 0;
   private externalAt = 0;
   private fallbackInFlight: { poll: Promise<string[]> | null; request: Promise<string[]> | null } = { poll: null, request: null };
+  /** Completed `session stop` requests; the in-flight request lookup is only joined when it started after the last one. */
+  private stopEpoch = 0;
+  private requestLookupEpoch = 0;
   private fallbackCancels = new Set<() => void>();
+  /** Cancelled lookup children that have not exited yet (SIGTERM sent, SIGKILL scheduled): shutdown waits for them. */
+  private terminating = new Set<Promise<void>>();
   private closed = false;
 
   constructor(opts: { asideBin: string; profile: string | null; asideHome: string }) {
@@ -68,6 +73,7 @@ export class AsideAgent extends EventEmitter<{ event: [AgentEvent]; state: [] }>
     speed?: 'default' | 'fast';
     meta?: RunMeta;
   }): string {
+    if (this.closed) throw new Error('bridge is shutting down');
     const args: string[] = [];
     if (opts.sessionId) args.push('session', 'resume', opts.sessionId);
     else {
@@ -149,7 +155,9 @@ export class AsideAgent extends EventEmitter<{ event: [AgentEvent]; state: [] }>
     if (this.tryRefreshExternalSync()) return this.externalRunningIds;
     const owner = opts.owner ?? 'request';
     const inFlight = this.fallbackInFlight[owner];
-    if (inFlight) return inFlight;
+    // A request lookup that predates a completed Stop may hold the pre-Stop status: re-read instead of joining it.
+    if (inFlight && (owner === 'poll' || this.requestLookupEpoch === this.stopEpoch)) return inFlight;
+    if (owner === 'request') this.requestLookupEpoch = this.stopEpoch;
     const ticket = ++this.externalTicket;
     const pending = (async () => {
       try {
@@ -196,15 +204,23 @@ export class AsideAgent extends EventEmitter<{ event: [AgentEvent]; state: [] }>
   /** Session is in the running set. A live owned run answers at once; otherwise Aside's set is refreshed first. */
   async isSessionRunning(sessionId: string): Promise<boolean> {
     if ([...this.runs.values()].some((r) => r.alive && r.sessionId === sessionId)) return true;
-    await this.refreshExternalRunningIds();
-    return this.state().runningSessionIds.includes(sessionId);
+    // Never decide on a sample taken before a Stop that completed meanwhile: re-read (bounded).
+    for (let attempt = 0; attempt < 3; attempt++) {
+      const epoch = this.stopEpoch;
+      await this.refreshExternalRunningIds();
+      if (this.closed) return false;
+      if (epoch === this.stopEpoch) return this.state().runningSessionIds.includes(sessionId);
+    }
+    return false;
   }
 
   steer(sessionId: string, prompt: string): Promise<string> {
+    if (this.closed) return Promise.reject(new Error('bridge is shutting down'));
     return this.cli(['session', 'steer', sessionId, '--', prompt]);
   }
 
   queue(sessionId: string, prompt: string): Promise<string> {
+    if (this.closed) return Promise.reject(new Error('bridge is shutting down'));
     return this.cli(['session', 'queue', sessionId, '--', prompt]);
   }
 
@@ -218,6 +234,7 @@ export class AsideAgent extends EventEmitter<{ event: [AgentEvent]; state: [] }>
       return out;
     } finally {
       for (const r of affected) r.stopsPending--;
+      this.stopEpoch++;
     }
   }
 
@@ -227,7 +244,10 @@ export class AsideAgent extends EventEmitter<{ event: [AgentEvent]; state: [] }>
    */
   async handback(sessionId: string, note?: string): Promise<string | null> {
     const prompt = `The user has completed the manual step in the browser${note ? `: ${note}` : ''}. Check the current page state and continue the task.`;
-    if (await this.isSessionRunning(sessionId)) {
+    const running = await this.isSessionRunning(sessionId);
+    // Re-checked synchronously right before acting: shutdown or another handback's run may have appeared during the lookup.
+    if (this.closed) throw new Error('bridge is shutting down');
+    if (running || this.isRunning(sessionId)) {
       await this.steer(sessionId, prompt);
       return null;
     }
@@ -264,12 +284,29 @@ export class AsideAgent extends EventEmitter<{ event: [AgentEvent]; state: [] }>
     return [...this.history];
   }
 
-  shutdown(): void {
+  /** Resolves once every cancelled lookup child has exited (SIGTERM, SIGKILL after the grace). */
+  async shutdown(): Promise<void> {
     this.closed = true;
     for (const cancel of [...this.fallbackCancels]) cancel();
     // Runs keep going inside Aside even if the CLI dies; we only stop watching them.
     for (const r of this.runs.values()) r.child.kill('SIGTERM');
     this.store.close();
+    await Promise.all([...this.terminating]);
+  }
+
+  private trackTermination(child: ChildProcess): void {
+    if (child.pid === undefined || child.exitCode !== null || child.signalCode !== null) return;
+    const gone = new Promise<void>((resolve) => {
+      // Bounded even if the SIGKILL is never reported.
+      const cap = setTimeout(resolve, KILL_GRACE_MS * 2);
+      cap.unref();
+      child.once('exit', () => {
+        clearTimeout(cap);
+        resolve();
+      });
+    });
+    this.terminating.add(gone);
+    void gone.then(() => this.terminating.delete(gone));
   }
 
   private applyExternal(ticket: number, ids: string[]): void {
@@ -322,6 +359,7 @@ export class AsideAgent extends EventEmitter<{ event: [AgentEvent]; state: [] }>
         child.kill('SIGTERM');
         killTimer = setTimeout(() => child.kill('SIGKILL'), KILL_GRACE_MS);
         killTimer.unref();
+        this.trackTermination(child);
         reject(new Error(`aside ${args.join(' ')} ${reason}`));
       };
       const onAbort = () => cancel('cancelled');

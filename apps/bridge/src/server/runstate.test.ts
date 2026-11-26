@@ -658,3 +658,133 @@ test('(n) overlapping Stops: first fails, second terminates the run -> done.stop
   assert.equal(ev.exitCode, 1);
   assert.equal(ev.stopped, true, 'successful overlapping Stop must keep the stopped attribution');
 });
+
+// ------------------------------------------------------------------ attempt 3 (review a2 required changes)
+
+const cliCalls = (logPath: string): string[][] =>
+  existsSync(logPath) ? readFileSync(logPath, 'utf8').trim().split('\n').filter(Boolean).map((l) => JSON.parse(l) as string[]) : [];
+
+test('(o) bridge shutdown completes stubborn fallback child termination before it resolves', { timeout: 10000 }, async (t) => {
+  const { hub, asideHome } = createFixtureHub(t, {
+    withDb: false,
+    script: (home) => `
+      const fs = require('node:fs');
+      const path = require('node:path');
+      process.on('SIGTERM', () => {}); // ignores SIGTERM: only the SIGKILL escalation ends it
+      fs.appendFileSync(path.join(${JSON.stringify(home)}, 'list.pids'), process.pid + '\\n');
+      setTimeout(() => process.exit(0), 20000);
+    `,
+  });
+  const pids = () => (existsSync(join(asideHome, 'list.pids')) ? readFileSync(join(asideHome, 'list.pids'), 'utf8').split('\n').filter(Boolean).map(Number) : []);
+  t.after(() => {
+    for (const pid of pids()) if (pidAlive(pid)) process.kill(pid, 'SIGKILL');
+  });
+
+  connectClient(hub);
+  await waitFor(() => pids().length === 1, 3000, 'fallback child');
+  const pid = pids()[0]!;
+  await hub.shutdown();
+  assert.equal(pidAlive(pid), false, 'fallback child must be terminated by the time shutdown resolves');
+});
+
+test('(p) concurrent handbacks on an idle session start at most one resume; the other steers', { timeout: 8000 }, async (t) => {
+  const { hub, asideHome } = createFixtureHub(t, {
+    rows: [{ id: 'sessHand00001', status: 'idle' }],
+    script: (home) => `
+      const fs = require('node:fs');
+      const path = require('node:path');
+      const home = ${JSON.stringify(home)};
+      const args = process.argv.slice(2);
+      fs.appendFileSync(path.join(home, 'cli.log'), JSON.stringify(args) + '\\n');
+      if (args[1] === 'resume') {
+        const iv = setInterval(() => { if (fs.existsSync(path.join(home, 'release'))) { clearInterval(iv); process.exit(0); } }, 20);
+      } else process.exit(0);
+    `,
+  });
+  const logPath = join(asideHome, 'cli.log');
+  const results = await Promise.all([
+    hub.handlers['agent.handback']({} as ClientSession, { sessionId: 'sessHand00001' }),
+    hub.handlers['agent.handback']({} as ClientSession, { sessionId: 'sessHand00001' }),
+  ]);
+  const done = results[0]!.runId ?? results[1]!.runId;
+  const resumes = () => cliCalls(logPath).filter((a) => a[1] === 'resume');
+  await waitFor(() => cliCalls(logPath).length >= 2, 3000, 'both handback commands');
+  assert.equal(resumes().length, 1, `exactly one resume expected, got ${JSON.stringify(cliCalls(logPath))}`);
+  assert.equal(cliCalls(logPath).filter((a) => a[1] === 'steer').length, 1, 'the second handback steers the owned run');
+  assert.equal(results.filter((r) => r.runId).length, 1);
+  const finished = waitForEvent(hub, (e) => e.runId === done && e.kind === 'done');
+  writeFileSync(join(asideHome, 'release'), '1');
+  await finished;
+});
+
+test('(q) shutdown during the handback lookup sends no action command', { timeout: 10000 }, async (t) => {
+  const { hub, asideHome } = createFixtureHub(t, {
+    withDb: false,
+    script: (home) => `
+      const fs = require('node:fs');
+      const path = require('node:path');
+      const home = ${JSON.stringify(home)};
+      const args = process.argv.slice(2);
+      fs.appendFileSync(path.join(home, 'cli.log'), JSON.stringify(args) + '\\n');
+      if (args[1] === 'list') {
+        setTimeout(() => { console.log(JSON.stringify({ sessions: [{ id: 'sessHand00002', status: 'idle' }] })); process.exit(0); }, 3000);
+      } else process.exit(0);
+    `,
+  });
+  const logPath = join(asideHome, 'cli.log');
+  const handback = hub.handlers['agent.handback']({} as ClientSession, { sessionId: 'sessHand00002' });
+  handback.catch(() => {});
+  await waitFor(() => cliCalls(logPath).some((a) => a[1] === 'list'), 3000, 'handback lookup to start');
+  await hub.shutdown();
+  await handback.catch(() => {});
+  await new Promise((r) => setTimeout(r, 200));
+  assert.deepEqual(
+    cliCalls(logPath).filter((a) => a[1] !== 'list'),
+    [],
+    'no resume/steer may be spawned after shutdown',
+  );
+});
+
+test('(r) steer/queue never act on a lookup sampled before a completed Stop', { timeout: 10000 }, async (t) => {
+  const { hub, asideHome } = createFixtureHub(t, {
+    withDb: false,
+    script: (home) => `
+      const fs = require('node:fs');
+      const path = require('node:path');
+      const home = ${JSON.stringify(home)};
+      const args = process.argv.slice(2);
+      fs.appendFileSync(path.join(home, 'cli.log'), JSON.stringify(args) + '\\n');
+      if (args[1] === 'list') {
+        const status = fs.existsSync(path.join(home, 'stopped')) ? 'idle' : 'running'; // sampled at start
+        let first = true;
+        try { fs.writeFileSync(path.join(home, 'list1'), '1', { flag: 'wx' }); } catch { first = false; }
+        const out = () => { console.log(JSON.stringify({ sessions: [{ id: 'sessStop00001', status }] })); process.exit(0); };
+        if (!first) out();
+        else { const iv = setInterval(() => { if (fs.existsSync(path.join(home, 'release'))) { clearInterval(iv); out(); } }, 20); }
+      } else if (args[1] === 'stop') {
+        fs.writeFileSync(path.join(home, 'stopped'), '1');
+        process.exit(0);
+      } else process.exit(0);
+    `,
+  });
+  const logPath = join(asideHome, 'cli.log');
+  const early = hub.handlers['agent.steer']({} as ClientSession, { sessionId: 'sessStop00001', prompt: 'early' });
+  early.catch(() => {});
+  await waitFor(() => existsSync(join(asideHome, 'list1')), 3000, 'pre-Stop lookup to start');
+  await hub.handlers['agent.stop']({} as ClientSession, { sessionId: 'sessStop00001' });
+  const lateSteer = hub.handlers['agent.steer']({} as ClientSession, { sessionId: 'sessStop00001', prompt: 'late steer' });
+  const lateQueue = hub.handlers['agent.queue']({} as ClientSession, { sessionId: 'sessStop00001', prompt: 'late queue' });
+  lateSteer.catch(() => {});
+  lateQueue.catch(() => {});
+  await new Promise((r) => setTimeout(r, 100));
+  writeFileSync(join(asideHome, 'release'), '1');
+  const notRunning = { code: 'agent_failed', message: 'Session is not running — send it as a follow-up' };
+  await assert.rejects(lateSteer, notRunning);
+  await assert.rejects(lateQueue, notRunning);
+  await assert.rejects(early, notRunning);
+  assert.deepEqual(
+    cliCalls(logPath).filter((a) => a[1] === 'steer' || a[1] === 'queue'),
+    [],
+    'no action CLI call may follow a lookup that predates the completed Stop',
+  );
+});

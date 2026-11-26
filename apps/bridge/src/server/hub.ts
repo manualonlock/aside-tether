@@ -102,7 +102,7 @@ export class Hub {
     this.syncAgentPoll();
     this.skills.stop();
     for (const s of this.sessions) s.close('shutdown');
-    this.agent.shutdown();
+    await this.agent.shutdown();
     await this.driver?.close().catch(() => {});
   }
 
