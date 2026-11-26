@@ -55,6 +55,7 @@ for (const paired of [false, true]) {
       add: (client: ClientSession) => { session = client; },
       remove: removed,
       snapshot: () => [],
+      onClientAuthed: () => {},
     } as unknown as Hub, () => {});
     t.after(() => { bridge.close(); });
     const listening = once(bridge, 'listening');

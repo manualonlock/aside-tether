@@ -11,6 +11,7 @@ interface Run {
   sessionId?: string;
   seq: number;
   stdout: string;
+  stopRequested?: boolean;
 }
 
 /** Replay budget across runs. Every active run keeps its started event. */
@@ -28,6 +29,9 @@ export class AsideAgent extends EventEmitter<{ event: [AgentEvent] }> {
   private runs = new Map<string, Run>();
   private history: AgentEvent[] = [];
   private store: SessionStore;
+  private externalRunningIds: string[] = [];
+  private externalRefreshInFlight: Promise<string[]> | null = null;
+  private closed = false;
 
   constructor(opts: { asideBin: string; profile: string | null; asideHome: string }) {
     super();
@@ -87,13 +91,67 @@ export class AsideAgent extends EventEmitter<{ event: [AgentEvent] }> {
       const answer = run.stdout.trim();
       if (answer) this.push(run, 'answer', { text: answer });
       this.runs.delete(id);
-      this.push(run, 'done', { exitCode: code ?? -1 });
+      const dbStatus = run.sessionId ? this.readStoreStatus(run.sessionId) : null;
+      const stopped = Boolean(run.stopRequested || dbStatus === 'interrupted');
+      this.push(run, 'done', { exitCode: code ?? -1, ...(stopped ? { stopped: true } : {}) });
     });
     return id;
   }
 
+  tryRefreshExternalSync(): boolean {
+    if (!this.store.available) return false;
+    try {
+      this.externalRunningIds = this.store.runningIds();
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  async refreshExternalRunningIds(): Promise<string[]> {
+    if (this.closed) return this.externalRunningIds;
+    if (this.tryRefreshExternalSync()) return this.externalRunningIds;
+    if (this.externalRefreshInFlight) return this.externalRefreshInFlight;
+    const pending = (async () => {
+      try {
+        const out = JSON.parse(await this.cli(['session', 'list', '--json'])) as { sessions?: { id?: unknown; status?: unknown }[] };
+        if (Array.isArray(out.sessions)) {
+          this.externalRunningIds = out.sessions
+            .filter((s): s is { id: string; status: string } => typeof s?.id === 'string' && s.status === 'running')
+            .map((s) => s.id);
+        }
+      } catch {
+        // Keep the last known set on fallback error (never falsely clear).
+      }
+      return this.externalRunningIds;
+    })();
+    this.externalRefreshInFlight = pending;
+    try {
+      return await pending;
+    } finally {
+      if (this.externalRefreshInFlight === pending) this.externalRefreshInFlight = null;
+    }
+  }
+
+  state(opts: { refreshSync?: boolean } = {}): { runningSessionIds: string[]; activeRunIds: string[] } {
+    if (opts.refreshSync) this.tryRefreshExternalSync();
+    const running = new Set<string>(this.externalRunningIds);
+    for (const r of this.runs.values()) {
+      if (r.sessionId && !r.stopRequested) running.add(r.sessionId);
+    }
+    return {
+      runningSessionIds: [...running].sort(),
+      activeRunIds: [...this.runs.keys()].sort(),
+    };
+  }
+
   isRunning(sessionId: string): boolean {
-    return [...this.runs.values()].some((r) => r.sessionId === sessionId);
+    return this.state({ refreshSync: true }).runningSessionIds.includes(sessionId);
+  }
+
+  async isSessionRunning(sessionId: string): Promise<boolean> {
+    await this.refreshExternalRunningIds();
+    return this.state().runningSessionIds.includes(sessionId);
   }
 
   steer(sessionId: string, prompt: string): Promise<string> {
@@ -104,8 +162,20 @@ export class AsideAgent extends EventEmitter<{ event: [AgentEvent] }> {
     return this.cli(['session', 'queue', sessionId, '--', prompt]);
   }
 
-  stop(sessionId: string): Promise<string> {
-    return this.cli(['session', 'stop', sessionId]);
+  async stop(sessionId: string): Promise<string> {
+    const affected: Run[] = [];
+    for (const r of this.runs.values()) {
+      if (r.sessionId === sessionId && !r.stopRequested) {
+        r.stopRequested = true;
+        affected.push(r);
+      }
+    }
+    try {
+      return await this.cli(['session', 'stop', sessionId]);
+    } catch (e) {
+      for (const r of affected) r.stopRequested = false;
+      throw e;
+    }
   }
 
   /**
@@ -114,7 +184,7 @@ export class AsideAgent extends EventEmitter<{ event: [AgentEvent] }> {
    */
   async handback(sessionId: string, note?: string): Promise<string | null> {
     const prompt = `The user has completed the manual step in the browser${note ? `: ${note}` : ''}. Check the current page state and continue the task.`;
-    if (this.isRunning(sessionId)) {
+    if (await this.isSessionRunning(sessionId)) {
       await this.steer(sessionId, prompt);
       return null;
     }
@@ -152,9 +222,19 @@ export class AsideAgent extends EventEmitter<{ event: [AgentEvent] }> {
   }
 
   shutdown(): void {
+    this.closed = true;
     // Runs keep going inside Aside even if the CLI dies; we only stop watching them.
     for (const r of this.runs.values()) r.child.kill('SIGTERM');
     this.store.close();
+  }
+
+  private readStoreStatus(sessionId: string): string | null {
+    if (!this.store.available) return null;
+    try {
+      return this.store.status(sessionId);
+    } catch {
+      return null;
+    }
   }
 
   private push(run: Run, kind: AgentEvent['kind'], extra: Partial<AgentEvent> = {}): void {
@@ -176,7 +256,10 @@ export class AsideAgent extends EventEmitter<{ event: [AgentEvent] }> {
       const timer = setTimeout(() => child.kill('SIGTERM'), timeoutMs);
       child.stdout.on('data', (d) => (out += d));
       child.stderr.on('data', (d) => (err += d));
-      child.on('error', reject);
+      child.on('error', (e) => {
+        clearTimeout(timer);
+        reject(e);
+      });
       child.on('close', (code) => {
         clearTimeout(timer);
         if (code === 0 && !/^Error:[^\r\n]*$/.test(out.trim())) resolve(out);

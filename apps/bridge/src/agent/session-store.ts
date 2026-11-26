@@ -15,6 +15,16 @@ interface Row {
   updated_at: number;
 }
 
+// CLI runs (including Beside's) are stored ephemeral while `aside settings save-sessions` is
+// off, which hides them from Aside's sidebar. They are still real, resumable sessions: keep them.
+// REPL/MCP sessions (incl. the bridge's own browser driver) are incognito plumbing, not chats.
+const VISIBLE_WHERE = [
+  'archived_at IS NULL',
+  'parent_id IS NULL',
+  'incognito = 0',
+  "(ephemeral = 0 OR json_extract(trigger, '$.source') = 'cli')",
+];
+
 /**
  * Reads the session list straight from Aside's `state.db` (read-only). One query gives what
  * `aside session list` lacks (profile, model, anchor tab) without N `session inspect` calls.
@@ -34,15 +44,7 @@ export class SessionStore {
 
   list(opts: { profileId?: string; limit: number; offset: number }): { items: AgentSessionSummary[]; hasMore: boolean } {
     this.db ??= new DatabaseSync(this.path, { readOnly: true });
-    // CLI runs (including Beside's) are stored ephemeral while `aside settings save-sessions` is
-    // off, which hides them from Aside's sidebar. They are still real, resumable sessions: keep them.
-    // REPL/MCP sessions (incl. the bridge's own browser driver) are incognito plumbing, not chats.
-    const where = [
-      'archived_at IS NULL',
-      'parent_id IS NULL',
-      'incognito = 0',
-      "(ephemeral = 0 OR json_extract(trigger, '$.source') = 'cli')",
-    ];
+    const where = [...VISIBLE_WHERE];
     const params: (string | number)[] = [];
     if (opts.profileId) {
       where.push("json_extract(browser_binding, '$.profileId') = ?");
@@ -58,6 +60,20 @@ export class SessionStore {
       .all(...params, opts.limit + 1, opts.offset) as unknown as Row[];
     const hasMore = rows.length > opts.limit;
     return { items: rows.slice(0, opts.limit).map(toSummary), hasMore };
+  }
+
+  runningIds(): string[] {
+    this.db ??= new DatabaseSync(this.path, { readOnly: true });
+    const rows = this.db
+      .prepare(`SELECT id FROM sessions WHERE ${[...VISIBLE_WHERE, "status = 'running'"].join(' AND ')} ORDER BY updated_at DESC`)
+      .all() as unknown as { id: string }[];
+    return rows.map((r) => r.id);
+  }
+
+  status(sessionId: string): string | null {
+    this.db ??= new DatabaseSync(this.path, { readOnly: true });
+    const row = this.db.prepare('SELECT status FROM sessions WHERE id = ?').get(sessionId) as unknown as { status: string } | undefined;
+    return row?.status ?? null;
   }
 
   close(): void {

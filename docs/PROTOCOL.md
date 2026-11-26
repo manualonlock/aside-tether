@@ -12,7 +12,7 @@ phone                                   bridge
   │── upgrade /ws ─────────────────────►│  Origin == Host?  Tailscale user allowed?  (else HTTP 403)
   │── {t:'hello', protocol:1, token} ──►│  within 5 s, else close 4003
   │◄─ {t:'welcome', capabilities, user} ┤  bad token → close 4001, protocol mismatch → 4002
-  │◄─ driver.state, tabs.state, page.state, dialog.open*, agent.event* (snapshot/replay)
+  │◄─ driver.state, tabs.state, page.state, dialog.open*, agent.event*, agent.state (snapshot/replay)
   │── {t:'view.start', id, viewport} ──►│
   │◄─ {t:'result', id, ok, data:{streamId, tabId}}
   │◄─ {t:'view.started', streamId, …}   │
@@ -104,7 +104,8 @@ When `capabilities.touch` is `false` (REPL driver), the client sends a tap as `s
 | `tabs.state` | `tabs: TabInfo[]` |
 | `page.state` | `page: {tabId, url, title, loading, canGoBack, canGoForward}` |
 | `dialog.open` / `dialog.closed` | `dialog: {id, type, message, defaultPrompt?, url}` / `dialogId` |
-| `agent.event` | `event: {runId, sessionId?, seq, ts, kind:'started'\|'session'\|'log'\|'answer'\|'done'\|'error', text?, exitCode?, meta?}`. On `started`, `text` is the prompt as the user typed it and `meta` holds the run options. |
+| `agent.event` | `event: {runId, sessionId?, seq, ts, kind:'started'\|'session'\|'log'\|'answer'\|'done'\|'error', text?, exitCode?, stopped?, meta?}`. On `started`, `text` is the prompt as the user typed it and `meta` holds the run options. On `done`, `stopped: true` marks a user-stopped or interrupted run. |
+| `agent.state` | `runningSessionIds: string[], activeRunIds: string[]`. `runningSessionIds` is the union of Aside sessions with `status = 'running'` and live runs in this bridge that already have a `sessionId`; `activeRunIds` are run ids whose CLI child is alive in this bridge. Sent in the connect snapshot (after replayed `agent.event`s) and whenever either set changes. |
 | `error` | `error: {code, message}` (not fatal) |
 
 ## 6. Session images over HTTP

@@ -195,6 +195,8 @@ export interface AgentEvent {
   kind: AgentEventKind;
   text?: string;
   exitCode?: number;
+  /** On `done`: true when the run ended due to a stop request or interruption. */
+  stopped?: boolean;
   /** On `started`: the options the run was launched with. */
   meta?: RunMeta;
 }
@@ -326,6 +328,8 @@ export type ServerMessage =
   | { t: 'dialog.open'; dialog: DialogInfo }
   | { t: 'dialog.closed'; dialogId: string }
   | { t: 'agent.event'; event: AgentEvent }
+  /** Authoritative running sessions (Aside status ∪ live bridge runs) and alive CLI runs in this bridge. */
+  | { t: 'agent.state'; runningSessionIds: string[]; activeRunIds: string[] }
   /** Sent on connect and whenever the browser driver changes; capabilities supersede the ones in `welcome`. */
   | {
       t: 'driver.state';

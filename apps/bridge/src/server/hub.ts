@@ -25,6 +25,9 @@ import { RequestError, type ClientSession } from './client-session.ts';
 type Handlers = { [T in RequestType]: (s: ClientSession, p: RequestParams<T>) => Promise<RequestResult<T>> };
 type ValidatedProfile = { profileId: string; order: number };
 
+const AGENT_STATE_POLL_MS = 2_000;
+const NOT_RUNNING_MSG = 'Session is not running — send it as a follow-up';
+
 /**
  * Process-wide state: one browser driver, one agent wrapper, many phone sockets.
  * All viewers share the single stream (last view.start/resize decides the viewport);
@@ -40,6 +43,8 @@ export class Hub {
   private driverDetail: string | undefined;
   private sessions = new Set<ClientSession>();
   private closing = false;
+  private agentPollTimer: NodeJS.Timeout | null = null;
+  private lastAgentStateKey: string | null = null;
   /** Profile the REPL driver is (or will be) connected to; tabs and stream follow it. */
   private browserProfileId: string | null;
   private profileGeneration = 0;
@@ -66,7 +71,10 @@ export class Hub {
     this.cfg = cfg;
     this.log = log;
     this.agent = new AsideAgent({ asideBin: cfg.asideBin, profile: cfg.asideProfile, asideHome: cfg.asideHome });
-    this.agent.on('event', (event) => this.broadcast({ t: 'agent.event', event }));
+    this.agent.on('event', (event) => {
+      this.broadcast({ t: 'agent.event', event });
+      if (event.kind === 'session' || event.kind === 'done') this.triggerAgentStateRefresh();
+    });
     this.browserProfileId = cfg.asideProfile;
     this.profiles = new ProfileCatalog(cfg.asideBin);
     this.models = new ModelCatalog(cfg.asideHome);
@@ -84,6 +92,7 @@ export class Hub {
     this.closing = true;
     this.settleProfileWaiters(new RequestError('driver_unavailable', 'bridge is shutting down'));
     this.refreshDemand();
+    this.syncAgentPoll();
     this.skills.stop();
     for (const s of this.sessions) s.close('shutdown');
     this.agent.shutdown();
@@ -94,14 +103,25 @@ export class Hub {
     return this.driver?.capabilities ?? { driver: 'repl', touch: false, dialogs: false, mobileEmulation: false, maxFps: 0, agent: true };
   }
 
+  get agentPollActive(): boolean {
+    return this.agentPollTimer !== null;
+  }
+
   // ---------------------------------------------------------------- sessions
 
   add(s: ClientSession): void {
     this.sessions.add(s);
+    this.syncAgentPoll();
+  }
+
+  onClientAuthed(): void {
+    this.syncAgentPoll();
+    if (this.hasAuthedClient()) void this.refreshAgentState();
   }
 
   remove(s: ClientSession): void {
     this.sessions.delete(s);
+    this.syncAgentPoll();
     this.refreshDemand();
     if (![...this.sessions].some((x) => x.viewing)) void this.driver?.stopStream().catch(() => {});
   }
@@ -113,7 +133,17 @@ export class Hub {
     if (this.page) out.push({ t: 'page.state', page: this.page });
     for (const dialog of this.dialogs.values()) out.push({ t: 'dialog.open', dialog });
     for (const event of this.agent.replay()) out.push({ t: 'agent.event', event });
+    const state = this.agent.state({ refreshSync: true });
+    if (this.lastAgentStateKey === null) this.lastAgentStateKey = agentStateKey(state);
+    out.push({ t: 'agent.state', ...state });
     return out;
+  }
+
+  async refreshAgentState(): Promise<void> {
+    if (this.closing) return;
+    await this.agent.refreshExternalRunningIds();
+    if (this.closing) return;
+    this.emitAgentStateIfChanged();
   }
 
   broadcast(msg: ServerMessage): void {
@@ -181,6 +211,7 @@ export class Hub {
         display: p.prompt,
         meta: { ...opts, skills: p.skills, tabRefs: tabs.length ? tabs.map(({ id, title, url }) => ({ id, title, url })) : undefined },
       });
+      this.triggerAgentStateRefresh();
       // Tabs follow the profile the agent works in, so the user can watch and take over.
       if (profile && this.cfg.driver !== 'cdp' && this.driver?.kind !== 'cdp') {
         void this.switchProfile(profile).catch((e) => this.log(`profile switch failed: ${(e as Error).message}`));
@@ -190,24 +221,37 @@ export class Hub {
     'agent.steer': async (_s, p) => {
       validateSessionId(p.sessionId);
       validatePrompt(p.prompt);
+      if (!(await this.agent.isSessionRunning(p.sessionId))) {
+        this.emitAgentStateIfChanged();
+        throw new RequestError('agent_failed', NOT_RUNNING_MSG);
+      }
       await this.agent.steer(p.sessionId, buildPrompt(p.prompt, { tabs: this.resolveTabRefs(p.tabRefs) }));
+      await this.refreshAgentState();
       return {};
     },
     'agent.queue': async (_s, p) => {
       validateSessionId(p.sessionId);
       validatePrompt(p.prompt);
+      if (!(await this.agent.isSessionRunning(p.sessionId))) {
+        this.emitAgentStateIfChanged();
+        throw new RequestError('agent_failed', NOT_RUNNING_MSG);
+      }
       await this.agent.queue(p.sessionId, buildPrompt(p.prompt, { tabs: this.resolveTabRefs(p.tabRefs) }));
+      await this.refreshAgentState();
       return {};
     },
     'agent.stop': async (_s, p) => {
       validateSessionId(p.sessionId);
       await this.agent.stop(p.sessionId);
+      await this.refreshAgentState();
       return {};
     },
     'agent.handback': async (_s, p) => {
       validateSessionId(p.sessionId);
       if (p.note !== undefined && typeof p.note !== 'string') throw new RequestError('bad_request', 'note must be a string');
-      return { runId: await this.agent.handback(p.sessionId, p.note) };
+      const runId = await this.agent.handback(p.sessionId, p.note);
+      await this.refreshAgentState();
+      return { runId };
     },
     'agent.sessions': async (_s, p) => {
       validatePageNumber('limit', p.limit);
@@ -508,12 +552,54 @@ export class Hub {
     return { x: Math.round(clamp01(nx) * width), y: Math.round(clamp01(ny) * height) };
   }
 
+  private hasAuthedClient(): boolean {
+    return [...this.sessions].some((s) => s.authed);
+  }
+
+  private syncAgentPoll(): void {
+    const hasAuthed = this.hasAuthedClient();
+    if (this.closing || !hasAuthed) {
+      if (this.agentPollTimer) {
+        clearInterval(this.agentPollTimer);
+        this.agentPollTimer = null;
+      }
+      if (!hasAuthed) this.lastAgentStateKey = null;
+      return;
+    }
+    if (!this.agentPollTimer) {
+      this.agentPollTimer = setInterval(() => {
+        void this.refreshAgentState();
+      }, AGENT_STATE_POLL_MS);
+      this.agentPollTimer.unref();
+    }
+  }
+
+  private triggerAgentStateRefresh(): void {
+    if (this.closing) return;
+    if (this.agent.tryRefreshExternalSync()) {
+      this.emitAgentStateIfChanged();
+      return;
+    }
+    this.emitAgentStateIfChanged();
+    if (this.hasAuthedClient()) void this.refreshAgentState();
+  }
+
+  private emitAgentStateIfChanged(): void {
+    // Sample activeRunIds synchronously right before sending.
+    const state = this.agent.state();
+    const key = agentStateKey(state);
+    if (key === this.lastAgentStateKey) return;
+    this.lastAgentStateKey = key;
+    this.broadcast({ t: 'agent.state', ...state });
+  }
+
   private mustDriver(): BrowserDriver {
     if (!this.driver) throw new RequestError('driver_unavailable', `browser driver is ${this.driverStatus}${this.driverDetail ? `: ${this.driverDetail}` : ''}`);
     return this.driver;
   }
 }
 
+const agentStateKey = (s: { runningSessionIds: string[]; activeRunIds: string[] }) => JSON.stringify([s.runningSessionIds, s.activeRunIds]);
 const clamp01 = (n: number) => (Number.isFinite(n) ? Math.min(1, Math.max(0, n)) : 0);
 const clampInt = (n: number, lo: number, hi: number) => Math.min(hi, Math.max(lo, Math.round(Number(n) || lo)));
 
