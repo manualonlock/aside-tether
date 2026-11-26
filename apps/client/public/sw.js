@@ -10,7 +10,10 @@ self.addEventListener('fetch', (e) => {
   e.respondWith(
     fetch(e.request)
       .then((res) => {
-        if (res.ok && (url.pathname === '/' || url.pathname.startsWith('/assets/'))) {
+        // Never cache an error or the HTML shell under an asset path (a missing asset is not the app).
+        const asset = url.pathname.startsWith('/assets/');
+        const html = (res.headers.get('Content-Type') ?? '').startsWith('text/html');
+        if (res.ok && (url.pathname === '/' || (asset && !html))) {
           const copy = res.clone();
           caches.open(CACHE).then((c) => c.put(e.request, copy));
         }

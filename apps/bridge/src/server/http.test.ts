@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { once } from 'node:events';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { IncomingMessage, ServerResponse } from 'node:http';
 import { Socket } from 'node:net';
 import { tmpdir } from 'node:os';
@@ -104,5 +104,25 @@ test('file stream open errors close the response', { timeout: 1000 }, async (t) 
     fileServer.emit('request', req, res);
     await closed;
     assert.ok(res.destroyed);
+  }
+});
+
+test('SPA fallback serves index.html for navigation paths only; missing assets and files are 404', (t) => {
+  const clientDist = mkdtempSync(join(tmpdir(), 'beside-test-http-'));
+  t.after(() => rmSync(clientDist, { recursive: true, force: true }));
+  mkdirSync(join(clientDist, 'assets'));
+  writeFileSync(join(clientDist, 'index.html'), '<!doctype html>');
+  writeFileSync(join(clientDist, 'assets', 'app-1.js'), 'export {}');
+  const fileServer = createBridgeServer({ cfg: { clientDist, token: 'unit-test', allowedTailscaleUsers: [] } } as unknown as Hub, () => {});
+  const get = (path: string) => {
+    const req = request(path);
+    req.method = 'HEAD';
+    const res = new ServerResponse(req);
+    fileServer.emit('request', req, res);
+    return res.statusCode;
+  };
+  for (const path of ['/assets/app-1.js', '/', '/session/abc', '/settings']) assert.equal(get(path), 200, path);
+  for (const path of ['/assets/missing.js', '/assets/missing', '/assets/', '/missing.css', '/icon-512.png']) {
+    assert.equal(get(path), 404, path);
   }
 });

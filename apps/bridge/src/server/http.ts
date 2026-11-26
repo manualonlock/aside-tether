@@ -87,7 +87,11 @@ function serveStatic(root: string, req: IncomingMessage, res: ServerResponse): v
   if (!existsSync(root)) return text(res, 503, 'Client not built yet: run `npm run build`, or use `npm run dev` and open the Vite URL.');
   let file = normalize(join(root, pathname));
   if (!file.startsWith(root + sep) && file !== root) return text(res, 400, 'bad path');
-  if (!existsSync(file) || statSync(file).isDirectory()) file = join(root, 'index.html'); // SPA fallback
+  if (!existsSync(file) || statSync(file).isDirectory()) {
+    // SPA fallback for app routes only: a missing asset or file must not come back as the HTML shell.
+    if (pathname.startsWith('/assets/') || extname(pathname) !== '') return text(res, 404, 'not found');
+    file = join(root, 'index.html');
+  }
   const hashed = file.includes(`${sep}assets${sep}`);
   res.writeHead(200, {
     'Content-Type': MIME[extname(file)] ?? 'application/octet-stream',
