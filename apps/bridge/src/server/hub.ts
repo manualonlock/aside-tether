@@ -53,6 +53,7 @@ export class Hub {
   private viewport: Viewport | null = null;
   private frameViewport = { width: 0, height: 0 };
   private freshStream = false;
+  private demandTimer: NodeJS.Timeout | undefined;
 
   private tabs: TabInfo[] = [];
   private page: PageState | null = null;
@@ -78,6 +79,7 @@ export class Hub {
 
   async shutdown(): Promise<void> {
     this.closing = true;
+    this.refreshDemand();
     this.skills.stop();
     for (const s of this.sessions) s.close('shutdown');
     this.agent.shutdown();
@@ -322,17 +324,26 @@ export class Hub {
       this.setDriverState('connecting');
       try {
         const d = await connectDriver(this.cfg, this.log, this.browserProfileId);
-        this.wire(d);
-        this.driver = d;
-        this.setDriverState('ready');
-        this.tabs = await d.listTabs().catch(() => []);
-        this.broadcast({ t: 'tabs.state', tabs: this.tabs });
-        await new Promise<void>((resolve) => d.once('down', (err) => {
+        if (this.closing) {
+          await d.close();
+          return;
+        }
+        const down = new Promise<void>((resolve) => d.once('down', (err) => {
+          this.driver = null;
+          this.setDriverState('down', err.message);
+          this.endStream('driver_lost');
           this.log(`driver down: ${err.message}`);
           resolve();
         }));
-        this.driver = null;
-        this.endStream('driver_lost');
+        this.wire(d);
+        this.driver = d;
+        this.setDriverState('ready');
+        const tabs = await Promise.race([d.listTabs().catch(() => []), down]);
+        if (tabs && this.driver === d) {
+          this.tabs = tabs;
+          this.broadcast({ t: 'tabs.state', tabs });
+        }
+        await down;
         delay = 1000;
         if (this.switchingProfile) {
           this.switchingProfile = false;
@@ -342,6 +353,7 @@ export class Hub {
         this.setDriverState('down', (e as Error).message);
         this.log(`driver connect failed: ${(e as Error).message} (retry in ${delay / 1000}s)`);
       }
+      if (this.closing) return;
       await new Promise((r) => setTimeout(r, delay));
       delay = Math.min(delay * 2, 30_000);
     }
@@ -412,6 +424,7 @@ export class Hub {
       s.send({ t: 'view.stopped', streamId: this.streamId, reason });
     }
     this.streamTabId = null;
+    this.refreshDemand();
   }
 
   private onFrame(f: RawFrame): void {
@@ -435,7 +448,19 @@ export class Hub {
   }
 
   private refreshDemand(): void {
-    this.driver?.setFrameDemand([...this.sessions].some((s) => s.viewing && s.pump.hasCapacity()));
+    clearTimeout(this.demandTimer);
+    this.demandTimer = undefined;
+    const d = this.driver;
+    if (!d || this.closing) return;
+    const viewers = [...this.sessions].filter((s) => s.viewing);
+    const now = Date.now();
+    const wanted = viewers.some((s) => s.pump.hasCapacity(now));
+    d.setFrameDemand(wanted);
+    if (wanted || d.kind !== 'repl' || !this.streamTabId || viewers.length === 0) return;
+
+    // A paused pull driver gets no further frames to trigger an ACK-window or socket check.
+    const wait = Math.min(...viewers.map((s) => s.pump.capacityRetryMs(now)));
+    this.demandTimer = setTimeout(() => this.refreshDemand(), wait).unref();
   }
 
   private toCss(nx: number, ny: number): { x: number; y: number } {

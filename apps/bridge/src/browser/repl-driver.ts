@@ -4,6 +4,7 @@ import { normalizeUrl, type BrowserDriver, type DriverEvents, type DriverInput, 
 import { McpStdioClient } from './mcp-stdio.ts';
 
 const MARK = '@@BESIDE@@';
+const HELPER_MISSING = /^(?:MCP error:\s*)?(?:Error:\s*)?(?:ReferenceError:\s*)?['"`]?__beside['"`]?\s+is not defined\b/im;
 const TAB_POLL_MS = 3000;
 /**
  * A screenshot normally takes 20-70 ms. Some tabs stop drawing and never answer one; without
@@ -18,11 +19,34 @@ const SHOT_TIMEOUT_MS = 3000;
 const NEW_TAB_URL = 'https://www.google.com/';
 
 /**
- * Persistent REPL-side helpers. Installed once per `aside mcp` process; the REPL keeps one
- * top-level scope, so everything lives on globalThis.__beside and calls stay in block scope.
+ * Persistent REPL-side helpers. Installed for each REPL isolate; the REPL keeps one
+ * top-level scope, so the helpers live on globalThis and calls stay in block scope.
  */
 const BOOTSTRAP = `
-globalThis.__beside ??= { pg: null, dialogs: [], dialogSeq: 0, open: new Map() };
+globalThis.__beside ??= { pg: null, dialogs: [], dialogSeq: 0, open: new Map(), titles: new WeakMap(), viewportPending: false };
+// Page handles and their listeners can outlive the helper.
+globalThis.__besideHookedPages ??= new WeakSet();
+__beside.hasDialog = (pg) => __beside.dialogs.some((dialog) => dialog.pg === pg);
+__beside.pageState = async (pg) => {
+  // A dialog can open during title(), which has no timeout option.
+  if (!__beside.hasDialog(pg)) {
+    let timer;
+    try {
+      const title = await Promise.race([pg.title().catch(() => undefined), new Promise((resolve) => { timer = setTimeout(resolve, 500); })]);
+      if (title !== undefined) __beside.titles.set(pg, title);
+    } finally { clearTimeout(timer); }
+  }
+  return { url: pg.url(), title: __beside.titles.get(pg) ?? '' };
+};
+__beside.prepareViewport = async (pg, viewport) => {
+  if (!__beside.viewportPending || __beside.hasDialog(pg)) return;
+  try { await pg.setViewportSize(viewport); }
+  catch (e) { if (__beside.hasDialog(pg)) return; throw e; }
+  __beside.viewportPending = false;
+  if (!__beside.hasDialog(pg)) {
+    try { await pg.bringToFront?.(); } catch {}
+  }
+};
 // Tabs Chrome unloaded to save memory ("discarded") hang attachBrowserTab() on Page.enable for
 // 30 s+ and can stall the whole REPL. chrome.tabs.query() (allowed) tells which ones are asleep;
 // listBrowserTabs() ids differ, so match on url + windowId.
@@ -73,6 +97,7 @@ export class ReplDriver extends EventEmitter<DriverEvents> implements BrowserDri
   private lastTabsJson = '';
   private lastPageJson = '';
   private mouseAt: { x: number; y: number } | null = null;
+  private announcedDialogs = new Set<string>();
   /** Screenshot timeouts in a row for the current stream; kept across frame-loop restarts. */
   private failed = { stream: null as object | null, count: 0, told: false, reloaded: false };
 
@@ -87,21 +112,30 @@ export class ReplDriver extends EventEmitter<DriverEvents> implements BrowserDri
     const args = ['mcp', ...(this.profile ? ['--profile', this.profile] : [])];
     const mcp = await McpStdioClient.start(this.bin, args);
     this.mcp = mcp;
-    mcp.on('exit', (err) => {
-      this.mcp = null;
-      this.stream = null;
-      this.stopTabPolling();
-      this.emit('down', err);
-    });
-    await this.exec(BOOTSTRAP, 'Beside bridge setup');
+    mcp.once('exit', (err) => this.disconnect(mcp, err));
+    try {
+      await this.rawExec(mcp, BOOTSTRAP, 'Beside bridge setup');
+    } catch (err) {
+      this.disconnect(mcp, err as Error);
+      throw err;
+    }
+    if (this.mcp !== mcp) throw new Error('aside mcp not connected');
     this.startTabPolling();
   }
 
   async close(): Promise<void> {
-    this.stopTabPolling();
-    await this.stopStream().catch(() => {});
-    this.mcp?.close();
+    if (this.mcp) this.disconnect(this.mcp, new Error('aside mcp closed'));
+  }
+
+  private disconnect(mcp: McpStdioClient, err: Error): void {
+    if (this.mcp !== mcp) return;
     this.mcp = null;
+    this.stream = null;
+    this.demand = false;
+    this.stopTabPolling();
+    mcp.close();
+    this.clearAnnouncedDialogs();
+    this.emit('down', err);
   }
 
   listTabs(): Promise<TabInfo[]> {
@@ -140,13 +174,27 @@ export class ReplDriver extends EventEmitter<DriverEvents> implements BrowserDri
   }
 
   async startStream(opts: StreamOptions): Promise<{ tabId: string }> {
-    const target = opts.tabId ? JSON.stringify(opts.tabId) : 'null';
     const { id, url, title } = await this.queue.input(() => this.json<{ id: string; url: string; title: string }>(
-      `{
+      this.attachCode(opts),
+      'Attach tab for Beside',
+    ));
+    this.stream = { tabId: id, viewport: opts.viewport, quality: opts.quality, maxFps: Math.min(opts.maxFps, this.capabilities.maxFps) };
+    this.mouseAt = null;
+    // Show the new tab's address right away, before its first frame arrives.
+    this.publishPage({ tabId: id, url, title, loading: false, canGoBack: true, canGoForward: true });
+    this.kickLoop();
+    void this.refreshTabs();
+    return { tabId: id };
+  }
+
+  private attachCode(opts: Pick<StreamOptions, 'tabId' | 'viewport'>, restoring = false): string {
+    const target = opts.tabId ? JSON.stringify(opts.tabId) : 'null';
+    return `{
         const id = ${target};
         let tid = id;
         let pg = tid ? __beside.open.get(tid) : null;
-        if (!pg) {
+        if (${restoring}) pg = await __beside.attach(tid);
+        else if (!pg) {
           const all = await __beside.tabs();
           // "Active" needs a focused window, and an unfocused profile window has none: prefer the
           // active awake tab, then any awake tab. Never attach a sleeping tab: reopen its URL.
@@ -160,32 +208,31 @@ export class ReplDriver extends EventEmitter<DriverEvents> implements BrowserDri
             catch (e) { if (String(e).includes('ATTACH_TIMEOUT')) ({ pg, id: tid } = await __beside.wake(want.url)); else throw e; }
           }
         }
-        if (__beside.pg !== pg) {
-          __beside.pg = pg;
+        __beside.pg = pg;
+        if (!__besideHookedPages.has(pg)) {
+          __besideHookedPages.add(pg);
           pg.on('dialog', (d) => {
-            const dlgId = 'dlg-' + (++__beside.dialogSeq);
-            __beside.dialogs.push({ id: dlgId, type: d.type(), message: d.message(), defaultPrompt: d.defaultValue(), url: pg.url(), d });
+            const state = globalThis.__beside;
+            if (!state) return;
+            const dlgId = 'dlg-' + (++state.dialogSeq);
+            state.dialogs.push({ id: dlgId, type: d.type(), message: d.message(), defaultPrompt: d.defaultValue(), url: pg.url(), d, pg });
           });
         }
-        await pg.setViewportSize({ width: ${opts.viewport.width}, height: ${opts.viewport.height} });
-        try { await pg.bringToFront?.(); } catch {}
-        console.log('${MARK}' + JSON.stringify({ id: tid ?? pg.targetId ?? pg.url(), url: pg.url(), title: await pg.title().catch(() => '') }));
-      }`,
-      'Attach tab for Beside',
-    ));
-    this.stream = { tabId: id, viewport: opts.viewport, quality: opts.quality, maxFps: Math.min(opts.maxFps, this.capabilities.maxFps) };
-    this.mouseAt = null;
-    // Show the new tab's address right away, before its first frame arrives.
-    this.publishPage({ tabId: id, url, title, loading: false, canGoBack: true, canGoForward: true });
-    this.kickLoop();
-    void this.refreshTabs();
-    return { tabId: id };
+        __beside.viewportPending = true;
+        await __beside.prepareViewport(pg, { width: ${opts.viewport.width}, height: ${opts.viewport.height} });
+        console.log('${MARK}' + JSON.stringify({ id: tid ?? pg.targetId ?? pg.url(), ...await __beside.pageState(pg) }));
+      }`;
   }
 
   async updateViewport(viewport: Viewport): Promise<void> {
     if (!this.stream) return;
     this.stream.viewport = viewport;
-    await this.queue.input(() => this.exec(`await __beside.pg.setViewportSize({ width: ${viewport.width}, height: ${viewport.height} })`, 'Resize'));
+    await this.queue.input(() => this.exec(
+      `{ const pg = __beside.pg;
+         if (__beside.hasDialog(pg)) __beside.viewportPending = true;
+         else await pg.setViewportSize({ width: ${viewport.width}, height: ${viewport.height} }); }`,
+      'Resize',
+    ));
   }
 
   async stopStream(): Promise<void> {
@@ -257,21 +304,22 @@ export class ReplDriver extends EventEmitter<DriverEvents> implements BrowserDri
         'Answer dialog',
       ),
     );
+    this.announcedDialogs.delete(dialogId);
     this.emit('dialogClosed', dialogId);
   }
 
   // -------------------------------------------------------------------------
 
   private kickLoop(): void {
-    if (this.loopRunning || !this.stream || !this.demand) return;
+    if (this.loopRunning || !this.stream || !this.demand || !this.mcp) return;
     this.loopRunning = true;
     void this.frameLoop().finally(() => {
       this.loopRunning = false;
+      this.kickLoop();
     });
   }
 
   private async frameLoop(): Promise<void> {
-    const announced = new Set<string>();
     while (this.stream && this.demand && this.mcp) {
       const s = this.stream;
       const started = Date.now();
@@ -282,10 +330,15 @@ export class ReplDriver extends EventEmitter<DriverEvents> implements BrowserDri
         const out = await this.queue.frame(() =>
           this.exec(
             `{ const pg = __beside.pg;
-               const b = await pg.screenshot({ type: 'jpeg', quality: ${s.quality}, timeout: ${SHOT_TIMEOUT_MS} });
-               const meta = { url: pg.url(), title: await pg.title().catch(() => ''), dialogs: __beside.dialogs.map(({ d, ...rest }) => rest) };
+               let b;
+               await __beside.prepareViewport(pg, { width: ${s.viewport.width}, height: ${s.viewport.height} });
+               if (!__beside.hasDialog(pg)) {
+                 try { b = await pg.screenshot({ type: 'jpeg', quality: ${s.quality}, timeout: ${SHOT_TIMEOUT_MS} }); }
+                 catch (e) { if (!__beside.hasDialog(pg)) throw e; }
+               }
+               const meta = { ...await __beside.pageState(pg), dialogs: __beside.dialogs.map(({ d, pg, ...rest }) => rest) };
                console.log('${MARK}' + JSON.stringify(meta));
-               console.log('${MARK}' + b.toString('base64')); }`,
+               if (b) console.log('${MARK}' + b.toString('base64')); }`,
             'Frame',
             15_000,
           ),
@@ -300,8 +353,8 @@ export class ReplDriver extends EventEmitter<DriverEvents> implements BrowserDri
         // A frame in flight during a tab switch reads the new page: drop its state, not just its picture.
         if (this.stream === s) this.publishPage({ tabId: s.tabId, url: meta.url, title: meta.title, loading: false, canGoBack: true, canGoForward: true });
         for (const d of meta.dialogs ?? []) {
-          if (!announced.has(d.id)) {
-            announced.add(d.id);
+          if (!this.announcedDialogs.has(d.id)) {
+            this.announcedDialogs.add(d.id);
             this.emit('dialog', d);
           }
         }
@@ -342,7 +395,7 @@ export class ReplDriver extends EventEmitter<DriverEvents> implements BrowserDri
     const s = this.stream;
     if (!s) return null;
     const meta = await this.queue.input(() =>
-      this.json<{ url: string; title: string }>(`console.log('${MARK}' + JSON.stringify({ url: __beside.pg.url(), title: await __beside.pg.title() }))`, 'Page state'),
+      this.json<{ url: string; title: string }>(`console.log('${MARK}' + JSON.stringify(await __beside.pageState(__beside.pg)))`, 'Page state'),
     );
     const page = { tabId: s.tabId, url: meta.url, title: meta.title, loading: false, canGoBack: true, canGoForward: true };
     this.publishPage(page);
@@ -385,10 +438,39 @@ export class ReplDriver extends EventEmitter<DriverEvents> implements BrowserDri
   }
 
   private async exec(code: string, title: string, timeoutMs = 30_000): Promise<string> {
-    if (!this.mcp) throw new Error('aside mcp not connected');
-    const r = await this.mcp.callTool('repl', { title, code }, timeoutMs);
+    const mcp = this.mcp;
+    if (!mcp) throw new Error('aside mcp not connected');
+    try {
+      return await this.rawExec(mcp, code, title, timeoutMs);
+    } catch (err) {
+      if (!HELPER_MISSING.test((err as Error).message)) throw err;
+    }
+    // Recovery stays inside the current queue job so no other snippet sees a half-restored helper.
+    try {
+      await this.rawExec(mcp, BOOTSTRAP, 'Beside bridge setup');
+      this.clearAnnouncedDialogs();
+      if (this.stream) {
+        await this.rawExec(mcp, this.attachCode(this.stream, true), 'Attach tab for Beside');
+        this.mouseAt = null;
+      }
+      return await this.rawExec(mcp, code, title, timeoutMs);
+    } catch (err) {
+      this.disconnect(mcp, err as Error);
+      throw err;
+    }
+  }
+
+  private clearAnnouncedDialogs(): void {
+    for (const id of this.announcedDialogs) this.emit('dialogClosed', id);
+    this.announcedDialogs.clear();
+  }
+
+  private async rawExec(mcp: McpStdioClient, code: string, title: string, timeoutMs = 30_000): Promise<string> {
+    if (this.mcp !== mcp) throw new Error('aside mcp not connected');
+    const r = await mcp.callTool('repl', { title, code }, timeoutMs);
+    if (this.mcp !== mcp) throw new Error('aside mcp not connected');
     const text = r.content.filter((c) => c.type === 'text').map((c) => c.text ?? '').join('\n');
-    if (r.isError || /^Error: /m.test(text)) throw new Error(text.slice(0, 500));
+    if (r.isError || /^Error: /m.test(text) || HELPER_MISSING.test(text)) throw new Error(text.slice(0, 500));
     return text;
   }
 

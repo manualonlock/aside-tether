@@ -1,0 +1,99 @@
+#!/usr/bin/env node
+import { EventEmitter } from 'node:events';
+import { appendFileSync, existsSync, readFileSync, unlinkSync } from 'node:fs';
+import { createInterface } from 'node:readline';
+import { createContext, runInContext } from 'node:vm';
+
+const trace = (line) => appendFileSync(new URL('./trace', import.meta.url), line + '\n');
+const control = new URL('./control', import.meta.url);
+const tabs = ['a', 'b'].map((targetId) => ({ targetId, title: targetId, url: 'https://' + targetId + '.test', windowId: 1, active: targetId === 'a' }));
+let output = [];
+let context = newIsolate();
+let broken = false;
+let resetAfterSetup = false;
+let dialogOnShot = false;
+
+function newIsolate() {
+  const pages = tabs.map((tab) => Object.assign(new EventEmitter(), {
+    targetId: tab.targetId,
+    pending: false,
+    url: () => tab.url,
+    async title() {
+      if (this.pending) throw new Error('page.title timed out');
+      return tab.title;
+    },
+    async setViewportSize() {
+      if (this.pending) throw new Error('page.setViewportSize timed out');
+    },
+    async screenshot() {
+      if (dialogOnShot) {
+        dialogOnShot = false;
+        openDialog(this);
+      }
+      if (this.pending) throw new Error('page.screenshot timed out');
+      trace('picture ' + this.targetId);
+      return Buffer.from(this.targetId);
+    },
+    async reload() {
+      trace('reload ' + this.targetId);
+      if (this.pending) throw new Error('page.reload timed out');
+    },
+  }));
+  return createContext({
+    console: { log: (line) => output.push(String(line)) },
+    setTimeout,
+    clearTimeout,
+    listBrowserTabs: async () => tabs,
+    attachBrowserTab: async (id) => {
+      const pg = pages.find((page) => page.targetId === id);
+      if (!pg) throw new Error('Tab not found');
+      return pg;
+    },
+    chrome: { tabs: { query: async () => tabs } },
+  });
+}
+
+function openDialog(pg) {
+  pg.pending = true;
+  const answer = () => { pg.pending = false; };
+  trace('listeners ' + pg.listenerCount('dialog'));
+  pg.emit('dialog', {
+    type: () => 'confirm',
+    message: () => 'Continue?',
+    defaultValue: () => '',
+    accept: answer,
+    dismiss: answer,
+  });
+}
+
+for await (const line of createInterface({ input: process.stdin })) {
+  const { id, method, params } = JSON.parse(line);
+  if (id === undefined) continue;
+  let result = {};
+  if (method === 'tools/call') {
+    const { title, code } = params.arguments;
+    trace('call ' + title);
+    const command = existsSync(control) ? readFileSync(control, 'utf8') : null;
+    if (command && (command !== 'exit-on-list' || title === 'List tabs')) {
+      unlinkSync(control);
+      if (command === 'exit-on-list') process.exit(1);
+      if (command === 'delete-helper') delete context.__beside;
+      if (command === 'reset' || command === 'brick' || command === 'repeat-reset') context = newIsolate();
+      if (command === 'brick') broken = true;
+      if (command === 'repeat-reset') resetAfterSetup = true;
+      if (command === 'dialog') openDialog(context.__beside.pg);
+      if (command === 'dialog-on-shot') dialogOnShot = true;
+    }
+    output = [];
+    try {
+      if (broken && title === 'Beside bridge setup') throw new Error('setup failed');
+      await runInContext(`(async () => { ${code}\n })()`, context);
+      if (resetAfterSetup && title === 'Beside bridge setup') context = newIsolate();
+      result = { content: [{ type: 'text', text: output.join('\n') }] };
+    } catch (err) {
+      const error = err.name === 'ReferenceError' ? `ReferenceError: '${err.message.split(' ')[0]}' is not defined` : `Error: ${err.message}`;
+      result = { isError: true, content: [{ type: 'text', text: error }] };
+    }
+  }
+  process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id, result }) + '\n');
+}

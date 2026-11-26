@@ -43,6 +43,13 @@ export class FramePump {
     return this.inFlight.length < this.maxInFlight && this.sink.bufferedAmount() < this.maxBuffered;
   }
 
+  /** Delay until a full window expires, or a short recheck while the socket buffer drains. */
+  capacityRetryMs(now: number): number {
+    return this.inFlight.length >= this.maxInFlight
+      ? Math.max(1, this.ackTimeoutMs - (now - this.lastSentAt) + 1)
+      : 100;
+  }
+
   offer(streamId: number, seq: number, bytes: Uint8Array): void {
     if (streamId !== this.streamId) this.reset(streamId);
     if (this.hasCapacity()) this.transmit(seq, bytes);

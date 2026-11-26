@@ -1,0 +1,31 @@
+import assert from 'node:assert/strict';
+import { chmodSync, copyFileSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import type { TestContext } from 'node:test';
+import { setTimeout } from 'node:timers/promises';
+
+export const viewport = { width: 390, height: 700, dpr: 2, mobile: true };
+
+export function fakeRepl() {
+  const dir = mkdtempSync(join(tmpdir(), 'beside-test-repl-'));
+  const asideBin = join(dir, 'fake-repl.mjs');
+  const trace = join(dir, 'trace');
+  copyFileSync(new URL('./fake-repl.mjs', import.meta.url), asideBin);
+  chmodSync(asideBin, 0o700);
+  return {
+    dir,
+    asideBin,
+    command: (cmd: 'reset' | 'brick' | 'repeat-reset' | 'delete-helper' | 'dialog' | 'dialog-on-shot' | 'exit-on-list') => writeFileSync(join(dir, 'control'), cmd),
+    count: (entry: string) => existsSync(trace) ? readFileSync(trace, 'utf8').split('\n').filter((line) => line === entry).length : 0,
+    cleanup: () => rmSync(dir, { recursive: true, force: true }),
+  };
+}
+
+export async function waitFor(t: TestContext, condition: () => boolean, message: string, timeoutMs = 750): Promise<void> {
+  const deadline = performance.now() + timeoutMs;
+  while (!condition()) {
+    assert.ok(performance.now() < deadline, message);
+    await setTimeout(5, undefined, { signal: t.signal });
+  }
+}
