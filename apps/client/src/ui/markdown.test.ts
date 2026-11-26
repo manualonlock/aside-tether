@@ -13,6 +13,14 @@ test('inline image alt text keeps a bare URL literal', () => {
   assert.equal(renderMarkdown(`![${alt}](${imagePath})`), `<p>${imageButton(alt)}</p>`);
 });
 
+test('inline image alt text cannot add an event handler', () => {
+  const alt = 'shot https://e.example/onclick=alert(1)//';
+  const html = renderMarkdown(`![${alt}](${imagePath})`);
+  assert.equal(html, `<p>${imageButton(alt)}</p>`);
+  assert.equal([...html.matchAll(/<button\b/g)].length, 1);
+  assert.doesNotMatch(html.replace(/ aria-label="[^"]*"/g, ''), /\son\w+=/);
+});
+
 test('inline image alt text keeps bold markers and URLs literal', () => {
   const alt = '**bold** https://example.com';
   assert.equal(renderMarkdown(`![${alt}](${imagePath})`), `<p>${imageButton(alt)}</p>`);
@@ -42,4 +50,10 @@ test('a bare URL next to an inline image keeps both fragments', () => {
   const markdown = `https://example.com![shot](${imagePath})`;
   const link = '<a href="https://example.com" target="_blank" rel="noopener noreferrer">example.com</a>';
   assert.equal(renderMarkdown(markdown), `<p>${link}${imageButton('shot')}</p>`);
+});
+
+test('a linked inline image renders the image button inside the link', () => {
+  const markdown = `[![shot](${imagePath})](https://example.com)`;
+  assert.equal(renderMarkdown(markdown),
+    `<p><a href="https://example.com" target="_blank" rel="noopener noreferrer">${imageButton('shot')}</a></p>`);
 });

@@ -81,7 +81,10 @@ function inline(s: string): string {
       const escapedAlt = alt.replace(placeholder, (token, i: string) => codeSources[Number(i)] ?? token);
       return park(`<button type="button" class="inline-img" data-media="${escapeHtml(media)}" aria-label="Open image ${escapedAlt}"><span class="muted small">${escapedAlt || 'image'}</span></button>`);
     })
-    .replace(/\[([^\]]+)\]\((https?:\/\/[^\s)]+)\)/g, (_, text: string, href: string) => park(link(href, text)))
+    .replace(/\[([^\]]+)\]\((https?:\/\/[^\s)]+)\)/g, (_, text: string, href: string) => {
+      const label = text.replace(placeholder, (token, i: string) => parked[Number(i)] ?? token);
+      return park(link(href, label));
+    })
     // Bare URLs become short links (host + path) and stop at parked fragments.
     .replace(/https?:\/\/(?:(?!&(?:quot|#39|lt|gt);)[^\s<\u0000])+/g, (url: string) => {
       const trail = /[.,;:!?)\]]+$/.exec(url)?.[0] ?? '';
