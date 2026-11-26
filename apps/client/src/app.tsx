@@ -1,6 +1,7 @@
 import type { AgentEvent, AgentSessionSummary, DialogInfo, DriverKind, PageState, TabInfo, Viewport } from '@beside/protocol';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'preact/hooks';
 import { BridgeConnection, type ConnState } from './net/connection.ts';
+import { appendAgentEvent } from './state/agent-events.ts';
 import { useAgentOptions, useRunPrefs } from './state/options.ts';
 import { ChatSheet } from './ui/ChatSheet.tsx';
 import { DialogModal } from './ui/DialogModal.tsx';
@@ -122,9 +123,7 @@ function Remote({ token, onUnauthorized }: { token: string; onUnauthorized: () =
       }),
       conn.on('dialog.open', (m) => setDialogs((d) => [...d.filter((x) => x.id !== m.dialog.id), m.dialog])),
       conn.on('dialog.closed', (m) => setDialogs((d) => d.filter((x) => x.id !== m.dialogId))),
-      conn.on('agent.event', (m) =>
-        setEvents((evs) => (evs.some((e) => e.runId === m.event.runId && e.seq === m.event.seq) ? evs : [...evs, m.event].slice(-1000))),
-      ),
+      conn.on('agent.event', (m) => setEvents((evs) => appendAgentEvent(evs, m.event))),
       conn.on('error', (m) => notify(m.error.message)),
     ];
     conn.connect();

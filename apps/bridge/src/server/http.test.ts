@@ -1,10 +1,14 @@
 import assert from 'node:assert/strict';
+import { once } from 'node:events';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { IncomingMessage, ServerResponse } from 'node:http';
 import { Socket } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
+import { PROTOCOL_VERSION } from '@beside/protocol';
+import WebSocket from 'ws';
+import type { ClientSession } from './client-session.ts';
 import { createBridgeServer } from './http.ts';
 import type { Hub } from './hub.ts';
 
@@ -41,6 +45,44 @@ test('upgrade handler closes a socket when request-target parsing fails', () => 
   server.emit('upgrade', req, req.socket, Buffer.alloc(0));
   assert.ok(req.socket.destroyed);
 });
+
+for (const paired of [false, true]) {
+  test(`bridge rejects an over-limit WebSocket message ${paired ? 'after' : 'before'} hello and stays healthy`, { timeout: 3000 }, async (t) => {
+    let session: ClientSession | undefined;
+    const removed = t.mock.fn();
+    const bridge = createBridgeServer({
+      cfg: { token: 'unit-test', allowedTailscaleUsers: [] },
+      add: (client: ClientSession) => { session = client; },
+      remove: removed,
+      snapshot: () => [],
+    } as unknown as Hub, () => {});
+    t.after(() => { bridge.close(); });
+    const listening = once(bridge, 'listening');
+    bridge.listen(0, '127.0.0.1');
+    await listening;
+    const address = bridge.address();
+    assert.ok(address && typeof address !== 'string');
+    const ws = new WebSocket(`ws://127.0.0.1:${address.port}/ws`);
+    t.after(() => { ws.terminate(); });
+    await once(ws, 'open');
+    // Confirm the server has a handler before exercising the payload limit.
+    assert.ok(session?.['ws'].listenerCount('error'), 'client socket needs an error listener');
+    if (paired) {
+      const message = once(ws, 'message');
+      ws.send(JSON.stringify({ t: 'hello', protocol: PROTOCOL_VERSION, token: 'unit-test' }));
+      const [data] = await message;
+      assert.equal(JSON.parse(data.toString()).t, 'welcome');
+    }
+    const closed = once(ws, 'close');
+    ws.send(' '.repeat(300 * 1024));
+    assert.equal((await closed)[0], 1009);
+
+    const health = await fetch(`http://127.0.0.1:${address.port}/healthz`);
+    assert.equal(health.status, 200);
+    assert.deepEqual(await health.json(), { ok: true });
+    assert.equal(removed.mock.callCount(), 1);
+  });
+}
 
 test('file stream open errors close the response', { timeout: 1000 }, async (t) => {
   const clientDist = mkdtempSync(join(tmpdir(), 'beside-test-http-'));

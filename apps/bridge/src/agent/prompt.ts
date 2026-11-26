@@ -3,7 +3,7 @@ import type { TabInfo } from '@beside/protocol';
 const MODEL_REF = /^[a-z0-9][a-z0-9-]*\/[A-Za-z0-9][A-Za-z0-9._-]*$/;
 const EFFORTS = new Set(['off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'ultrabrowse']);
 const SKILL = /^[a-z0-9][a-z0-9._-]{0,63}$/i;
-const PROFILE = /^[A-Za-z0-9-]{1,64}$/;
+const PROFILE = /^[A-Za-z0-9][A-Za-z0-9-]{0,63}$/;
 
 export class OptionError extends Error {}
 

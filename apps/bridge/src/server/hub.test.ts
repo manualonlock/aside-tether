@@ -25,6 +25,7 @@ const invalidRequests = [
   ['agent.run', { sessionId, prompt: 5 }],
   ['agent.run', { sessionId }],
   ['agent.run', { sessionId: '', prompt: 'Continue' }],
+  ['agent.run', { prompt: 'Start', profileId: '--help' }],
   ['agent.steer', { sessionId }],
   ['agent.queue', { sessionId, prompt: '  ' }],
   ['agent.stop', {}],

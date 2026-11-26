@@ -188,6 +188,6 @@ export class AsideAgent extends EventEmitter<{ event: [AgentEvent] }> {
 
 /** Session ids look like `mB5mz5LJ0kTh4ae1` (16 chars) or `ses_01HQ7B...`; the CLI prints them on stderr. */
 export function extractSessionId(line: string): string | null {
-  const m = /\bsession(?:\s+id)?\s*[:=]\s*([A-Za-z0-9_][A-Za-z0-9_-]{5,63})(?=$|[\s,.;:)\]])/i.exec(line);
-  return m?.[1] ?? null;
+  const id = /^\s*(?:created new session|session id)\s*[:=]\s*([A-Za-z0-9_][A-Za-z0-9_-]{5,63})(?=$|[\s,.;:)\]])/i.exec(line)?.[1];
+  return id && (id.length >= 10 || /\d/.test(id)) ? id : null;
 }

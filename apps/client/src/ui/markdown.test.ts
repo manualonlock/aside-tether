@@ -57,3 +57,10 @@ test('a linked inline image renders the image button inside the link', () => {
   assert.equal(renderMarkdown(markdown),
     `<p><a href="https://example.com" target="_blank" rel="noopener noreferrer">${imageButton('shot')}</a></p>`);
 });
+
+test('NUL-delimited text stays literal instead of copying rendered fragments', () => {
+  const markdown = '[docs](https://example.com) [\u00000\u0000\u00000\u0000](https://example.com)';
+  const expected = '[docs](https://example.com) [00](https://example.com)';
+  const repeated = Array(32).fill(markdown).join('\n\n');
+  assert.equal(renderMarkdown(repeated), renderMarkdown(expected).repeat(32));
+});

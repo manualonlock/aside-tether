@@ -4,6 +4,8 @@
  * for dangerouslySetInnerHTML; only http(s) links are produced.
  */
 export function renderMarkdown(src: string): string {
+  // Reserve NUL delimiters for placeholders created by the renderer.
+  src = src.replace(/\u0000/g, '');
   // Aside wraps cited text in <citation refs="…">…</citation>; keep the text, drop the tag.
   src = src.replace(/<citation\b[^>]*>([\s\S]*?)<\/citation>/g, '$1');
   const esc = escapeHtml(src);

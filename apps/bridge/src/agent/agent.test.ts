@@ -73,6 +73,12 @@ test('run options: rejects values that are not plain identifiers', () => {
   }
 });
 
+test('run options reject leading dashes in identifiers', () => {
+  for (const bad of [{ profileId: '--help' }, { model: '-provider/model' }, { model: 'provider/-model' }, { effort: '-high' }, { skills: ['-skill'] }]) {
+    assert.throws(() => validateRunOptions(bad), OptionError);
+  }
+});
+
 test('session row -> summary', () => {
   const s = toSummary({
     id: 'abc',
@@ -105,6 +111,13 @@ test('session ID extraction requires a separator on the announcement', () => {
   const lines = ['Session connecting to browser', 'Session restarting browser binding.', 'created new session: ' + id];
   assert.deepEqual(lines.map(extractSessionId), [null, null, id]);
   assert.equal(extractSessionId('session id=abc-def_012345'), 'abc-def_012345');
+});
+
+test('session ID extraction ignores status lines before the announcement', () => {
+  const id = 'vkmh1Dsk3CB6BCGp';
+  const lines = ['Session: stopped', 'Session: running', 'Session: connecting...', 'Session id: pending', 'Resuming session: restarting browser', 'created new session: ' + id];
+  assert.deepEqual(lines.map(extractSessionId), [null, null, null, null, null, id]);
+  assert.equal(lines.map(extractSessionId).find(Boolean), id);
 });
 
 function testAgent(t: TestContext, script: string): AsideAgent {

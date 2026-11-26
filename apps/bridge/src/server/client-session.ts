@@ -43,6 +43,8 @@ export class ClientSession {
     this.user = user;
     this.pump = new FramePump({ send: (b) => ws.send(b, { binary: true }), bufferedAmount: () => ws.bufferedAmount });
     this.helloTimer = setTimeout(() => ws.close(CloseCode.HelloTimeout, 'hello timeout'), HELLO_TIMEOUT_MS);
+    // ws closes the connection on protocol errors; the close listener handles cleanup.
+    ws.on('error', () => {});
     ws.on('message', (data, isBinary) => {
       if (isBinary) return void ws.close(CloseCode.BadMessage, 'binary not accepted');
       void this.onText(data.toString());
