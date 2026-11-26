@@ -159,6 +159,14 @@ test('M2: a stopped run (exit code ≠ 0, no answer) stays visible after reload'
   assert.deepEqual(kinds(reconcile(c.state, runs)), ['run:r1']);
 });
 
+test('B-051: a stopped run (done.stopped) stays visible even when its transcript turn has an answer', () => {
+  const runs = groupRuns([ev('started', T + 1000, { text: 'do it' }), ev('done', T + 3000, { exitCode: -1, stopped: true })]);
+  assert.equal(runs[0]!.failed, false);
+  const c = chat();
+  atPhoneClock(T + 3800, () => c.load(false, { turns: [turn(0, T + 1100, { user: 'do it', answer: 'last note' })], hasMore: false }, runs));
+  assert.deepEqual(kinds(reconcile(c.state, runs)), ['run:r1']);
+});
+
 test('M2: a successful run is hidden exactly when its transcript turn with an answer arrives', () => {
   const runs = okRun();
   const c = chat();

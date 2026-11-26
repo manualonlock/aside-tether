@@ -126,7 +126,7 @@ export function reconcile(hist: HistoryState | null, runs: Run[], slack = RUN_SL
     const t = own[own.length - 1];
     const doneBy = hist?.doneBy[run.runId];
     const fresh = !!t && doneBy !== undefined && (hist!.fetched[t.index] ?? 0) >= doneBy;
-    if (t && run.done && !run.failed && t.answer !== null && fresh) return;
+    if (t && run.done && !run.failed && !run.stopped && t.answer !== null && fresh) return;
     for (const o of own) hidden.add(o.index);
     shownRuns.push(run);
   });
