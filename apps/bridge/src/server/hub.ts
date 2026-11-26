@@ -257,7 +257,15 @@ export class Hub {
     },
     'tabs.create': async (_s, p) => this.mustDriver().createTab(p.url),
     'tabs.close': async (_s, p) => {
-      await this.mustDriver().closeTab(p.tabId);
+      const d = this.mustDriver();
+      await d.closeTab(p.tabId);
+      // Push the new list now: the driver's poll alone leaves the closed tab tappable for up to 3 s.
+      // A failed re-list is not a failed close; the poll catches up.
+      const tabs = await d.listTabs().catch(() => null);
+      if (tabs && this.driver === d) {
+        this.tabs = tabs;
+        this.broadcast({ t: 'tabs.state', tabs });
+      }
       return {};
     },
     'agent.run': async (_s, p) => {
