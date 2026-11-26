@@ -55,10 +55,10 @@ Every request has a string `id` and gets exactly one `{t:'result', id, ok:true, 
 
 | `t` | Params | `data` |
 |---|---|---|
-| `view.start` | `{tabId?, viewport:{width,height,dpr,mobile}, quality?, maxFps?}` | `{streamId, tabId, fellBack?}`. `fellBack` means the requested tab is gone and the active tab is streamed instead. |
+| `view.start` | `{tabId?, viewport:{width,height,dpr,mobile}, quality?, maxFps?}` | `{streamId, tabId}`. With `tabId` exactly that tab is streamed; if it is gone the request fails with `not_found` and no other tab is attached. Without `tabId` the laptop's active tab is streamed: the client does that only while it has no remembered tab (first pairing without `?tab=`, right after a profile switch). |
 | `nav` | `{action:'back'\|'forward'\|'reload'\|'stop'\|'goto', url?}` | `PageState \| null` |
 | `tabs.list` | `{}` | `TabInfo[]` |
-| `tabs.activate` | `{tabId}` | `{streamId \| null}` |
+| `tabs.activate` | `{tabId}` | `{streamId \| null, tabId?}`. `null`: nobody is viewing, nothing was started. A socket whose stream was ended by the bridge (`view.stopped: tab_closed` / `driver_lost`) views again on the picked tab. A tab that is gone fails with `not_found`. |
 | `tabs.create` | `{url?}` | `TabInfo` |
 | `tabs.close` | `{tabId}` | `{}` |
 | `agent.run` | `{prompt, sessionId?, profileId?, model?, effort?, speed?, skills?, tabRefs?}` | `{runId}`. Output streams as `agent.event`. `profileId`, `model` (`provider/modelId`), `effort` and `speed` apply only to new sessions. `skills` and `tabRefs` are added to the prompt as a delimited context block. A new session in another profile also switches the browser stream to that profile. |
@@ -103,7 +103,7 @@ When `capabilities.touch` is `false` (REPL driver), the client sends a tap as `s
 | `view.stopped` | `streamId, reason:'client'\|'tab_closed'\|'driver_lost'\|'replaced'` |
 | `tabs.state` | `tabs: TabInfo[]` |
 | `page.state` | `page: {tabId, url, title, loading, canGoBack, canGoForward}` |
-| `dialog.open` / `dialog.closed` | `dialog: {id, type, message, defaultPrompt?, url}` / `dialogId` |
+| `dialog.open` / `dialog.closed` | `dialog: {id, type, message, defaultPrompt?, url}` / `dialogId`. The snapshot after `welcome` lists the dialogs that are still open; a client replaces its list with it. `dialog.closed` is also sent when the stream ends (`tab_closed`, `driver_lost`) and when any client answered the dialog. |
 | `agent.event` | `event: {runId, sessionId?, seq, ts, kind:'started'\|'session'\|'log'\|'answer'\|'done'\|'error', text?, exitCode?, stopped?, meta?}`. On `started`, `text` is the prompt as the user typed it and `meta` holds the run options. On `done`, `stopped: true` marks a user-stopped or interrupted run. |
 | `agent.state` | `runningSessionIds: string[], activeRunIds: string[]`. `runningSessionIds` is the union of Aside sessions with `status = 'running'` and live runs in this bridge that already have a `sessionId`; `activeRunIds` are run ids whose CLI child is alive in this bridge. Sent in the connect snapshot (after replayed `agent.event`s) and whenever either set changes. |
 | `error` | `error: {code, message}` (not fatal) |

@@ -227,11 +227,17 @@ export type Modifiers = number;
 
 /** Request type -> [params, result data]. */
 export interface RequestMap {
-  /** `fellBack`: the requested tab no longer exists, so the active tab is streamed instead. */
+  /**
+   * With `tabId`: exactly that tab, or the error `not_found` when it is gone (never another tab).
+   * Without: the laptop's active tab. `fellBack` is no longer set.
+   */
   'view.start': [{ tabId?: string; viewport: Viewport; quality?: number; maxFps?: number }, { streamId: number; tabId: string; fellBack?: boolean }];
   'nav': [{ action: NavAction; url?: string }, PageState | null];
   'tabs.list': [{}, TabInfo[]];
-  /** `tabId` is the tab now streamed: a sleeping tab is reopened under a new id. */
+  /**
+   * `tabId` is the tab now streamed: a sleeping tab is reopened under a new id. `streamId: null`:
+   * nothing is streamed to anyone. A phone whose stream the bridge ended (tab closed, driver lost) views again.
+   */
   'tabs.activate': [{ tabId: string }, { streamId: number | null; tabId?: string }];
   'tabs.create': [{ url?: string }, TabInfo];
   'tabs.close': [{ tabId: string }, {}];

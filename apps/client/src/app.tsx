@@ -3,6 +3,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'preact/hooks'
 import { BridgeConnection, type ConnState } from './net/connection.ts';
 import { appendAgentEvent } from './state/agent-events.ts';
 import { useAgentOptions, useRunPrefs } from './state/options.ts';
+import { afterActivate, applied, autoStart, bump, choose, failed, initialView, reduceDialogs, retryAfterClose, started, stopped, type ViewIntent } from './state/view.ts';
 import { ChatSheet } from './ui/ChatSheet.tsx';
 import { DialogModal } from './ui/DialogModal.tsx';
 import { PairScreen } from './ui/PairScreen.tsx';
@@ -62,13 +63,17 @@ function Remote({ token, onUnauthorized }: { token: string; onUnauthorized: () =
   const [tabs, setTabs] = useState<TabInfo[]>([]);
   const [page, setPage] = useState<PageState | null>(null);
   // ?tab=<targetId> deep-links to a specific tab instead of the active one.
-  const [streamTab, setStreamTabState] = useState<string | null>(() => new URLSearchParams(location.search).get('tab'));
-  // The tab we *want* to stream; restarts (reconnect, profile switch) reuse it, with fallback.
-  const wantTab = useRef<string | null>(streamTab);
-  const setStreamTab = (id: string | null) => {
-    wantTab.current = id;
-    setStreamTabState(id);
+  const [streamTab, setStreamTab] = useState<string | null>(() => new URLSearchParams(location.search).get('tab'));
+  // The tab the user *wants* to stream; restarts (reconnect, wake, tab closed) ask for exactly that
+  // tab. When it is gone the user picks another one: no other tab is ever shown in its place.
+  const view = useRef<ViewIntent>(initialView(streamTab));
+  const [needPick, setNeedPick] = useState(false);
+  const setView = (v: ViewIntent) => {
+    view.current = v;
+    setNeedPick(v.needsPick);
   };
+  const profileRef = useRef<string | null>(null);
+  const closeTimer = useRef<number | undefined>(undefined);
   const [busy, setBusy] = useState<'new-tab' | 'profile' | null>(null);
   const [lastInputAt, setLastInputAt] = useState(0);
   const [dialogs, setDialogs] = useState<DialogInfo[]>([]);
@@ -91,58 +96,97 @@ function Remote({ token, onUnauthorized }: { token: string; onUnauthorized: () =
     return { width: Math.round(r.width), height: Math.round(r.height), dpr: Math.min(2, window.devicePixelRatio || 1), mobile: true };
   };
 
+  // A start or tab switch failed. A tab that is gone leaves an empty stage and the tab sheet to pick from.
+  const startFailed = useCallback(
+    (e: unknown, gen: number, tabId: string | undefined) => {
+      const f = failed(view.current, gen, (e as { code?: string }).code, tabId, profileRef.current);
+      setView(f.view);
+      setSwitching((w) => (w && w.tabId === tabId ? null : w));
+      if (f.effect === 'toast') notify((e as Error).message);
+      if (f.effect !== 'pick' && f.effect !== 'wait') return;
+      setStreamTab(null);
+      setSwitching(null);
+      if (f.effect === 'wait') return; // a session's closed tab: do not cover the chat with the sheet
+      setShowTabs(true);
+      void conn.request('tabs.list', {}).then(setTabs, () => {});
+    },
+    [conn],
+  );
+
+  /** `gen` ties the start to the user choice it belongs to; automatic restarts use the current one. */
   const startView = useCallback(
-    async (tabId?: string, opts: { quiet?: boolean } = {}) => {
+    async (tabId?: string, gen = view.current.gen) => {
       try {
         const r = await conn.request('view.start', { tabId, viewport: viewport() });
+        if (gen !== view.current.gen) return; // the user chose something else meanwhile
+        setView(applied(view.current, gen, r.tabId, profileRef.current));
         setStreamTab(r.tabId);
-        // Old sessions' tabs are usually closed: falling back is expected there, so stay quiet.
-        if (r.fellBack && !opts.quiet) notify('That tab is no longer open. Showing the active tab instead.');
       } catch (e) {
-        notify((e as Error).message);
+        startFailed(e, gen, tabId);
       }
     },
     [conn],
   );
 
+  const restartView = () => {
+    const plan = autoStart(view.current, profileRef.current);
+    if (plan) void startView(plan.tabId);
+  };
+
   useEffect(() => {
     const offs = [
       conn.onState((s) => {
         setConState(s);
+        // A new `welcome` is followed by a snapshot of the dialogs that are still open: start from none.
+        if (s === 'open') setDialogs((d) => reduceDialogs(d, { type: 'connected' }));
+        else setView(stopped(view.current));
         if (s === 'unauthorized') onUnauthorized();
       }),
-      conn.on('driver.state', (m) => setDriver({ kind: m.driver, status: m.status, detail: m.detail, touch: m.capabilities.touch, profileId: m.profileId })),
+      conn.on('driver.state', (m) => {
+        profileRef.current = m.profileId;
+        setDriver({ kind: m.driver, status: m.status, detail: m.detail, touch: m.capabilities.touch, profileId: m.profileId });
+      }),
       conn.on('tabs.state', (m) => setTabs(m.tabs)),
       conn.on('page.state', (m) => setPage(m.page)),
       conn.on('view.started', (m) => {
+        setView(started(view.current, m.tabId, profileRef.current));
         setStreamTab(m.tabId);
         setSwitching((w) => (w ? { ...w, streamId: m.streamId } : w));
       }),
       conn.on('view.stopped', (m) => {
-        if (m.reason !== 'client' && m.reason !== 'driver_lost' && document.visibilityState === 'visible') setTimeout(() => void startView(), 1000);
+        setView(stopped(view.current));
+        if (m.reason === 'client' || m.reason === 'driver_lost' || document.visibilityState !== 'visible') return;
+        // The streamed tab went away: try the same tab once more. A tab the user picks meanwhile wins.
+        const gen = view.current.gen;
+        clearTimeout(closeTimer.current);
+        closeTimer.current = window.setTimeout(() => {
+          const plan = retryAfterClose(view.current, gen, profileRef.current);
+          if (plan) void startView(plan.tabId);
+        }, 1000);
       }),
-      conn.on('dialog.open', (m) => setDialogs((d) => [...d.filter((x) => x.id !== m.dialog.id), m.dialog])),
-      conn.on('dialog.closed', (m) => setDialogs((d) => d.filter((x) => x.id !== m.dialogId))),
+      conn.on('dialog.open', (m) => setDialogs((d) => reduceDialogs(d, { type: 'open', dialog: m.dialog }))),
+      conn.on('dialog.closed', (m) => setDialogs((d) => reduceDialogs(d, { type: 'closed', dialogId: m.dialogId }))),
       conn.on('agent.event', (m) => setEvents((evs) => appendAgentEvent(evs, m.event))),
       conn.on('error', (m) => notify(m.error.message)),
     ];
     conn.connect();
     return () => {
       offs.forEach((off) => off());
+      clearTimeout(closeTimer.current);
       conn.close();
     };
   }, [conn]);
 
   // (Re)start the stream whenever we are connected and the browser driver is ready.
   useEffect(() => {
-    if (conState === 'open' && driver.status === 'ready') void startView(wantTab.current ?? undefined, { quiet: true });
+    if (conState === 'open' && driver.status === 'ready') restartView();
   }, [conState, driver.status, driver.profileId]);
 
   // Pause streaming in the background: saves laptop CPU, phone battery and tailnet bandwidth.
   useEffect(() => {
     const onVis = () => {
       if (document.visibilityState === 'hidden') conn.send({ t: 'view.stop' });
-      else if (conn.state === 'open') void startView(wantTab.current ?? undefined);
+      else if (conn.state === 'open') restartView();
     };
     document.addEventListener('visibilitychange', onVis);
     return () => document.removeEventListener('visibilitychange', onVis);
@@ -175,13 +219,15 @@ function Remote({ token, onUnauthorized }: { token: string; onUnauthorized: () =
   };
 
   // Opening a session: follow its profile, then stream the tab the agent works in.
+  // Old sessions' tabs are usually closed: then the stream stays where it is, without a notice.
   const openSession = async (s: AgentSessionSummary) => {
-    wantTab.current = s.anchorTargetId ?? null;
     if (s.profileId && driver.profileId && s.profileId !== driver.profileId) {
+      setView(choose(view.current, s.anchorTargetId ?? null, s.profileId, true));
       setPrefs({ profileId: s.profileId });
-      await switchProfile(s.profileId); // the driver-ready effect restarts the view on wantTab
+      await switchProfile(s.profileId); // the driver-ready effect restarts the view on the wanted tab
     } else if (s.anchorTargetId && s.anchorTargetId !== streamTab) {
-      await startView(s.anchorTargetId, { quiet: true });
+      setView(choose(view.current, s.anchorTargetId, profileRef.current, true));
+      await startView(s.anchorTargetId);
     }
   };
 
@@ -214,6 +260,7 @@ function Remote({ token, onUnauthorized }: { token: string; onUnauthorized: () =
           onFirstFrame={(id) => setSwitching((w) => (w && (w.streamId === null || id === w.streamId) ? null : w))}
         />
         {switching && conState === 'open' && driver.status === 'ready' && <div class="overlay delayed">Opening tab…</div>}
+        {needPick && !switching && conState === 'open' && driver.status === 'ready' && <div class="overlay">That tab was closed. Pick a tab.</div>}
         {conState !== 'open' && <div class="overlay">{conState === 'reconnecting' ? 'Reconnecting…' : 'Connecting…'}</div>}
         {conState === 'open' && driver.status !== 'ready' && <div class="overlay">{status.label}</div>}
       </div>
@@ -246,31 +293,37 @@ function Remote({ token, onUnauthorized }: { token: string; onUnauthorized: () =
           profileId={driver.profileId}
           busy={busy}
           onProfile={(id) => {
-            wantTab.current = null; // a new profile has its own tabs: start on its active one
+            setView(choose(view.current, null, id)); // a new profile has its own tabs: start on its active one
             void switchProfile(id);
           }}
           onDismiss={() => setShowTabs(false)}
           onActivate={(id) => {
             setShowTabs(false);
+            setView(choose(view.current, id, profileRef.current));
+            const gen = view.current.gen;
             if (id !== streamTab) setSwitching({ tabId: id, streamId: null });
             // A sleeping tab comes back under a new id: keep that one, or a restart would reopen it again.
             void conn.request('tabs.activate', { tabId: id }).then(
               (r) => {
+                if (gen !== view.current.gen) return; // a late reply for a tab the user already left
+                // The bridge was not streaming (the view had ended): start it on the picked tab.
+                const start = afterActivate(r, id, document.visibilityState === 'visible');
+                if (start) return void startView(start, gen);
+                setView(applied(view.current, gen, r.tabId ?? id, profileRef.current));
                 setStreamTab(r.tabId ?? id);
                 if (r.streamId === null) setSwitching(null); // not streaming: nothing to wait for
               },
-              (e) => {
-                setSwitching(null);
-                notify(e.message);
-              },
+              (e) => startFailed(e, gen, id),
             );
           }}
           onClose={(id) => void conn.request('tabs.close', { tabId: id }).catch((e) => notify(e.message))}
           onNew={() => {
             setBusy('new-tab');
+            setView(bump(view.current));
+            const gen = view.current.gen;
             void conn
               .request('tabs.create', {})
-              .then((t) => startView(t.id), (e) => notify(e.message))
+              .then((t) => startView(t.id, gen), (e) => notify(e.message))
               .finally(() => {
                 setBusy(null);
                 setShowTabs(false);

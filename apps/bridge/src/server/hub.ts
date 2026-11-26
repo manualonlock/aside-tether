@@ -78,6 +78,8 @@ export class Hub {
   private tabs: TabInfo[] = [];
   private page: PageState | null = null;
   private dialogs = new Map<string, DialogInfo>();
+  /** Sessions whose stream the bridge ended (tab closed, driver lost), not the phone itself. */
+  private lostView = new WeakSet<ClientSession>();
 
   constructor(cfg: Config, log: (m: string) => void) {
     this.cfg = cfg;
@@ -181,32 +183,39 @@ export class Hub {
   readonly handlers: Handlers = this.withInputTransitions({
     'view.start': async (s, p) => {
       const d = this.mustDriver();
+      const before = { viewport: this.viewport, viewing: s.viewing };
       this.viewport = sanitizeViewport(p.viewport);
       s.viewing = true;
-      const opts = {
-        viewport: this.viewport,
-        quality: clampInt(p.quality ?? this.cfg.jpegQuality, 30, 90),
-        maxFps: clampInt(p.maxFps ?? this.cfg.maxFps, 1, this.cfg.maxFps),
-      };
-      let fellBack = false;
       let tabId: string;
       try {
-        ({ tabId } = await d.startStream({ ...opts, tabId: p.tabId }));
+        // Exactly the tab that was asked for. Only a start without tabId means "the active tab";
+        // a tab that is gone (closed, other profile, bridge restarted) is never replaced by another.
+        ({ tabId } = await d.startStream({
+          tabId: p.tabId,
+          viewport: this.viewport,
+          quality: clampInt(p.quality ?? this.cfg.jpegQuality, 30, 90),
+          maxFps: clampInt(p.maxFps ?? this.cfg.maxFps, 1, this.cfg.maxFps),
+        }));
       } catch (e) {
-        // A deep-linked or remembered tab may be gone (closed, other profile): use the active tab.
-        if (!p.tabId) throw e;
-        ({ tabId } = await d.startStream(opts));
-        fellBack = true;
+        this.viewport = before.viewport;
+        s.viewing = before.viewing;
+        throw p.tabId ? tabGone(e) : e;
       }
+      this.lostView.delete(s);
       this.beginStream(tabId);
-      return { streamId: this.streamId, tabId, fellBack };
+      return { streamId: this.streamId, tabId };
     },
     nav: async (_s, p) => this.mustDriver().navigate(p.action, p.url),
     'tabs.list': async () => (this.tabs = await this.mustDriver().listTabs()),
-    'tabs.activate': async (_s, p) => {
+    'tabs.activate': async (s, p) => {
       const d = this.mustDriver();
-      if (![...this.sessions].some((x) => x.viewing) || !this.viewport) return { streamId: null };
-      const { tabId } = await d.startStream({ tabId: p.tabId, viewport: this.viewport, quality: this.cfg.jpegQuality, maxFps: this.cfg.maxFps });
+      // A phone whose stream the bridge ended (tab closed, driver lost) is still watching: its pick resumes the view.
+      const resume = this.lostView.has(s);
+      if ((!resume && ![...this.sessions].some((x) => x.viewing)) || !this.viewport) return { streamId: null };
+      const { tabId } = await d
+        .startStream({ tabId: p.tabId, viewport: this.viewport, quality: this.cfg.jpegQuality, maxFps: this.cfg.maxFps })
+        .catch((e) => Promise.reject(tabGone(e)));
+      if (this.lostView.delete(s)) s.viewing = true;
       this.beginStream(tabId);
       return { streamId: this.streamId, tabId };
     },
@@ -388,6 +397,7 @@ export class Hub {
         return;
       case 'view.stop':
         s.viewing = false;
+        this.lostView.delete(s);
         s.send({ t: 'view.stopped', streamId: this.streamId, reason: 'client' });
         if (![...this.sessions].some((x) => x.viewing)) await d?.stopStream();
         this.refreshDemand();
@@ -415,7 +425,11 @@ export class Hub {
         if (d && this.acceptsKeyboard(s, msg.streamId)) await d.input({ type: 'key', key: msg.key, modifiers: msg.modifiers ?? 0 });
         return;
       case 'dialog.respond':
-        if (d) await d.respondDialog(msg.dialogId, !!msg.accept, msg.promptText);
+        try {
+          if (d) await d.respondDialog(msg.dialogId, !!msg.accept, msg.promptText);
+        } finally {
+          this.closeDialog(msg.dialogId); // answered: gone for every phone, whatever the driver reports
+        }
         return;
       case 'hello':
       case 'ping':
@@ -517,10 +531,7 @@ export class Hub {
       this.dialogs.set(dialog.id, dialog);
       this.broadcast({ t: 'dialog.open', dialog });
     });
-    d.on('dialogClosed', (id) => {
-      this.dialogs.delete(id);
-      this.broadcast({ t: 'dialog.closed', dialogId: id });
-    });
+    d.on('dialogClosed', (id) => this.closeDialog(id));
     d.on('streamLost', () => this.endStream('tab_closed'));
     d.on('stalled', (_tabId, reloaded) => {
       const message = reloaded
@@ -568,10 +579,17 @@ export class Hub {
     for (const s of this.sessions) {
       if (!s.viewing) continue;
       s.viewing = false;
+      this.lostView.add(s);
       s.send({ t: 'view.stopped', streamId: this.streamId, reason });
     }
     this.streamTabId = null;
     this.refreshDemand();
+    // Dialogs of a closed tab or a dead driver can no longer be answered (and their ids are reused).
+    for (const id of [...this.dialogs.keys()]) this.closeDialog(id);
+  }
+
+  private closeDialog(id: string): void {
+    if (this.dialogs.delete(id)) this.broadcast({ t: 'dialog.closed', dialogId: id });
   }
 
   private onFrame(f: RawFrame): void {
@@ -667,6 +685,14 @@ export class Hub {
 }
 
 const agentStateKey = (s: { runningSessionIds: string[]; activeRunIds: string[] }) => JSON.stringify([s.runningSessionIds, s.activeRunIds]);
+
+/** A driver error that means "this tab id does not exist (any more)" becomes `not_found`; others pass through. */
+function tabGone(e: unknown): unknown {
+  return /No open browser tab found|No target with given id|No tab with (given )?id/i.test((e as Error)?.message ?? '')
+    ? new RequestError('not_found', 'That tab is no longer open.')
+    : e;
+}
+
 const clamp01 = (n: number) => (Number.isFinite(n) ? Math.min(1, Math.max(0, n)) : 0);
 const clampInt = (n: number, lo: number, hi: number) => Math.min(hi, Math.max(lo, Math.round(Number(n) || lo)));
 
