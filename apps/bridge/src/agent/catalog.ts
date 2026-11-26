@@ -20,8 +20,8 @@ export class ProfileCatalog {
     this.bin = bin;
   }
 
-  async list(): Promise<ProfileInfo[]> {
-    if (this.cache && Date.now() - this.cache.at < 60_000) return this.cache.profiles;
+  async list({ fresh = false } = {}): Promise<ProfileInfo[]> {
+    if (!fresh && this.cache && Date.now() - this.cache.at < 60_000) return this.cache.profiles;
     const { stdout } = await run(this.bin, ['host', 'profiles', '--json'], { timeout: 15_000, env: CLI_ENV });
     const raw = JSON.parse(stdout) as { profiles?: { profileId: string; label: string; connected: boolean }[] };
     const profiles = (raw.profiles ?? []).map((p) => ({ id: p.profileId, label: p.label, connected: !!p.connected }));

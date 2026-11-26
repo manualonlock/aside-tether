@@ -1,12 +1,25 @@
 #!/usr/bin/env node
 import { EventEmitter } from 'node:events';
-import { appendFileSync, existsSync, readFileSync, unlinkSync } from 'node:fs';
+import { appendFileSync, existsSync, readFileSync, unlinkSync, writeFileSync } from 'node:fs';
 import { createInterface } from 'node:readline';
+import { setTimeout as sleep } from 'node:timers/promises';
 import { createContext, runInContext } from 'node:vm';
 
 const trace = (line) => appendFileSync(new URL('./trace', import.meta.url), line + '\n');
+if (process.argv[2] === 'host') {
+  writeFileSync(1, readFileSync(new URL('./profiles.json', import.meta.url)));
+  process.exit(0);
+}
+const profile = process.argv[4];
+if (profile) trace('mcp ' + profile);
 const control = new URL('./control', import.meta.url);
-const tabs = ['a', 'b'].map((targetId) => ({ targetId, title: targetId, url: 'https://' + targetId + '.test', windowId: 1, active: targetId === 'a' }));
+const tabs = ['a', 'b'].map((targetId) => ({
+  targetId,
+  title: profile ? `${profile}:${targetId}` : targetId,
+  url: 'https://' + targetId + '.test',
+  windowId: 1,
+  active: targetId === 'a',
+}));
 let output = [];
 let context = newIsolate();
 let broken = false;
@@ -70,6 +83,11 @@ for await (const line of createInterface({ input: process.stdin })) {
   const { id, method, params } = JSON.parse(line);
   if (id === undefined) continue;
   let result = {};
+  if (method === 'initialize' && profile === 'slow-work') {
+    const release = new URL('./release-bootstrap', import.meta.url);
+    const deadline = Date.now() + 4500;
+    while (!existsSync(release) && Date.now() < deadline) await sleep(5);
+  }
   if (method === 'tools/call') {
     const { title, code } = params.arguments;
     trace('call ' + title);

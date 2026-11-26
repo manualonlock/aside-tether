@@ -23,6 +23,7 @@ import { connectDriver } from '../browser/select.ts';
 import { RequestError, type ClientSession } from './client-session.ts';
 
 type Handlers = { [T in RequestType]: (s: ClientSession, p: RequestParams<T>) => Promise<RequestResult<T>> };
+type ValidatedProfile = { profileId: string; order: number };
 
 /**
  * Process-wide state: one browser driver, one agent wrapper, many phone sockets.
@@ -41,8 +42,10 @@ export class Hub {
   private closing = false;
   /** Profile the REPL driver is (or will be) connected to; tabs and stream follow it. */
   private browserProfileId: string | null;
-  private switchingProfile = false;
-  private readyWaiters: (() => void)[] = [];
+  private profileGeneration = 0;
+  private nextProfileOrder = 0;
+  private acceptedProfileOrder = 0;
+  private profileWaiters = new Set<(error?: RequestError) => void>();
   private profiles: ProfileCatalog;
   private models: ModelCatalog;
   private skills: SkillWatcher;
@@ -79,6 +82,7 @@ export class Hub {
 
   async shutdown(): Promise<void> {
     this.closing = true;
+    this.settleProfileWaiters(new RequestError('driver_unavailable', 'bridge is shutting down'));
     this.refreshDemand();
     this.skills.stop();
     for (const s of this.sessions) s.close('shutdown');
@@ -165,6 +169,7 @@ export class Hub {
       } catch (e) {
         throw new RequestError('bad_request', (e as OptionError).message);
       }
+      const profile = isNew && p.profileId !== undefined ? await this.validateProfile(p.profileId) : undefined;
       if (p.sessionId !== undefined && this.agent.isRunning(p.sessionId)) {
         throw new RequestError('agent_failed', 'session is already running');
       }
@@ -177,8 +182,8 @@ export class Hub {
         meta: { ...opts, skills: p.skills, tabRefs: tabs.length ? tabs.map(({ id, title, url }) => ({ id, title, url })) : undefined },
       });
       // Tabs follow the profile the agent works in, so the user can watch and take over.
-      if (isNew && p.profileId && p.profileId !== this.browserProfileId && this.driver?.kind !== 'cdp') {
-        void this.switchProfile(p.profileId).catch((e) => this.log(`profile switch failed: ${(e as Error).message}`));
+      if (profile && this.cfg.driver !== 'cdp' && this.driver?.kind !== 'cdp') {
+        void this.switchProfile(profile).catch((e) => this.log(`profile switch failed: ${(e as Error).message}`));
       }
       return { runId };
     },
@@ -231,12 +236,7 @@ export class Hub {
       };
     },
     'browser.profile': async (_s, p) => {
-      try {
-        validateRunOptions({ profileId: p.profileId });
-      } catch (e) {
-        throw new RequestError('bad_request', (e as OptionError).message);
-      }
-      await this.switchProfile(p.profileId);
+      await this.switchProfile(await this.validateProfile(p.profileId));
       return { profileId: p.profileId };
     },
   };
@@ -247,27 +247,60 @@ export class Hub {
     return ids.slice(0, 10).flatMap((id) => this.tabs.filter((t) => t.id === id));
   }
 
+  private async validateProfile(profileId: string): Promise<ValidatedProfile> {
+    if (typeof profileId !== 'string') throw new RequestError('bad_request', 'invalid profileId');
+    try {
+      validateRunOptions({ profileId });
+    } catch (e) {
+      throw new RequestError('bad_request', (e as OptionError).message);
+    }
+    // Catalog checks can complete out of order across sockets.
+    const order = ++this.nextProfileOrder;
+    const profiles = await this.profiles.list({ fresh: true }).catch(() => {
+      throw new RequestError('driver_unavailable', 'could not verify browser profiles');
+    });
+    if (!profiles.some((profile) => profile.id === profileId && profile.connected)) {
+      throw new RequestError('bad_request', 'unknown or disconnected profile');
+    }
+    if (this.closing) throw new RequestError('driver_unavailable', 'bridge is shutting down');
+    return { profileId, order };
+  }
+
   /**
    * Point the REPL driver at another browser profile: restart `aside mcp --profile <id>` and wait
    * until it is ready. The current stream ends with `driver_lost`; clients restart their view.
    */
-  async switchProfile(profileId: string): Promise<void> {
-    if (this.driver?.kind === 'cdp') throw new RequestError('unsupported', 'profile switching needs the REPL driver');
-    if (profileId === this.browserProfileId && this.driverStatus === 'ready') return;
-    this.browserProfileId = profileId;
-    this.log(`switching browser profile -> ${profileId}`);
-    const ready = new Promise<void>((resolve, reject) => {
-      const timer = setTimeout(() => reject(new RequestError('timeout', 'browser did not come back after the profile switch')), 30_000);
-      this.readyWaiters.push(() => {
-        clearTimeout(timer);
-        resolve();
-      });
-    });
-    if (this.driver) {
-      this.switchingProfile = true;
-      await this.driver.close().catch(() => {});
+  private async switchProfile({ profileId, order }: ValidatedProfile): Promise<void> {
+    if (this.closing) throw new RequestError('driver_unavailable', 'bridge is shutting down');
+    if (this.cfg.driver === 'cdp' || this.driver?.kind === 'cdp') {
+      throw new RequestError('unsupported', 'profile switching needs the REPL driver');
     }
-    await ready;
+    if (order < this.acceptedProfileOrder) throw new RequestError('driver_unavailable', 'profile switch superseded');
+    this.acceptedProfileOrder = order;
+    if (profileId === this.browserProfileId && this.driverStatus === 'ready') return;
+
+    const changed = profileId !== this.browserProfileId;
+    if (changed) {
+      this.profileGeneration++;
+      this.browserProfileId = profileId;
+      this.settleProfileWaiters(new RequestError('driver_unavailable', 'profile switch superseded'));
+      this.log(`switching browser profile -> ${profileId}`);
+    }
+    return new Promise<void>((resolve, reject) => {
+      const finish = (error?: RequestError) => {
+        clearTimeout(timer);
+        this.profileWaiters.delete(finish);
+        if (error) reject(error);
+        else resolve();
+      };
+      const timer = setTimeout(() => finish(new RequestError('timeout', 'browser did not come back after the profile switch')), 30_000);
+      this.profileWaiters.add(finish);
+      if (changed) void this.driver?.close().catch(() => {});
+    });
+  }
+
+  private settleProfileWaiters(error?: RequestError): void {
+    for (const finish of this.profileWaiters) finish(error);
   }
 
   // ---------------------------------------------------------------- events
@@ -321,12 +354,15 @@ export class Hub {
   private async connectLoop(): Promise<void> {
     let delay = 1000;
     while (!this.closing) {
+      const generation = this.profileGeneration;
+      const target = this.browserProfileId;
       this.setDriverState('connecting');
       try {
-        const d = await connectDriver(this.cfg, this.log, this.browserProfileId);
-        if (this.closing) {
-          await d.close();
-          return;
+        const d = await connectDriver(this.cfg, this.log, target);
+        if (this.closing || generation !== this.profileGeneration) {
+          await d.close().catch(() => {});
+          delay = 1000;
+          continue;
         }
         const down = new Promise<void>((resolve) => d.once('down', (err) => {
           this.driver = null;
@@ -338,6 +374,9 @@ export class Hub {
         this.wire(d);
         this.driver = d;
         this.setDriverState('ready');
+        this.settleProfileWaiters(d.kind === 'cdp'
+          ? new RequestError('unsupported', 'profile switching needs the REPL driver')
+          : undefined);
         const tabs = await Promise.race([d.listTabs().catch(() => []), down]);
         if (tabs && this.driver === d) {
           this.tabs = tabs;
@@ -345,11 +384,13 @@ export class Hub {
         }
         await down;
         delay = 1000;
-        if (this.switchingProfile) {
-          this.switchingProfile = false;
-          continue; // reconnect right away with the new profile
-        }
+        if (generation !== this.profileGeneration) continue;
       } catch (e) {
+        if (this.closing) return;
+        if (generation !== this.profileGeneration) {
+          delay = 1000;
+          continue;
+        }
         this.setDriverState('down', (e as Error).message);
         this.log(`driver connect failed: ${(e as Error).message} (retry in ${delay / 1000}s)`);
       }
@@ -390,7 +431,6 @@ export class Hub {
     this.driverStatus = status;
     this.driverDetail = detail;
     this.broadcast(this.driverStateMessage());
-    if (status === 'ready') this.readyWaiters.splice(0).forEach((fn) => fn());
   }
 
   private driverStateMessage(): ServerMessage {
