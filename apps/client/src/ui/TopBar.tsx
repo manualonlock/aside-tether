@@ -1,5 +1,6 @@
 import type { PageState } from '@beside/protocol';
 import { useEffect, useState } from 'preact/hooks';
+import { settleNav, shownUrl, submitNav, type PendingNav } from '../state/url-bar.ts';
 import { preserveKeyboardFocus } from '../viewport/keyboard-toggle.ts';
 import { IconBack, IconKeyboard, IconReload } from './icons.tsx';
 
@@ -8,7 +9,8 @@ interface Props {
   tabCount: number;
   status: { tone: 'ok' | 'warn' | 'bad'; label: string };
   keyboardOpen: boolean;
-  onNav: (action: 'back' | 'forward' | 'reload' | 'goto', url?: string) => void;
+  /** Settles (never rejects) once the navigation completed or failed. */
+  onNav: (action: 'back' | 'forward' | 'reload' | 'goto', url?: string) => Promise<unknown> | void;
   onTabs: () => void;
   onKeyboard: () => void;
 }
@@ -16,9 +18,11 @@ interface Props {
 export function TopBar({ page, tabCount, status, keyboardOpen, onNav, onTabs, onKeyboard }: Props) {
   const [url, setUrl] = useState(page?.url ?? '');
   const [editing, setEditing] = useState(false);
+  // A submitted address stays in the bar until its navigation completes or fails.
+  const [pending, setPending] = useState<PendingNav | null>(null);
   useEffect(() => {
-    if (!editing) setUrl(page?.url ?? '');
-  }, [page?.url, editing]);
+    if (!editing) setUrl(shownUrl(page?.url ?? '', pending));
+  }, [page?.url, editing, pending]);
 
   return (
     <header class="topbar">
@@ -29,8 +33,13 @@ export function TopBar({ page, tabCount, status, keyboardOpen, onNav, onTabs, on
         class="url"
         onSubmit={(e) => {
           e.preventDefault();
+          const target = url.trim();
+          if (target) {
+            const p = submitNav(target);
+            setPending(p);
+            void Promise.resolve(onNav('goto', target)).finally(() => setPending((cur) => settleNav(cur, p)));
+          }
           (e.currentTarget.elements.namedItem('u') as HTMLInputElement).blur();
-          if (url.trim()) onNav('goto', url.trim());
         }}
       >
         <span class={`dot ${status.tone}`} title={status.label} />

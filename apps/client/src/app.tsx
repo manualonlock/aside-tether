@@ -296,7 +296,7 @@ function Remote({ token, onUnauthorized }: { token: string; onUnauthorized: () =
           setShowTabs(true);
           void conn.request('tabs.list', {}).then(setTabs, () => {});
         }}
-        onNav={(action, url) => void conn.request('nav', { action, url }).catch((e) => notify(e.message))}
+        onNav={(action, url) => conn.request('nav', { action, url }).catch((e) => notify(e.message))}
       />
       <div class="stage" ref={stageRef} onPointerDownCapture={() => setLastInputAt(Date.now())}>
         <FrameCanvas

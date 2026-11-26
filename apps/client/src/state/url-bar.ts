@@ -1,0 +1,19 @@
+/** A URL submitted from the address bar whose navigation has not completed or failed yet. */
+export interface PendingNav {
+  url: string;
+}
+
+/** Enter in the URL bar: a new pending destination (replaces any earlier one). */
+export function submitNav(url: string): PendingNav {
+  return { url };
+}
+
+/** The navigation for `done` completed or failed: drop it, unless a newer submit replaced it. */
+export function settleNav(cur: PendingNav | null, done: PendingNav): PendingNav | null {
+  return cur === done ? null : cur;
+}
+
+/** What the URL bar shows while not editing: the pending destination, else the page's address. */
+export function shownUrl(pageUrl: string, pending: PendingNav | null): string {
+  return pending?.url ?? pageUrl;
+}
