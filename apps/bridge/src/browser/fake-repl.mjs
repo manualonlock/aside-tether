@@ -3,7 +3,7 @@ import { EventEmitter } from 'node:events';
 import { appendFileSync, existsSync, readFileSync, unlinkSync, writeFileSync } from 'node:fs';
 import { createInterface } from 'node:readline';
 import { setTimeout as sleep } from 'node:timers/promises';
-import { createContext, runInContext } from 'node:vm';
+import { createContext, runInContext, runInNewContext } from 'node:vm';
 
 const trace = (line) => appendFileSync(new URL('./trace', import.meta.url), line + '\n');
 if (process.argv[2] === 'host') {
@@ -19,6 +19,8 @@ const tabs = ['a', 'b'].map((targetId) => ({
   url: 'https://' + targetId + '.test',
   windowId: 1,
   active: targetId === 'a',
+  // 'a' is a fresh tab (one history entry); 'b' sits on the second of three same-origin entries.
+  history: targetId === 'a' ? { length: 1, index: 0 } : { length: 3, index: 1 },
 }));
 let output = [];
 let context = newIsolate();
@@ -46,6 +48,12 @@ function newIsolate() {
       if (this.pending) throw new Error('page.screenshot timed out');
       trace('picture ' + this.targetId);
       return Buffer.from(this.targetId);
+    },
+    async evaluate(fn) {
+      if (this.pending) throw new Error('page.evaluate timed out');
+      const { length, index } = tab.history;
+      const navigation = { canGoBack: index > 0, canGoForward: index < length - 1, entries: () => Array.from({ length }) };
+      return runInNewContext(`(${fn})()`, { history: { length }, navigation });
     },
     async reload() {
       trace('reload ' + this.targetId);

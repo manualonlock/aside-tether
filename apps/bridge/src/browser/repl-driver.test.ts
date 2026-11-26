@@ -110,3 +110,17 @@ test('a dialog raised during capture is reported without reloading the page', { 
   await driver.respondDialog(dialogs[0]!.id, true);
   await waitFor(t, () => fake.count('picture a') > 0, 'capture should resume after accepting the dialog');
 });
+
+test('page state reports real back/forward history instead of always claiming it', { timeout: 3000 }, async (t) => {
+  const { fake, driver } = setup(t);
+  const pages: { tabId: string; canGoBack: boolean; canGoForward: boolean }[] = [];
+  driver.on('page', (page) => pages.push(page));
+  await driver.connect();
+  await driver.startStream(stream);
+  assert.deepEqual(pages.at(-1), { tabId: 'a', url: 'https://a.test', title: 'a', loading: false, canGoBack: false, canGoForward: false });
+  driver.setFrameDemand(true);
+  await waitFor(t, () => fake.count('picture a') > 0, 'the stream should capture a frame');
+  assert.ok(pages.every((page) => !page.canGoBack), 'a fresh tab never reports Back history');
+  await driver.startStream({ ...stream, tabId: 'b' });
+  assert.deepEqual(pages.at(-1), { tabId: 'b', url: 'https://b.test', title: 'b', loading: false, canGoBack: true, canGoForward: true });
+});

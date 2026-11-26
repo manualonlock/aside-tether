@@ -18,12 +18,20 @@ const SHOT_TIMEOUT_MS = 3000;
  */
 const NEW_TAB_URL = 'https://www.google.com/';
 
+/** What `__beside.pageState()` reports; history flags are missing when unknown (Back/Forward stay enabled). */
+type ReplPageState = { url: string; title: string; canGoBack?: boolean; canGoForward?: boolean };
+
+function toPageState(tabId: string, meta: ReplPageState): PageState {
+  return { tabId, url: meta.url, title: meta.title, loading: false, canGoBack: meta.canGoBack ?? true, canGoForward: meta.canGoForward ?? true };
+}
+
 /**
  * Persistent REPL-side helpers. Installed for each REPL isolate; the REPL keeps one
  * top-level scope, so the helpers live on globalThis and calls stay in block scope.
  */
 const BOOTSTRAP = `
 globalThis.__beside ??= { pg: null, dialogs: [], dialogSeq: 0, open: new Map(), titles: new WeakMap(), viewportPending: false };
+__beside.history ??= new WeakMap();
 // Page handles and their listeners can outlive the helper.
 globalThis.__besideHookedPages ??= new WeakSet();
 __beside.hasDialog = (pg) => __beside.dialogs.some((dialog) => dialog.pg === pg);
@@ -36,7 +44,25 @@ __beside.pageState = async (pg) => {
       if (title !== undefined) __beside.titles.set(pg, title);
     } finally { clearTimeout(timer); }
   }
-  return { url: pg.url(), title: __beside.titles.get(pg) ?? '' };
+  // Back/Forward from the page's history. navigation.canGoBack is exact only when the Navigation API
+  // sees every entry (same-origin history); otherwise only "one entry" (a fresh tab) is certain.
+  // Unknown (no answer, dialog open) keeps the last value, else both stay enabled.
+  if (!__beside.hasDialog(pg)) {
+    let timer;
+    try {
+      const h = await Promise.race([
+        (async () => pg.evaluate(() => {
+          const nav = globalThis.navigation;
+          const exact = !!nav && nav.entries().length === history.length;
+          return { back: exact ? nav.canGoBack : history.length > 1, forward: exact ? nav.canGoForward : history.length > 1 };
+        }))().catch(() => undefined),
+        new Promise((resolve) => { timer = setTimeout(resolve, 500); }),
+      ]);
+      if (h) __beside.history.set(pg, h);
+    } finally { clearTimeout(timer); }
+  }
+  const h = __beside.history.get(pg);
+  return { url: pg.url(), title: __beside.titles.get(pg) ?? '', canGoBack: h?.back ?? true, canGoForward: h?.forward ?? true };
 };
 __beside.prepareViewport = async (pg, viewport) => {
   if (!__beside.viewportPending || __beside.hasDialog(pg)) return;
@@ -174,14 +200,14 @@ export class ReplDriver extends EventEmitter<DriverEvents> implements BrowserDri
   }
 
   async startStream(opts: StreamOptions): Promise<{ tabId: string }> {
-    const { id, url, title } = await this.queue.input(() => this.json<{ id: string; url: string; title: string }>(
+    const { id, ...page } = await this.queue.input(() => this.json<{ id: string } & ReplPageState>(
       this.attachCode(opts),
       'Attach tab for Beside',
     ));
     this.stream = { tabId: id, viewport: opts.viewport, quality: opts.quality, maxFps: Math.min(opts.maxFps, this.capabilities.maxFps) };
     this.mouseAt = null;
     // Show the new tab's address right away, before its first frame arrives.
-    this.publishPage({ tabId: id, url, title, loading: false, canGoBack: true, canGoForward: true });
+    this.publishPage(toPageState(id, page));
     this.kickLoop();
     void this.refreshTabs();
     return { tabId: id };
@@ -348,14 +374,14 @@ export class ReplDriver extends EventEmitter<DriverEvents> implements BrowserDri
           ),
         );
         const parts = marked(out);
-        const meta = JSON.parse(parts[0] ?? '{}') as { url: string; title: string; dialogs: DialogInfo[] };
+        const meta = JSON.parse(parts[0] ?? '{}') as ReplPageState & { dialogs: DialogInfo[] };
         const b64 = parts[1];
         failed.count = 0;
         if (b64 && this.stream === s) {
           this.emit('frame', { data: Buffer.from(b64, 'base64'), codec: Codec.Jpeg, viewport: { width: s.viewport.width, height: s.viewport.height }, ts: started });
         }
         // A frame in flight during a tab switch reads the new page: drop its state, not just its picture.
-        if (this.stream === s) this.publishPage({ tabId: s.tabId, url: meta.url, title: meta.title, loading: false, canGoBack: true, canGoForward: true });
+        if (this.stream === s) this.publishPage(toPageState(s.tabId, meta));
         for (const d of meta.dialogs ?? []) {
           if (!this.announcedDialogs.has(d.id)) {
             this.announcedDialogs.add(d.id);
@@ -408,9 +434,9 @@ export class ReplDriver extends EventEmitter<DriverEvents> implements BrowserDri
     const s = this.stream;
     if (!s) return null;
     const meta = await this.queue.input(() =>
-      this.json<{ url: string; title: string }>(`console.log('${MARK}' + JSON.stringify(await __beside.pageState(__beside.pg)))`, 'Page state'),
+      this.json<ReplPageState>(`console.log('${MARK}' + JSON.stringify(await __beside.pageState(__beside.pg)))`, 'Page state'),
     );
-    const page = { tabId: s.tabId, url: meta.url, title: meta.title, loading: false, canGoBack: true, canGoForward: true };
+    const page = toPageState(s.tabId, meta);
     this.publishPage(page);
     return page;
   }
