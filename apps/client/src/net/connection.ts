@@ -16,7 +16,14 @@ import {
 import { isPageInput } from '../state/handback.ts';
 import { KeyboardStream } from '../viewport/keyboard-stream.ts';
 
-export type ConnState = 'connecting' | 'open' | 'reconnecting' | 'unauthorized' | 'closed';
+/** `outdated`: the bridge refused this page's protocol version; retrying the same handshake cannot help. */
+export type ConnState = 'connecting' | 'open' | 'reconnecting' | 'unauthorized' | 'outdated' | 'closed';
+
+/** What the screen says while the connection is not open. */
+export function connMessage(s: ConnState): string {
+  if (s === 'outdated') return 'This page and the bridge are different versions. Reload the page; if that does not help, update and restart the bridge.';
+  return s === 'reconnecting' ? 'Reconnecting…' : 'Connecting…';
+}
 
 export class RequestFailed extends Error {
   code: ErrorBody['code'];
@@ -144,6 +151,7 @@ export class BridgeConnection {
     const ws = new WebSocket(this.url);
     ws.binaryType = 'arraybuffer';
     this.ws = ws;
+    this.lastSeen = performance.now();
 
     ws.onopen = () => ws.send(JSON.stringify({ t: 'hello', protocol: PROTOCOL_VERSION, token: this.token, clientVersion: '0.1.0' } satisfies ClientEvent));
     ws.onmessage = (ev) => {
@@ -158,17 +166,23 @@ export class BridgeConnection {
     };
     ws.onclose = (ev) => {
       if (this.ws !== ws) return;
-      this.ws = null;
-      clearInterval(this.pingTimer);
-      for (const p of this.pending.values()) {
-        clearTimeout(p.timer);
-        p.reject(new Error('connection lost'));
-      }
-      this.pending.clear();
+      this.detach();
       if (ev.code === CloseCode.Unauthorized) return this.setState('unauthorized');
+      if (ev.code === CloseCode.ProtocolMismatch) return this.setState('outdated');
       if (this.stopped) return this.setState('closed');
       this.scheduleRetry();
     };
+  }
+
+  /** Forget the current socket: its late events are ignored and its requests fail. */
+  private detach(): void {
+    this.ws = null;
+    clearInterval(this.pingTimer);
+    for (const p of this.pending.values()) {
+      clearTimeout(p.timer);
+      p.reject(new Error('connection lost'));
+    }
+    this.pending.clear();
   }
 
   private dispatch(msg: ServerMessage): void {
@@ -214,7 +228,14 @@ export class BridgeConnection {
   }
 
   private reconnectNow = (): void => {
-    if (this.stopped || this.state === 'unauthorized') return;
+    if (this.stopped || this.state === 'unauthorized' || this.state === 'outdated') return;
+    const ws = this.ws;
+    if (ws?.readyState === WebSocket.OPEN && performance.now() - this.lastSeen > DEAD_AFTER_MS) {
+      // Looks open but has heard nothing past the dead timeout (phone slept, network changed):
+      // a half-open socket would stay "connected" until the next ping check. Replace it now.
+      this.detach();
+      ws.close();
+    }
     if (!this.ws || this.ws.readyState === WebSocket.CLOSED) {
       this.retry = 0;
       this.open();

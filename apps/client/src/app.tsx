@@ -1,6 +1,6 @@
 import type { AgentEvent, AgentSessionSummary, DialogInfo, DriverKind, PageState, TabInfo, Viewport } from '@beside/protocol';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'preact/hooks';
-import { BridgeConnection, type ConnState } from './net/connection.ts';
+import { BridgeConnection, connMessage, type ConnState } from './net/connection.ts';
 import { appendAgentEvent, applyAgentState, type RunState } from './state/agent-events.ts';
 import { useAgentOptions, useRunPrefs } from './state/options.ts';
 import { caughtUp, noSwitch, passingThrough, sessionProfilePlan, switchTo, type ProfileSwitches } from './state/profile.ts';
@@ -318,7 +318,7 @@ function Remote({ token, onUnauthorized }: { token: string; onUnauthorized: () =
         />
         {switching && conState === 'open' && driver.status === 'ready' && <div class="overlay delayed">Opening tab…</div>}
         {needPick && !switching && conState === 'open' && driver.status === 'ready' && <div class="overlay">That tab was closed. Pick a tab.</div>}
-        {conState !== 'open' && <div class="overlay">{conState === 'reconnecting' ? 'Reconnecting…' : 'Connecting…'}</div>}
+        {conState !== 'open' && <div class="overlay">{connMessage(conState)}</div>}
         {conState === 'open' && driver.status !== 'ready' && <div class="overlay">{status.label}</div>}
       </div>
       <div class="chat-spacer" />
