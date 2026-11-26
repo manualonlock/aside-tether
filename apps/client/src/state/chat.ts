@@ -51,11 +51,13 @@ export function groupRuns(events: AgentEvent[]): Run[] {
 
 /**
  * What the open chat talks to.
- * `latest`: nothing chosen yet; adopts the newest run once, then stays on it (see `pinFor`).
+ * `latest`: nothing chosen yet; adopts the newest run once, then stays on it (see `pinFor`, `compose`).
  * `new`: composing a new session. `session`: a session id.
- * `run`: a run whose session id is not known yet (started here, or adopted), bound by its runId.
+ * `run`: a run whose session id is not known yet (started here, or adopted), bound by its runId. It is
+ * pending until its session id or its end was seen (`ended`), whether or not its events are still in
+ * the rolling event buffer.
  */
-export type ChatSel = { kind: 'latest' } | { kind: 'new' } | { kind: 'session'; id: string } | { kind: 'run'; runId: string };
+export type ChatSel = { kind: 'latest' } | { kind: 'new' } | { kind: 'session'; id: string } | { kind: 'run'; runId: string; ended?: true };
 
 export const LATEST: ChatSel = { kind: 'latest' };
 
@@ -76,19 +78,24 @@ export interface ChatView<R> {
 }
 
 export function resolveChat<R extends RunLike>(sel: ChatSel, runs: R[]): ChatView<R> {
-  if (sel.kind === 'latest') {
-    const last = runs[runs.length - 1];
-    return last ? resolveChat({ kind: 'run', runId: last.runId }, runs) : resolveChat({ kind: 'new' }, runs);
-  }
+  if (sel.kind === 'latest') return resolveChat(latestTarget(runs), runs);
   if (sel.kind === 'new') return { sessionId: null, shown: [], running: false, starting: false, isNew: true };
   if (sel.kind === 'run') {
     const own = runs.find((r) => r.runId === sel.runId);
-    if (!own) return resolveChat({ kind: 'new' }, runs);
+    // Its events fell out of the buffer: still starting, unless it was seen to end without a session.
+    if (!own) return sel.ended ? resolveChat({ kind: 'new' }, runs) : { sessionId: null, shown: [], running: true, starting: true, isNew: false };
     if (own.sessionId) return resolveChat({ kind: 'session', id: own.sessionId }, runs);
     return { sessionId: null, shown: [own], running: !own.done, starting: !own.done, isNew: own.done };
   }
   const shown = runs.filter((r) => r.sessionId === sel.id);
   return { sessionId: sel.id, shown, running: shown.some((r) => !r.done), starting: false, isNew: false };
+}
+
+/** What follow-latest shows: the newest run (its session once known), or a new session when there is none. */
+function latestTarget(runs: RunLike[]): ChatSel {
+  const last = runs[runs.length - 1];
+  if (!last) return { kind: 'new' };
+  return last.sessionId ? { kind: 'session', id: last.sessionId } : { kind: 'run', runId: last.runId };
 }
 
 export interface Composer {
@@ -100,21 +107,28 @@ export interface Composer {
 /**
  * The selection this chat should move to by itself, if any. Only ever narrows towards its own target:
  * follow-latest adopts the newest run (after `LATEST_SETTLE_MS`, so a replay burst lands on the last
- * run, not the first), a run becomes its session once the id is known, and a draft typed before any
- * run exists is a new session.
+ * run, not the first), a run becomes its session once the id is known, and a run that ended without
+ * one is remembered as ended.
  */
 export function pinFor(c: Composer, runs: RunLike[]): { to: ChatSel; settle: boolean } | null {
-  if (c.sel.kind === 'latest') {
-    const last = runs[runs.length - 1];
-    if (last) return { to: last.sessionId ? { kind: 'session', id: last.sessionId } : { kind: 'run', runId: last.runId }, settle: true };
-    return c.draft.trim() || c.refs.length ? { to: { kind: 'new' }, settle: false } : null;
-  }
+  if (c.sel.kind === 'latest') return runs.length ? { to: latestTarget(runs), settle: true } : null;
   if (c.sel.kind === 'run') {
     const runId = c.sel.runId;
-    const id = runs.find((r) => r.runId === runId)?.sessionId;
-    return id ? { to: { kind: 'session', id }, settle: false } : null;
+    const own = runs.find((r) => r.runId === runId);
+    if (own?.sessionId) return { to: { kind: 'session', id: own.sessionId }, settle: false };
+    return own?.done && !c.sel.ended ? { to: { kind: 'run', runId, ended: true }, settle: false } : null;
   }
   return null;
+}
+
+/**
+ * The composer after a compose gesture (typing, changing the @tab references, opening the tab picker).
+ * In follow-latest the gesture itself pins the chat to what `seen` (the runs it was rendered from)
+ * shows, in the same update as the input: the newest run, or a new session when there is none. A run
+ * that arrives afterwards, even inside the settle window, cannot take the draft.
+ */
+export function compose(c: Composer, seen: RunLike[], patch: { draft?: string; refs?: string[] } = {}): Composer {
+  return { sel: c.sel.kind === 'latest' ? latestTarget(seen) : c.sel, draft: patch.draft ?? c.draft, refs: patch.refs ?? c.refs };
 }
 
 /** Bind to the run this chat started, unless the user moved to another conversation meanwhile. */

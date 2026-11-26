@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import type { AgentEvent } from '@beside/protocol';
-import { LATEST, createSender, groupRuns, pinFor, resolveChat, settleSend, type ChatSel, type Composer, type SendMode, type Sendable } from './chat.ts';
+import { LATEST, compose, createSender, groupRuns, pinFor, resolveChat, settleSend, type ChatSel, type Composer, type SendMode, type Sendable } from './chat.ts';
 
 let clock = 0;
 const ev = (runId: string, kind: AgentEvent['kind'], sessionId?: string): AgentEvent => ({
@@ -30,8 +30,15 @@ function phone(sel: ChatSel = LATEST) {
     get view() {
       return resolveChat(p.c.sel, p.runs);
     },
+    /** Every compose gesture goes through `compose` with the runs on screen, as in ChatSheet. */
     type(draft: string, refs: string[] = []) {
-      p.c = { ...p.c, draft, refs };
+      p.c = compose(p.c, p.runs, { draft, refs });
+    },
+    addRef(id: string) {
+      p.c = compose(p.c, p.runs, { refs: [...p.c.refs, id] });
+    },
+    openPicker() {
+      p.c = compose(p.c, p.runs);
     },
     /** The pin effect, once it fires. */
     pin() {
@@ -83,15 +90,52 @@ test('M2 B-004: follow-latest adopts at most one run, then stays on it', () => {
   assert.equal(p.view.sessionId, 'SA');
 });
 
-test('M2 B-004: a draft typed before any run exists is not handed to a run that starts elsewhere', async () => {
+test('M2 B-004 (review a1): a draft typed for A inside the follow-latest settle window is not captured by another phone\'s run', async () => {
   const p = phone();
-  p.type('my own new task');
-  assert.deepEqual(p.pin(), { to: { kind: 'new' }, settle: false });
-  p.events.push(ev('b', 'started', 'SB'));
-  assert.equal(p.pin(), null);
-  assert.equal(p.view.running, false);
+  p.events.push(ev('a', 'started', 'S'), ev('a', 'done', 'S'));
+  p.type('follow up for A'); // A is on screen; the settle timer has not fired, nothing called pin()
+  p.events.push(ev('b', 'started', 'SB')); // another phone starts B before the timer expires
+
+  assert.equal(p.view.sessionId, 'S');
+  assert.deepEqual(p.view.shown.map((r) => r.runId), ['a']);
   await p.submit();
-  assert.deepEqual(p.requests.map((r) => r.kind), ['new']);
+  assert.deepEqual(p.requests, [{ kind: 'resume', sessionId: 'S', prompt: 'follow up for A', tabRefs: undefined }]);
+  assert.equal(p.pin(), null); // the late timer has nothing left to adopt
+  assert.equal(p.view.sessionId, 'S');
+});
+
+test('M2 B-004 (review a1): a draft typed for an id-less run inside the settle window waits for that run, it never steers a foreign one', async () => {
+  const p = phone();
+  p.events.push(ev('a', 'started'));
+  p.type('for A');
+  p.events.push(ev('b', 'started', 'SB'));
+
+  assert.deepEqual(await p.submit(), { status: 'blocked', reason: 'starting' });
+  assert.equal(p.requests.length, 0);
+  p.events.push(ev('a', 'session', 'SA'));
+  await p.submit();
+  assert.deepEqual(p.requests, [{ kind: 'steer', sessionId: 'SA', prompt: 'for A', tabRefs: undefined }]);
+});
+
+test('M2 B-004 (review a1): text or a tab reference entered before the first run event stays a new session', async () => {
+  const gestures: Record<string, (p: ReturnType<typeof phone>) => void> = {
+    text: (p) => p.type('my own new task'),
+    ref: (p) => p.addRef('tab-1'),
+    picker: (p) => p.openPicker(),
+  };
+  for (const [name, gesture] of Object.entries(gestures)) {
+    const p = phone();
+    gesture(p); // nothing calls pin() between the input and the foreign event
+    p.events.push(ev('b', 'started', 'SB'));
+    assert.equal(p.view.isNew, true, name);
+    assert.equal(p.view.running, false, name);
+    p.addRef('tab-2');
+    p.type('my own new task', p.c.refs);
+    assert.equal(p.pin(), null, name);
+    await p.submit();
+    assert.deepEqual(p.requests, [{ kind: 'new', prompt: 'my own new task', tabRefs: p.requests[0]?.tabRefs }], name);
+    assert.deepEqual(p.requests[0]?.tabRefs, name === 'ref' ? ['tab-1', 'tab-2'] : ['tab-2'], name);
+  }
 });
 
 test('M2 B-004: a chat started here binds to the returned runId, then to that run\'s session', async () => {
@@ -179,7 +223,7 @@ test('M4: a successful send clears the draft and refs', async () => {
 });
 
 test('M5 B-017: two submits in the same tick make one request', async () => {
-  const p = phone({ kind: 'new' });
+  const p = phone({ kind: 'session', id: 'S' }); // not a new session: its run would be pending (Starting…) for the second half
   p.type('once');
   const first = p.submit();
   const second = p.submit();
@@ -238,6 +282,58 @@ test('M6 B-003: a starting run elsewhere does not turn the New-session composer 
   assert.equal(p.view.isNew, true);
   assert.deepEqual(p.view.shown, []);
   p.type('fresh task');
+  await p.submit();
+  assert.deepEqual(p.requests.map((r) => r.kind), ['new']);
+});
+
+test('M6 B-003 (review a1): a run awaiting its session id that fell out of the event buffer keeps the composer in Starting…', async () => {
+  const p = phone({ kind: 'new' });
+  p.type('first');
+  p.reply = async () => {
+    p.events.push(ev('own', 'started'));
+    return { runId: 'own' };
+  };
+  await p.submit();
+  assert.deepEqual(p.c.sel, { kind: 'run', runId: 'own' });
+
+  // app.tsx keeps the last 1,000 events: 1,000 later events of other runs evict `own`.
+  for (let i = 0; i < 500; i++) p.events.push(ev(`x${i}`, 'started', `SX${i}`), ev(`x${i}`, 'done', `SX${i}`));
+  p.events = p.events.slice(-1000);
+  assert.equal(p.runs.some((r) => r.runId === 'own'), false);
+  assert.equal(p.pin(), null);
+  assert.equal(p.view.starting, true);
+  assert.equal(p.view.isNew, false);
+  assert.deepEqual(p.view.shown, []);
+
+  p.type('second', ['tab-1']);
+  for (const mode of ['steer', 'queue', undefined] as const) {
+    assert.deepEqual(await p.submit(mode), { status: 'blocked', reason: 'starting' });
+  }
+  assert.equal(p.requests.length, 1); // Enter did not launch a second run
+  assert.equal(p.c.draft, 'second');
+  assert.deepEqual(p.c.refs, ['tab-1']);
+
+  p.events.push(ev('own', 'session', 'SO')); // the id arrives: the composer recovers
+  assert.equal(p.view.starting, false);
+  assert.equal(p.view.sessionId, 'SO');
+  assert.deepEqual(p.pin(), { to: { kind: 'session', id: 'SO' }, settle: false });
+  await p.submit();
+  assert.deepEqual(p.requests[1], { kind: 'steer', sessionId: 'SO', prompt: 'second', tabRefs: ['tab-1'] });
+  assert.equal(p.c.draft, '');
+});
+
+test('M6 B-003 (review a1): a bound run that ended without a session id is still a new-session composer after it leaves the buffer', async () => {
+  const p = phone({ kind: 'run', runId: 'own' });
+  p.events.push(ev('own', 'started'), ev('own', 'error'), ev('own', 'done'));
+  assert.equal(p.view.isNew, true);
+  assert.deepEqual(p.pin(), { to: { kind: 'run', runId: 'own', ended: true }, settle: false });
+  assert.equal(p.pin(), null);
+  assert.deepEqual(p.view.shown.map((r) => r.runId), ['own']); // the failed run stays on screen
+
+  p.events = [];
+  assert.equal(p.view.starting, false);
+  assert.equal(p.view.isNew, true);
+  p.type('try again');
   await p.submit();
   assert.deepEqual(p.requests.map((r) => r.kind), ['new']);
 });

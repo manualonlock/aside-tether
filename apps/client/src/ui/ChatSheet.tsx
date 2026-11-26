@@ -1,7 +1,7 @@
 import type { AgentEvent, AgentOptions, AgentSessionSummary, HistoryImage, HistoryTurn, RunMeta, TabInfo } from '@beside/protocol';
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'preact/hooks';
 import type { BridgeConnection } from '../net/connection.ts';
-import { LATEST, LATEST_SETTLE_MS, createSender, groupRuns, pinFor, resolveChat, settleSend, type ChatSel, type Composer, type SendMode } from '../state/chat.ts';
+import { LATEST, LATEST_SETTLE_MS, compose, createSender, groupRuns, pinFor, resolveChat, settleSend, type ChatSel, type Composer, type SendMode } from '../state/chat.ts';
 import { findModel, profileLabel, type RunPrefs } from '../state/options.ts';
 import { HistoryTurns, ImageViewer, Markdown, UserMessage } from './History.tsx';
 import { RunOptions, RunOptionsSummary } from './RunOptions.tsx';
@@ -38,8 +38,13 @@ export function ChatSheet({ conn, events, online, opts, prefs, onPrefs, tabs, la
   const [view, setView] = useState<'chat' | 'sessions'>('chat');
   const [composer, setComposer] = useState<Composer>({ sel: LATEST, draft: '', refs: [] });
   const { sel, draft, refs } = composer;
-  const setDraft = (draft: string) => setComposer((c) => ({ ...c, draft }));
-  const setRefs = (f: (refs: string[]) => string[]) => setComposer((c) => ({ ...c, refs: f(c.refs) }));
+  // Compose gestures commit the chat target with the input itself (see `compose`); `runs` is what is on screen.
+  const setDraft = (draft: string) => setComposer((c) => compose(c, runs, { draft }));
+  const setRefs = (f: (refs: string[]) => string[]) => setComposer((c) => compose(c, runs, { refs: f(c.refs) }));
+  const openPicker = () => {
+    setComposer((c) => compose(c, runs));
+    setPicking(true);
+  };
   const setSel = (sel: ChatSel) => setComposer((c) => ({ ...c, sel }));
   const sender = useMemo(createSender, []);
   /** A send is in flight (mirrors `sender.busy` for rendering). */
@@ -277,7 +282,7 @@ export function ChatSheet({ conn, events, online, opts, prefs, onPrefs, tabs, la
                 // Typing "@" at a word start opens the tab picker, like mentioning a file.
                 if (v.endsWith('@') && (v.length === 1 || /\s@$/.test(v))) {
                   setDraft(v.slice(0, -1));
-                  setPicking(true);
+                  openPicker();
                 } else setDraft(v);
               }}
               onKeyDown={(e) => {
@@ -288,7 +293,7 @@ export function ChatSheet({ conn, events, online, opts, prefs, onPrefs, tabs, la
               }}
             />
             <div class="composer-tools">
-              <button type="button" class="tool" aria-label="Reference a tab" title="Reference a tab (@)" onClick={() => setPicking(true)}>
+              <button type="button" class="tool" aria-label="Reference a tab" title="Reference a tab (@)" onClick={openPicker}>
                 <IconPlus size={18} />
               </button>
               {isNew && !optsOpen && <RunOptionsSummary opts={opts} prefs={prefs} onClick={() => setOptsOpen(true)} />}
