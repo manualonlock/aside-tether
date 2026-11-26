@@ -25,7 +25,7 @@ interface Row {
  */
 export class SessionHistory {
   private root: string;
-  private cache = new Map<string, { mtime: number; turns: HistoryTurn[] }>();
+  private cache = new Map<string, { key: string; turns: HistoryTurn[] }>();
 
   constructor(asideHome: string) {
     this.root = join(asideHome, 'sessions');
@@ -34,7 +34,7 @@ export class SessionHistory {
   /** Newest-last page of turns. `before` is a turn index from a previous page (exclusive). */
   page(sessionId: string, opts: { before?: number; limit?: number }): { turns: HistoryTurn[]; hasMore: boolean } {
     const turns = this.turns(sessionId);
-    const end = Math.min(turns.length, opts.before ?? turns.length);
+    const end = Math.max(0, Math.min(turns.length, opts.before ?? turns.length));
     const limit = Math.min(50, Math.max(1, opts.limit ?? 8));
     const start = Math.max(0, end - limit);
     return { turns: turns.slice(start, end), hasMore: start > 0 };
@@ -58,9 +58,9 @@ export class SessionHistory {
     if (!dir) return [];
     const file = join(dir, 'messages.jsonl');
     if (!existsSync(file)) return [];
-    const mtime = statSync(file).mtimeMs;
+    const key = this.cacheKey(file, dir);
     const cached = this.cache.get(sessionId);
-    if (cached && cached.mtime === mtime) return cached.turns;
+    if (cached && cached.key === key) return cached.turns;
     const rows = readFileSync(file, 'utf8')
       .split('\n')
       .filter(Boolean)
@@ -73,9 +73,37 @@ export class SessionHistory {
       });
     const turns = groupTurns(rows);
     attachImages(turns, this.listImages(sessionId, dir));
-    this.cache.set(sessionId, { mtime, turns });
+    this.cache.set(sessionId, { key, turns });
     if (this.cache.size > 20) this.cache.delete(this.cache.keys().next().value!);
     return turns;
+  }
+
+  private cacheKey(file: string, dir: string): string {
+    const st = statSync(file);
+    const parts: number[] = [st.mtimeMs, st.size];
+    for (const sub of MEDIA_DIRS) {
+      const d = join(dir, sub);
+      try {
+        const dst = statSync(d);
+        let count = 0;
+        let maxMtime = 0;
+        let sumSize = 0;
+        for (const name of readdirSync(d)) {
+          if (!FILE_NAME.test(name)) continue;
+          try {
+            const fst = statSync(join(d, name));
+            if (!fst.isFile()) continue;
+            count++;
+            if (fst.mtimeMs > maxMtime) maxMtime = fst.mtimeMs;
+            sumSize += fst.size;
+          } catch {}
+        }
+        parts.push(dst.mtimeMs, count, maxMtime, sumSize);
+      } catch {
+        parts.push(0);
+      }
+    }
+    return parts.join(':');
   }
 
   private sessionDir(sessionId: string): string | null {
@@ -149,7 +177,9 @@ export function groupTurns(rows: Row[]): HistoryTurn[] {
     if (t.answer === null && t.notes.length) t.answer = t.notes.pop()!;
     delete t.final;
   }
-  return turns.filter((t) => t.user !== null || t.answer !== null);
+  return turns
+    .filter((t) => t.user !== null || t.answer !== null)
+    .map((t, index) => ({ ...t, index }));
 }
 
 function attachImages(turns: HistoryTurn[], images: (HistoryImage & { mtime: number })[]): void {

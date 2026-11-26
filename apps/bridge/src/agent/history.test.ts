@@ -1,6 +1,9 @@
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { groupTurns } from './history.ts';
+import { SessionHistory, groupTurns } from './history.ts';
 
 test('transcript rows group into turns with notes, steps and final answer', () => {
   const turns = groupTurns([
@@ -39,4 +42,130 @@ test('old transcripts without lifecycle rows split on user messages', () => {
     { role: 'assistant', content: [{ type: 'text', text: 'B' }] },
   ]);
   assert.deepEqual(turns.map((t) => [t.user, t.answer]), [['a', 'A'], ['b', 'B']]);
+});
+
+function writeTranscript(home: string, sessionId: string, rows: unknown[]): string {
+  const dir = join(home, 'sessions', `2026-11-26_${sessionId}`);
+  mkdirSync(dir, { recursive: true });
+  writeFileSync(join(dir, 'messages.jsonl'), rows.map((r) => JSON.stringify(r)).join('\n') + '\n');
+  return dir;
+}
+
+function makeRows(emptyCount: number, realCount: number) {
+  const rows: unknown[] = [];
+  let ts = 1_700_000_000_000;
+  for (let i = 0; i < emptyCount; i++) {
+    rows.push({ role: 'turn-lifecycle', event: 'started', timestamp: ts });
+    ts += 1000;
+  }
+  for (let i = 1; i <= realCount; i++) {
+    rows.push({ role: 'turn-lifecycle', event: 'started', timestamp: ts });
+    rows.push({ role: 'user', content: `Question ${i}`, timestamp: ts + 10 });
+    rows.push({ role: 'turn-lifecycle', event: 'final-started', timestamp: ts + 20 });
+    rows.push({ role: 'assistant', content: [{ type: 'text', text: `Answer ${i}` }], timestamp: ts + 30 });
+    rows.push({ role: 'turn-lifecycle', event: 'finished', timestamp: ts + 40 });
+    ts += 1000;
+  }
+  return rows;
+}
+
+test('groupTurns renumbers indices contiguously after filtering empty turns', () => {
+  const turns = groupTurns([
+    { role: 'turn-lifecycle', event: 'started', timestamp: 1000 },
+    { role: 'turn-lifecycle', event: 'started', timestamp: 2000 },
+    { role: 'user', content: 'first', timestamp: 2001 },
+    { role: 'turn-lifecycle', event: 'started', timestamp: 3000 },
+    { role: 'turn-lifecycle', event: 'started', timestamp: 4000 },
+    { role: 'user', content: 'second', timestamp: 4001 },
+  ]);
+  assert.deepEqual(turns.map((t) => [t.index, t.user]), [[0, 'first'], [1, 'second']]);
+});
+
+for (const emptyCount of [3, 10]) {
+  test(`page() with ${emptyCount} empty lifecycle-only turns pages strictly backwards without duplicates`, () => {
+    const home = mkdtempSync(join(tmpdir(), 'beside-hist-'));
+    try {
+      const sid = `sessPage${emptyCount}A`;
+      writeTranscript(home, sid, makeRows(emptyCount, 19));
+      const history = new SessionHistory(home);
+      const seenUsers = new Set<string>();
+      const collectedIndices: number[] = [];
+      let before: number | undefined;
+      let rounds = 0;
+      let hasMore = true;
+
+      while (hasMore) {
+        rounds++;
+        assert.ok(rounds <= 10, `paging did not terminate within 10 rounds (emptyCount=${emptyCount})`);
+        const page = history.page(sid, { before, limit: 8 });
+        assert.ok(page.turns.length > 0, 'expected non-empty page');
+        if (before !== undefined) {
+          assert.ok(
+            page.turns.at(-1)!.index < before,
+            `expected strictly older turns (< ${before}), got ${page.turns.at(-1)!.index}`,
+          );
+        }
+        for (const t of page.turns) {
+          assert.ok(!seenUsers.has(t.user!), `duplicate turn returned: ${t.user}`);
+          seenUsers.add(t.user!);
+        }
+        collectedIndices.unshift(...page.turns.map((t) => t.index));
+        before = page.turns[0]!.index;
+        hasMore = page.hasMore;
+      }
+
+      assert.equal(seenUsers.size, 19);
+      assert.equal(collectedIndices[0], 0);
+      assert.equal(hasMore, false);
+    } finally {
+      rmSync(home, { recursive: true, force: true });
+    }
+  });
+}
+
+test('page() clamps negative and out-of-range before values', () => {
+  const home = mkdtempSync(join(tmpdir(), 'beside-hist-'));
+  try {
+    const sid = 'sessClamp1';
+    writeTranscript(home, sid, makeRows(0, 5));
+    const history = new SessionHistory(home);
+    assert.deepEqual(history.page(sid, { before: -3, limit: 8 }), { turns: [], hasMore: false });
+    assert.deepEqual(history.page(sid, { before: 0, limit: 8 }), { turns: [], hasMore: false });
+    const latest = history.page(sid, { before: 999, limit: 3 });
+    assert.deepEqual(latest.turns.map((t) => t.index), [2, 3, 4]);
+    assert.equal(latest.hasMore, true);
+  } finally {
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test('SessionHistory invalidates cache when an image is added to artifacts/ or tmp/ without touching messages.jsonl', () => {
+  const home = mkdtempSync(join(tmpdir(), 'beside-hist-'));
+  try {
+    const sid = 'sessMedia1';
+    const dir = writeTranscript(home, sid, makeRows(0, 1));
+    mkdirSync(join(dir, 'artifacts'), { recursive: true });
+    mkdirSync(join(dir, 'tmp'), { recursive: true });
+
+    const history = new SessionHistory(home);
+    const first = history.page(sid, { limit: 8 });
+    assert.equal(first.turns.length, 1);
+    assert.deepEqual(first.turns[0]!.images, []);
+
+    const png = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0, 0, 0, 0]);
+    writeFileSync(join(dir, 'artifacts', 'late.png'), png);
+
+    const second = history.page(sid, { limit: 8 });
+    assert.deepEqual(second.turns[0]!.images, [{ path: `${sid}/artifacts/late.png`, name: 'late.png' }]);
+
+    writeFileSync(join(dir, 'tmp', 'shot.png'), png);
+
+    const third = history.page(sid, { limit: 8 });
+    assert.deepEqual(
+      third.turns[0]!.images.map((i) => i.path).sort(),
+      [`${sid}/artifacts/late.png`, `${sid}/tmp/shot.png`],
+    );
+  } finally {
+    rmSync(home, { recursive: true, force: true });
+  }
 });
