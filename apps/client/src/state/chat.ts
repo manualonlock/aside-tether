@@ -19,6 +19,8 @@ export interface Run {
   stopped: boolean;
   /** Ended without a `done` this phone saw: the bridge no longer runs it (see `applyAgentState`). */
   detached: boolean;
+  /** Its `started` event rolled out of the event buffer: `prompt` is empty, `startedAt` is a later event's. */
+  headless?: true;
 }
 
 /** `detached`: runs the bridge's `agent.state` shows have ended without a `done`, with when that was seen. */
@@ -26,13 +28,14 @@ export function groupRuns(events: AgentEvent[], detached?: ReadonlyMap<string, n
   const byId = new Map<string, Run>();
   for (const ev of events) {
     let r = byId.get(ev.runId);
-    if (!r) byId.set(ev.runId, (r = { runId: ev.runId, prompt: '', logs: [], done: false, failed: false, stopped: false, detached: false, startedAt: ev.ts }));
+    if (!r) byId.set(ev.runId, (r = { runId: ev.runId, prompt: '', logs: [], done: false, failed: false, stopped: false, detached: false, startedAt: ev.ts, ...(ev.kind === 'started' ? {} : { headless: true as const }) }));
     if (ev.sessionId) r.sessionId = ev.sessionId;
     switch (ev.kind) {
       case 'started':
         r.prompt = ev.text ?? '';
         r.meta = ev.meta;
         r.startedAt = ev.ts;
+        delete r.headless;
         break;
       case 'log':
         r.logs.push(ev.text ?? '');

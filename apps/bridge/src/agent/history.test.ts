@@ -35,21 +35,28 @@ test('transcript rows group into turns with notes, steps and final answer', () =
   assert.deepEqual(turns[1]!.notes, ['partial']);
 });
 
-test('the last note becomes the answer only for finished lifecycle turns and old transcripts', () => {
+test('a lifecycle turn without final-started keeps its notes, even when finished; old transcripts promote the last note', () => {
+  // Real Aside writes `finished` for every ended turn; only successful turns have `final-started`.
   const turns = groupTurns([
     { role: 'turn-lifecycle', event: 'started', timestamp: 1000 },
-    { role: 'user', content: 'finished without final' },
+    { role: 'user', content: 'failed but finished' },
     { role: 'assistant', content: [{ type: 'text', text: 'Checking page' }, { type: 'toolCall' }] },
-    { role: 'assistant', content: [{ type: 'text', text: 'All done' }] },
+    { role: 'assistant', content: [{ type: 'text', text: 'Reading fixture content' }, { type: 'toolCall' }] },
     { role: 'turn-lifecycle', event: 'finished' },
     { role: 'turn-lifecycle', event: 'started', timestamp: 2000 },
     { role: 'user', content: 'will fail' },
     { role: 'assistant', content: [{ type: 'text', text: 'Checking page' }, { type: 'toolCall' }] },
-    { role: 'assistant', content: [{ type: 'text', text: 'Reading fixture content' }, { type: 'toolCall' }] },
+    { role: 'turn-lifecycle', event: 'started', timestamp: 3000 },
+    { role: 'user', content: 'ok' },
+    { role: 'assistant', content: [{ type: 'text', text: 'Looking' }, { type: 'toolCall' }] },
+    { role: 'turn-lifecycle', event: 'final-started' },
+    { role: 'assistant', content: [{ type: 'text', text: 'All done' }] },
+    { role: 'turn-lifecycle', event: 'finished' },
   ]);
   assert.deepEqual(turns.map((t) => [t.user, t.answer, t.notes]), [
-    ['finished without final', 'All done', ['Checking page']],
-    ['will fail', null, ['Checking page', 'Reading fixture content']],
+    ['failed but finished', null, ['Checking page', 'Reading fixture content']],
+    ['will fail', null, ['Checking page']],
+    ['ok', 'All done', ['Looking']],
   ]);
   const old = groupTurns([{ role: 'user', content: 'a', timestamp: 1 }, { role: 'assistant', content: [{ type: 'text', text: 'note' }, { type: 'text', text: 'A' }] }]);
   assert.deepEqual(old.map((t) => [t.answer, t.notes]), [['A', ['note']]]);

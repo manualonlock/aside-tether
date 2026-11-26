@@ -1,6 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import type { AgentEvent, HistoryTurn } from '@beside/protocol';
+import { appendAgentEvent } from './agent-events.ts';
 import { groupRuns, type Run } from './chat.ts';
 import { applyPage, beginLoad, failLoad, reconcile, type HistoryRequest, type HistoryState, type TranscriptItem } from './history.ts';
 
@@ -39,7 +40,7 @@ function chat(sid = 'S') {
       return req;
     },
     reply(req: HistoryRequest, r: { turns: HistoryTurn[]; hasMore: boolean }) {
-      h = applyPage(h, req, r, c.current);
+      h = applyPage(h, req, r);
     },
     fail(req: HistoryRequest) {
       h = failLoad(h, req);
@@ -105,6 +106,31 @@ test('B-007: A → B → A, the first A reply arriving last does not overwrite t
   assert.equal(c.state!.turns.length, 10);
 });
 
+test('B-007: A → New → A, a reply arriving while New is shown still completes A (no stuck loading)', () => {
+  const c = chat('A');
+  const reqA = c.start(false);
+  c.current = null; // New: no session, no request
+  c.reply(reqA, { turns: turns(0, 3), hasMore: true });
+  c.current = 'A'; // reopening A does not reload: the cached state must be complete
+  assert.equal(c.state!.sessionId, 'A');
+  assert.equal(c.state!.loading, false);
+  assert.deepEqual(c.state!.turns.map((t) => t.index), [0, 1, 2, 3]);
+});
+
+test('B-007: an abandoned "Load earlier" or a failed load does not leave A loading', () => {
+  const c = chat('A');
+  c.load(false, { turns: turns(10, 17), hasMore: true });
+  const older = c.start(true);
+  c.current = null;
+  c.reply(older, { turns: turns(2, 9), hasMore: true });
+  assert.equal(c.state!.loading, false);
+  assert.equal(c.state!.turns[0]!.index, 2);
+  const failed = c.start(true);
+  c.current = null;
+  c.fail(failed);
+  assert.equal(c.state!.loading, false);
+});
+
 // --- M2 / B-006: hide logic ----------------------------------------------------------------
 
 const failedRun = () =>
@@ -166,6 +192,60 @@ test('M2: a transcript loaded while the run was still going does not absorb it w
   atPhoneClock(T + 2000, () => c.load(false, { turns: [turn(0, T + 100, { user: 'p', answer: 'partial' })], hasMore: false }, okRun(false)));
   const runs = okRun();
   assert.deepEqual(kinds(reconcile(c.state, runs)), ['run:r1']);
+  // The post-run refresh is pending: the cached mid-run turn still does not count.
+  const pending = c.start(false, runs);
+  assert.deepEqual(kinds(reconcile(c.state, runs)), ['run:r1'], 'pending refresh hid the live answer');
+  // It fails: nothing changes.
+  c.fail(pending);
+  assert.deepEqual(kinds(reconcile(c.state, runs)), ['run:r1'], 'rejected refresh hid the live answer');
+  // A reply that does not contain the turn keeps the stale cached copy, which still does not count.
+  c.load(false, { turns: [], hasMore: false }, runs);
+  assert.deepEqual(kinds(reconcile(c.state, runs)), ['run:r1'], 'stale turn replaced the live answer');
+  // The fresh turn with its answer arrives: it replaces the run.
+  c.load(false, { turns: [turn(0, T + 100, { user: 'p', answer: 'the answer' })], hasMore: false }, runs);
+  assert.deepEqual(kinds(reconcile(c.state, runs)), ['turn:0']);
+  assert.equal(c.state!.turns[0]!.answer, 'the answer');
+});
+
+test('M2/M4: a turn that started just before the run (not from Beside) is not taken as the run\'s turn', () => {
+  const earlier = turn(0, T - 1000, { user: 'from elsewhere', answer: 'elsewhere answer' });
+  const own = turn(1, T + 100, { user: 'p', answer: null });
+  // Live run: its own turn is hidden (prompt once), the earlier turn stays.
+  const c = chat();
+  c.load(false, { turns: [earlier, own], hasMore: false });
+  assert.deepEqual(kinds(reconcile(c.state, okRun(false))), ['turn:0', 'run:r1']);
+  // Settled, own turn not flushed yet: the run stays next to the earlier turn.
+  const runs = okRun();
+  c.load(false, { turns: [earlier], hasMore: false }, runs);
+  assert.deepEqual(kinds(reconcile(c.state, runs)), ['turn:0', 'run:r1']);
+  // Settled, own turn without its answer yet: the run stays, its turn is hidden.
+  c.load(false, { turns: [earlier, own], hasMore: false }, runs);
+  assert.deepEqual(kinds(reconcile(c.state, runs)), ['turn:0', 'run:r1']);
+  // Its answer arrives: both transcript turns, no run.
+  c.load(false, { turns: [earlier, { ...own, answer: 'the answer' }], hasMore: false }, runs);
+  assert.deepEqual(kinds(reconcile(c.state, runs)), ['turn:0', 'turn:1']);
+});
+
+test('M2: a finished run whose started event rolled out of the event buffer is not shown next to its turn', () => {
+  // Two 60 s runs with 600 log lines each: the buffer (1000 events) drops r1's `started` first.
+  let events: AgentEvent[] = [];
+  const add = (e: AgentEvent) => (events = appendAgentEvent(events, e));
+  const t1 = T;
+  const t2 = T + 2 * MIN;
+  for (const [runId, at, prompt] of [['r1', t1, 'one'], ['r2', t2, 'two']] as const) {
+    add(ev('started', at, { runId, text: prompt }));
+    for (let i = 0; i < 600; i++) add(ev('log', at + 100 + i * 100, { runId, text: `step ${i}` }));
+    add(ev('answer', at + 60_200, { runId, text: `answer ${prompt}` }));
+    add(ev('done', at + 60_300, { runId, exitCode: 0 }));
+  }
+  const runs = groupRuns(events);
+  assert.equal(runs.find((r) => r.runId === 'r1')!.prompt, '', 'fixture: r1 lost its started event');
+  const c = chat();
+  c.load(false, { turns: [turn(0, t1 + 50, { user: 'one', answer: 'answer one' }), turn(1, t2 + 50, { user: 'two', answer: 'answer two' })], hasMore: false }, runs);
+  assert.deepEqual(kinds(reconcile(c.state, runs)), ['turn:0', 'turn:1']);
+  // Before its turn has the answer, the trimmed run stays (with its answer) and its turn is hidden.
+  c.load(false, { turns: [turn(0, t1 + 50, { user: 'one', answer: null }), turn(1, t2 + 50, { user: 'two', answer: 'answer two' })], hasMore: false }, runs);
+  assert.deepEqual(kinds(reconcile(c.state, runs)), ['run:r1', 'turn:1']);
 });
 
 test('M2: a rejected follow-up keeps its error, ordered after the earlier turn', () => {

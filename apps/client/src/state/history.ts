@@ -16,8 +16,10 @@ export interface HistoryState {
   loading: boolean;
   /** Seq of the latest request for this session; replies to earlier requests are dropped. */
   seq: number;
-  /** Runs that were already done when the newest page was requested: only these can be absorbed. */
-  settled: string[];
+  /** Run id → seq of the first request sent after that run was seen done. */
+  doneBy: Record<string, number>;
+  /** Turn index → seq of the request whose reply brought the turn as it is now. */
+  fetched: Record<number, number>;
 }
 
 export interface HistoryRequest {
@@ -33,62 +35,92 @@ type Page = { turns: HistoryTurn[]; hasMore: boolean };
 /** A transcript turn may start this long before the run that produced it (laptop clock, ms). */
 export const RUN_SLACK_MS = 2000;
 
-/** State while `req` is in flight. `settled`: ids of this session's runs that are done now. */
-export function beginLoad(h: HistoryState | null, req: HistoryRequest, settled: string[]): HistoryState {
-  if (h?.sessionId !== req.sessionId) return { sessionId: req.sessionId, turns: [], hasMore: false, loading: true, seq: req.seq, settled };
-  return { ...h, loading: true, seq: req.seq, settled: req.older ? h.settled : settled };
-}
-
-/** Whether a reply to `req` still belongs on screen: same selected session, latest request. */
-function current(h: HistoryState | null, req: HistoryRequest, shown: string | null): h is HistoryState {
-  return shown === req.sessionId && h?.sessionId === req.sessionId && h.seq === req.seq;
+/** State while `req` is in flight. `done`: ids of this session's runs that are done now. */
+export function beginLoad(h: HistoryState | null, req: HistoryRequest, done: string[]): HistoryState {
+  const base: HistoryState = h?.sessionId === req.sessionId ? h : { sessionId: req.sessionId, turns: [], hasMore: false, loading: false, seq: 0, doneBy: {}, fetched: {} };
+  const doneBy = { ...base.doneBy };
+  for (const id of done) doneBy[id] ??= req.seq;
+  return { ...base, loading: true, seq: req.seq, doneBy };
 }
 
 /**
- * Applies a reply. Dropped (returns `h`) when the chat shows another session now or a newer request
- * was sent. A newest-page refresh merges into the loaded turns, keeping earlier pages.
+ * Whether a reply to `req` still belongs in `h`: the state is for its session and it is the latest
+ * request. Decided from the state, not from what is on screen: a reply that arrives while another
+ * chat is shown still completes its session's state (it is drawn only when that session is shown).
  */
-export function applyPage(h: HistoryState | null, req: HistoryRequest, reply: Page, shown: string | null): HistoryState | null {
-  if (!current(h, req, shown)) return h;
+function current(h: HistoryState | null, req: HistoryRequest): h is HistoryState {
+  return h?.sessionId === req.sessionId && h.seq === req.seq;
+}
+
+function mark(fetched: Record<number, number>, turns: HistoryTurn[], seq: number): Record<number, number> {
+  const out = { ...fetched };
+  for (const t of turns) out[t.index] = seq;
+  return out;
+}
+
+/**
+ * Applies a reply. Dropped (returns `h`) when the state is for another session now or a newer
+ * request was sent. A newest-page refresh merges into the loaded turns, keeping earlier pages.
+ */
+export function applyPage(h: HistoryState | null, req: HistoryRequest, reply: Page): HistoryState | null {
+  if (!current(h, req)) return h;
   if (req.older) {
     const first = h.turns[0]?.index ?? Infinity;
     const add = reply.turns.filter((t) => t.index < first);
-    return { ...h, turns: add.length ? [...add, ...h.turns] : h.turns, hasMore: add.length ? reply.hasMore : false, loading: false };
+    if (!add.length) return { ...h, hasMore: false, loading: false };
+    return { ...h, turns: [...add, ...h.turns], hasMore: reply.hasMore, loading: false, fetched: mark(h.fetched, add, req.seq) };
   }
   const first = reply.turns[0]?.index ?? Infinity;
   const keep = h.turns.filter((t) => t.index < first);
   // The page does not join the loaded turns (more than a page arrived meanwhile): start over from it.
-  if (keep.length && reply.turns.length && keep[keep.length - 1]!.index < first - 1) return { ...h, turns: reply.turns, hasMore: reply.hasMore, loading: false };
-  return { ...h, turns: [...keep, ...reply.turns], hasMore: keep.length ? h.hasMore : reply.hasMore, loading: false };
+  if (keep.length && reply.turns.length && keep[keep.length - 1]!.index < first - 1)
+    return { ...h, turns: reply.turns, hasMore: reply.hasMore, loading: false, fetched: mark({}, reply.turns, req.seq) };
+  return { ...h, turns: [...keep, ...reply.turns], hasMore: keep.length ? h.hasMore : reply.hasMore, loading: false, fetched: mark(h.fetched, reply.turns, req.seq) };
 }
 
-/** A request failed: clear `loading` only if it is still the latest one for the shown session. */
+/** A request failed: clear `loading` if it is still the latest one for that session. */
 export function failLoad(h: HistoryState | null, req: HistoryRequest): HistoryState | null {
-  return h?.sessionId === req.sessionId && h.seq === req.seq ? { ...h, loading: false } : h;
+  return current(h, req) ? { ...h, loading: false } : h;
 }
 
 export type TranscriptItem = { kind: 'turn'; turn: HistoryTurn } | { kind: 'run'; run: Run };
 
 /**
+ * The transcript turn a run produced, among the unclaimed ones. The bridge stamps `started` right
+ * after spawning Aside, so the run's turn is the first that started within `[startedAt, doneAt]`; a
+ * turn up to `slack` earlier counts only when its prompt shows it is this run's (an earlier turn from
+ * outside Beside is not). A run whose `started` rolled out of the event buffer has no start time: its
+ * turn is the last one that started before it ended.
+ */
+function ownTurn(turns: HistoryTurn[], claimed: Set<number>, run: Run, slack: number): HistoryTurn | undefined {
+  const free = turns.filter((t) => !claimed.has(t.index) && t.startedAt <= (run.doneAt ?? Infinity));
+  if (run.headless) return free[free.length - 1];
+  const own = free.find((t) => t.startedAt >= run.startedAt);
+  if (own) return own;
+  const prompt = run.prompt.trim();
+  return prompt ? free.find((t) => t.startedAt >= run.startedAt - slack && !!t.user?.includes(prompt)) : undefined;
+}
+
+/**
  * One list of transcript turns and live runs, each shown once, in laptop-clock order.
  *
- * A run claims the first unclaimed turn that started within `[startedAt - slack, doneAt ?? ∞]`.
- * The transcript wins (run hidden, turn shown) only when the run finished successfully, was already
- * done when this transcript was requested, and the turn has its answer. Otherwise the run is shown
- * and its turn hidden: a running run (its prompt is not drawn twice), a failed or stopped run (its
- * error stays), or an answer Aside has not flushed yet.
+ * The transcript wins (run hidden, its turn shown) only when the run finished successfully, its turn
+ * has an answer, and that turn came from a reply to a request sent after the run was seen done (a turn
+ * cached mid-run, or kept from an earlier page, does not count). Otherwise the run is shown and its
+ * turn hidden: a running run (its prompt is not drawn twice), a failed or stopped run (its error
+ * stays), or an answer Aside has not flushed yet.
  */
 export function reconcile(hist: HistoryState | null, runs: Run[], slack = RUN_SLACK_MS): TranscriptItem[] {
   const turns = hist?.turns ?? [];
-  const settled = new Set(hist?.settled ?? []);
   const hidden = new Set<number>();
   const shownRuns: Run[] = [];
   const claimed = new Set<number>();
   for (const run of [...runs].sort((a, b) => a.startedAt - b.startedAt)) {
-    const end = run.doneAt ?? Infinity;
-    const t = turns.find((t) => !claimed.has(t.index) && t.startedAt >= run.startedAt - slack && t.startedAt <= end);
+    const t = ownTurn(turns, claimed, run, slack);
     if (t) claimed.add(t.index);
-    if (t && run.done && !run.failed && settled.has(run.runId) && t.answer !== null) continue;
+    const doneBy = hist?.doneBy[run.runId];
+    const fresh = !!t && doneBy !== undefined && (hist!.fetched[t.index] ?? 0) >= doneBy;
+    if (t && run.done && !run.failed && t.answer !== null && fresh) continue;
     if (t) hidden.add(t.index);
     shownRuns.push(run);
   }

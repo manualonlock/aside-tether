@@ -100,21 +100,24 @@ export function ChatSheet({ conn, events, runState, online, opts, prefs, onPrefs
     if (older && (!cur || !cur.hasMore || cur.loading)) return;
     if (shownSession.current !== sid) return;
     const req = { sessionId: sid, seq: ++historySeq.current, older };
-    const settled = sessionRuns.filter((r) => r.done).map((r) => r.runId);
-    setHistory((h) => beginLoad(h, req, settled));
+    const done = sessionRuns.filter((r) => r.done).map((r) => r.runId);
+    setHistory((h) => beginLoad(h, req, done));
+    // Only the latest request with its session still on screen scrolls or reports. The reply is
+    // applied either way, so a session left and reopened meanwhile is not stuck loading.
+    const onScreen = () => shownSession.current === sid && historySeq.current === req.seq;
     try {
       const before = older ? cur!.turns[0]?.index : undefined;
       const r = await conn.request('agent.history', { sessionId: sid, before, limit: 8 });
-      if (shownSession.current !== sid || historySeq.current !== req.seq) return; // the chat moved on
       const el = logRef.current;
-      // Older turns keep the view still; a refresh sticks to the bottom only if the user was there.
-      const nearBottom = !el || !cur?.turns.length || el.scrollHeight - el.scrollTop - el.clientHeight < 80;
-      scrollFix.current = older && el ? { mode: 'keep', fromBottom: el.scrollHeight - el.scrollTop } : nearBottom ? { mode: 'bottom' } : null;
-      setHistory((h) => applyPage(h, req, r, shownSession.current));
+      if (onScreen()) {
+        // Older turns keep the view still; a refresh sticks to the bottom only if the user was there.
+        const nearBottom = !el || !cur?.turns.length || el.scrollHeight - el.scrollTop - el.clientHeight < 80;
+        scrollFix.current = older && el ? { mode: 'keep', fromBottom: el.scrollHeight - el.scrollTop } : nearBottom ? { mode: 'bottom' } : null;
+      }
+      setHistory((h) => applyPage(h, req, r));
     } catch (e) {
-      if (shownSession.current !== sid || historySeq.current !== req.seq) return;
       setHistory((h) => failLoad(h, req));
-      onError((e as Error).message);
+      if (onScreen()) onError((e as Error).message);
     }
   };
 

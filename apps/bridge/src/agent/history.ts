@@ -140,7 +140,7 @@ export class SessionHistory {
 
 /** Pure, exported for tests. */
 export function groupTurns(rows: Row[]): HistoryTurn[] {
-  type Open = HistoryTurn & { final?: boolean; lifecycle?: boolean; finished?: boolean };
+  type Open = HistoryTurn & { final?: boolean; lifecycle?: boolean };
   const turns: Open[] = [];
   // `as` keeps TS from narrowing to null: `open()` reassigns it inside a closure.
   let cur = null as Open | null;
@@ -155,7 +155,6 @@ export function groupTurns(rows: Row[]): HistoryTurn[] {
       case 'turn-lifecycle':
         if (r.event === 'started') open(ts).lifecycle = true;
         else if (r.event === 'final-started' && cur) cur.final = true;
-        else if (r.event === 'finished' && cur) cur.finished = true;
         break;
       case 'user-message-metadata': {
         const t = cur ?? open(ts);
@@ -183,14 +182,14 @@ export function groupTurns(rows: Row[]): HistoryTurn[] {
       }
     }
   }
-  // Turns that never reached "final": the last note is the answer for old-format transcripts and for
-  // turns that finished. A lifecycle turn that never finished (failed, stopped, still running) keeps
-  // its notes as notes, so a progress note is not shown as the agent's reply.
+  // Turns that never reached "final": the last note is the answer only for old-format transcripts (no
+  // lifecycle rows). Aside writes `finished` for every ended turn, failed or interrupted ones too, and
+  // `final-started` only for turns that succeeded, so a lifecycle turn without it (failed, stopped,
+  // still running) keeps its notes as notes: a progress note is not shown as the agent's reply.
   for (const t of turns) {
-    if (t.answer === null && t.notes.length && (!t.lifecycle || t.finished)) t.answer = t.notes.pop()!;
+    if (t.answer === null && t.notes.length && !t.lifecycle) t.answer = t.notes.pop()!;
     delete t.final;
     delete t.lifecycle;
-    delete t.finished;
   }
   return turns
     .filter((t) => t.user !== null || t.answer !== null)
