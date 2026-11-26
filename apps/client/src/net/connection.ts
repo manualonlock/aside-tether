@@ -13,6 +13,7 @@ import {
   type ServerMessageOf,
   type ServerMessageType,
 } from '@beside/protocol';
+import { isPageInput } from '../state/handback.ts';
 import { KeyboardStream } from '../viewport/keyboard-stream.ts';
 
 export type ConnState = 'connecting' | 'open' | 'reconnecting' | 'unauthorized' | 'closed';
@@ -52,6 +53,7 @@ export class BridgeConnection {
   private ws: WebSocket | null = null;
   private listeners = new Map<string, Set<(m: any) => void>>();
   private stateListeners = new Set<(s: ConnState) => void>();
+  private inputListeners = new Set<() => void>();
   private pending = new Map<string, Pending>();
   private nextId = 1;
   private retry = 0;
@@ -91,9 +93,17 @@ export class BridgeConnection {
     return () => this.stateListeners.delete(fn);
   }
 
+  /** Called after input that reached the page was sent (see `isPageInput`). */
+  onInput(fn: () => void): () => void {
+    this.inputListeners.add(fn);
+    return () => this.inputListeners.delete(fn);
+  }
+
   /** Fire-and-forget (input, acks). Dropped silently while disconnected: stale input is worse than none. */
   send(msg: ClientEvent): void {
-    if (this.ws?.readyState === WebSocket.OPEN && this.state === 'open') this.ws.send(JSON.stringify(msg));
+    if (this.ws?.readyState !== WebSocket.OPEN || this.state !== 'open') return;
+    this.ws.send(JSON.stringify(msg));
+    if (isPageInput(msg)) this.inputListeners.forEach((fn) => fn());
   }
 
   request<T extends RequestType>(t: T, params: RequestParams<T>): Promise<RequestResult<T>> {

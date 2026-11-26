@@ -85,6 +85,7 @@ function Remote({ token, onUnauthorized }: { token: string; onUnauthorized: () =
   const closeTimer = useRef<number | undefined>(undefined);
   const [busy, setBusy] = useState<'new-tab' | 'profile' | null>(null);
   const [lastInputAt, setLastInputAt] = useState(0);
+  const inputAt = useRef(0);
   const [dialogs, setDialogs] = useState<DialogInfo[]>([]);
   const [events, setEvents] = useState<AgentEvent[]>([]);
   // agent.state is judged against the events received before it, so both are tracked eagerly.
@@ -198,6 +199,14 @@ function Remote({ token, onUnauthorized }: { token: string; onUnauthorized: () =
       conn.on('agent.event', (m) => setEvents((eventsRef.current = appendAgentEvent(eventsRef.current, m.event)))),
       conn.on('agent.state', (m) => setRunState((runStateRef.current = applyAgentState(runStateRef.current, eventsRef.current, m, Date.now())))),
       conn.on('error', (m) => notify(m.error.message)),
+      // Only input that reached the page counts for "Hand back" (not a bare tap or the keyboard
+      // opening and closing). Throttled: a drag or scroll does not re-render on every message.
+      conn.onInput(() => {
+        const now = Date.now();
+        if (now - inputAt.current < 500) return;
+        inputAt.current = now;
+        setLastInputAt(now);
+      }),
     ];
     conn.connect();
     return () => {
@@ -298,7 +307,7 @@ function Remote({ token, onUnauthorized }: { token: string; onUnauthorized: () =
         }}
         onNav={(action, url) => conn.request('nav', { action, url }).catch((e) => notify(e.message))}
       />
-      <div class="stage" ref={stageRef} onPointerDownCapture={() => setLastInputAt(Date.now())}>
+      <div class="stage" ref={stageRef}>
         <FrameCanvas
           conn={conn}
           touch={driver.touch}
@@ -327,10 +336,7 @@ function Remote({ token, onUnauthorized }: { token: string; onUnauthorized: () =
       <KeyboardProxy
         conn={conn}
         open={kbd}
-        onClose={() => {
-          setKbd(false);
-          setLastInputAt(Date.now());
-        }}
+        onClose={() => setKbd(false)}
       />
       {showTabs && (
         <TabSheet

@@ -5,6 +5,7 @@ import { handBackOffered, isPageInput, singleFlight } from './handback.ts';
 
 test('B-014: only input sent to the page counts as interaction', () => {
   assert.equal(isPageInput({ t: 'input.touch', streamId: 1, phase: 'start', points: [] }), true);
+  assert.equal(isPageInput({ t: 'input.touch', streamId: 1, phase: 'move', points: [] }), false, 'moves ride on their start');
   assert.equal(isPageInput({ t: 'input.scroll', streamId: 1, x: 0, y: 0, dx: 0, dy: 3 }), true);
   assert.equal(isPageInput({ t: 'input.text', streamId: 1, text: 'a' }), true);
   assert.equal(isPageInput({ t: 'input.key', streamId: 1, key: 'Enter' }), true);
@@ -34,8 +35,10 @@ test('B-014: a double tap on Hand back sends one request', async () => {
   assert.equal(calls, 1);
   release();
   await Promise.all([a, b]);
-  await once().then(() => {}, () => {});
+  const c = once();
   assert.equal(calls, 2, 'a later tap after the first settled sends again');
+  release();
+  await c;
 });
 
 test('B-014: a failed request frees the single-flight guard', async () => {

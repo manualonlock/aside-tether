@@ -4,6 +4,7 @@ import type { BridgeConnection } from '../net/connection.ts';
 import type { RunState } from '../state/agent-events.ts';
 import { LATEST, LATEST_SETTLE_MS, canStop, compose, createSender, groupRuns, pinFor, resolveChat, runOutcome, settleSend, type ChatSel, type Composer, type SendMode } from '../state/chat.ts';
 import { applyPage, beginLoad, failLoad, reconcile, type HistoryState } from '../state/history.ts';
+import { handBackOffered, singleFlight } from '../state/handback.ts';
 import { findModel, profileLabel, type RunPrefs } from '../state/options.ts';
 import { HistoryTurns, ImageViewer, Markdown, UserMessage } from './History.tsx';
 import { RunOptions, RunOptionsSummary } from './RunOptions.tsx';
@@ -24,7 +25,7 @@ interface Props {
   prefs: RunPrefs;
   onPrefs: (patch: Partial<RunPrefs>) => void;
   tabs: TabInfo[];
-  /** Last time the user touched the canvas or typed into the page. */
+  /** Last time input (tap, scroll, text, key) was sent to the page. */
   lastInputAt: number;
   /** A session was opened from the list: switch profile and stream its tab. */
   onOpenSession: (s: AgentSessionSummary) => void;
@@ -79,7 +80,7 @@ export function ChatSheet({ conn, events, runState, online, opts, prefs, onPrefs
   const items = reconcile(hist, sessionRuns);
   const runningIds = useMemo(() => new Set(runs.filter((r) => !r.done && r.sessionId).map((r) => r.sessionId!)), [runs]);
   const lastActivity = Math.max(opened?.id === sessionId ? opened.at : 0, ...sessionRuns.map((r) => r.startedAt));
-  const showHandBack = !!sessionId && !running && lastInputAt > lastActivity && lastActivity > 0;
+  const showHandBack = handBackOffered({ sessionId, running, lastInputAt, lastActivity });
   const refTabs = refs.flatMap((id) => tabs.filter((t) => t.id === id));
 
   // The chat narrows to its own target and then stays there: runs started elsewhere never retarget it.
@@ -162,6 +163,18 @@ export function ChatSheet({ conn, events, runState, online, opts, prefs, onPrefs
     }
   };
 
+  // A double tap on Hand back sends one request: the second tap joins the one in flight.
+  const handBackSid = useRef<string | null>(null);
+  const handBackOnce = useMemo(() => singleFlight(() => conn.request('agent.handback', { sessionId: handBackSid.current! })), [conn]);
+  const handBackSent = useRef<Promise<unknown> | null>(null);
+  const handBack = (sid: string) => {
+    handBackSid.current = sid;
+    const p = handBackOnce();
+    if (p === handBackSent.current) return; // joined the request in flight: its outcome is reported once
+    handBackSent.current = p;
+    void call(p);
+  };
+
   const send = async (mode: SendMode) => {
     const sent = composer;
     const pending = sender.submit(sent, runs, online, mode, (plan) => {
@@ -230,7 +243,7 @@ export function ChatSheet({ conn, events, runState, online, opts, prefs, onPrefs
         <div class="chat-head">
           <strong class="ellipsis">{title}</strong>
           {view === 'chat' && showHandBack && (
-            <button class="pill small" onPointerDown={stop} onClick={() => call(conn.request('agent.handback', { sessionId: sessionId! }))} title="Tell the agent you finished the manual step">
+            <button class="pill small" onPointerDown={stop} onClick={() => handBack(sessionId!)} title="Tell the agent you finished the manual step">
               Hand back
             </button>
           )}
