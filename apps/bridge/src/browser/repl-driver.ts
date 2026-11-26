@@ -35,34 +35,42 @@ __beside.history ??= new WeakMap();
 // Page handles and their listeners can outlive the helper.
 globalThis.__besideHookedPages ??= new WeakSet();
 __beside.hasDialog = (pg) => __beside.dialogs.some((dialog) => dialog.pg === pg);
-__beside.pageState = async (pg) => {
+// Back/Forward from the page's history. navigation.canGoBack is exact only when the Navigation API
+// sees every entry (same-origin history); otherwise only "one entry" (a fresh tab) is certain. A page
+// can define its own global "navigation", so the in-page read must not throw on it.
+__beside.readHistory = (pg) => (async () => pg.evaluate(() => {
+  let n = 2;
+  try { n = history.length; } catch {}
+  try {
+    const nav = globalThis.navigation;
+    if (nav && typeof nav.entries === 'function' && typeof nav.canGoBack === 'boolean' && typeof nav.canGoForward === 'boolean'
+      && nav.entries().length === n) return { back: nav.canGoBack, forward: nav.canGoForward };
+  } catch {}
+  return { back: n > 1, forward: n > 1 };
+}))().catch(() => undefined);
+// History is re-read only when forced (attach, after navigate), on a URL change, or when the last read
+// is older than 1 s; title() and the history read share one 500 ms bound. A value read for another URL
+// is never reported: unknown (no answer, dialog open) leaves Back/Forward enabled.
+__beside.pageState = async (pg, force = false) => {
+  const url = pg.url();
   // A dialog can open during title(), which has no timeout option.
   if (!__beside.hasDialog(pg)) {
+    const last = __beside.history.get(pg);
+    const due = force || !last || last.url !== url || Date.now() - last.at > 1000;
     let timer;
     try {
-      const title = await Promise.race([pg.title().catch(() => undefined), new Promise((resolve) => { timer = setTimeout(resolve, 500); })]);
-      if (title !== undefined) __beside.titles.set(pg, title);
-    } finally { clearTimeout(timer); }
-  }
-  // Back/Forward from the page's history. navigation.canGoBack is exact only when the Navigation API
-  // sees every entry (same-origin history); otherwise only "one entry" (a fresh tab) is certain.
-  // Unknown (no answer, dialog open) keeps the last value, else both stay enabled.
-  if (!__beside.hasDialog(pg)) {
-    let timer;
-    try {
-      const h = await Promise.race([
-        (async () => pg.evaluate(() => {
-          const nav = globalThis.navigation;
-          const exact = !!nav && nav.entries().length === history.length;
-          return { back: exact ? nav.canGoBack : history.length > 1, forward: exact ? nav.canGoForward : history.length > 1 };
-        }))().catch(() => undefined),
-        new Promise((resolve) => { timer = setTimeout(resolve, 500); }),
+      const bound = new Promise((resolve) => { timer = setTimeout(resolve, 500); });
+      const [title, h] = await Promise.all([
+        Promise.race([pg.title().catch(() => undefined), bound]),
+        due ? Promise.race([__beside.readHistory(pg), bound]) : undefined,
       ]);
-      if (h) __beside.history.set(pg, h);
+      if (title !== undefined) __beside.titles.set(pg, title);
+      if (h) __beside.history.set(pg, { ...h, url, at: Date.now() });
     } finally { clearTimeout(timer); }
   }
   const h = __beside.history.get(pg);
-  return { url: pg.url(), title: __beside.titles.get(pg) ?? '', canGoBack: h?.back ?? true, canGoForward: h?.forward ?? true };
+  const known = h?.url === url;
+  return { url, title: __beside.titles.get(pg) ?? '', canGoBack: known ? h.back : true, canGoForward: known ? h.forward : true };
 };
 __beside.prepareViewport = async (pg, viewport) => {
   if (!__beside.viewportPending || __beside.hasDialog(pg)) return;
@@ -248,7 +256,7 @@ export class ReplDriver extends EventEmitter<DriverEvents> implements BrowserDri
         }
         __beside.viewportPending = true;
         await __beside.prepareViewport(pg, { width: ${opts.viewport.width}, height: ${opts.viewport.height} });
-        console.log('${MARK}' + JSON.stringify({ id: tid ?? pg.targetId ?? pg.url(), ...await __beside.pageState(pg) }));
+        console.log('${MARK}' + JSON.stringify({ id: tid ?? pg.targetId ?? pg.url(), ...await __beside.pageState(pg, true) }));
       }`;
   }
 
@@ -434,7 +442,7 @@ export class ReplDriver extends EventEmitter<DriverEvents> implements BrowserDri
     const s = this.stream;
     if (!s) return null;
     const meta = await this.queue.input(() =>
-      this.json<ReplPageState>(`console.log('${MARK}' + JSON.stringify(await __beside.pageState(__beside.pg)))`, 'Page state'),
+      this.json<ReplPageState>(`console.log('${MARK}' + JSON.stringify(await __beside.pageState(__beside.pg, true)))`, 'Page state'),
     );
     const page = toPageState(s.tabId, meta);
     this.publishPage(page);

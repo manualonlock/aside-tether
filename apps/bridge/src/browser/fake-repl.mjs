@@ -34,6 +34,7 @@ function newIsolate() {
     pending: false,
     url: () => tab.url,
     async title() {
+      if (tab.hang) return new Promise(() => {});
       if (this.pending) throw new Error('page.title timed out');
       return tab.title;
     },
@@ -50,9 +51,13 @@ function newIsolate() {
       return Buffer.from(this.targetId);
     },
     async evaluate(fn) {
+      if (String(fn).includes('navigation')) trace('history ' + this.targetId);
+      if (tab.hang) return new Promise(() => {});
       if (this.pending) throw new Error('page.evaluate timed out');
+      if (tab.evalFails) throw new Error('page.evaluate: Execution context was destroyed');
       const { length, index } = tab.history;
-      const navigation = { canGoBack: index > 0, canGoForward: index < length - 1, entries: () => Array.from({ length }) };
+      // A page may define its own global `navigation` (a classic-script `var navigation = ...`).
+      const navigation = tab.foreignNavigation ? { mine: true } : { canGoBack: index > 0, canGoForward: index < length - 1, entries: () => Array.from({ length }) };
       return runInNewContext(`(${fn})()`, { history: { length }, navigation });
     },
     async reload() {
@@ -109,6 +114,12 @@ for await (const line of createInterface({ input: process.stdin })) {
       if (command === 'repeat-reset') resetAfterSetup = true;
       if (command === 'dialog') openDialog(context.__beside.pg);
       if (command === 'dialog-on-shot') dialogOnShot = true;
+      const current = tabs.find((tab) => tab.targetId === context.__beside?.pg?.targetId);
+      // The streamed tab opens a site with its own global `navigation`, one history entry behind it.
+      if (command === 'foreign-navigation') Object.assign(current, { url: current.url + '/foreign', history: { length: 2, index: 1 }, foreignNavigation: true });
+      // The streamed tab moves to another document and history reads fail there.
+      if (command === 'navigate-eval-fails') Object.assign(current, { url: current.url + '/next', evalFails: true });
+      if (command === 'hang') current.hang = true;
     }
     output = [];
     try {

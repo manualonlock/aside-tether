@@ -124,3 +124,60 @@ test('page state reports real back/forward history instead of always claiming it
   await driver.startStream({ ...stream, tabId: 'b' });
   assert.deepEqual(pages.at(-1), { tabId: 'b', url: 'https://b.test', title: 'b', loading: false, canGoBack: true, canGoForward: true });
 });
+
+test('history is read at attach and after navigate, not on every frame of an unchanged page', { timeout: 3000 }, async (t) => {
+  const { fake, driver } = setup(t);
+  await driver.connect();
+  await driver.startStream(stream);
+  assert.equal(fake.count('history a'), 1, 'attach reads history once');
+  driver.setFrameDemand(true);
+  await waitFor(t, () => fake.count('picture a') >= 12, 'the stream should capture 12 frames', 2000);
+  driver.setFrameDemand(false);
+  const reads = fake.count('history a');
+  assert.ok(reads <= 3, `12 frames of an unchanged page read history ${reads} times`);
+  await driver.navigate('reload');
+  assert.equal(fake.count('history a'), reads + 1, 'navigate reads history again');
+});
+
+test('a hung page costs one shared 500 ms wait for title and history, not two in a row', { timeout: 3000 }, async (t) => {
+  const { fake, driver } = setup(t);
+  await driver.connect();
+  await driver.startStream(stream);
+  fake.command('hang');
+  await driver.listTabs();
+  const started = performance.now();
+  const page = await driver.navigate('reload');
+  const elapsed = performance.now() - started;
+  assert.ok(elapsed < 850, `page state after navigate took ${Math.round(elapsed)} ms`);
+  assert.equal(page?.canGoBack, false, 'the last history read of the same URL is kept');
+});
+
+test('a page-defined global navigation does not leave Back disabled', { timeout: 3000 }, async (t) => {
+  const { fake, driver } = setup(t);
+  const pages: { url: string; canGoBack: boolean }[] = [];
+  driver.on('page', (page) => pages.push(page));
+  await driver.connect();
+  await driver.startStream(stream);
+  assert.equal(pages.at(-1)?.canGoBack, false);
+  fake.command('foreign-navigation');
+  await driver.listTabs();
+  driver.setFrameDemand(true);
+  await waitFor(t, () => pages.some((page) => page.url === 'https://a.test/foreign'), 'the frame loop should report the new URL', 2000);
+  assert.equal(pages.find((page) => page.url === 'https://a.test/foreign')?.canGoBack, true);
+});
+
+test('a failed history read after a URL change reports unknown, not the old page\'s value', { timeout: 3000 }, async (t) => {
+  const { fake, driver } = setup(t);
+  const pages: { url: string; canGoBack: boolean; canGoForward: boolean }[] = [];
+  driver.on('page', (page) => pages.push(page));
+  await driver.connect();
+  await driver.startStream(stream);
+  assert.equal(pages.at(-1)?.canGoBack, false);
+  fake.command('navigate-eval-fails');
+  await driver.listTabs();
+  driver.setFrameDemand(true);
+  await waitFor(t, () => pages.some((page) => page.url === 'https://a.test/next'), 'the frame loop should report the new URL', 2000);
+  const next = pages.find((page) => page.url === 'https://a.test/next');
+  assert.equal(next?.canGoBack, true);
+  assert.equal(next?.canGoForward, true);
+});
