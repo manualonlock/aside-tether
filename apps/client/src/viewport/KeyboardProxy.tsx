@@ -13,6 +13,10 @@ const KEYS = new Set<string>(['Enter', 'Tab', 'Escape', 'ArrowUp', 'ArrowDown', 
  */
 export function KeyboardProxy({ conn, open, onClose }: { conn: BridgeConnection; open: boolean; onClose: () => void }) {
   const ref = useRef<HTMLTextAreaElement>(null);
+  // Read through a ref: a new onClose on every parent render must not re-attach the listeners,
+  // which would reset `composing` mid-composition and send the composed text twice.
+  const onCloseRef = useRef(onClose);
+  onCloseRef.current = onClose;
 
   useEffect(() => {
     const ta = ref.current!;
@@ -77,20 +81,21 @@ export function KeyboardProxy({ conn, open, onClose }: { conn: BridgeConnection;
         key('Backspace');
       }
     };
+    const onBlur = () => onCloseRef.current();
 
     ta.addEventListener('beforeinput', onBeforeInput);
     ta.addEventListener('compositionstart', onCompStart);
     ta.addEventListener('compositionend', onCompEnd);
     ta.addEventListener('keydown', onKeyDown);
-    ta.addEventListener('blur', onClose);
+    ta.addEventListener('blur', onBlur);
     return () => {
       ta.removeEventListener('beforeinput', onBeforeInput);
       ta.removeEventListener('compositionstart', onCompStart);
       ta.removeEventListener('compositionend', onCompEnd);
       ta.removeEventListener('keydown', onKeyDown);
-      ta.removeEventListener('blur', onClose);
+      ta.removeEventListener('blur', onBlur);
     };
-  }, [conn, onClose]);
+  }, [conn]);
 
   return <textarea ref={ref} class="kbd-proxy" autocapitalize="off" autocomplete="off" spellcheck={false} aria-label="Remote keyboard" />;
 }
