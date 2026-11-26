@@ -31,6 +31,8 @@ export class CdpDriver extends EventEmitter<DriverEvents> implements BrowserDriv
   private activeTouches = new Map<number, { x: number; y: number }>();
   private dialogSeq = 0;
   private openDialog: { id: string; sessionId: string } | null = null;
+  /** The last stream move; the next one starts when it is over. */
+  private moving: Promise<unknown> = Promise.resolve();
 
   constructor(opts: { cdpUrl: string; maxFps: number }) {
     super();
@@ -75,7 +77,17 @@ export class CdpDriver extends EventEmitter<DriverEvents> implements BrowserDriv
     await this.must().send('Target.closeTarget', { targetId: tabId });
   }
 
-  async startStream(opts: StreamOptions): Promise<{ tabId: string }> {
+  /**
+   * Stream moves run one after another, in the order they were asked for. Overlapping ones would
+   * finish in any order, and a pick that was already replaced could end up as the stream.
+   */
+  startStream(opts: StreamOptions): Promise<{ tabId: string }> {
+    const move = this.moving.then(() => this.moveStream(opts));
+    this.moving = move.catch(() => {});
+    return move;
+  }
+
+  private async moveStream(opts: StreamOptions): Promise<{ tabId: string }> {
     const cdp = this.must();
     const targetId = opts.tabId ?? this.activeTargetId ?? (await this.createTab()).id;
     if (this.session?.targetId !== targetId) {

@@ -1,4 +1,4 @@
-import type { DialogInfo, RequestParams, RequestResult, RequestType, Viewport } from '@beside/protocol';
+import type { DialogInfo, RequestParams, RequestResult, RequestType, TabInfo, Viewport } from '@beside/protocol';
 
 /**
  * Pure tab-intent logic for the stream (no preact, no DOM, type-only imports: `node --test` runs it).
@@ -88,6 +88,37 @@ export async function startFor(ask: Ask, gen: () => number, mine: number, tabId:
   if (gen() !== mine) return null;
   const r = await ask('view.start', { tabId, viewport: viewport() });
   return gen() === mine ? r.tabId : null;
+}
+
+/**
+ * A profile switch this phone asked for (tab sheet, opening a session) failed. `before` is the
+ * intent held before the `choose` numbered `gen`, `from` the profile the bridge was on then and
+ * `now` the one it reports. When the bridge is still on `from`, the earlier choice is wanted again,
+ * with its picker state: the remembered tab is not traded for the active one, and a tab known to
+ * be gone is not asked for again. A choice made since stays, and so does the switch when the
+ * bridge left `from` after all (the request timed out, the profile changed anyway).
+ */
+export function switchRefused(v: ViewIntent, before: ViewIntent, gen: number, from: string | null, now: string | null): ViewIntent {
+  if (v.gen !== gen || now !== from) return v;
+  return { ...v, want: before.want, profile: before.profile, soft: before.soft, needsPick: before.needsPick };
+}
+
+/**
+ * `browser.profile`, then the tab list of the new profile. `switched: false` only when the bridge
+ * refused the switch; a tab list that cannot be read is an error to show, not a refusal
+ * (`tabs.state` brings the list later).
+ */
+export async function requestProfile(ask: Ask, profileId: string): Promise<{ switched: boolean; tabs?: TabInfo[]; error?: Error }> {
+  try {
+    await ask('browser.profile', { profileId });
+  } catch (e) {
+    return { switched: false, error: e as Error };
+  }
+  try {
+    return { switched: true, tabs: await ask('tabs.list', {}) };
+  } catch (e) {
+    return { switched: true, error: e as Error };
+  }
 }
 
 /** A `view.start` / `tabs.activate` reply named the streamed tab; a reply to an older choice changes nothing. */

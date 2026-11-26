@@ -168,3 +168,37 @@ test('B-013 REPL: close a tab with an open dialog, start another tab, reconnect:
 
   assert.deepEqual(openDialogs(), [], 'a phone that reconnects now gets no dialog of a closed tab in its snapshot');
 });
+
+test('B-013 REPL: a tab with an open dialog is closed while another tab is streamed: its dialog is closed for the phones', async (t) => {
+  const { driver, pages } = await replDriver(t);
+  const asideHome = mkdtempSync(join(tmpdir(), 'beside-test-repl-tabs-'));
+  const hub = new Hub({ asideBin: join(asideHome, 'unused'), asideHome, asideProfile: null, jpegQuality: 60, maxFps: 24 } as Config, () => {});
+  const internals = hub as unknown as { driver: BrowserDriver; driverStatus: string; wire(d: BrowserDriver): void };
+  internals.wire(driver);
+  internals.driver = driver;
+  internals.driverStatus = 'ready';
+  t.after(async () => {
+    await hub.shutdown();
+    rmSync(asideHome, { recursive: true, force: true });
+  });
+  const sent: ServerMessage[] = [];
+  const phone = { authed: true, viewing: false, pump: new FramePump({ send: () => {}, bufferedAmount: () => 0 }), send: (m: ServerMessage) => sent.push(m), close: () => {} } as unknown as ClientSession;
+  hub.add(phone);
+  const openDialogs = () => hub.snapshot().flatMap((m) => (m.t === 'dialog.open' ? [m.dialog.message] : []));
+  const wantFrames = () => driver.setFrameDemand(true); // the fake phone never acks
+
+  await hub.handlers['view.start'](phone, { tabId: 'A', viewport });
+  pages.get('A')!.confirm('Leave A?');
+  await until('the dialog of tab A', () => openDialogs().length === 1, wantFrames);
+  await hub.handlers['tabs.activate'](phone, { tabId: 'B' });
+  pages.get('B')!.confirm('Leave B?');
+  await until('the dialog of tab B', () => openDialogs().length === 2, wantFrames);
+
+  // Tab A is closed (here from the phone); tab B stays streamed.
+  await hub.handlers['tabs.close'](phone, { tabId: 'A' });
+  await until('the dialog of the closed tab A to go', () => !openDialogs().includes('Leave A?'), wantFrames);
+
+  assert.deepEqual(openDialogs(), ['Leave B?'], 'a phone that reconnects now gets only the dialog that can still be answered');
+  assert.deepEqual(sent.filter((m) => m.t === 'dialog.closed'), [{ t: 'dialog.closed', dialogId: 'dlg-1' }], 'the phones that are connected are told once');
+  assert.equal(phone.viewing, true, 'tab B is still streamed');
+});

@@ -11,10 +11,12 @@ import {
   initialView,
   profileSeen,
   reduceDialogs,
+  requestProfile,
   retryAfterClose,
   startFor,
   started,
   stopped,
+  switchRefused,
   type Ask,
   type ViewIntent,
 } from './view.ts';
@@ -268,4 +270,79 @@ test('B-039 a start of the latest choice is sent, and its reply counts only whil
   v = choose(v, 'C', P); // the user moved on while the reply was on its way
   release('view.start', { streamId: 4, tabId: 'B' });
   assert.equal(await late, null);
+});
+
+test('B-033 a refused profile switch keeps the remembered tab: the reconnect asks for that tab, not the active one', () => {
+  // Tab A of profile P was streamed; the socket dropped while the tab sheet was open.
+  const before = stopped(streamingTab('A'));
+  // The user taps profile-2 while the phone reconnects: the request fails, the bridge stays on P.
+  let v = choose(before, null, 'profile-2');
+  v = switchRefused(v, before, v.gen, P, P);
+  assert.equal(v.want, 'A');
+  assert.equal(v.profile, P);
+
+  // The phone reconnects to the same bridge, still on profile P.
+  const seen = profileSeen(v, P, P, true);
+  assert.equal(seen.effect, 'none');
+  assert.deepEqual(autoStart(seen.view, P), { tabId: 'A' }, 'the restart names the remembered tab');
+});
+
+test('B-033 a refused profile switch while a pick is already required: the pick stays required', () => {
+  // The wanted tab A is known to be gone: the phone waits for a pick.
+  const gone = stopped(streamingTab('A'));
+  const before = failed(gone, gone.gen, 'not_found', 'A', P).view;
+  assert.equal(before.needsPick, true);
+  const intent = (x: ViewIntent) => ({ want: x.want, profile: x.profile, soft: x.soft, needsPick: x.needsPick });
+
+  // A session of profile-2 is opened (its anchor tab is wanted there); the bridge refuses the switch.
+  let v = choose(before, 'anchor', 'profile-2', true);
+  v = switchRefused(v, before, v.gen, P, P);
+  assert.deepEqual(intent(v), intent(before));
+  assert.equal(autoStart(v, P), null, 'the tab that is known to be gone is not asked for again');
+  assert.equal(retryAfterClose(v, v.gen, P), null);
+
+  // The same from the tab sheet.
+  v = choose(before, null, 'profile-2');
+  v = switchRefused(v, before, v.gen, P, P);
+  assert.deepEqual(intent(v), intent(before));
+  assert.equal(autoStart(v, P), null, 'no start without a tab id either');
+});
+
+test('B-033 a refused profile switch does not undo a newer choice or a switch the bridge made after all', () => {
+  const before = streamingTab('A');
+  const v = choose(before, null, 'profile-2');
+
+  // The user picked tab B before the refusal arrived.
+  const picked = choose(v, 'B', P);
+  assert.equal(switchRefused(picked, before, v.gen, P, P), picked);
+  // The request failed (timeout, socket lost) but the bridge reports the asked profile, or yet another one.
+  assert.equal(switchRefused(v, before, v.gen, P, 'profile-2'), v);
+  assert.equal(switchRefused(v, before, v.gen, P, 'profile-3'), v);
+  // What happened to the stream meanwhile is kept: only the choice is put back.
+  const restored = switchRefused(stopped(v), before, v.gen, P, P);
+  assert.equal(restored.want, 'A');
+  assert.equal(restored.streaming, null);
+  assert.equal(restored.gen, v.gen, 'replies to choices made before the switch stay stale');
+});
+
+test('B-033 a tab list that cannot be read after the switch is not a refused switch', async () => {
+  const sent: string[] = [];
+  const bridge = (fail: string) =>
+    (async (t: string) => {
+      sent.push(t);
+      if (t === fail) throw new Error(`${t} failed`);
+      return t === 'tabs.list' ? [{ id: 'b1', title: '', url: 'https://example.com/', active: true }] : { profileId: 'profile-2' };
+    }) as Ask;
+
+  const refused = await requestProfile(bridge('browser.profile'), 'profile-2');
+  assert.equal(refused.switched, false);
+  assert.equal(refused.error?.message, 'browser.profile failed');
+  assert.deepEqual(sent, ['browser.profile'], 'no tab list of a profile the bridge did not switch to');
+
+  const noList = await requestProfile(bridge('tabs.list'), 'profile-2');
+  assert.equal(noList.switched, true, 'the bridge is on the new profile: the choice made for it stands');
+  assert.equal(noList.error?.message, 'tabs.list failed');
+
+  const ok = await requestProfile(bridge('none'), 'profile-2');
+  assert.deepEqual({ switched: ok.switched, tabs: ok.tabs?.map((x) => x.id), error: ok.error }, { switched: true, tabs: ['b1'], error: undefined });
 });

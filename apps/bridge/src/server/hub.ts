@@ -80,6 +80,8 @@ export class Hub {
   private dialogs = new Map<string, DialogInfo>();
   /** Sessions whose stream the bridge ended (tab closed, driver lost), not the phone itself. */
   private lostView = new WeakSet<ClientSession>();
+  /** Sessions that asked for the view and did not stop it since: only for these a pending start counts. */
+  private wantsView = new WeakSet<ClientSession>();
 
   constructor(cfg: Config, log: (m: string) => void) {
     this.cfg = cfg;
@@ -138,6 +140,7 @@ export class Hub {
     this.sessions.delete(s);
     this.awaitingAgentState.delete(s);
     this.syncAgentPoll();
+    this.wantsView.delete(s);
     this.refreshDemand();
     if (![...this.sessions].some((x) => x.viewing)) void this.driver?.stopStream().catch(() => {});
   }
@@ -184,6 +187,7 @@ export class Hub {
     'view.start': async (s, p) => {
       const d = this.mustDriver();
       const viewport = sanitizeViewport(p.viewport);
+      this.wantsView.add(s);
       let tabId: string;
       try {
         // Exactly the tab that was asked for. Only a start without tabId means "the active tab";
@@ -200,6 +204,13 @@ export class Hub {
       // Only a start that succeeded decides the viewport and who is watching: starts can overlap,
       // and one that fails must leave what another one set (or is about to set) alone.
       this.viewport = viewport;
+      if (!this.wantsView.has(s)) {
+        // The phone stopped (went to the background, or is gone) while the tab was attaching: it
+        // stays stopped. Phones that still watch follow the shared stream; for nobody it is stopped.
+        if ([...this.sessions].some((x) => x.viewing)) this.beginStream(tabId);
+        else await d.stopStream().catch(() => {});
+        return { streamId: this.streamId, tabId };
+      }
       s.viewing = true;
       this.lostView.delete(s);
       this.beginStream(tabId);
@@ -398,6 +409,7 @@ export class Hub {
       case 'view.stop':
         s.viewing = false;
         this.lostView.delete(s);
+        this.wantsView.delete(s);
         s.send({ t: 'view.stopped', streamId: this.streamId, reason: 'client' });
         if (![...this.sessions].some((x) => x.viewing)) await d?.stopStream();
         this.refreshDemand();

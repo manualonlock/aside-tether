@@ -225,3 +225,65 @@ test('B-033 overlapping starts of two phones: the announced viewport is the one 
   await hub.handlers['tabs.activate'](two, { tabId: 'A' });
   assert.deepEqual(two.sent.at(-1), { t: 'view.started', streamId: 2, tabId: 'A', viewport: big });
 });
+
+test('B-033 a phone that stops while its view.start is still attaching stays stopped', async (t) => {
+  const { hub, driver, phone } = testHub(t);
+  const held = deferStarts(driver);
+  const ops: string[] = [];
+  driver.stopStream = async () => void ops.push('stopStream');
+  const p = phone();
+  const start = hub.handlers['view.start'](p, { tabId: 'A', viewport });
+  await hub.onEvent(p, { t: 'view.stop' }); // the page went to the background
+  ops.push('attached');
+  held.get('A')!.resolve();
+  await start;
+  assert.equal(p.viewing, false, 'the hidden phone gets no frames');
+  assert.deepEqual(types(p), ['view.stopped'], 'no view.started after the stop');
+  assert.equal(ops.at(-1), 'stopStream', 'the tab that was attached for nobody is not left streaming');
+
+  // Visible again: the next start counts.
+  driver.startStream = async (opts) => ({ tabId: opts.tabId! });
+  await hub.handlers['view.start'](p, { tabId: 'A', viewport });
+  assert.equal(p.viewing, true);
+  assert.equal(p.sent.at(-1)?.t, 'view.started');
+
+  // A phone whose socket closed while its tab was attaching is not counted as a viewer either.
+  await hub.onEvent(p, { t: 'view.stop' });
+  const gonePhone = phone();
+  const heldAgain = deferStarts(driver);
+  const late = hub.handlers['view.start'](gonePhone, { tabId: 'B', viewport });
+  hub.remove(gonePhone);
+  ops.push('attached');
+  heldAgain.get('B')!.resolve();
+  await late;
+  assert.equal(gonePhone.viewing, false);
+  assert.equal(ops.at(-1), 'stopStream');
+});
+
+test('B-033 a stop during a pending view.start: other phones keep the shared stream, a start sent after the stop counts', async (t) => {
+  const { hub, driver, phone } = testHub(t);
+  const other = phone();
+  await hub.handlers['view.start'](other, { tabId: 'A', viewport });
+  const held = deferStarts(driver);
+  let stops = 0;
+  driver.stopStream = async () => void stops++;
+
+  const p = phone();
+  const start = hub.handlers['view.start'](p, { tabId: 'B', viewport: big });
+  await hub.onEvent(p, { t: 'view.stop' });
+  held.get('B')!.resolve();
+  await start;
+  assert.equal(p.viewing, false);
+  assert.equal(stops, 0, 'the other phone is still watching');
+  assert.deepEqual(other.sent.at(-1), { t: 'view.started', streamId: 2, tabId: 'B', viewport: big }, 'it is told where the shared stream went');
+
+  // Hidden and visible again before the first attach answered: the phone asked again, so it watches.
+  const first = hub.handlers['view.start'](p, { tabId: 'A', viewport });
+  await hub.onEvent(p, { t: 'view.stop' });
+  const second = hub.handlers['view.start'](p, { tabId: 'B', viewport });
+  held.get('A')!.resolve();
+  held.get('B')!.resolve();
+  await Promise.all([first, second]);
+  assert.equal(p.viewing, true);
+  assert.deepEqual(p.sent.at(-1), { t: 'view.started', streamId: 4, tabId: 'B', viewport });
+});

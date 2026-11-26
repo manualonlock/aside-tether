@@ -1,20 +1,35 @@
 import assert from 'node:assert/strict';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { test } from 'node:test';
-import type { Viewport } from '@beside/protocol';
+import type { ServerMessage, Viewport } from '@beside/protocol';
+import type { Config } from '../config.ts';
+import type { ClientSession } from '../server/client-session.ts';
+import { FramePump } from '../server/frame-pump.ts';
+import { Hub } from '../server/hub.ts';
 import type { CdpConnection } from './cdp-client.ts';
 import { CdpDriver } from './cdp-driver.ts';
+import type { BrowserDriver } from './driver.ts';
 
 const viewport: Viewport = { width: 390, height: 700, dpr: 2, mobile: true };
 const start = { viewport, quality: 60, maxFps: 15 };
 
-/** CDP-shaped fake: tabs T1 and T2 exist; attaching anything else fails the way Chromium does. */
+/** CDP-shaped fake: tabs T1, T2 and T3 exist; attaching anything else fails the way Chromium does. */
 function cdpDriver() {
   const calls: { method: string; sessionId?: string }[] = [];
+  /** `<method> <session or target id>` -> a call the test finishes by hand. */
+  const gates = new Map<string, { gate: Promise<void>; arrive(): void }>();
   const fake = {
-    async send(method: string, params: { targetId?: string } = {}, sessionId?: string) {
+    async send(method: string, params: { targetId?: string; sessionId?: string } = {}, sessionId?: string) {
       calls.push({ method, sessionId });
+      const g = gates.get(`${method} ${params.sessionId ?? params.targetId ?? sessionId}`);
+      if (g) {
+        g.arrive();
+        await g.gate;
+      }
       if (method === 'Target.attachToTarget') {
-        if (!['T1', 'T2'].includes(params.targetId!)) throw new Error('CDP Target.attachToTarget: No target with given id found');
+        if (!['T1', 'T2', 'T3'].includes(params.targetId!)) throw new Error('CDP Target.attachToTarget: No target with given id found');
         return { sessionId: `S-${params.targetId}` };
       }
       if (method === 'Page.getNavigationHistory') return { currentIndex: 0, entries: [{ url: 'https://example.com/', title: 'Example' }] };
@@ -29,12 +44,21 @@ function cdpDriver() {
     onEvent(method: string, params: unknown, sessionId?: string): void;
   };
   internals.cdp = fake as unknown as CdpConnection;
-  for (const targetId of ['T1', 'T2']) internals.targets.set(targetId, { targetId, type: 'page', title: targetId, url: 'https://example.com/', attached: false });
+  for (const targetId of ['T1', 'T2', 'T3']) internals.targets.set(targetId, { targetId, type: 'page', title: targetId, url: 'https://example.com/', attached: false });
   const frame = (sessionId: string) =>
     internals.onEvent('Page.screencastFrame', { data: 'AAAA', sessionId: 1, metadata: { deviceWidth: 390, deviceHeight: 700 } }, sessionId);
   const openDialog = (sessionId: string) =>
     internals.onEvent('Page.javascriptDialogOpening', { type: 'confirm', message: 'Leave?', url: 'https://example.com/' }, sessionId);
-  return { driver, calls, frame, openDialog, event: internals.onEvent.bind(driver) };
+  /** Hold the matching CDP call until `release()`; `reached` resolves when the driver made it. */
+  const holdCall = (key: string) => {
+    let release!: () => void;
+    let arrive!: () => void;
+    const gate = new Promise<void>((r) => (release = r));
+    const reached = new Promise<void>((r) => (arrive = r));
+    gates.set(key, { gate, arrive });
+    return { reached, release };
+  };
+  return { driver, calls, frame, openDialog, holdCall, event: internals.onEvent.bind(driver) };
 }
 
 test('cancels active touches before starting a new viewport on the same CDP tab', async () => {
@@ -168,4 +192,45 @@ test('B-013 CDP: a dialog of a detached session is closed and never answered int
   calls.length = 0;
   await driver.respondDialog(opened[2]!, false);
   assert.deepEqual(calls, [{ method: 'Page.handleJavaScriptDialog', sessionId: 'S-T1' }]);
+});
+
+test('B-039 CDP: two tab picks that overlap: the later pick is the stream and the last view.started', async (t) => {
+  const { driver, calls, frame, holdCall } = cdpDriver();
+  const asideHome = mkdtempSync(join(tmpdir(), 'beside-test-cdp-'));
+  const hub = new Hub({ asideBin: join(asideHome, 'unused'), asideHome, asideProfile: null, jpegQuality: 60, maxFps: 24 } as Config, () => {});
+  const internals = hub as unknown as { driver: BrowserDriver; driverStatus: string; wire(d: BrowserDriver): void };
+  internals.wire(driver);
+  internals.driver = driver;
+  internals.driverStatus = 'ready';
+  t.after(async () => {
+    await hub.shutdown();
+    rmSync(asideHome, { recursive: true, force: true });
+  });
+  const sent: ServerMessage[] = [];
+  const phone = { authed: true, viewing: false, pump: new FramePump({ send: () => {}, bufferedAmount: () => 0 }), send: (m: ServerMessage) => sent.push(m), close: () => {} } as unknown as ClientSession;
+  hub.add(phone);
+  let frames = 0;
+  driver.on('frame', () => frames++);
+  const startedTabs = () => sent.flatMap((m) => (m.t === 'view.started' ? [m.tabId] : []));
+
+  await hub.handlers['view.start'](phone, { tabId: 'T1', viewport });
+  // The user picks T2; Chromium is slow to let go of T1 after T2 is attached.
+  const teardown = holdCall('Target.detachFromTarget S-T1');
+  const older = hub.handlers['tabs.activate'](phone, { tabId: 'T2' });
+  await teardown.reached;
+  // The user picks T3 meanwhile; then T1's teardown finishes.
+  const later = hub.handlers['tabs.activate'](phone, { tabId: 'T3' });
+  await new Promise((r) => setTimeout(r, 20));
+  teardown.release();
+  await Promise.all([older, later]);
+
+  assert.equal(startedTabs().at(-1), 'T3', 'the last view.started names the tab picked last');
+  assert.equal(calls.filter((c) => c.method === 'Page.startScreencast').at(-1)?.sessionId, 'S-T3', 'the screencast that runs is the one of T3');
+  frame('S-T2');
+  assert.equal(frames, 0, 'frames of the older pick are not the stream');
+  frame('S-T3');
+  assert.equal(frames, 1);
+  calls.length = 0;
+  await driver.input({ type: 'text', text: 'x' });
+  assert.deepEqual(calls, [{ method: 'Input.insertText', sessionId: 'S-T3' }], 'input goes to T3');
 });

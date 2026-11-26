@@ -362,6 +362,15 @@ export class ReplDriver extends EventEmitter<DriverEvents> implements BrowserDri
             this.emit('dialog', d);
           }
         }
+        // An announced dialog the REPL no longer lists was dropped with its closed tab (also a tab
+        // that is not the streamed one): it is closed for the phones too.
+        if (meta.dialogs) {
+          for (const id of this.announcedDialogs) {
+            if (meta.dialogs.some((d) => d.id === id)) continue;
+            this.announcedDialogs.delete(id);
+            this.emit('dialogClosed', id);
+          }
+        }
       } catch (err) {
         if (!this.mcp) return;
         if (/closed|detached|not found|null/i.test(String(err))) {

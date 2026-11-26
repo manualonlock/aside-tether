@@ -3,7 +3,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'preact/hooks'
 import { BridgeConnection, type ConnState } from './net/connection.ts';
 import { appendAgentEvent } from './state/agent-events.ts';
 import { useAgentOptions, useRunPrefs } from './state/options.ts';
-import { afterActivate, applied, autoStart, bump, choose, failed, initialView, profileSeen, reduceDialogs, retryAfterClose, startFor, started, stopped, type ViewIntent } from './state/view.ts';
+import { afterActivate, applied, autoStart, bump, choose, failed, initialView, profileSeen, reduceDialogs, requestProfile, retryAfterClose, startFor, started, stopped, switchRefused, type ViewIntent } from './state/view.ts';
 import { ChatSheet } from './ui/ChatSheet.tsx';
 import { DialogModal } from './ui/DialogModal.tsx';
 import { PairScreen } from './ui/PairScreen.tsx';
@@ -220,33 +220,30 @@ function Remote({ token, onUnauthorized }: { token: string; onUnauthorized: () =
   const agentOpts = useAgentOptions(conn, conState);
   const [prefs, setPrefs] = useRunPrefs(agentOpts);
 
-  const switchProfile = async (profileId: string): Promise<boolean> => {
+  /**
+   * Move the bridge to another profile; `tabId` is the tab wanted there (null = its active tab:
+   * a new profile has its own tabs).
+   * The driver-ready effect restarts the view. A refused switch puts the earlier choice back.
+   */
+  const switchProfile = async (profileId: string, tabId: string | null, soft = false) => {
+    const before = view.current;
+    const from = profileRef.current;
+    setView(choose(before, tabId, profileId, soft));
+    const gen = view.current.gen;
     setBusy('profile');
-    try {
-      await conn.request('browser.profile', { profileId });
-      setTabs(await conn.request('tabs.list', {}));
-      return true;
-    } catch (e) {
-      notify((e as Error).message);
-      return false;
-    } finally {
-      setBusy(null);
-    }
+    const r = await requestProfile((t, p) => conn.request(t, p), profileId);
+    setBusy(null);
+    if (r.tabs) setTabs(r.tabs);
+    if (r.error) notify(r.error.message);
+    if (!r.switched) setView(switchRefused(view.current, before, gen, from, profileRef.current));
   };
 
   // Opening a session: follow its profile, then stream the tab the agent works in.
   // Old sessions' tabs are usually closed: then the stream stays where it is, without a notice.
   const openSession = async (s: AgentSessionSummary) => {
     if (s.profileId && driver.profileId && s.profileId !== driver.profileId) {
-      const before = view.current;
-      setView(choose(view.current, s.anchorTargetId ?? null, s.profileId, true));
-      const gen = view.current.gen;
       setPrefs({ profileId: s.profileId });
-      const ok = await switchProfile(s.profileId); // the driver-ready effect restarts the view on the wanted tab
-      // The bridge refused and stayed on its profile: the tab wanted there is wanted again.
-      if (!ok && profileRef.current !== s.profileId && view.current.gen === gen) {
-        setView({ ...view.current, want: before.want, profile: before.profile, soft: before.soft });
-      }
+      await switchProfile(s.profileId, s.anchorTargetId ?? null, true);
     } else if (s.anchorTargetId && s.anchorTargetId !== streamTab) {
       setView(choose(view.current, s.anchorTargetId, profileRef.current, true));
       await startView(s.anchorTargetId);
@@ -314,10 +311,7 @@ function Remote({ token, onUnauthorized }: { token: string; onUnauthorized: () =
           opts={agentOpts}
           profileId={driver.profileId}
           busy={busy}
-          onProfile={(id) => {
-            setView(choose(view.current, null, id)); // a new profile has its own tabs: start on its active one
-            void switchProfile(id);
-          }}
+          onProfile={(id) => void switchProfile(id, null)}
           onDismiss={() => setShowTabs(false)}
           onActivate={(id) => {
             setShowTabs(false);
