@@ -121,7 +121,12 @@ export async function loadWeriftFactory(opts: { host: string; ports: [number, nu
       if (s === 'connected' || s === 'disconnected' || s === 'failed' || s === 'closed') events.onState(s);
     });
 
-    await pc.setLocalDescription(await pc.createOffer());
+    try {
+      await pc.setLocalDescription(await pc.createOffer());
+    } catch (e) {
+      await pc.close().catch(() => {});
+      throw e;
+    }
     const sdp = filterSdpCandidates(pc.localDescription!.sdp);
 
     const peer: RtcPeer = {

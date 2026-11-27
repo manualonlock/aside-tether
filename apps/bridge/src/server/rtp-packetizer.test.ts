@@ -67,4 +67,9 @@ test('RtpClock: 90 kHz from capture time, strictly increasing, 32-bit wrap', () 
   assert.equal(w.stamp(0), 0xffffffff - 89);
   assert.equal(w.stamp(2), 90, 'wraps past 2^32');
   assert.equal(w.stamp(2), 91);
+  const idle = new RtpClock(0, 0);
+  idle.stamp(0);
+  const hours = 7 * 3600_000; // past 2^31 ticks: the wrapped difference looks negative
+  assert.equal(idle.stamp(hours), (hours * 90) >>> 0, 'a long idle gap still follows the capture clock');
+  assert.equal(idle.stamp(hours + 100), ((hours + 100) * 90) >>> 0);
 });

@@ -58,6 +58,7 @@ export class RtpClock {
   private base: number;
   private t0: number;
   private last: number | null = null;
+  private lastCapture = -Infinity;
   constructor(base = Math.floor(Math.random() * 0x7fffffff), t0 = Date.now()) {
     this.base = base;
     this.t0 = t0;
@@ -65,7 +66,11 @@ export class RtpClock {
 
   stamp(captureTs: number): number {
     let ts = (this.base + Math.round((captureTs - this.t0) * 90)) >>> 0;
-    if (this.last !== null && ((ts - this.last) | 0) <= 0) ts = (this.last + 1) >>> 0;
+    // Only an older or equal capture time (or one within the same tick) is nudged forward. A long
+    // gap may wrap the 32-bit clock past half its range; that is still time going forward.
+    const near = (captureTs - this.lastCapture) * 90 < 0x7fffffff;
+    if (this.last !== null && (captureTs <= this.lastCapture || (near && ((ts - this.last) | 0) <= 0))) ts = (this.last + 1) >>> 0;
+    this.lastCapture = Math.max(this.lastCapture, captureTs);
     this.last = ts;
     return ts;
   }

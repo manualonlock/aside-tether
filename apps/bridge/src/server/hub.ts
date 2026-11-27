@@ -123,6 +123,7 @@ export class Hub {
   /** Set when --rtc is on and werift loaded (or a test factory). */
   private rtcFactory: RtcFactory | null = null;
   private rtpClock = new RtpClock();
+  private trackKeyAt = 0;
 
   private tabs: TabInfo[] = [];
   private page: PageState | null = null;
@@ -248,6 +249,7 @@ export class Hub {
     this.wantsView.delete(s);
     this.refreshDemand();
     this.syncEncoder();
+    this.feedHeld();
     if (![...this.sessions].some((x) => x.viewing)) void this.driver?.stopStream().catch(() => {});
     void this.handOverViewport(s).catch(() => {});
   }
@@ -366,7 +368,9 @@ export class Hub {
       if (peers >= MAX_RTC_PEERS) throw new RequestError('unsupported', `At most ${MAX_RTC_PEERS} WebRTC peers per bridge.`);
       const slot: RtcSlot = { peer: null, live: false, needKey: true, streamMarked: null, sent: { frames: 0, bytes: 0 } };
       s.rtc = slot;
-      const { peer, sdp } = await make({
+      let made: Awaited<ReturnType<RtcFactory>>;
+      try {
+        made = await make({
         // Candidates gathered before the offer is ready are in its SDP already.
         onCandidate: (candidate) => {
           if (s.rtc === slot && slot.peer) s.send({ t: 'rtc.ice', pcId: slot.peer.pcId, candidate });
@@ -375,7 +379,12 @@ export class Hub {
         onKeyFrameRequest: (kind) => {
           if (s.rtc === slot && slot.live) this.kickEncoder(`rtc ${kind}`, true);
         },
-      });
+        });
+      } catch (e) {
+        if (s.rtc === slot) s.rtc = null;
+        throw e;
+      }
+      const { peer, sdp } = made;
       if (s.rtc !== slot) {
         // Stopped, replaced or the socket went away while the offer was made.
         void peer.close();
@@ -390,6 +399,7 @@ export class Hub {
       if (!slot?.peer || slot.peer.pcId !== p.pcId) throw new RequestError('not_found', 'No such WebRTC peer on this socket');
       if (typeof p.sdp !== 'string') throw new RequestError('bad_request', 'sdp must be a string');
       await slot.peer.setAnswer(p.sdp);
+      if (s.rtc !== slot || slot.live) return {};
       clearTimeout(slot.timer);
       slot.timer = setTimeout(() => {
         if (s.rtc === slot && !slot.live) this.closeRtc(s, 'not connected within 6 s');
@@ -631,6 +641,7 @@ export class Hub {
         this.wantsView.delete(s);
         s.send({ t: 'view.stopped', streamId: this.streamId, reason: 'client' });
         this.syncEncoder();
+        this.feedHeld();
         if (![...this.sessions].some((x) => x.viewing)) await d?.stopStream();
         else await this.handOverViewport(s);
         this.refreshDemand();
@@ -931,10 +942,20 @@ export class Hub {
    */
   private kickEncoder(reason: string, throttled = false): void {
     this.encoder?.requestKeyframe(throttled, reason);
-    const last = this.lastJpeg;
-    if (!last || this.h264Held || last.meta.streamId !== this.streamId || this.streamTabId === null) return;
-    this.h264Held = last;
+    if (!this.h264Held) {
+      const last = this.lastJpeg;
+      if (!last || last.meta.streamId !== this.streamId || this.streamTabId === null) return;
+      this.h264Held = last;
+    }
+    // A frame already held (a WebSocket viewer had no room) goes in now if it can: the cut-over
+    // to a track must not wait for an ack or a capture that a still page never sends.
     this.feedEncoder();
+  }
+
+  /** A viewer that left may have been the one without room: the held frame goes in if the rest have it. */
+  private feedHeld(): void {
+    if ([...this.sessions].some((s) => s.viewing && s.codec === 'h264')) this.feedEncoder();
+    else this.h264Held = null;
   }
 
   /** An access unit from the encoder: same stream, seq, viewport and capture time as its JPEG. */
@@ -985,10 +1006,17 @@ export class Hub {
   private sendOnTrack(sessions: ClientSession[], u: EncodedUnit<FrameMeta>): void {
     const rtpTs = this.rtpClock.stamp(u.meta.captureTs);
     let payloads: Buffer[] | null = null;
+    let waiting = false;
     for (const s of sessions) {
       const slot = s.rtc!;
       if (!slot.peer) continue;
-      if (slot.needKey && !u.key) continue;
+      // A new stream on the track starts at its own keyframe: the encoder may have spent the
+      // stream's IDR on a frame of the old one, and a delta would decode against the old tab.
+      if (slot.streamMarked !== u.meta.streamId) slot.needKey = true;
+      if (slot.needKey && !u.key) {
+        waiting = true;
+        continue;
+      }
       slot.needKey = false;
       if (slot.streamMarked !== u.meta.streamId) {
         // Before the stream's first track frame: the phone maps rtpTimestamp to the stream for input.
@@ -999,6 +1027,12 @@ export class Hub {
       slot.peer.send(payloads, rtpTs);
       slot.sent.frames++;
       slot.sent.bytes += u.data.length;
+    }
+    // As for a WebSocket viewer that dropped a frame: a keyframe, at most once a second.
+    const now = Date.now();
+    if (waiting && now - this.trackKeyAt > 1000) {
+      this.trackKeyAt = now;
+      this.kickEncoder('track waits for a keyframe', true);
     }
   }
 

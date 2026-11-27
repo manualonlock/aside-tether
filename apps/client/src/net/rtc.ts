@@ -49,6 +49,7 @@ export class RtcLink {
   private offs: (() => void)[] = [];
   private timer: number | undefined;
   private done = false;
+  private live = false;
 
   constructor(conn: BridgeConnection, video: HTMLVideoElement, ev: RtcLinkEvents) {
     this.conn = conn;
@@ -67,6 +68,8 @@ export class RtcLink {
       conn.on('rtc.state', (m) => {
         if (m.pcId !== this.pcId) return;
         if (m.state === 'closed') return this.finish(m.reason ?? 'closed by the bridge');
+        if (this.live) return;
+        this.live = true;
         clearTimeout(this.timer);
         this.timer = window.setTimeout(() => this.stop(`no picture within ${FIRST_PICTURE_MS / 1000} s`), FIRST_PICTURE_MS);
         this.sampleBitrate();
@@ -100,7 +103,8 @@ export class RtcLink {
       await pc.setLocalDescription(await pc.createAnswer());
       if (this.done) return;
       await conn.request('rtc.answer', { pcId, sdp: pc.localDescription!.sdp });
-      if (this.done) return;
+      // Live may already have come (ICE starts with setLocalDescription): its picture deadline stands.
+      if (this.done || this.live) return;
       this.timer = window.setTimeout(() => this.stop(`not connected within ${CONNECT_MS / 1000} s`), CONNECT_MS);
     } catch (e) {
       const err = e as Error;

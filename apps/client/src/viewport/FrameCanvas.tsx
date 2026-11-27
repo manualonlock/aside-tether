@@ -205,9 +205,24 @@ export function FrameCanvas({ conn, touch, codec, onStats, onFirstFrame, onVideo
       vfcHandle = video.requestVideoFrameCallback(onVideoFrame);
       const rtpTs = (md as { rtpTimestamp?: number }).rtpTimestamp;
       if (rtpTs === undefined) return link.stop('this browser does not report rtpTimestamp');
+      paintTrack(rtpTs, md);
+    };
+
+    /** Frame shown in `video` that no marker matched yet: its marker may come after it (TCP vs UDP). */
+    let unmatched: { rtpTs: number; md: VideoFrameCallbackMetadata } | null = null;
+
+    /** Paint what the video shows now as the frame `rtpTs`, if it belongs to the current stream. */
+    function paintTrack(rtpTs: number, md: VideoFrameCallbackMetadata): void {
+      if (!link) return;
       const at = marks.find(rtpTs);
       const stream = at ? gate.forFrame(at.streamId) : null;
-      if (!at || !stream) return; // a frame of a stream that is over (or its marker is still on the way)
+      if (!at || !stream) {
+        // A stream that is over, or its marker is still on the way: on a still page this frame is
+        // the only one, so it is painted when the marker (or the view.started) arrives.
+        unmatched = { rtpTs, md };
+        return;
+      }
+      unmatched = null;
       let pic: VideoFrame;
       try {
         pic = new VideoFrame(video, { timestamp: Math.round(md.mediaTime * 1e6) });
@@ -221,12 +236,17 @@ export function FrameCanvas({ conn, touch, codec, onStats, onFirstFrame, onVideo
       receivedAt = paintedAt;
       show(pic, h, stream, true);
       reportStats();
+    }
+    const retryUnmatched = () => {
+      const u = unmatched;
+      if (u && rtcLive && video.readyState >= 2) paintTrack(u.rtpTs, u.md);
     };
 
     function stopRtc(reason: string): void {
       const l = link;
       link = null;
       rtcLive = false;
+      unmatched = null;
       marks.clear();
       if (vfcHandle) video.cancelVideoFrameCallback(vfcHandle);
       vfcHandle = 0;
@@ -242,10 +262,13 @@ export function FrameCanvas({ conn, touch, codec, onStats, onFirstFrame, onVideo
           rtcLive = true;
           vfcHandle = video.requestVideoFrameCallback(onVideoFrame);
         },
-        onMark: (m) => marks.add(m),
+        onMark: (m) => {
+          marks.add(m);
+          retryUnmatched();
+        },
         onClosed: (reason) => {
-          // The bridge closed it because the view stopped (app in the background): the next view tries again.
-          if (reason === 'view stopped') rtcTried = false;
+          // Closed because the view ended (background, tab closed, driver restart): the next view tries again.
+          if (viewEnded.has(reason)) rtcTried = false;
           if (link === l) {
             link = null;
             rtcLive = false;
@@ -259,7 +282,9 @@ export function FrameCanvas({ conn, touch, codec, onStats, onFirstFrame, onVideo
       link = l;
       void l.start();
     }
-    const userStopped = new Set(['turned off', 'socket closed', 'view stopped', 'phone stopped it', 'codec changed', 'unmounted']);
+    const viewEnded = new Set(['view stopped', 'tab_closed', 'driver_lost']);
+    /** Reasons that need no toast: this side asked for it, or the view ended anyway. */
+    const userStopped = new Set(['turned off', 'socket closed', 'phone stopped it', 'codec changed', 'unmounted', 'shutdown', ...viewEnded]);
     rtcChanged.current = (on) => {
       rtcRef.current = on;
       if (!on) stopRtc('turned off');
@@ -334,9 +359,13 @@ export function FrameCanvas({ conn, touch, codec, onStats, onFirstFrame, onVideo
         clear();
         gate.start(streamId);
         arm();
+        retryUnmatched();
       }),
       conn.on('view.stopped', ({ streamId }) => {
         if (gate.forFrame(streamId)) {
+          // Also a link still starting (waiting for the microphone, say): the next view tries again.
+          if (link) stopRtc('view stopped');
+          rtcTried = false;
           conn.keyboard.stopped();
           clear();
         }

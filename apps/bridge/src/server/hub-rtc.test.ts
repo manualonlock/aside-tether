@@ -191,7 +191,7 @@ for (const kind of ['repl', 'cdp'] as const) {
     enc.unit(enc.pushes[1]!, false, false); // not a keyframe (the encoder had not restarted yet): not decodable on the track
     enc.unit(enc.pushes[2]!, true);
     frame();
-    enc.unit(enc.pushes[3]!, false, false);
+    enc.unit(enc.pushes.at(-1)!, false, false);
     assert.equal(p.frames.length, 1, 'nothing more over the WebSocket');
     assert.deepEqual(peer.units.map((u) => [u.key, u.seq]), [[true, 2], [false, 3]]);
     const mark = msgs(p, 'rtc.stream');
@@ -341,6 +341,64 @@ test('at most 4 peers per bridge', async (t) => {
   const p = phone();
   await hub.handlers['view.start'](p, { viewport: vpA, join: true, codec: 'h264' });
   await assert.rejects(hub.handlers['rtc.start'](p, {}), { code: 'unsupported' });
+});
+
+test('going live while a frame is held for a full WebSocket window: the held frame goes in at once', async (t) => {
+  const { hub, phone, frame, encoder, peers } = testHub(t, { driver: 'cdp' });
+  const p = phone();
+  await hub.handlers['view.start'](p, { tabId: '1', viewport: vpA, codec: 'h264' });
+  for (let i = 0; i < 5; i++) frame(); // window 3, nothing acked, nothing emitted: frames wait
+  const enc = encoder();
+  const before = enc.pushes.length;
+  const { pcId } = await hub.handlers['rtc.start'](p, {});
+  await hub.handlers['rtc.answer'](p, { pcId, sdp: 'a' });
+  peers[0]!.events.onState('connected'); // a still page: no capture follows
+  assert.equal(enc.pushes.length, before + 1, 'the cut-over keyframe does not wait for an ack or a capture');
+  assert.equal(enc.pushes.at(-1)!.seq, 5);
+});
+
+test('a new stream on the track starts at a keyframe, and asks for one (at most once a second)', async (t) => {
+  const { hub, frame, livePhone, encoder } = testHub(t);
+  const { p, peer } = await livePhone();
+  frame();
+  const enc = encoder();
+  enc.unit(enc.pushes.at(-1)!, true);
+  await hub.handlers['view.start'](p, { tabId: '2', viewport: vpA, codec: 'h264' });
+  frame();
+  const keys = enc.keyRequests.length;
+  enc.unit(enc.pushes.at(-1)!, false, false); // the stream's IDR went to an old-stream frame
+  assert.equal(peer.units.length, 1, 'no delta of the new stream on top of the old picture');
+  assert.ok(enc.keyRequests.slice(keys).some((r) => r.includes('track waits for a keyframe')));
+  frame();
+  enc.unit(enc.pushes.at(-1)!, false, false);
+  assert.equal(enc.keyRequests.filter((r) => r.includes('track waits')).length, 1, 'throttled');
+  enc.unit(enc.pushes.at(-1)!, true);
+  assert.equal(peer.units.length, 2);
+  assert.deepEqual(msgs(p, 'rtc.stream').map((m) => m.streamId), [1, 2]);
+});
+
+test('a failed offer leaves no slot behind; an answer after going live arms no timer', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const { hub, phone, peers, livePhone } = testHub(t);
+  const internals = hub as unknown as { rtcFactory: RtcFactory };
+  const good = internals.rtcFactory;
+  internals.rtcFactory = async () => {
+    throw new Error('no port in 41000-41001');
+  };
+  const p = phone();
+  await hub.handlers['view.start'](p, { tabId: '1', viewport: vpA, codec: 'h264' });
+  await assert.rejects(hub.handlers['rtc.start'](p, {}), /no port/);
+  assert.equal(p.rtc, null);
+  internals.rtcFactory = good;
+  // Live before the answer request finished (ICE starts on the phone's setLocalDescription).
+  const q = phone();
+  await hub.handlers['view.start'](q, { viewport: vpA, join: true, codec: 'h264' });
+  const { pcId } = await hub.handlers['rtc.start'](q, {});
+  peers.at(-1)!.events.onState('connected');
+  await hub.handlers['rtc.answer'](q, { pcId, sdp: 'a' });
+  t.mock.timers.tick(7000);
+  assert.equal(q.rtc?.live, true, 'still live: no connect deadline after going live');
+  void livePhone;
 });
 
 test('a JPEG viewer next to a track viewer gets its frames byte for byte as before', async (t) => {
