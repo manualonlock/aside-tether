@@ -12,6 +12,7 @@ import { Hub } from '../server/hub.ts';
 import type { BrowserDriver } from './driver.ts';
 import { McpStdioClient } from './mcp-stdio.ts';
 import { ReplDriver } from './repl-driver.ts';
+import { toRequestError } from '../server/client-session.ts';
 
 const viewport: Viewport = { width: 390, height: 700, dpr: 2, mobile: true };
 const CLOSED = 'Target page, context or browser has been closed';
@@ -19,6 +20,8 @@ const CLOSED = 'Target page, context or browser has been closed';
 /** Playwright-shaped page of the fake browser below. */
 class FakePage {
   closed = false;
+  /** Like a tab another session opened under the real REPL: closeTab() only detaches it. */
+  foreign = false;
   targetId: string;
   private onDialog: ((d: object) => void)[] = [];
   constructor(targetId: string) {
@@ -74,7 +77,7 @@ async function replDriver(t: TestContext): Promise<{ driver: ReplDriver; pages: 
       return p;
     },
     closeTab: async (p: FakePage) => {
-      p.closed = true;
+      if (!p.foreign) p.closed = true;
     },
   });
   const mcp = {
@@ -201,4 +204,23 @@ test('B-013 REPL: a tab with an open dialog is closed while another tab is strea
   assert.deepEqual(openDialogs(), ['Leave B?'], 'a phone that reconnects now gets only the dialog that can still be answered');
   assert.deepEqual(sent.filter((m) => m.t === 'dialog.closed'), [{ t: 'dialog.closed', dialogId: 'dlg-1' }], 'the phones that are connected are told once');
   assert.equal(phone.viewing, true, 'tab B is still streamed');
+});
+
+test('G-011 REPL: tabs Beside did not open are listed as not closeable, and closing one that stays open is an error', async (t) => {
+  const { driver, pages } = await replDriver(t);
+  const own = await driver.createTab('https://example.com/new');
+  const tabs = await driver.listTabs();
+  assert.equal(tabs.find((x) => x.id === own.id)?.closeable, undefined, 'a tab Beside opened can be closed');
+  assert.equal(tabs.find((x) => x.id === 'A')?.closeable, false, 'a tab the laptop or the agent opened cannot');
+
+  pages.get('B')!.foreign = true;
+  const err = await driver.closeTab('B').then(() => null, (e: unknown) => e);
+  assert.ok(err, 'closing a tab that stays open must not report ok');
+  const re = toRequestError(err);
+  assert.equal(re.code, 'unsupported');
+  assert.match(re.message, /close it on the laptop/i);
+  assert.equal(pages.get('B')!.closed, false);
+
+  await driver.closeTab(own.id); // own tabs still close quietly
+  assert.equal(pages.get(own.id)!.closed, true);
 });

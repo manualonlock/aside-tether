@@ -1,5 +1,6 @@
 import type { AgentOptions, TabInfo } from '@beside/protocol';
 import { profileLabel } from '../state/options.ts';
+import { CLOSE_HINT, closeAction } from '../state/tab-sheet.ts';
 import { IconClose, IconPlus } from './icons.tsx';
 import { Favicon } from './tabs.tsx';
 
@@ -13,11 +14,13 @@ interface Props {
   onProfile: (id: string) => void;
   onActivate: (id: string) => void;
   onClose: (id: string) => void;
+  /** Explain something without a request (✕ on a tab the bridge cannot close). */
+  onHint: (msg: string) => void;
   onNew: () => void;
   onDismiss: () => void;
 }
 
-export function TabSheet({ tabs, currentTabId, opts, profileId, busy, onProfile, onActivate, onClose, onNew, onDismiss }: Props) {
+export function TabSheet({ tabs, currentTabId, opts, profileId, busy, onProfile, onActivate, onClose, onHint, onNew, onDismiss }: Props) {
   return (
     <div class="scrim" onClick={onDismiss}>
       <section class="sheet tabsheet" role="dialog" aria-label="Tabs" onClick={(e) => e.stopPropagation()}>
@@ -69,9 +72,15 @@ export function TabSheet({ tabs, currentTabId, opts, profileId, busy, onProfile,
                     <small>{t.url}</small>
                   </span>
                 </button>
-                <button class="icon" aria-label={`Close ${t.title}`} onClick={() => onClose(t.id)}>
-                  <IconClose size={18} />
-                </button>
+                {closeAction(t) === 'close' ? (
+                  <button class="icon" aria-label={`Close ${t.title}`} onClick={() => onClose(t.id)}>
+                    <IconClose size={18} />
+                  </button>
+                ) : (
+                  <button class="icon" aria-label={`Close ${t.title}`} aria-disabled="true" title={CLOSE_HINT} onClick={() => onHint(CLOSE_HINT)}>
+                    <IconClose size={18} />
+                  </button>
+                )}
               </li>
             ))}
           </ul>

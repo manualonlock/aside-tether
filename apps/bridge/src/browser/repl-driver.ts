@@ -91,7 +91,7 @@ __beside.tabs = async () => {
   return bt.map((t) => {
     const c = ct.find((c) => c.url === t.url && c.windowId === t.windowId);
     return { targetId: t.targetId, title: (c?.title || t.title || '').trim(), url: t.url, active: !!t.active,
-      faviconUrl: t.faviconUrl, asleep: !!c && (c.status === 'unloaded' || !!c.discarded) };
+      faviconUrl: t.faviconUrl, asleep: !!c && (c.status === 'unloaded' || !!c.discarded), own: __beside.open.has(t.targetId) };
   });
 };
 // Every attach races a timeout: a hung attach must not lock the REPL.
@@ -178,11 +178,12 @@ export class ReplDriver extends EventEmitter<DriverEvents> implements BrowserDri
 
   /** Unqueued: only call from inside a queue job. */
   private async readTabs(): Promise<TabInfo[]> {
-    const tabs = await this.json<{ targetId: string; title: string; url: string; active: boolean; faviconUrl?: string; asleep: boolean }[]>(
+    const tabs = await this.json<{ targetId: string; title: string; url: string; active: boolean; faviconUrl?: string; asleep: boolean; own: boolean }[]>(
       `console.log('${MARK}' + JSON.stringify(await __beside.tabs()))`,
       'List tabs',
     );
-    return tabs.map((t) => ({ id: t.targetId, title: t.title, url: t.url, active: t.active, faviconUrl: t.faviconUrl, asleep: t.asleep || undefined }));
+    // The REPL can close only the tabs its own session opened; closeTab() on any other one just detaches it.
+    return tabs.map((t) => ({ id: t.targetId, title: t.title, url: t.url, active: t.active, faviconUrl: t.faviconUrl, asleep: t.asleep || undefined, closeable: t.own ? undefined : false }));
   }
 
   async createTab(url?: string): Promise<TabInfo> {
@@ -200,11 +201,20 @@ export class ReplDriver extends EventEmitter<DriverEvents> implements BrowserDri
   }
 
   async closeTab(tabId: string): Promise<void> {
-    await this.act(`{ const p = __beside.open.get(${JSON.stringify(tabId)}) ?? getTabByTargetId(${JSON.stringify(tabId)}); if (p) { await closeTab(p); __beside.open.delete(${JSON.stringify(tabId)}); } }`, 'Close tab');
+    const id = JSON.stringify(tabId);
+    const { left } = await this.queue.input(() =>
+      this.json<{ left: boolean }>(
+        `{ const p = __beside.open.get(${id}) ?? getTabByTargetId(${id}); if (p) { await closeTab(p); __beside.open.delete(${id}); }
+           console.log('${MARK}' + JSON.stringify({ left: (await listBrowserTabs()).some((t) => t.targetId === ${id}) })) }`,
+        'Close tab',
+      ),
+    );
     if (this.stream?.tabId === tabId) {
       this.stream = null;
       this.emit('streamLost', tabId);
     }
+    // A tab another session opened (the laptop, an agent run) stays open: say so instead of "ok".
+    if (left) throw new Error(`TAB_NOT_CLOSABLE: ${tabId}`);
   }
 
   async startStream(opts: StreamOptions): Promise<{ tabId: string }> {

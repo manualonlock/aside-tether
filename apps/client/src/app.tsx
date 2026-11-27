@@ -385,6 +385,7 @@ function Remote({ token, onUnauthorized }: { token: string; onUnauthorized: () =
             );
           }}
           onClose={(id) => void conn.request('tabs.close', { tabId: id }).catch((e) => notify(e.message))}
+          onHint={notify}
           onNew={() => {
             setBusy('new-tab');
             setView(bump(view.current));
