@@ -57,7 +57,7 @@ function phone(sel: ChatSel = LATEST) {
         p.requests.push(plan);
         return p.reply(plan);
       });
-      p.c = settleSend(p.c, sent, res);
+      p.c = settleSend(p.c, sent, res, p.runs);
       return res;
     },
   };
@@ -426,4 +426,70 @@ test('P11 M1 B-054: a draft sent from A and left before the reply is not restore
   p.open(A);
   assert.equal(p.c.draft, '');
   assert.deepEqual(p.c.refs, []);
+});
+
+/** A send from `p` whose bridge reply is held until `ack()`. */
+function heldSend(p: ReturnType<typeof phone>) {
+  let reply!: (r: { runId?: string }) => void;
+  p.reply = () => new Promise((resolve) => (reply = resolve));
+  const sending = p.submit();
+  return async () => {
+    reply({ runId: 'r1' });
+    await sending;
+  };
+}
+
+test('P11 M1 B-054 review a1: a sent draft does not reappear after A → B → A before the send is acknowledged', async () => {
+  const p = phone({ kind: 'session', id: 'A' });
+  p.type('send once', ['tab-1']);
+  const ack = heldSend(p);
+  // The Sessions list makes a new selection object on every open (ChatSheet `setSel({ kind: 'session', id })`).
+  p.open({ kind: 'session', id: 'B' });
+  p.type('for B', ['tab-2']);
+  p.open({ kind: 'session', id: 'A' });
+  assert.deepEqual([p.c.draft, p.c.refs], ['send once', ['tab-1']], 'still unacknowledged: the draft is shown');
+  await ack();
+  assert.deepEqual([p.c.draft, p.c.refs], ['', []], 'acknowledged: the sent draft and refs are gone');
+  assert.deepEqual(await p.submit(), { status: 'none' }, 'Enter cannot send the same prompt again');
+  assert.equal(p.requests.length, 1);
+  p.open({ kind: 'session', id: 'B' });
+  assert.deepEqual([p.c.draft, p.c.refs], ['for B', ['tab-2']], "B's own draft is untouched");
+  p.open({ kind: 'session', id: 'A' });
+  assert.deepEqual([p.c.draft, p.c.refs], ['', []]);
+});
+
+test('P11 M1 B-054 review a1: reopening the same session during its send still clears the sent draft', async () => {
+  const p = phone({ kind: 'session', id: 'A' });
+  p.type('send once', ['tab-1']);
+  const ack = heldSend(p);
+  p.open({ kind: 'session', id: 'A' }); // tapped again in the Sessions list
+  await ack();
+  assert.deepEqual([p.c.draft, p.c.refs], ['', []]);
+  assert.deepEqual(await p.submit(), { status: 'none' });
+  assert.equal(p.requests.length, 1);
+});
+
+test('P11 M1 B-054 review a1: what was typed in A after coming back survives the acknowledgement', async () => {
+  const p = phone({ kind: 'session', id: 'A' });
+  p.type('send once', ['tab-1']);
+  const ack = heldSend(p);
+  p.open({ kind: 'session', id: 'B' });
+  p.open({ kind: 'session', id: 'A' });
+  p.type('send once, and then this', ['tab-1', 'tab-3']);
+  await ack();
+  assert.deepEqual([p.c.draft, p.c.refs], ['send once, and then this', ['tab-1', 'tab-3']]);
+});
+
+test('P11 M1 B-054 review a1: the same text typed for B is not cleared by the acknowledgement of A', async () => {
+  const p = phone({ kind: 'session', id: 'A' });
+  p.type('ok');
+  const ack = heldSend(p);
+  p.open({ kind: 'session', id: 'B' });
+  p.type('ok');
+  await ack();
+  assert.equal(p.c.draft, 'ok', 'B is on screen with its own draft');
+  p.open({ kind: 'session', id: 'A' });
+  assert.equal(p.c.draft, '');
+  p.open({ kind: 'session', id: 'B' });
+  assert.equal(p.c.draft, 'ok');
 });

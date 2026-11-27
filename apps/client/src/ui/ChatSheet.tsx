@@ -199,7 +199,7 @@ export function ChatSheet({ conn, events, runState, online, opts, prefs, onPrefs
     setBusy(sender.busy);
     if (res.status === 'none' || res.status === 'blocked') return; // nothing was sent: the draft stays
     // A rejection keeps draft, refs and selection, and shows the bridge's error in the composer.
-    setComposer((cur) => settleSend(cur, sent, res));
+    setComposer((cur) => settleSend(cur, sent, res, runs));
     if (res.status === 'sent') setOptsOpen(false);
     if (snap === 'peek') setSnap('half');
   };

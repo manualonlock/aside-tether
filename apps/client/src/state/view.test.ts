@@ -434,3 +434,87 @@ test('P11 M2 B-055: a session anchor is attached unless it is already the wanted
   const gone = failed(stopped(pending), pending.gen, 'not_found', 'mail', P).view; // the wanted tab is gone
   assert.equal(sessionAnchor(gone, 'mail'), 'mail', 'a tab the user has to pick is tried again');
 });
+
+test('P11 M2 B-055 review a1: the view.started of an older attach does not replace the latest tab choice', async () => {
+  const { ask, sent, release } = heldStarts();
+  let v = streamingTab('dashboard'); // session A runs on Dashboard
+  /** app.tsx `openSession`, same-profile branch. */
+  const open = (anchor: string) => {
+    const tab = sessionAnchor(v, anchor);
+    if (tab === null) return null;
+    v = choose(v, tab, P, true);
+    const gen = v.gen;
+    return startFor(ask, () => v.gen, gen, tab, () => viewport).then((r) => {
+      if (r) v = applied(v, gen, r.tabId, P);
+      return r;
+    });
+  };
+
+  const mail = open('mail'); // session B
+  const back = open('dashboard'); // back to A: Dashboard is the latest choice
+  // The bridge attaches Mail first: it pushes `view.started` to this phone too, then answers the request.
+  v = started(v, 'mail', P);
+  release(0);
+  assert.equal(await mail, null);
+  assert.deepEqual([v.want, v.streaming], ['dashboard', 'mail'], 'Mail is on screen, Dashboard is still what was asked for');
+
+  const again = open('mail'); // B once more, before the Dashboard attach completes
+  assert.notEqual(again, null, 'the new Mail choice is sent: the queued Dashboard attach must not win');
+  assert.deepEqual(sent, ['mail', 'dashboard', 'mail']);
+
+  v = started(v, 'dashboard', P);
+  release(1);
+  assert.equal(await back, null, 'the Dashboard attach is the older one now');
+  assert.deepEqual([v.want, v.streaming], ['mail', 'dashboard']);
+  v = started(v, 'mail', P);
+  release(2);
+  assert.equal((await again)?.tabId, 'mail');
+  assert.deepEqual([v.want, v.streaming], ['mail', 'mail']);
+
+  // Nothing is asked any more: a stream another device moves is followed as before.
+  v = started(v, 'other', P);
+  assert.deepEqual([v.want, v.streaming], ['other', 'other']);
+});
+
+test('P11 M2 B-055 review a1: reopening a session retries its tab after a failed attach', async () => {
+  let v = streamingTab('dashboard');
+  let reply: () => Promise<unknown> = () => Promise.reject(Object.assign(new Error('Timed out'), { code: 'timeout' }));
+  const sent: string[] = [];
+  const ask = ((_t: string, params: { tabId?: string }) => {
+    sent.push(params.tabId!);
+    return reply();
+  }) as Ask;
+  /** app.tsx `openSession` (same profile) with `startView` and `startFailed`. */
+  const open = async (anchor: string) => {
+    const tab = sessionAnchor(v, anchor);
+    if (tab === null) return 'skipped';
+    v = choose(v, tab, P, true);
+    const gen = v.gen;
+    try {
+      const r = await startFor(ask, () => v.gen, gen, tab, () => viewport);
+      if (r) v = applied(v, gen, r.tabId, P);
+      return 'attached';
+    } catch (e) {
+      const f = failed(v, gen, (e as { code?: string }).code, tab, P);
+      v = f.view;
+      return f.effect;
+    }
+  };
+
+  assert.equal(await open('mail'), 'toast'); // the attach failed, Dashboard is still streamed
+  assert.equal(v.streaming, 'dashboard');
+  assert.equal(sessionAnchor(v, 'mail'), 'mail', 'the request is over and Mail is not shown: opening it again asks again');
+
+  reply = () => Promise.resolve({ streamId: 2, tabId: 'mail' });
+  assert.equal(await open('mail'), 'attached');
+  v = started(v, 'mail', P);
+  assert.deepEqual(sent, ['mail', 'mail']);
+  assert.deepEqual([v.want, v.streaming], ['mail', 'mail']);
+  assert.equal(await open('mail'), 'skipped', 'already shown: not asked for again');
+});
+
+test('P11 M2 B-055 review a1: a session whose attach is still on its way is not asked for twice', () => {
+  const v = choose(streamingTab('dashboard'), 'mail', P, true);
+  assert.equal(sessionAnchor(v, 'mail'), null);
+  assert.equal(sessionAnchor(v, 'dashboard'), 'dashboard');
+});

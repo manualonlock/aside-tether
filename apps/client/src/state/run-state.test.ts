@@ -83,7 +83,7 @@ test('P1b M3 B-019: a rejected Steer keeps the draft and shows the bridge error;
   const res = await sender.submit(sent, runs, true, 'steer', async () => {
     throw new Error('Session is not running — send it as a follow-up');
   });
-  const after = settleSend(sent, sent, res);
+  const after = settleSend(sent, sent, res, runs);
   assert.equal(after.draft, 'go left');
   assert.deepEqual(after.refs, ['t1']);
   assert.equal(after.error, 'Session is not running — send it as a follow-up');
@@ -93,7 +93,7 @@ test('P1b M3 B-019: a rejected Steer keeps the draft and shows the bridge error;
   const plan = planSend(after, groupRuns(events, state.detached), online, 'steer');
   assert.equal(plan.kind, 'resume');
   // A successful send clears the error.
-  const ok = settleSend(after, after, { status: 'sent', kind: 'resume', runId: 'x' });
+  const ok = settleSend(after, after, { status: 'sent', kind: 'resume', runId: 'x' }, runs);
   assert.equal(ok.error, undefined);
 });
 

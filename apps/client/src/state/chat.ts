@@ -259,16 +259,18 @@ export function createSender() {
 /**
  * Composer state after a submit. A request that succeeded clears the draft and refs that were sent
  * (unless edited meanwhile) and binds a new-session chat to its run; one the bridge rejected keeps
- * them and records its error for the chat it was sent from. When the user opened another chat
- * before the reply, the sent draft is the one put aside for the chat it was sent from: that one is
- * cleared, and the draft on screen is left alone.
+ * them and records its error for the chat it was sent from. The sent draft is cleared wherever the
+ * chat it was sent from keeps it by now (`draftKey`; every open makes a new selection object): on
+ * screen when that chat is open, also after it was left and reopened before the reply, or put aside
+ * when another chat is open, whose own draft is left alone.
  */
-export function settleSend(cur: Composer, sent: Composer, res: SendResult): Composer {
+export function settleSend(cur: Composer, sent: Composer, res: SendResult, runs: RunLike[]): Composer {
   if (res.status === 'failed') return cur.sel === sent.sel ? { ...cur, error: res.error.message } : cur;
   if (res.status !== 'sent') return cur;
-  const here = cur.sel === sent.sel;
+  const key = draftKey(sent.sel, runs);
+  const here = draftKey(cur.sel, runs) === key;
   const stash = cur.stash
-    ?.map((e) => (e.sel === sent.sel ? { sel: e.sel, draft: e.draft === sent.draft ? '' : e.draft, refs: e.refs === sent.refs ? [] : e.refs } : e))
+    ?.map((e) => (draftKey(e.sel, runs) === key ? { sel: e.sel, draft: e.draft === sent.draft ? '' : e.draft, refs: e.refs === sent.refs ? [] : e.refs } : e))
     .filter((e) => e.draft || e.refs.length);
   return {
     sel: res.kind === 'new' && res.runId ? afterRunStarted(cur.sel, sent.sel, res.runId) : cur.sel,

@@ -23,13 +23,15 @@ export interface ViewIntent {
   streaming: string | null;
   /** Number of the latest user choice; replies that belong to an older one are ignored. */
   gen: number;
+  /** The latest choice named a tab and has not been answered yet (`applied`, `failed`). */
+  pending: boolean;
 }
 
-export const initialView = (want: string | null): ViewIntent => ({ want, profile: null, soft: false, needsPick: false, streaming: null, gen: 0 });
+export const initialView = (want: string | null): ViewIntent => ({ want, profile: null, soft: false, needsPick: false, streaming: null, gen: 0, pending: false });
 
 /** The user chose a tab (picker, session anchor) or, with null, a profile whose active tab is wanted. */
 export function choose(v: ViewIntent, tabId: string | null, profile: string | null, soft = false): ViewIntent {
-  return { ...v, want: tabId, profile, soft, needsPick: false, gen: v.gen + 1 };
+  return { ...v, want: tabId, profile, soft, needsPick: false, gen: v.gen + 1, pending: tabId !== null };
 }
 
 /**
@@ -37,16 +39,18 @@ export function choose(v: ViewIntent, tabId: string | null, profile: string | nu
  * is nothing to do. Judged against the tab this phone asked for last, not the one on screen: while
  * another session's attach is still on its way, coming back asks for this session's tab again, and
  * that newer choice outnumbers the pending one (`gen`). A tab that is already wanted is not asked
- * for twice, unless it was found gone and the user has to pick.
+ * for twice while its attach is on its way or it is the tab on screen. It is asked for again when
+ * that attach failed and another tab is still shown, or it was found gone and the user has to pick.
  */
 export function sessionAnchor(v: ViewIntent, anchor: string | undefined): string | null {
   if (!anchor) return null;
-  return anchor === v.want && !v.needsPick ? null : anchor;
+  if (anchor !== v.want || v.needsPick) return anchor;
+  return v.pending || v.streaming === anchor ? null : anchor;
 }
 
 /** The user started something whose tab id is not known yet (New tab): older replies no longer count. */
 export function bump(v: ViewIntent): ViewIntent {
-  return { ...v, gen: v.gen + 1 };
+  return { ...v, gen: v.gen + 1, pending: false };
 }
 
 /** `want` belongs to the profile the bridge is on (unknown profiles, and CDP without profiles, count as the same). */
@@ -85,7 +89,7 @@ export function profileSeen(v: ViewIntent, was: string | null, now: string | nul
   if (v.want === null || sameProfile(v, now)) return { view: v, effect: 'none' };
   if (first) return v.needsPick ? { view: v, effect: 'none' } : { view: { ...v, needsPick: true }, effect: v.soft ? 'wait' : 'pick' };
   if (was === now) return { view: v, effect: 'none' }; // a status report, not a switch
-  return { view: { ...v, want: null, profile: now, soft: false, needsPick: false }, effect: 'none' };
+  return { view: { ...v, want: null, profile: now, soft: false, needsPick: false, pending: false }, effect: 'none' };
 }
 
 /** `conn.request`. */
@@ -127,7 +131,7 @@ export async function startFor(
  */
 export function switchRefused(v: ViewIntent, before: ViewIntent, gen: number, from: string | null, now: string | null): ViewIntent {
   if (v.gen !== gen || now !== from) return v;
-  return { ...v, want: before.want, profile: before.profile, soft: before.soft, needsPick: before.needsPick };
+  return { ...v, want: before.want, profile: before.profile, soft: before.soft, needsPick: before.needsPick, pending: false };
 }
 
 /**
@@ -150,7 +154,7 @@ export async function requestProfile(ask: Ask, profileId: string): Promise<{ swi
 
 /** A `view.start` / `tabs.activate` reply named the streamed tab; a reply to an older choice changes nothing. */
 export function applied(v: ViewIntent, gen: number, tabId: string, profile: string | null): ViewIntent {
-  return gen !== v.gen ? v : { ...v, want: tabId, profile, soft: false, needsPick: false };
+  return gen !== v.gen ? v : { ...v, want: tabId, profile, soft: false, needsPick: false, pending: false };
 }
 
 /**
@@ -166,14 +170,20 @@ export function failed(
   profile: string | null,
 ): { view: ViewIntent; effect: 'pick' | 'wait' | 'toast' | 'ignore' } {
   if (gen !== v.gen) return { view: v, effect: 'ignore' };
-  if (code !== 'not_found' || tabId === undefined) return { view: v, effect: 'toast' };
+  if (code !== 'not_found' || tabId === undefined) return { view: v.pending ? { ...v, pending: false } : v, effect: 'toast' };
   // The bridge left the running stream alone: keep watching it and keep it as the wanted tab.
-  if (v.streaming !== null) return { view: { ...v, want: v.streaming, profile, soft: false }, effect: v.soft ? 'ignore' : 'toast' };
-  return { view: { ...v, want: tabId, profile, needsPick: true }, effect: v.soft ? 'wait' : 'pick' };
+  if (v.streaming !== null) return { view: { ...v, want: v.streaming, profile, soft: false, pending: false }, effect: v.soft ? 'ignore' : 'toast' };
+  return { view: { ...v, want: tabId, profile, needsPick: true, pending: false }, effect: v.soft ? 'wait' : 'pick' };
 }
 
-/** `view.started` push: this tab is streamed now (also when another device moved the shared stream). */
+/**
+ * `view.started` push: this tab is streamed now (also when another device moved the shared stream).
+ * While the latest choice is still unanswered, a push for another tab comes from an attach asked
+ * for earlier (the bridge tells the asking phone too) or from another device: the stream is noted,
+ * and the tab that was chosen last stays the wanted one.
+ */
 export function started(v: ViewIntent, tabId: string, profile: string | null): ViewIntent {
+  if (v.pending && tabId !== v.want) return { ...v, streaming: tabId };
   return { ...v, want: tabId, profile, soft: false, needsPick: false, streaming: tabId };
 }
 
