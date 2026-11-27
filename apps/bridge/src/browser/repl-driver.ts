@@ -165,14 +165,6 @@ export class ReplDriver extends EventEmitter<DriverEvents> implements BrowserDri
   private lastRearmAt = 0;
   /** URL the screencast was last (re)started for. */
   private castUrl: string | null = null;
-  /**
-   * The streamed tab is the one shown in its window (tab poll). A background tab still sends
-   * screencast frames, but Chromium repaints only its scrolling layers: the rest goes stale or
-   * white. Screenshots render it fully, so they take over while it is in the background.
-   */
-  private streamInFront = true;
-  /** When the screencast last brought the streamed tab to the front: older tab reads are out of date. */
-  private frontedAt = 0;
 
   constructor(opts: { asideBin: string; profile: string | null; maxFps: number; frames?: CdpFrames | null }) {
     super();
@@ -224,16 +216,10 @@ export class ReplDriver extends EventEmitter<DriverEvents> implements BrowserDri
 
   /** Unqueued: only call from inside a queue job. */
   private async readTabs(): Promise<TabInfo[]> {
-    const readAt = Date.now();
     const tabs = await this.json<{ targetId: string; title: string; url: string; active: boolean; faviconUrl?: string; asleep: boolean; own: boolean }[]>(
       `console.log('${MARK}' + JSON.stringify(await __tether.tabs()))`,
       'List tabs',
     );
-    const s = this.stream;
-    if (s && readAt > this.frontedAt) {
-      const t = tabs.find((x) => x.targetId === s.tabId);
-      if (t) this.streamInFront = t.active;
-    }
     // The REPL can close only the tabs its own session opened; closeTab() on any other one just detaches it.
     return tabs.map((t) => ({ id: t.targetId, title: t.title, url: t.url, active: t.active, faviconUrl: t.faviconUrl, asleep: t.asleep || undefined, closeable: t.own ? undefined : false }));
   }
@@ -277,8 +263,6 @@ export class ReplDriver extends EventEmitter<DriverEvents> implements BrowserDri
     ));
     this.stream = { tabId: id, viewport: opts.viewport, quality: opts.quality, maxFps: Math.min(opts.maxFps, this.capabilities.maxFps) };
     this.mouseAt = null;
-    // The screencast brings the tab to the front; a later tab poll says if it stays there.
-    this.streamInFront = true;
     this.followCast();
     // Show the new tab's address right away, before its first frame arrives.
     this.publishPage(toPageState(id, page));
@@ -390,10 +374,10 @@ export class ReplDriver extends EventEmitter<DriverEvents> implements BrowserDri
    * With CDP frames, input goes to the cast tab over the same CDP session: one local message per
    * event instead of a REPL round trip (~70 ms), so a scroll repaints as fast as the finger moves.
    * Same mouse semantics as the REPL path (tap = click, drag = drag-select). False = not cast
-   * (background tab, no Allow yet) or CDP failed: the REPL path handles the event.
+   * (Chromium reports it hidden, no Allow yet) or CDP failed: the REPL path handles the event.
    */
   private async inputViaCdp(tabId: string, ev: DriverInput): Promise<boolean> {
-    if (!this.frames || !this.streamInFront || !this.frames.casting(tabId)) return false;
+    if (!this.frames || !this.frames.showing(tabId)) return false;
     const frames = this.frames;
     const send = async (method: string, params: object) => {
       const p = frames.sendTo(tabId, method, params);
@@ -521,8 +505,9 @@ export class ReplDriver extends EventEmitter<DriverEvents> implements BrowserDri
       // `s.viewport` at once but resizes the page only in its own (later) queue job.
       let vp = s.viewport;
       // With a screencast running, the REPL only reads page state and dialogs, plus a keep-alive
-      // screenshot while the screencast is silent (static or hidden page).
-      const cast = (this.frames?.casting(s.tabId) ?? false) && this.streamInFront;
+      // screenshot while the screencast is silent (static page). A tab Chromium reports hidden
+      // (focus emulation did not take) is shot at the full rate instead.
+      const cast = this.frames?.showing(s.tabId) ?? false;
       const shoot = !cast || (started - this.lastCastAt > KEEPALIVE_SHOT_MS && started - this.lastShotAt >= KEEPALIVE_SHOT_MS);
       if (shoot) this.lastShotAt = started;
       try {
@@ -613,15 +598,10 @@ export class ReplDriver extends EventEmitter<DriverEvents> implements BrowserDri
   private followCast(): void {
     const s = this.stream;
     if (!this.frames || !s) return;
-    this.frontedAt = Date.now();
     this.lastCastAt = 0;
     this.castUrl = null;
     this.lastRearmAt = Date.now();
-    void this.frames.follow(s.tabId, { width: s.viewport.width, height: s.viewport.height, dpr: s.viewport.dpr, quality: s.quality, maxFps: s.maxFps }).then(() => {
-      if (this.stream !== s) return;
-      this.frontedAt = Date.now();
-      this.streamInFront = true;
-    });
+    void this.frames.follow(s.tabId, { width: s.viewport.width, height: s.viewport.height, dpr: s.viewport.dpr, quality: s.quality, maxFps: s.maxFps });
   }
 
   /** Restart a screencast that went silent, or whose tab navigated (it may have stopped for good). */
@@ -635,10 +615,10 @@ export class ReplDriver extends EventEmitter<DriverEvents> implements BrowserDri
     void this.frames!.rearm(tabId);
   }
 
-  /** A screencast frame of the streamed tab at the stream's size; others are stale (tab switch, resize). */
+  /** A screencast frame of the streamed tab at the stream's size; others are stale (tab switch, resize, hidden tab). */
   private onCast(f: CastFrame): void {
     const s = this.stream;
-    if (!s || !this.streamInFront || f.targetId !== s.tabId || f.viewport.width !== s.viewport.width || f.viewport.height !== s.viewport.height) return;
+    if (!s || !this.frames?.showing(f.targetId) || f.targetId !== s.tabId || f.viewport.width !== s.viewport.width || f.viewport.height !== s.viewport.height) return;
     this.lastCastAt = Date.now();
     this.emit('frame', { data: f.data, codec: Codec.Jpeg, viewport: f.viewport, ts: f.ts });
   }

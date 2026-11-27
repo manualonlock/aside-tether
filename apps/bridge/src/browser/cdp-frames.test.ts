@@ -16,9 +16,10 @@ class FakeLink extends EventEmitter {
   private sessions = 0;
   /** Set: Input.* commands wait here until released (a page whose main thread is busy). */
   held: (() => void)[] | null = null;
-  async send(method: string, params: { targetId?: string; maxWidth?: number; maxHeight?: number; everyNthFrame?: number; type?: string; deltaY?: number } = {}, sessionId?: string): Promise<any> {
+  async send(method: string, params: { targetId?: string; maxWidth?: number; maxHeight?: number; everyNthFrame?: number; type?: string; deltaY?: number; enabled?: boolean } = {}, sessionId?: string): Promise<any> {
     const detail =
       method === 'Page.startScreencast' ? ` ${params.maxWidth}x${params.maxHeight}/${params.everyNthFrame}`
+      : method === 'Emulation.setFocusEmulationEnabled' ? ` ${params.enabled ? 'on' : 'off'}`
       : method === 'Target.attachToTarget' ? ` ${params.targetId}`
       : params.type === 'mouseWheel' ? ` wheel ${params.deltaY}`
       : '';
@@ -32,6 +33,10 @@ class FakeLink extends EventEmitter {
   }
   frame(sessionId: string, width: number, height: number, data = 'jpeg'): void {
     this.emit('event', 'Page.screencastFrame', { sessionId: 7, data: Buffer.from(data).toString('base64'), metadata: { deviceWidth: width, deviceHeight: height, timestamp: 1_700_000_000 } }, sessionId);
+  }
+  /** Chromium says the cast page was shown or hidden. */
+  visibility(sessionId: string, visible: boolean): void {
+    this.emit('event', 'Page.screencastVisibilityChanged', { visible }, sessionId);
   }
   lose(): void {
     this.emit('close', new Error('CDP socket closed'));
@@ -74,7 +79,7 @@ test('casts the followed tab at viewport x dpr and passes its frames on', async 
   const { f, links, got } = frames(t);
   await f.follow('A', opts);
   const [l] = links;
-  assert.deepEqual(l!.calls, ['Target.attachToTarget A', 'Page.bringToFront @S1', 'Page.startScreencast 780x1400/2 @S1']);
+  assert.deepEqual(l!.calls, ['Target.attachToTarget A', 'Emulation.setFocusEmulationEnabled on @S1', 'Page.startScreencast 780x1400/2 @S1']);
   l!.frame('S1', 390, 700);
   l!.frame('S9', 390, 700); // another session: not ours
   assert.deepEqual(got.map((x) => [x.targetId, x.viewport.width, x.data.toString(), x.ts]), [['A', 390, 'jpeg', 1_700_000_000_000]]);
@@ -90,17 +95,18 @@ test('a resize restarts the screencast on the same session; a tab switch moves i
   await f.stop();
   assert.deepEqual(links[0]!.calls, [
     'Target.attachToTarget A',
-    'Page.bringToFront @S1',
+    'Emulation.setFocusEmulationEnabled on @S1',
     'Page.startScreencast 780x1400/2 @S1',
     'Page.stopScreencast @S1',
-    'Page.bringToFront @S1',
     'Page.startScreencast 720x1280/2 @S1',
     'Page.stopScreencast @S1',
+    'Emulation.setFocusEmulationEnabled off @S1',
     'Target.detachFromTarget',
     'Target.attachToTarget B',
-    'Page.bringToFront @S2',
+    'Emulation.setFocusEmulationEnabled on @S2',
     'Page.startScreencast 780x1400/2 @S2',
     'Page.stopScreencast @S2',
+    'Emulation.setFocusEmulationEnabled off @S2',
     'Target.detachFromTarget',
   ]);
   assert.equal(f.casting('B'), false);
@@ -136,7 +142,7 @@ test('a lost connection is reopened and the tab cast again', async (t) => {
   await f.follow('A', opts);
   links[0]!.lose();
   await waitFor(t, () => links.length === 2 && f.casting('A'), 'reconnects and casts A again');
-  assert.deepEqual(links[1]!.calls, ['Target.attachToTarget A', 'Page.bringToFront @S1', 'Page.startScreencast 780x1400/2 @S1']);
+  assert.deepEqual(links[1]!.calls, ['Target.attachToTarget A', 'Emulation.setFocusEmulationEnabled on @S1', 'Page.startScreencast 780x1400/2 @S1']);
 });
 
 // ---------------------------------------------------------------- with the REPL driver
@@ -210,7 +216,7 @@ test('REPL driver with CDP frames: the screencast is restarted after a navigatio
   await waitFor(t, () => starts() === 4, 'frames the driver drops do not keep the cast alive', 3500);
 });
 
-test('a streamed tab in the background of its window: screencast frames are ignored, screenshots take over', { timeout: 5000 }, async (t) => {
+test('a streamed tab in the background of its window is cast too; screenshots take over only while Chromium says it is hidden', { timeout: 5000 }, async (t) => {
   const fake = fakeRepl();
   const { f, links } = frames(t);
   const driver = new ReplDriver({ asideBin: fake.asideBin, profile: null, maxFps: 60, frames: f });
@@ -225,14 +231,26 @@ test('a streamed tab in the background of its window: screencast frames are igno
   await driver.startStream({ tabId: 'b', viewport, quality: 60, maxFps: 60 });
   driver.setFrameDemand(true);
   await waitFor(t, () => f.casting('b'), 'casting b', 2000);
-  links[0]!.frame('S1', 390, 700, 'cast-before-poll');
-  assert.ok(got.includes('cast-before-poll'), 'right after the start the tab counts as in front');
+  const l = links[0]!;
+  assert.ok(l.calls.includes('Emulation.setFocusEmulationEnabled on @S1'), 'focus emulation keeps the background tab painting');
+  assert.ok(!l.calls.some((c) => c.startsWith('Page.bringToFront')), "the laptop's selected tab is left alone");
 
   await driver.listTabs(); // the tab poll: 'b' is not the active tab of its window
-  links[0]!.frame('S1', 390, 700, 'stale-cast');
-  assert.ok(!got.includes('stale-cast'), 'stale screencast frames of a background tab are not shown');
+  l.frame('S1', 390, 700, 'background-cast');
+  assert.ok(got.includes('background-cast'), 'frames of a background tab are shown');
+  await driver.input({ type: 'scroll', x: 10, y: 20, dx: 0, dy: 120 });
+  assert.ok(l.calls.includes('Input.dispatchMouseEvent wheel 120 @S1'), 'its input goes over CDP');
+
+  // Focus emulation did not take: Chromium reports the screencast hidden.
+  l.visibility('S1', false);
+  l.frame('S1', 390, 700, 'hidden-cast');
+  assert.ok(!got.includes('hidden-cast'), 'frames of a hidden cast are not shown');
   const shots = fake.count('picture b');
-  await waitFor(t, () => fake.count('picture b') >= shots + 3, 'screenshots at full rate again', 2000);
+  await waitFor(t, () => fake.count('picture b') >= shots + 3, 'screenshots at full rate', 2000);
+
+  l.visibility('S1', true);
+  l.frame('S1', 390, 700, 'shown-again');
+  assert.ok(got.includes('shown-again'), 'the screencast takes over again once Chromium paints the tab');
 });
 
 test('REPL driver with CDP frames: input goes to the cast tab over CDP, the REPL takes over when it is not cast', { timeout: 5000 }, async (t) => {
