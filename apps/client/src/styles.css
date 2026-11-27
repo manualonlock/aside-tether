@@ -22,6 +22,7 @@
   --scrim: rgb(29 36 51 / 0.28);
   --peek: 64px;
   --radius: 20px;
+  --ease: cubic-bezier(0.2, 0.8, 0.2, 1);
   color-scheme: light;
   font: 300 15px/1.5 'Inter Variable', Inter, system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif;
   font-feature-settings: 'cv11', 'ss03'; /* single-storey a, rounder quotes: softer reading */
@@ -106,16 +107,21 @@ svg { display: block; flex: none; }
 .url input { flex: 1; min-width: 0; border: 0; outline: 0; background: none; font-size: 16px; font-weight: 400; letter-spacing: -0.005em; }
 /* At rest the field is narrow: a long site name fades out at the edge instead of being cut mid-letter. */
 .topbar:not(.editing) .url input { -webkit-mask-image: linear-gradient(to right, #000 calc(100% - 18px), transparent); mask-image: linear-gradient(to right, #000 calc(100% - 18px), transparent); }
-/* Typing an address: the field takes the whole bar; Cancel (or a tap anywhere else) puts the buttons back. */
-.topbar.editing > .icon { display: none; }
+/* Typing an address: the other buttons fold away and the field grows into their place; Cancel slides in.
+   Cancel (or a tap anywhere else) brings them back. */
+.topbar > .icon, .url-cancel { overflow: hidden; transition: width 240ms var(--ease), min-width 240ms var(--ease), max-width 240ms var(--ease), padding 240ms var(--ease), margin 240ms var(--ease), opacity 180ms ease, background 120ms, color 120ms, visibility 0s; }
+.topbar > .icon { width: 40px; padding: 0; }
+.topbar.editing > .icon { width: 0; min-width: 0; margin-right: -2px; opacity: 0; visibility: hidden; pointer-events: none; transition-delay: 0s, 0s, 0s, 0s, 0s, 0s, 0s, 0s, 240ms; }
+.url { transition: margin 240ms var(--ease), padding 240ms var(--ease), border-color 120ms; }
+.topbar.editing .url { margin-left: 4px; }
+.url-cancel { height: 40px; max-width: 0; padding: 0; flex: none; white-space: nowrap; color: var(--accent); font-weight: 400; opacity: 0; pointer-events: none; }
+.topbar.editing .url-cancel { max-width: 90px; padding: 0 8px 0 6px; opacity: 1; pointer-events: auto; }
 /* Room for the site name on a narrow phone: slimmer buttons, slightly smaller text at rest (16px while typing: no iOS zoom). */
 @media (max-width: 420px) {
-  .topbar > .icon { min-width: 36px; }
+  .topbar > .icon { width: 36px; min-width: 36px; }
   .topbar:not(.editing) .url { padding: 0 10px; gap: 7px; }
   .topbar:not(.editing) .url input { font-size: 15px; }
 }
-.topbar.editing .url { margin-left: 4px; }
-.url-cancel { height: 40px; padding: 0 8px 0 6px; color: var(--accent); font-weight: 400; flex: none; animation: overlay-in 120ms ease both; }
 .dot { width: 7px; height: 7px; border-radius: 50%; flex: none; }
 .dot.ok { background: var(--ok); }
 .dot.warn { background: var(--warn); }
@@ -281,6 +287,18 @@ svg { display: block; flex: none; }
 .video-stats { margin: 0; font-size: 12px; text-align: center; font-variant-numeric: tabular-nums; }
 
 /* Settings sheet */
+/* Slides up over a fading scrim, follows the finger when pulled down by its top, slides away when closed. */
+.scrim.slide { --shade: 1; background: color-mix(in srgb, var(--scrim) calc(var(--shade) * 100%), transparent); animation: scrim-in 240ms ease; transition: background-color 220ms ease; }
+.scrim.slide.dragging { transition: none; }
+.sheet.slide { animation: sheet-in 280ms var(--ease); transition: transform 220ms var(--ease); will-change: transform; }
+.sheet.slide.dragging { transition: none; }
+.sheet-grab { touch-action: none; cursor: grab; user-select: none; -webkit-user-select: none; margin-top: -8px; padding-top: 2px; }
+.sheet-grab .grip { margin-bottom: 10px; }
+@keyframes sheet-in { from { transform: translateY(100%); } }
+@keyframes scrim-in { from { background-color: transparent; } }
+@media (prefers-reduced-motion: reduce) {
+  .scrim.slide, .sheet.slide, .topbar > .icon, .url-cancel, .url { animation: none; transition: none; }
+}
 .settings .sheet-head { padding-bottom: 6px; }
 .settings .sheet-head .icon { margin-right: -4px; }
 .setting { display: grid; gap: 8px; margin: 0 4px; padding: 12px 4px; border-top: 1px solid var(--line); }

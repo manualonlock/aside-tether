@@ -1,4 +1,6 @@
 import type { VideoCodec } from '@aside-tether/protocol';
+import { useEffect, useRef, useState } from 'preact/hooks';
+import { closesOnRelease, pullOffset, shadeLeft } from '../state/dismiss-sheet.ts';
 import type { VideoSetting } from '../state/settings.ts';
 import { IconClose } from './icons.tsx';
 
@@ -10,18 +12,81 @@ interface Props {
   showFps: boolean;
   onVideo: (c: VideoCodec) => void;
   onShowFps: (on: boolean) => void;
+  /** Called once the sheet has slid away. */
   onDismiss: () => void;
 }
 
+/** Matches the .sheet.slide close transition in styles.css. */
+const CLOSE_MS = 220;
+const reducedMotion = () => typeof matchMedia === 'function' && matchMedia('(prefers-reduced-motion: reduce)').matches;
+
 export function SettingsSheet({ video, stats, showFps, onVideo, onShowFps, onDismiss }: Props) {
+  const sheetRef = useRef<HTMLElement>(null);
+  const [closing, setClosing] = useState(false);
+  /** Pulled down by this many px while the finger is on the handle; null = not dragging. */
+  const [pull, setPull] = useState<number | null>(null);
+  const drag = useRef<{ id: number; y0: number; lastY: number; lastT: number; speed: number } | null>(null);
+  const timer = useRef<number | undefined>(undefined);
+  useEffect(() => () => clearTimeout(timer.current), []);
+
+  const close = () => {
+    if (closing) return;
+    setClosing(true);
+    setPull(null);
+    timer.current = window.setTimeout(onDismiss, reducedMotion() ? 0 : CLOSE_MS);
+  };
+
+  const height = () => sheetRef.current?.offsetHeight ?? 0;
+  // Open: no inline style (the CSS slide-in runs). Pulled: follows the finger. Closing: slides away.
+  const transform = closing ? 'translateY(100%)' : pull !== null ? `translateY(${pull}px)` : undefined;
+  const shade = closing ? 0 : pull !== null ? shadeLeft(pull, height()) : undefined;
+
   return (
-    <div class="scrim" onClick={onDismiss}>
-      <section class="sheet settings" role="dialog" aria-label="Settings" onClick={(e) => e.stopPropagation()}>
-        <div class="sheet-head">
-          <h2>Settings</h2>
-          <button class="icon" aria-label="Close" onClick={onDismiss}>
-            <IconClose size={18} />
-          </button>
+    <div class={`scrim slide${closing ? ' closing' : ''}${pull !== null ? ' dragging' : ''}`} style={shade === undefined ? undefined : { '--shade': shade }} onClick={close}>
+      <section
+        ref={sheetRef}
+        class={`sheet settings slide${pull !== null ? ' dragging' : ''}`}
+        style={transform && { transform }}
+        role="dialog"
+        aria-label="Settings"
+        onClick={(e) => e.stopPropagation()}
+      >
+        <div
+          class="sheet-grab"
+          onPointerDown={(e) => {
+            if ((e.target as Element).closest('button') || closing) return;
+            (e.currentTarget as Element).setPointerCapture(e.pointerId);
+            drag.current = { id: e.pointerId, y0: e.clientY, lastY: e.clientY, lastT: e.timeStamp, speed: 0 };
+            setPull(0);
+          }}
+          onPointerMove={(e) => {
+            const d = drag.current;
+            if (!d || d.id !== e.pointerId) return;
+            const dt = e.timeStamp - d.lastT;
+            if (dt > 0) d.speed = (e.clientY - d.lastY) / dt;
+            d.lastY = e.clientY;
+            d.lastT = e.timeStamp;
+            setPull(pullOffset(d.y0, e.clientY));
+          }}
+          onPointerUp={(e) => {
+            const d = drag.current;
+            if (!d || d.id !== e.pointerId) return;
+            drag.current = null;
+            if (closesOnRelease(pullOffset(d.y0, e.clientY), d.speed, height())) close();
+            else setPull(null); // springs back
+          }}
+          onPointerCancel={() => {
+            drag.current = null;
+            setPull(null);
+          }}
+        >
+          <span class="grip" aria-hidden="true" />
+          <div class="sheet-head">
+            <h2>Settings</h2>
+            <button class="icon" aria-label="Close" onClick={close}>
+              <IconClose size={18} />
+            </button>
+          </div>
         </div>
         {video && (
           <div class="setting">

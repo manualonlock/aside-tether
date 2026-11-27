@@ -73,12 +73,18 @@ export function TopBar({ page, tabCount, status, keyboardOpen, onNav, onTabs, on
           onInput={(e) => setUrl((e.target as HTMLInputElement).value)}
         />
       </form>
-      {editing && (
-        // Keeps focus until the click (iOS does not move focus to a tapped button), then blurs on purpose.
-        <button type="button" class="url-cancel" onPointerDown={(e) => e.preventDefault()} onMouseDown={(e) => e.preventDefault()} onClick={() => inputRef.current?.blur()}>
-          Cancel
-        </button>
-      )}
+      {/* Always rendered so it can slide in. Keeps focus until the click (iOS does not move focus to a tapped button), then blurs on purpose. */}
+      <button
+        type="button"
+        class="url-cancel"
+        tabIndex={editing ? 0 : -1}
+        aria-hidden={!editing}
+        onPointerDown={(e) => e.preventDefault()}
+        onMouseDown={(e) => e.preventDefault()}
+        onClick={() => inputRef.current?.blur()}
+      >
+        Cancel
+      </button>
       <button class="icon" aria-label="Reload" onClick={() => void nav('reload')}>
         <IconReload size={19} />
       </button>
