@@ -6,6 +6,11 @@
  * ids are CDP target ids), and carries the phone's input to that tab (`sendTo`). Chromium sends a frame whenever the page paints, up to 60 Hz,
  * without a round trip per frame, which is what caps REPL screenshots at ~15 fps.
  *
+ * Any tab can be cast, not only the one shown in its window: focus emulation on the cast session
+ * makes Chromium treat a background tab as visible (it counts as captured), so it paints fully.
+ * Without it a background tab is hidden and sends no frames at all. Measured on a background tab
+ * in Aside: 0 fps without, ~95 fps (every frame new, 120 rAF/s) with.
+ *
  * One browser-wide connection serves every driver the bridge creates (a profile switch restarts
  * the REPL driver, not this): a browser whose remote debugging was switched on in
  * chrome://inspect asks the user to allow every new connection. Until it is accepted, or when it
@@ -54,7 +59,8 @@ export class CdpFrames {
   private retryMs = 10_000;
   /** What should be cast: the REPL's stream, applied once the link is up. */
   private want: { targetId: string; opts: CastOptions } | null = null;
-  private cast: { targetId: string; sessionId: string; opts: CastOptions } | null = null;
+  /** `visible`: Chromium's last Page.screencastVisibilityChanged for this cast (true until told otherwise). */
+  private cast: { targetId: string; sessionId: string; opts: CastOptions; visible: boolean } | null = null;
   /** Serialises attach/start/stop so a quick tab switch cannot leave two screencasts running. */
   private chain: Promise<void> = Promise.resolve();
   private listeners = new Set<(f: CastFrame) => void>();
@@ -86,6 +92,14 @@ export class CdpFrames {
   /** The screencast of `targetId` is running (a static page may still send nothing). */
   casting(targetId: string): boolean {
     return this.cast?.targetId === targetId;
+  }
+
+  /**
+   * `targetId` is cast and Chromium paints it (focus emulation took, or it is the shown tab).
+   * False while Chromium reports the screencast hidden: its frames then stop or go stale.
+   */
+  showing(targetId: string): boolean {
+    return this.cast?.targetId === targetId && this.cast.visible;
   }
 
   /**
@@ -157,13 +171,17 @@ export class CdpFrames {
     if (!want) return;
     const link = await this.ensureLink();
     if (!link || this.want !== want) return;
-    let sessionId = this.cast?.targetId === want.targetId ? this.cast.sessionId : null;
-    if (!sessionId) ({ sessionId } = await link.send<{ sessionId: string }>('Target.attachToTarget', { targetId: want.targetId, flatten: true }));
-    else await link.send('Page.stopScreencast', {}, sessionId).catch(() => {});
-    this.cast = { targetId: want.targetId, sessionId, opts: want.opts };
-    // Chromium fully repaints only the tab shown in its window; the REPL's bringToFront does not
-    // switch tabs in Aside. (Moves the laptop window to the streamed tab, like a tab pick there.)
-    await link.send('Page.bringToFront', {}, sessionId).catch(() => {});
+    const same = this.cast?.targetId === want.targetId ? this.cast : null;
+    let sessionId = same?.sessionId ?? null;
+    if (!sessionId) {
+      ({ sessionId } = await link.send<{ sessionId: string }>('Target.attachToTarget', { targetId: want.targetId, flatten: true }));
+      // Keeps the tab painting when it is not the one shown in its window (see the top of the file).
+      // Lasts as long as this session; the laptop's selected tab does not change.
+      await link.send('Emulation.setFocusEmulationEnabled', { enabled: true }, sessionId).catch((e: Error) =>
+        this.log(`cdp frames: focus emulation failed (${e.message}); a background tab falls back to REPL screenshots`),
+      );
+    } else await link.send('Page.stopScreencast', {}, sessionId).catch(() => {});
+    this.cast = { targetId: want.targetId, sessionId, opts: want.opts, visible: same?.visible ?? true };
     this.lastFrameAt = 0;
     await this.startCast(link, sessionId, want.opts);
   }
@@ -188,6 +206,7 @@ export class CdpFrames {
     const link = this.link;
     if (!link) return;
     await link.send('Page.stopScreencast', {}, c.sessionId).catch(() => {});
+    await link.send('Emulation.setFocusEmulationEnabled', { enabled: false }, c.sessionId).catch(() => {});
     await link.send('Target.detachFromTarget', { sessionId: c.sessionId }).catch(() => {});
   }
 
@@ -241,6 +260,10 @@ export class CdpFrames {
     const c = this.cast;
     if (method === 'Target.detachedFromTarget' && c && params.sessionId === c.sessionId) {
       this.cast = null;
+      return;
+    }
+    if (method === 'Page.screencastVisibilityChanged' && c && sessionId === c.sessionId) {
+      c.visible = !!params.visible;
       return;
     }
     if (method !== 'Page.screencastFrame' || !c || sessionId !== c.sessionId) return;
