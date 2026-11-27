@@ -397,6 +397,7 @@ function Remote({ token, onUnauthorized }: { token: string; onUnauthorized: () =
         status={status}
         keyboardOpen={kbd}
         onKeyboard={() => setKbd((k) => !k)}
+        onSettings={() => setShowSettings(true)}
         onTabs={() => {
           setShowTabs(true);
           void conn.request('tabs.list', {}).then(setTabs, () => {});
@@ -480,10 +481,6 @@ function Remote({ token, onUnauthorized }: { token: string; onUnauthorized: () =
           }}
           onClose={(id) => void conn.request('tabs.close', { tabId: id }).catch((e) => notify(e.message))}
           onHint={notify}
-          onSettings={() => {
-            setShowTabs(false);
-            setShowSettings(true);
-          }}
           onNew={() => {
             setBusy('new-tab');
             setView(bump(view.current));

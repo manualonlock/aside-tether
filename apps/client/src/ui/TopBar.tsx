@@ -2,7 +2,7 @@ import type { PageState } from '@aside-tether/protocol';
 import { useEffect, useState } from 'preact/hooks';
 import { navButtons, navLoading, navSettled, navStarted, settleNav, shownUrl, submitNav, type PendingNav } from '../state/url-bar.ts';
 import { preserveKeyboardFocus } from '../viewport/keyboard-toggle.ts';
-import { IconBack, IconForward, IconKeyboard, IconReload } from './icons.tsx';
+import { IconBack, IconForward, IconKeyboard, IconReload, IconSettings } from './icons.tsx';
 
 interface Props {
   page: PageState | null;
@@ -12,10 +12,11 @@ interface Props {
   /** Settles (never rejects) once the navigation completed or failed. */
   onNav: (action: 'back' | 'forward' | 'reload' | 'goto', url?: string) => Promise<unknown> | void;
   onTabs: () => void;
+  onSettings: () => void;
   onKeyboard: () => void;
 }
 
-export function TopBar({ page, tabCount, status, keyboardOpen, onNav, onTabs, onKeyboard }: Props) {
+export function TopBar({ page, tabCount, status, keyboardOpen, onNav, onTabs, onSettings, onKeyboard }: Props) {
   const [url, setUrl] = useState(page?.url ?? '');
   const [editing, setEditing] = useState(false);
   // A submitted address stays in the bar until its navigation completes or fails.
@@ -85,6 +86,9 @@ export function TopBar({ page, tabCount, status, keyboardOpen, onNav, onTabs, on
       </button>
       <button class="icon tabs" aria-label={`${tabCount} tabs`} onClick={onTabs}>
         <span>{tabCount}</span>
+      </button>
+      <button class="icon" aria-label="Settings" onClick={onSettings}>
+        <IconSettings />
       </button>
       {navLoading(inFlight, page) && <div class="nav-progress" role="progressbar" aria-label="Loading page" />}
     </header>

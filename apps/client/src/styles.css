@@ -266,7 +266,6 @@ svg { display: block; flex: none; }
 .segmented button.on { background: var(--raised); color: var(--text); font-weight: 500; box-shadow: var(--shadow); }
 .tabsheet .segmented { margin: 0 4px 10px; }
 .tabsheet .agent-tab { margin: 0 4px 10px; }
-.sheet-head .settings-open { margin-left: auto; margin-right: 6px; }
 .video-stats { margin: 0; font-size: 12px; text-align: center; font-variant-numeric: tabular-nums; }
 
 /* Settings sheet */

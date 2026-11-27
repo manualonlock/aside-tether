@@ -1,7 +1,7 @@
 import type { AgentOptions, TabInfo } from '@aside-tether/protocol';
 import { profileLabel } from '../state/options.ts';
 import { CLOSE_HINT, closeAction, profileButton } from '../state/tab-sheet.ts';
-import { IconClose, IconPlus, IconSettings } from './icons.tsx';
+import { IconClose, IconPlus } from './icons.tsx';
 import { Favicon } from './tabs.tsx';
 
 interface Props {
@@ -21,19 +21,15 @@ interface Props {
   /** Explain something without a request (✕ on a tab the bridge cannot close). */
   onHint: (msg: string) => void;
   onNew: () => void;
-  onSettings: () => void;
   onDismiss: () => void;
 }
 
-export function TabSheet({ tabs, currentTabId, opts, profileId, pendingProfileId, agentTabId, busy, onProfile, onActivate, onClose, onHint, onNew, onSettings, onDismiss }: Props) {
+export function TabSheet({ tabs, currentTabId, opts, profileId, pendingProfileId, agentTabId, busy, onProfile, onActivate, onClose, onHint, onNew, onDismiss }: Props) {
   return (
     <div class="scrim" onClick={onDismiss}>
       <section class="sheet tabsheet" role="dialog" aria-label="Tabs" onClick={(e) => e.stopPropagation()}>
         <div class="sheet-head">
           <h2>Tabs</h2>
-          <button class="icon settings-open" aria-label="Settings" onClick={onSettings}>
-            <IconSettings />
-          </button>
           <button class="pill" onClick={onNew} disabled={busy !== null}>
             {busy === 'new-tab' ? (
               'Opening…'
