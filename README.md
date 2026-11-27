@@ -21,14 +21,5 @@ npm start                     # bridge on 127.0.0.1:8787; prints the pairing lin
 tailscale serve --bg 8787     # once: https://<laptop>.<tailnet>.ts.net -> bridge
 ```
 
-To pair the phone, run `npm run pair` on the laptop and scan the QR code it prints (`npm run pair -- --copy` also copies the link). Or open the `https://…/#token=…` link the bridge prints on startup. Then use "Add to Home screen".
-
-For development, run `npm run dev`. That starts the bridge with `--watch` and Vite on `:5173`, which proxies `/ws`. Open `http://<laptop-tailscale-ip>:5173/#token=…` on the phone. The PWA can't be installed over plain http.
-
-Other commands: `npm run typecheck` and `npm test`.
-
-## Drivers
-
-- `TETHER_DRIVER=auto` (the default) tries CDP at `TETHER_CDP_URL` and falls back to `aside mcp`.
-- The REPL fallback works with a stock Aside and has been measured at about 15 fps.
-- For screencast push and real touch, start Aside with `--remote-debugging-port=9222`. See the architecture doc for the caveat.
+## Phone Pairing
+run `npm run pair` to print the QR code. Run `npm run pair -- --copy` to copy into buffer. Then use "Add to Home Screen" to add as PWA.
