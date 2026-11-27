@@ -41,6 +41,11 @@ const invalidRequests = [
   ['agent.handback', { sessionId, note: false }],
   ['agent.history', { sessionId, before: -1 }],
   ['agent.history', { sessionId, limit: '2' }],
+  ['nav.suggest', {}],
+  ['nav.suggest', { q: 5 }],
+  ['nav.suggest', { q: 'x'.repeat(201) }],
+  ['nav.suggest', { q: 'git', limit: 0 }],
+  ['nav.suggest', { q: 'git', limit: 2.5 }],
   ['agent.sessions', { offset: 0.5 }],
   ['agent.sessions', { limit: Infinity }],
 ] as const;
@@ -53,6 +58,7 @@ for (const [type, params] of invalidRequests) {
       t.mock.method(hub.agent, method, dispatch);
     }
     t.mock.method(hub.history, 'page', dispatch);
+    t.mock.method(hub.suggester, 'suggest', dispatch);
     t.mock.method((hub as unknown as { profiles: { list: () => unknown } }).profiles, 'list', dispatch);
     await assert.rejects(hub.handlers[type](client, params as never), { code: 'bad_request' });
   });
@@ -68,4 +74,17 @@ test('agent.run rejects a second resume for a session still tracked as running',
   await assert.rejects(duplicate, { code: 'agent_failed', message: /session is already running/i });
   assert.deepEqual(await first, { runId: 'first-run' });
   assert.equal(run.mock.callCount(), 1);
+});
+
+test('nav.suggest asks the suggester for the streamed profile, 8 rows by default', async (t) => {
+  const hub = testHub(t);
+  (hub as unknown as { browserProfileId: string }).browserProfileId = 'work-id';
+  const calls: unknown[][] = [];
+  t.mock.method(hub.suggester, 'suggest', (...args: unknown[]) => {
+    calls.push(args);
+    return [{ url: 'https://github.com/', title: 'GitHub', source: 'history' }];
+  });
+  assert.deepEqual(await hub.handlers['nav.suggest'](client, { q: 'git' }), { items: [{ url: 'https://github.com/', title: 'GitHub', source: 'history' }] });
+  await hub.handlers['nav.suggest'](client, { q: 'git', limit: 3 });
+  assert.deepEqual(calls, [['work-id', 'git', 8], ['work-id', 'git', 3]]);
 });

@@ -18,6 +18,7 @@ import {
 import { AsideAgent } from '../agent/aside-agent.ts';
 import { ModelCatalog, ProfileCatalog, SkillWatcher, readDefaultModel } from '../agent/catalog.ts';
 import { SessionHistory } from '../agent/history.ts';
+import { MAX_QUERY, UrlSuggester } from '../browser/suggest.ts';
 import { OptionError, buildPrompt, validateRunOptions } from '../agent/prompt.ts';
 import type { Config } from '../config.ts';
 import type { BrowserDriver, RawFrame } from '../browser/driver.ts';
@@ -55,6 +56,7 @@ export class Hub {
   readonly cfg: Config;
   readonly agent: AsideAgent;
   readonly history: SessionHistory;
+  readonly suggester: UrlSuggester;
   private log: (m: string) => void;
   private driver: BrowserDriver | null = null;
   private driverStatus: 'connecting' | 'ready' | 'down' = 'connecting';
@@ -129,6 +131,7 @@ export class Hub {
     this.models = new ModelCatalog(cfg.asideHome);
     this.skills = new SkillWatcher(cfg.asideHome);
     this.history = new SessionHistory(cfg.asideHome);
+    this.suggester = new UrlSuggester(cfg.asideUserData);
     this.skills.on('change', (skills) => this.broadcast({ t: 'agent.skills', skills }));
   }
 
@@ -311,6 +314,15 @@ export class Hub {
       return { streamId: this.streamId, codec: p.codec };
     },
     nav: async (_s, p) => this.mustDriver().navigate(p.action, p.url),
+    'nav.suggest': async (_s, p) => {
+      if (typeof p.q !== 'string' || p.q.length > MAX_QUERY) throw new RequestError('bad_request', `q must be a string of at most ${MAX_QUERY} characters`);
+      if (p.limit !== undefined && (typeof p.limit !== 'number' || !Number.isInteger(p.limit) || p.limit < 1 || p.limit > 20)) {
+        throw new RequestError('bad_request', 'limit must be an integer from 1 to 20');
+      }
+      // The CDP driver does not know its profile: the last used one is the best guess.
+      const profileId = this.driver?.kind === 'cdp' ? null : this.browserProfileId;
+      return { items: this.suggester.suggest(profileId, p.q, p.limit ?? 8) };
+    },
     'tabs.list': async () => (this.tabs = await this.mustDriver().listTabs()),
     'tabs.activate': async (s, p) => {
       const d = this.mustDriver();

@@ -47,3 +47,63 @@ export function barLabel(url: string): string {
     return u.replace(/^https?:\/\/(www\.)?/i, '');
   }
 }
+
+// ---------------------------------------------------------------------------
+// Autocomplete
+// ---------------------------------------------------------------------------
+
+/** Address without scheme and leading `www.`, lowercased: what people type. */
+export function bareUrl(url: string): string {
+  return url.trim().replace(/^[a-z][a-z0-9+.-]*:\/\//i, '').replace(/^www\./i, '').toLowerCase();
+}
+
+/**
+ * The text to complete inline after what was typed: the suggestion's host while no `/` was typed
+ * (like Safari: "git" → "hub.com"), else its whole address. Null when the suggestion does not
+ * continue what was typed (case aside) or the typing is a search phrase.
+ */
+export function inlineCompletion(typed: string, url: string): string | null {
+  if (!typed || /\s/.test(typed) || /^[a-z][a-z0-9+.-]*:\/?\/?$/i.test(typed)) return null;
+  const t = bareUrl(typed);
+  const bare = bareUrl(url);
+  const target = t.includes('/') ? bare.replace(/\/$/, '') : bare.split('/')[0]!;
+  if (!t || !target.startsWith(t) || target.length <= t.length) return null;
+  return target.slice(t.length);
+}
+
+/** One row under the address bar: a page to open, or an open tab to switch to. */
+export type SuggestRow =
+  | { kind: 'tab'; tabId: string; url: string; title: string }
+  | { kind: 'page'; url: string; title: string; source: 'history' | 'bookmark' };
+
+const sameUrl = (a: string, b: string) => bareUrl(a).replace(/#.*$/, '').replace(/\/$/, '') === bareUrl(b).replace(/#.*$/, '').replace(/\/$/, '');
+
+/**
+ * The rows for what was typed: up to `maxTabs` open tabs whose address or title contains every
+ * word (except the one on screen), then the bridge's suggestions not already open as a tab.
+ */
+export function suggestRows(
+  typed: string,
+  pages: { url: string; title: string; source: 'history' | 'bookmark' }[],
+  tabs: { id: string; url: string; title: string }[],
+  currentTabId: string | null,
+  limit = 8,
+  maxTabs = 2,
+): SuggestRow[] {
+  const words = typed.trim().toLowerCase().split(/\s+/).filter(Boolean);
+  if (!words.length) return [];
+  const tabRows: SuggestRow[] = tabs
+    .filter((t) => t.id !== currentTabId && /^https?:/i.test(t.url))
+    .filter((t) => words.every((w) => bareUrl(t.url).includes(w) || t.title.toLowerCase().includes(w)))
+    .slice(0, maxTabs)
+    .map((t) => ({ kind: 'tab', tabId: t.id, url: t.url, title: t.title }));
+  const pageRows: SuggestRow[] = pages
+    .filter((p) => !tabRows.some((t) => sameUrl(t.url, p.url)))
+    .map((p) => ({ kind: 'page', url: p.url, title: p.title, source: p.source }));
+  return [...tabRows, ...pageRows].slice(0, limit);
+}
+
+/** How a row's address is shown: no scheme, `www.` or trailing slash. */
+export function rowLabel(url: string): string {
+  return url.replace(/^https?:\/\/(www\.)?/i, '').replace(/\/$/, '');
+}

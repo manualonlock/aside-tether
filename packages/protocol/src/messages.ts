@@ -52,6 +52,13 @@ export interface TabInfo {
   closeable?: boolean;
 }
 
+/** An address-bar suggestion from the browser profile's history or bookmarks, best first. */
+export interface UrlSuggestion {
+  url: string;
+  title: string;
+  source: 'history' | 'bookmark';
+}
+
 export interface PageState {
   tabId: string;
   url: string;
@@ -268,6 +275,11 @@ export interface RequestMap {
    */
   'view.codec': [{ codec: VideoCodec }, { streamId: number; codec: VideoCodec }];
   'nav': [{ action: NavAction; url?: string }, PageState | null];
+  /**
+   * Address-bar autocomplete: pages of the streamed profile's history and bookmarks that match what
+   * was typed, best first. Empty when the profile's data cannot be read.
+   */
+  'nav.suggest': [{ q: string; limit?: number }, { items: UrlSuggestion[] }];
   'tabs.list': [{}, TabInfo[]];
   /**
    * `tabId` is the tab now streamed: a sleeping tab is reopened under a new id. `streamId: null`:
@@ -393,6 +405,7 @@ const REQUEST_TYPES: ReadonlySet<string> = new Set<RequestType>([
   'view.start',
   'view.codec',
   'nav',
+  'nav.suggest',
   'tabs.list',
   'tabs.activate',
   'tabs.create',
