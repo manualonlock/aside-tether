@@ -14,8 +14,23 @@ import { SessionsList } from './SessionsList.tsx';
 import { TabPicker } from './TabPicker.tsx';
 import { IconArrowUp, IconPlus } from './icons.tsx';
 import { TabCards } from './tabs.tsx';
+import { dragHeight, openHeight, releaseHeight, TAP_SLOP, type Bounds, type SheetHeight } from '../state/sheet.ts';
 
-type Snap = 'peek' | 'half' | 'full';
+const SHEET_KEY = 'aside-tether.sheet-height';
+const loadLastOpen = () => {
+  try {
+    return Number(localStorage.getItem(SHEET_KEY)) || 0;
+  } catch {
+    return 0;
+  }
+};
+const saveLastOpen = (h: number) => {
+  try {
+    localStorage.setItem(SHEET_KEY, String(h));
+  } catch {
+    /* private mode: the height is just not remembered */
+  }
+};
 
 interface Props {
   conn: BridgeConnection;
@@ -35,14 +50,19 @@ interface Props {
 }
 
 /**
- * Agent chat bottom sheet. Collapsing it to `peek` is the "take control" gesture: the canvas
+ * Agent chat bottom sheet, dragged by its header to any height. Collapsing it is the "take control" gesture: the canvas
  * underneath is fully interactive. "Hand back" appears once the user actually took control, also
  * while a run is live, with an optional one-line note for the agent above the composer.
  *
  * What the chat talks to is `composer.sel` (see `ChatSel` in state/chat.ts).
  */
 export function ChatSheet({ conn, events, runState, online, opts, prefs, onPrefs, tabs, lastInputAt, onOpenSession, onError }: Props) {
-  const [snap, setSnap] = useState<Snap>('peek');
+  /** Open height in px, or null when collapsed (see state/sheet.ts). */
+  const [height, setHeight] = useState<SheetHeight>(null);
+  const [dragging, setDragging] = useState(false);
+  const sheetEl = useRef<HTMLElement>(null);
+  /** The last height the user dragged the sheet to: a tap or a send reopens it there. */
+  const lastOpen = useRef(loadLastOpen());
   const [view, setView] = useState<'chat' | 'sessions'>('chat');
   const [composer, setComposer] = useState<Composer>({ sel: LATEST, draft: '', refs: [] });
   const { sel, draft, refs } = composer;
@@ -84,7 +104,7 @@ export function ChatSheet({ conn, events, runState, online, opts, prefs, onPrefs
   const scrollFix = useRef<{ mode: 'bottom' } | { mode: 'keep'; fromBottom: number } | null>(null);
   const [optsOpen, setOptsOpen] = useState(false);
   const [picking, setPicking] = useState(false);
-  const drag = useRef<{ y: number; snap: Snap } | null>(null);
+  const drag = useRef<{ y: number; startH: SheetHeight; startPx: number; b: Bounds; moved: boolean } | null>(null);
 
   const runs = useMemo(() => groupRuns(events, runState?.detached), [events, runState]);
   const live = runState?.runningSessionIds;
@@ -330,7 +350,7 @@ export function ChatSheet({ conn, events, runState, online, opts, prefs, onPrefs
     setComposer((cur) => settleSend(cur, sent, res, runs));
     if (res.status === 'sent') setOptsOpen(false);
     if (res.status === 'sent' && out.plan) setReceipts((l) => addReceipt(l, out.plan!, out.runId, Date.now()));
-    if (snap === 'peek') setSnap('half');
+    if (height === null) expand();
   };
 
   const openSession = async (s: AgentSessionSummary) => {
@@ -345,30 +365,60 @@ export function ChatSheet({ conn, events, runState, online, opts, prefs, onPrefs
     setView('chat');
     setOpened(null);
     setOptsOpen(true);
-    setSnap('full');
+    toFull();
   };
 
+  /** Collapsed height and the tallest allowed, read from the sheet's own CSS (safe areas included). */
+  const bounds = (): Bounds => {
+    const el = sheetEl.current;
+    const cs = el ? getComputedStyle(el) : null;
+    const peekVar = parseFloat(getComputedStyle(document.documentElement).getPropertyValue('--peek')) || 64;
+    const peek = peekVar + (cs ? parseFloat(cs.paddingBottom) || 0 : 0);
+    const max = (cs && parseFloat(cs.maxHeight)) || window.innerHeight - 56;
+    return { peek, max: Math.max(peek, max) };
+  };
+  const expand = () => setHeight(openHeight(lastOpen.current, bounds()));
+  const toFull = () => setHeight(bounds().max);
+
+  // The sheet follows the finger 1:1 and stays wherever it is let go (see state/sheet.ts).
   const onHandleDown = (e: PointerEvent) => {
     (e.currentTarget as HTMLElement).setPointerCapture(e.pointerId);
-    drag.current = { y: e.clientY, snap };
+    const startPx = sheetEl.current?.getBoundingClientRect().height ?? 0;
+    drag.current = { y: e.clientY, startH: height, startPx, b: bounds(), moved: false };
+  };
+  const onHandleMove = (e: PointerEvent) => {
+    const d = drag.current;
+    if (!d) return;
+    const dy = e.clientY - d.y;
+    if (!d.moved && Math.abs(dy) < TAP_SLOP) return;
+    if (!d.moved) setDragging(true);
+    d.moved = true;
+    setHeight(dragHeight(d.startPx, dy, d.b));
   };
   const onHandleUp = (e: PointerEvent) => {
     const d = drag.current;
     drag.current = null;
     if (!d) return;
-    const dy = e.clientY - d.y;
-    const order: Snap[] = ['peek', 'half', 'full'];
-    const i = order.indexOf(d.snap);
-    if (Math.abs(dy) < 10) setSnap(order[(i + 1) % 3]!);
-    else setSnap(order[Math.max(0, Math.min(2, i + (dy < 0 ? 1 : -1)))]!);
+    setDragging(false);
+    const next = releaseHeight(d.startH, e.clientY - d.y, d.startPx, lastOpen.current, d.b, d.moved);
+    if (d.moved && next !== null) {
+      lastOpen.current = next;
+      saveLastOpen(next);
+    }
+    setHeight(next);
   };
   const stop = (e: Event) => e.stopPropagation();
 
   const title = view === 'sessions' ? 'Sessions' : starting ? 'Starting…' : running ? 'Agent working…' : isNew ? 'New session' : sessionId ? (opened?.id === sessionId ? opened.title : 'Agent') : 'Ask Aside';
 
   return (
-    <section class={`chat ${snap}`} aria-label="Agent chat">
-      <div class="handle" onPointerDown={onHandleDown} onPointerUp={onHandleUp}>
+    <section
+      ref={sheetEl}
+      class={`chat ${height === null ? 'peek' : 'open'}${dragging ? ' dragging' : ''}`}
+      style={height === null ? undefined : { height: `${height}px` }}
+      aria-label="Agent chat"
+    >
+      <div class="handle" onPointerDown={onHandleDown} onPointerMove={onHandleMove} onPointerUp={onHandleUp} onPointerCancel={onHandleUp}>
         <span class="grip" />
         <div class="chat-head">
           <strong class="ellipsis">{title}</strong>
@@ -393,7 +443,7 @@ export function ChatSheet({ conn, events, runState, online, opts, prefs, onPrefs
             onPointerDown={stop}
             onClick={() => {
               setView(view === 'sessions' ? 'chat' : 'sessions');
-              setSnap('full');
+              toFull();
             }}
           >
             {view === 'sessions' ? 'Chat' : 'Sessions'}
@@ -492,7 +542,7 @@ export function ChatSheet({ conn, events, runState, online, opts, prefs, onPrefs
               rows={1}
               value={draft}
               placeholder={starting ? 'Starting…' : running ? 'Steer the agent…' : isNew ? 'What should Aside do?' : sessionId ? 'Follow up…' : 'Ask Aside to do something…'}
-              onFocus={() => snap === 'peek' && setSnap('half')}
+              onFocus={() => height === null && expand()}
               onInput={(e) => {
                 const v = (e.target as HTMLTextAreaElement).value;
                 // Typing "@" at a word start opens the tab picker, like mentioning a file.
