@@ -94,7 +94,10 @@ svg { display: block; flex: none; }
 }
 
 /* Top bar: blends into the chrome like Aside's sidebar; the URL field is the only raised element. */
-.topbar { display: flex; align-items: center; gap: 2px; padding: 6px 6px 8px; background: var(--bg); }
+.topbar { position: relative; display: flex; align-items: center; gap: 2px; padding: 6px 6px 8px; background: var(--bg); }
+.nav-progress { position: absolute; left: 0; right: 0; bottom: 0; height: 2px; overflow: hidden; pointer-events: none; }
+.nav-progress::after { content: ''; position: absolute; top: 0; bottom: 0; width: 35%; background: var(--accent); border-radius: 2px; animation: nav-progress 1.1s ease-in-out infinite; }
+@keyframes nav-progress { from { left: -35%; } to { left: 100%; } }
 .icon { min-width: 40px; height: 40px; border-radius: 12px; display: grid; place-items: center; color: var(--muted); transition: background 120ms, color 120ms; }
 .icon:active { background: var(--panel-2); color: var(--text); }
 .icon.tabs span { border: 1.5px solid currentColor; border-radius: 6px; min-width: 21px; height: 21px; padding: 0 3px; font-size: 11px; font-weight: 500; display: grid; place-items: center; font-variant-numeric: tabular-nums; }

@@ -22,3 +22,14 @@ export function shownUrl(pageUrl: string, pending: PendingNav | null): string {
 export function navButtons(page: { canGoBack: boolean; canGoForward: boolean } | null): { back: boolean; forward: boolean } {
   return { back: !!page?.canGoBack, forward: !!page?.canGoForward };
 }
+
+/** A `nav` request (Enter, Back, Forward, Reload) was sent: one more pending. */
+export const navStarted = (inFlight: number): number => inFlight + 1;
+
+/** A `nav` request completed or failed. */
+export const navSettled = (inFlight: number): number => Math.max(0, inFlight - 1);
+
+/** The top bar's loading indicator: a navigation request is pending, or the page reports it is loading. */
+export function navLoading(inFlight: number, page: { loading: boolean } | null): boolean {
+  return inFlight > 0 || !!page?.loading;
+}

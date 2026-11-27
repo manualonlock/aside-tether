@@ -22,3 +22,19 @@ test('G-009: Forward is offered next to Back and follows the page history', asyn
   assert.deepEqual(navButtons({ canGoBack: true, canGoForward: false }), { back: true, forward: false });
   assert.deepEqual(navButtons(null), { back: false, forward: false }, 'no page yet: nothing to go to');
 });
+
+test('G-010: the top bar shows loading while any navigation request is pending or the page reports loading', async () => {
+  const { navLoading, navStarted, navSettled } = await import('./url-bar.ts');
+  let n = 0;
+  assert.equal(navLoading(n, { loading: false }), false);
+  n = navStarted(n); // Enter in the URL bar
+  assert.equal(navLoading(n, { loading: false }), true, 'from submit, before any page.state');
+  n = navStarted(n); // Reload while the goto is still pending
+  n = navSettled(n);
+  assert.equal(navLoading(n, { loading: false }), true, 'one request still pending');
+  n = navSettled(n);
+  assert.equal(navLoading(n, { loading: false }), false, 'nav result in: no indicator');
+  assert.equal(navSettled(0), 0, 'never below zero');
+  assert.equal(navLoading(0, { loading: true }), true, 'the page itself is loading (CDP frame events)');
+  assert.equal(navLoading(0, null), false);
+});

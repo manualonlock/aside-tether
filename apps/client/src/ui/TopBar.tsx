@@ -1,6 +1,6 @@
 import type { PageState } from '@beside/protocol';
 import { useEffect, useState } from 'preact/hooks';
-import { navButtons, settleNav, shownUrl, submitNav, type PendingNav } from '../state/url-bar.ts';
+import { navButtons, navLoading, navSettled, navStarted, settleNav, shownUrl, submitNav, type PendingNav } from '../state/url-bar.ts';
 import { preserveKeyboardFocus } from '../viewport/keyboard-toggle.ts';
 import { IconBack, IconForward, IconKeyboard, IconReload } from './icons.tsx';
 
@@ -24,13 +24,19 @@ export function TopBar({ page, tabCount, status, keyboardOpen, onNav, onTabs, on
     if (!editing) setUrl(shownUrl(page?.url ?? '', pending));
   }, [page?.url, editing, pending]);
   const can = navButtons(page);
+  // Navigation requests not settled yet: the thin bar under the top bar shows the page is on its way.
+  const [inFlight, setInFlight] = useState(0);
+  const nav = (action: 'back' | 'forward' | 'reload' | 'goto', target?: string): Promise<unknown> => {
+    setInFlight(navStarted);
+    return Promise.resolve(onNav(action, target)).finally(() => setInFlight(navSettled));
+  };
 
   return (
     <header class="topbar">
-      <button class="icon" aria-label="Back" disabled={!can.back} onClick={() => onNav('back')}>
+      <button class="icon" aria-label="Back" disabled={!can.back} onClick={() => void nav('back')}>
         <IconBack />
       </button>
-      <button class="icon" aria-label="Forward" disabled={!can.forward} onClick={() => onNav('forward')}>
+      <button class="icon" aria-label="Forward" disabled={!can.forward} onClick={() => void nav('forward')}>
         <IconForward />
       </button>
       <form
@@ -41,7 +47,7 @@ export function TopBar({ page, tabCount, status, keyboardOpen, onNav, onTabs, on
           if (target) {
             const p = submitNav(target);
             setPending(p);
-            void Promise.resolve(onNav('goto', target)).finally(() => setPending((cur) => settleNav(cur, p)));
+            void nav('goto', target).finally(() => setPending((cur) => settleNav(cur, p)));
           }
           (e.currentTarget.elements.namedItem('u') as HTMLInputElement).blur();
         }}
@@ -64,7 +70,7 @@ export function TopBar({ page, tabCount, status, keyboardOpen, onNav, onTabs, on
           onInput={(e) => setUrl((e.target as HTMLInputElement).value)}
         />
       </form>
-      <button class="icon" aria-label="Reload" onClick={() => onNav('reload')}>
+      <button class="icon" aria-label="Reload" onClick={() => void nav('reload')}>
         <IconReload size={19} />
       </button>
       <button
@@ -80,6 +86,7 @@ export function TopBar({ page, tabCount, status, keyboardOpen, onNav, onTabs, on
       <button class="icon tabs" aria-label={`${tabCount} tabs`} onClick={onTabs}>
         <span>{tabCount}</span>
       </button>
+      {navLoading(inFlight, page) && <div class="nav-progress" role="progressbar" aria-label="Loading page" />}
     </header>
   );
 }
