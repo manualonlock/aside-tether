@@ -1,4 +1,4 @@
-import type { DialogInfo, RequestParams, RequestResult, RequestType, TabInfo, Viewport } from '@aside-tether/protocol';
+import type { DialogInfo, RequestParams, RequestResult, RequestType, TabInfo, VideoCodec, Viewport } from '@aside-tether/protocol';
 
 /**
  * Pure tab-intent logic for the stream (no preact, no DOM, type-only imports: `node --test` runs it).
@@ -122,7 +122,8 @@ export type StartKind = 'auto' | 'explicit';
  * `view.start` for the user choice numbered `mine`. Once a newer choice exists nothing is sent
  * (a start that reaches the bridge moves the stream, whatever happens to its reply) and a reply
  * that is already on its way no longer counts. Returns the streamed tab and notice decision,
- * or null when superseded.
+ * or null when superseded. `codec` (when the bridge lists codecs) is what this socket receives;
+ * the reply's `codec` says what the bridge chose.
  */
 export async function startFor(
   ask: Ask,
@@ -131,11 +132,13 @@ export async function startFor(
   tabId: string | undefined,
   viewport: () => Viewport,
   kind: StartKind = 'explicit',
-): Promise<{ tabId: string; showJoinedTabNotice: boolean } | null> {
+  codec?: VideoCodec,
+): Promise<{ tabId: string; showJoinedTabNotice: boolean; codec?: VideoCodec } | null> {
   if (gen() !== mine) return null;
-  const r = await ask('view.start', kind === 'auto' ? { tabId, viewport: viewport(), join: true } : { tabId, viewport: viewport() });
+  const base = kind === 'auto' ? { tabId, viewport: viewport(), join: true } : { tabId, viewport: viewport() };
+  const r = await ask('view.start', codec === undefined ? base : { ...base, codec });
   if (gen() !== mine) return null;
-  return { tabId: r.tabId, showJoinedTabNotice: r.joined === true && tabId !== undefined && r.tabId !== tabId };
+  return { tabId: r.tabId, showJoinedTabNotice: r.joined === true && tabId !== undefined && r.tabId !== tabId, ...(r.codec ? { codec: r.codec } : {}) };
 }
 
 /**

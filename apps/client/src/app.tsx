@@ -1,4 +1,4 @@
-import type { AgentEvent, AgentSessionSummary, DialogInfo, DriverKind, PageState, TabInfo, Viewport } from '@aside-tether/protocol';
+import type { AgentEvent, AgentSessionSummary, DialogInfo, DriverKind, PageState, TabInfo, VideoCodec, Viewport } from '@aside-tether/protocol';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'preact/hooks';
 import { BridgeConnection, connMessage, type ConnState } from './net/connection.ts';
 import { appendAgentEvent, applyAgentState, approvalBanner, approvalKey, type RunState } from './state/agent-events.ts';
@@ -6,6 +6,7 @@ import { useAgentOptions, useRunPrefs } from './state/options.ts';
 import { caughtUp, noSwitch, passingThrough, sessionProfilePlan, switchTo, type ProfileSwitches } from './state/profile.ts';
 import { agentTab } from './state/tab-sheet.ts';
 import { tokenFromHash } from './state/token.ts';
+import { deviceDecodesH264, effectiveCodec, h264Offered, loadVideoPref, noStats, saveVideoPref, startCodec, statsLine, type VideoStats } from './state/video.ts';
 import { afterActivate, applied, asking, autoStart, bump, choose, failed, initialView, profileSeen, reduceDialogs, retryAfterClose, sessionAnchor, startFor, started, stopped, switchRefused, unasked, type StartKind, type ViewIntent } from './state/view.ts';
 import { ChatSheet } from './ui/ChatSheet.tsx';
 import { DialogModal } from './ui/DialogModal.tsx';
@@ -57,7 +58,7 @@ export function App() {
 function Remote({ token, onUnauthorized }: { token: string; onUnauthorized: () => void }) {
   const conn = useMemo(() => new BridgeConnection(token), [token]);
   const [conState, setConState] = useState<ConnState>('connecting');
-  const [driver, setDriver] = useState<{ kind: DriverKind | null; status: string; detail?: string; touch: boolean; profileId: string | null }>({
+  const [driver, setDriver] = useState<{ kind: DriverKind | null; status: string; detail?: string; touch: boolean; profileId: string | null; codecs?: VideoCodec[] }>({
     kind: null,
     status: 'connecting',
     touch: false,
@@ -97,7 +98,15 @@ function Remote({ token, onUnauthorized }: { token: string; onUnauthorized: () =
   /** Prompt set (approvalKey) the user hid; a new prompt shows the banner again. */
   const [dismissedApproval, setDismissedApproval] = useState<string | null>(null);
   const runStateRef = useRef<RunState | null>(null);
-  const [stats, setStats] = useState({ fps: 0, latencyMs: 0 });
+  const [stats, setStats] = useState<VideoStats>(noStats);
+  // Video codec: the user's choice, used only when the bridge offers H.264 and this device decodes it.
+  const [videoPref, setVideoPref] = useState<VideoCodec>(loadVideoPref);
+  const [deviceH264, setDeviceH264] = useState(false);
+  const codec = effectiveCodec(videoPref, driver.codecs, deviceH264);
+  const codecRef = useRef(codec);
+  codecRef.current = codec;
+  /** What the bridge sends this socket now (a new socket starts with JPEG). */
+  const bridgeCodec = useRef<VideoCodec>('jpeg');
   const [showTabs, setShowTabs] = useState(false);
   // Tab switch in progress: the old picture is cleared and an overlay waits for the first frame.
   const [switching, setSwitching] = useState<{ tabId: string; streamId: number | null } | null>(null);
@@ -109,6 +118,31 @@ function Remote({ token, onUnauthorized }: { token: string; onUnauthorized: () =
     setToast(msg);
     setTimeout(() => setToast((t) => (t === msg ? null : t)), 5000);
   }, []);
+
+  const chooseVideo = (c: VideoCodec) => {
+    saveVideoPref(c);
+    setVideoPref(c);
+  };
+
+  // H.264 did not work on this phone: back to JPEG (the picture on screen stays until JPEG paints).
+  const videoFailed = (reason: string) => {
+    if (codecRef.current !== 'h264') return;
+    chooseVideo('jpeg');
+    notify(`H.264 didn't work here (${reason}). Switched back to JPEG.`);
+  };
+
+  /** Tell the bridge when this socket's codec differs from the one wanted (setting, fallback, reconnect). */
+  const syncCodec = () => {
+    if (conn.state !== 'open' || !conn.capabilities?.codecs) return;
+    const want = codecRef.current;
+    if (bridgeCodec.current === want) return;
+    bridgeCodec.current = want;
+    conn.request('view.codec', { codec: want }).catch((e: Error) => {
+      if (conn.state !== 'open') return; // a new socket starts over with view.start
+      bridgeCodec.current = 'jpeg';
+      if (want === 'h264') videoFailed(e.message);
+    });
+  };
 
   const viewport = (): Viewport => {
     const r = stageRef.current!.getBoundingClientRect();
@@ -142,8 +176,10 @@ function Remote({ token, onUnauthorized }: { token: string; onUnauthorized: () =
       try {
         setView(asking(view.current, gen));
         // Not sent at all once the user chose something else (a New tab that opened too late).
-        const result = await startFor((t, p) => conn.request(t, p), () => view.current.gen, gen, tabId, viewport, kind);
+        const result = await startFor((t, p) => conn.request(t, p), () => view.current.gen, gen, tabId, viewport, kind, startCodec(codecRef.current, conn.capabilities?.codecs));
         if (result === null) return; // the user chose something else meanwhile
+        if (result.codec) bridgeCodec.current = result.codec;
+        syncCodec(); // the setting changed while the start was on its way
         if (result.showJoinedTabNotice) notify('Another device is using the browser. Showing its tab.');
         setView(applied(view.current, gen, result.tabId, profileRef.current));
         setStreamTab(result.tabId);
@@ -166,6 +202,7 @@ function Remote({ token, onUnauthorized }: { token: string; onUnauthorized: () =
         // A new `welcome` is followed by a snapshot of the dialogs that are still open: start from none.
         if (s === 'open') {
           firstState.current = true;
+          bridgeCodec.current = 'jpeg';
           setDialogs((d) => reduceDialogs(d, { type: 'connected' }));
         } else setView(stopped(view.current));
         if (s === 'unauthorized') onUnauthorized();
@@ -181,7 +218,7 @@ function Remote({ token, onUnauthorized }: { token: string; onUnauthorized: () =
         driverReady.current = m.status === 'ready';
         setView(seen.view);
         if (seen.effect !== 'none') askPick(seen.effect);
-        setDriver({ kind: m.driver, status: m.status, detail: m.detail, touch: m.capabilities.touch, profileId: m.profileId });
+        setDriver({ kind: m.driver, status: m.status, detail: m.detail, touch: m.capabilities.touch, profileId: m.profileId, codecs: m.capabilities.codecs });
       }),
       conn.on('tabs.state', (m) => setTabs(m.tabs)),
       conn.on('page.state', (m) => setPage(m.page)),
@@ -223,6 +260,15 @@ function Remote({ token, onUnauthorized }: { token: string; onUnauthorized: () =
       conn.close();
     };
   }, [conn]);
+
+  useEffect(() => {
+    void deviceDecodesH264().then(setDeviceH264);
+  }, []);
+
+  // The wanted codec changed while connected (setting, bridge capabilities): switch this socket only.
+  useEffect(() => {
+    if (conState === 'open') syncCodec();
+  }, [codec, conState]);
 
   // (Re)start the stream whenever we are connected and the browser driver is ready.
   useEffect(() => {
@@ -330,7 +376,7 @@ function Remote({ token, onUnauthorized }: { token: string; onUnauthorized: () =
       ? { tone: 'bad' as const, label: conState }
       : driver.status !== 'ready'
         ? { tone: 'warn' as const, label: `browser ${driver.status}${driver.detail ? `: ${driver.detail}` : ''}` }
-        : { tone: 'ok' as const, label: `${driver.kind} · ${stats.fps} fps · ${stats.latencyMs} ms · rtt ${conn.rttMs} ms` };
+        : { tone: 'ok' as const, label: `${driver.kind} · ${statsLine(stats)} · rtt ${conn.rttMs} ms` };
 
   return (
     <div class="app">
@@ -350,6 +396,8 @@ function Remote({ token, onUnauthorized }: { token: string; onUnauthorized: () =
         <FrameCanvas
           conn={conn}
           touch={driver.touch}
+          codec={codec}
+          onVideoError={videoFailed}
           onStats={setStats}
           onFirstFrame={(id) => setSwitching((w) => (w && (w.streamId === null || id === w.streamId) ? null : w))}
         />
@@ -391,6 +439,8 @@ function Remote({ token, onUnauthorized }: { token: string; onUnauthorized: () =
           profileId={driver.profileId}
           pendingProfileId={switches.current.pending}
           agentTabId={agentTabId}
+          video={driver.codecs?.includes('h264') ? { value: codec, supported: h264Offered(driver.codecs, deviceH264), onChange: chooseVideo } : null}
+          stats={conState === 'open' && streamTab ? statsLine(stats) : null}
           busy={busy}
           onProfile={(id) => void switchProfile(id, null)}
           onDismiss={() => setShowTabs(false)}

@@ -14,6 +14,11 @@ export class FrameGate {
     this.stream = null;
   }
 
+  /** A stream was announced and has not stopped. */
+  get active(): boolean {
+    return this.stream !== null;
+  }
+
   forFrame(streamId: number): FrameStream | null {
     return this.stream?.streamId === streamId ? this.stream : null;
   }

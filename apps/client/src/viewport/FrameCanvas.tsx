@@ -1,30 +1,53 @@
-import { CodecMime, type FrameHeader } from '@aside-tether/protocol';
+import { Codec, CodecMime, FrameFlags, type FrameHeader, type VideoCodec } from '@aside-tether/protocol';
 import { useLayoutEffect, useRef } from 'preact/hooks';
 import type { BridgeConnection } from '../net/connection.ts';
+import type { VideoStats } from '../state/video.ts';
 import { FrameGate, type FrameStream } from './frame-gate.ts';
 import { attachGestures, type DrawnRect } from './gestures.ts';
+import { H264Sink } from './h264.ts';
 
 interface Props {
   conn: BridgeConnection;
   /** Real touch events available on the bridge (CDP); otherwise drags become scroll. */
   touch: boolean;
-  onStats?: (s: { fps: number; latencyMs: number }) => void;
+  /** Codec this phone asked for: with `h264`, no H.264 picture within 2 s of a stream start is a failure. */
+  codec: VideoCodec;
+  onStats?: (s: VideoStats) => void;
   /** Called once per stream, when its first frame is on screen. */
   onFirstFrame?: (streamId: number) => void;
+  /** H.264 cannot be shown here (decoder error, unsupported config, no picture in time): use JPEG. */
+  onVideoError?: (reason: string) => void;
 }
 
+/** No H.264 picture this long after a stream started (or the switch to H.264): give up on it. */
+const H264_FIRST_FRAME_MS = 2000;
+
+type Picture = ImageBitmap | VideoFrame;
+type Meta = { h: FrameHeader; stream: FrameStream };
+
 /**
- * Paints binary JPEG frames on a canvas. Decoding is latest-wins: while one frame decodes,
- * newer arrivals replace the queued one, so a slow phone never builds a backlog. The ack is
- * sent after painting, which is what closes the bridge's flow-control window.
+ * Paints binary frames on a canvas: JPEG through createImageBitmap, H.264 through WebCodecs.
+ * JPEG decoding is latest-wins: while one frame decodes, newer arrivals replace the queued one,
+ * so a slow phone never builds a backlog. H.264 decodes every unit (deltas need their
+ * predecessors) and paints each output. Frames of both codecs share one stream and seq, so a
+ * codec switch keeps the last picture until a newer one of either codec is painted, and an
+ * older one never paints over a newer one. The ack is sent after painting, which is what closes
+ * the bridge's flow-control window.
  */
-export function FrameCanvas({ conn, touch, onStats, onFirstFrame }: Props) {
+export function FrameCanvas({ conn, touch, codec, onStats, onFirstFrame, onVideoError }: Props) {
   const firstRef = useRef(onFirstFrame);
   firstRef.current = onFirstFrame;
+  const errorRef = useRef(onVideoError);
+  errorRef.current = onVideoError;
+  const statsRef = useRef(onStats);
+  statsRef.current = onStats;
+  const codecRef = useRef(codec);
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const rectRef = useRef<DrawnRect>({ x: 0, y: 0, w: 0, h: 0, streamId: -1 });
   const touchRef = useRef(touch);
   touchRef.current = touch;
+  /** Set by the effect: (re)start or stop the H.264 first-picture watchdog for the wanted codec. */
+  const codecChanged = useRef<(c: VideoCodec) => void>(() => {});
 
   useLayoutEffect(() => {
     const canvas = canvasRef.current!;
@@ -32,12 +55,19 @@ export function FrameCanvas({ conn, touch, onStats, onFirstFrame }: Props) {
     const gate = new FrameGate();
     let queued: { h: FrameHeader; p: Uint8Array; stream: FrameStream } | null = null;
     let decoding = false;
-    let last: ImageBitmap | null = null;
+    let last: Picture | null = null;
+    /** Newest painted frame of the current stream: an older one (other codec, late decode) is skipped. */
+    let newest: { stream: FrameStream; seq: number } | null = null;
     let painted = 0;
     let latencySum = 0;
+    let bytes = 0;
+    let shownCodec: VideoCodec | null = null;
     let statsAt = performance.now();
+    let watchdog: number | undefined;
 
-    const paint = (bmp: ImageBitmap) => {
+    const size = (pic: Picture) => ('displayWidth' in pic ? { w: pic.displayWidth, h: pic.displayHeight } : { w: pic.width, h: pic.height });
+
+    const paint = (pic: Picture) => {
       const dpr = window.devicePixelRatio || 1;
       const cw = canvas.clientWidth;
       const ch = canvas.clientHeight;
@@ -46,16 +76,90 @@ export function FrameCanvas({ conn, touch, onStats, onFirstFrame }: Props) {
         canvas.height = Math.round(ch * dpr);
       }
       // Contain, top-aligned: the remote viewport is sized to this box, so this is ~1:1.
-      const scale = Math.min(cw / bmp.width, ch / bmp.height);
-      const w = bmp.width * scale;
-      const h = bmp.height * scale;
+      const { w: pw, h: ph } = size(pic);
+      const scale = Math.min(cw / pw, ch / ph);
+      const w = pw * scale;
+      const h = ph * scale;
       const x = (cw - w) / 2;
       ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
       ctx.fillStyle = '#111214';
       ctx.fillRect(0, 0, cw, ch);
       ctx.imageSmoothingQuality = 'high';
-      ctx.drawImage(bmp, x, 0, w, h);
+      ctx.drawImage(pic, x, 0, w, h);
       rectRef.current = { ...rectRef.current, x, y: 0, w, h };
+    };
+
+    const ack = (h: FrameHeader, stream: FrameStream) => {
+      if (gate.current(stream)) conn.send({ t: 'frame.ack', streamId: h.streamId, seq: h.seq });
+    };
+
+    const reportStats = () => {
+      const now = performance.now();
+      if (now - statsAt <= 1000) return;
+      statsRef.current?.({
+        fps: Math.round((painted * 1000) / (now - statsAt)),
+        latencyMs: painted ? Math.round(latencySum / painted) : 0,
+        kbps: Math.round((bytes * 8) / (now - statsAt)),
+        codec: shownCodec,
+      });
+      painted = 0;
+      latencySum = 0;
+      bytes = 0;
+      statsAt = now;
+    };
+
+    /** Paint a decoded picture of frame `h`; takes ownership of `pic`. */
+    const show = (pic: Picture, h: FrameHeader, stream: FrameStream): void => {
+      if (!gate.current(stream) || (newest?.stream === stream && h.seq < newest.seq)) {
+        pic.close();
+        return;
+      }
+      newest = { stream, seq: h.seq };
+      last?.close();
+      last = pic;
+      const isFirst = conn.paintedStreamId === null;
+      rectRef.current.streamId = h.streamId;
+      paint(pic);
+      conn.paintedStreamId = h.streamId;
+      conn.keyboard.painted(h.streamId);
+      if (isFirst) firstRef.current?.(h.streamId);
+      shownCodec = h.codec === Codec.H264 ? 'h264' : 'jpeg';
+      if (shownCodec === 'h264') clearTimeout(watchdog);
+      painted++;
+      latencySum += Date.now() - h.captureTs;
+    };
+
+    const h264 = new H264Sink<Meta, VideoFrame>({
+      createDecoder: (init) => new VideoDecoder(init),
+      createChunk: (init) => new EncodedVideoChunk(init),
+      onFrame: (frame, { h, stream }) => {
+        show(frame, h, stream);
+        ack(h, stream);
+        reportStats();
+      },
+      onDrop: ({ h, stream }) => ack(h, stream),
+      onError: (reason) => {
+        clearTimeout(watchdog);
+        errorRef.current?.(reason);
+      },
+    });
+
+    /** With H.264 wanted, a stream that shows no H.264 picture in time falls back to JPEG. */
+    const arm = () => {
+      clearTimeout(watchdog);
+      if (codecRef.current !== 'h264' || !gate.active || conn.state !== 'open') return;
+      watchdog = window.setTimeout(() => {
+        if (codecRef.current === 'h264' && gate.active && document.visibilityState === 'visible') errorRef.current?.('no picture within 2 s');
+      }, H264_FIRST_FRAME_MS);
+    };
+    codecChanged.current = (c) => {
+      const was = codecRef.current;
+      codecRef.current = c;
+      if (c === was) return;
+      if (c === 'h264') {
+        h264.revive();
+        arm();
+      } else clearTimeout(watchdog);
     };
 
     const drain = async () => {
@@ -64,55 +168,44 @@ export function FrameCanvas({ conn, touch, onStats, onFirstFrame }: Props) {
       queued = null;
       decoding = true;
       try {
-        const bmp = await createImageBitmap(new Blob([p as BlobPart], { type: CodecMime[h.codec] }));
-        if (!gate.current(stream)) {
-          bmp.close();
-          return;
-        }
-        last?.close();
-        last = bmp;
-        const isFirst = conn.paintedStreamId === null;
-        rectRef.current.streamId = h.streamId;
-        paint(bmp);
-        conn.paintedStreamId = h.streamId;
-        conn.keyboard.painted(h.streamId);
-        if (isFirst) firstRef.current?.(h.streamId);
-        painted++;
-        latencySum += Date.now() - h.captureTs;
+        show(await createImageBitmap(new Blob([p as BlobPart], { type: CodecMime[h.codec] })), h, stream);
       } catch {
         /* corrupt frame: skip, next one will replace it */
       } finally {
         // Cumulative ack: also releases any frame that was superseded while we decoded.
-        if (gate.current(stream)) conn.send({ t: 'frame.ack', streamId: h.streamId, seq: h.seq });
+        ack(h, stream);
         decoding = false;
         void drain();
       }
-      const now = performance.now();
-      if (onStats && now - statsAt > 1000) {
-        onStats({ fps: Math.round((painted * 1000) / (now - statsAt)), latencyMs: painted ? Math.round(latencySum / painted) : 0 });
-        painted = 0;
-        latencySum = 0;
-        statsAt = now;
-      }
+      reportStats();
     };
 
     conn.onFrame = (h, p) => {
       const stream = gate.forFrame(h.streamId);
       if (!stream) return;
+      bytes += p.byteLength;
+      if (h.codec === Codec.H264) {
+        h264.push(p, (h.flags & FrameFlags.KeyFrame) !== 0, { h, stream });
+        return;
+      }
       queued = { h, p, stream };
       void drain();
     };
     const gestures = attachGestures(canvas, conn, () => rectRef.current, () => touchRef.current);
     const clear = () => {
       gate.stop();
+      clearTimeout(watchdog);
+      h264.reset();
       conn.paintedStreamId = null;
       rectRef.current = { x: 0, y: 0, w: 0, h: 0, streamId: -1 };
       gestures.reset();
       last?.close();
       last = null;
+      newest = null;
       queued = null;
       painted = 0;
       latencySum = 0;
+      bytes = 0;
       statsAt = performance.now();
       const dpr = window.devicePixelRatio || 1;
       ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
@@ -124,6 +217,7 @@ export function FrameCanvas({ conn, touch, onStats, onFirstFrame }: Props) {
         conn.keyboard.started(streamId, tabId);
         clear();
         gate.start(streamId);
+        arm();
       }),
       conn.on('view.stopped', ({ streamId }) => {
         if (gate.forFrame(streamId)) {
@@ -142,13 +236,17 @@ export function FrameCanvas({ conn, touch, onStats, onFirstFrame }: Props) {
     ro.observe(canvas);
     return () => {
       conn.onFrame = null;
+      codecChanged.current = () => {};
       offs.forEach((off) => off());
       ro.disconnect();
       conn.keyboard.stopped();
       clear();
+      h264.close();
       gestures.detach();
     };
   }, [conn]);
+
+  useLayoutEffect(() => codecChanged.current(codec), [codec]);
 
   return <canvas ref={canvasRef} class="frame" />;
 }

@@ -537,3 +537,14 @@ test('P11 review a2: a chosen tab that was never asked for is asked for when its
   assert.equal(asking(sent, sent.gen - 1), sent, 'a request of an older choice marks nothing');
   assert.equal(unasked(choose(sent, 'news', P, true), sent.gen), false, 'a newer choice owns the start');
 });
+
+test('M4a view.start names the codec when given one and returns what the bridge chose', async () => {
+  const params: unknown[] = [];
+  const ask = ((_t: string, p: { codec?: string }) => {
+    params.push(p);
+    return Promise.resolve({ streamId: 1, tabId: 'A', ...(p.codec ? { codec: 'jpeg' } : {}) });
+  }) as Ask;
+  const r = await startFor(ask, () => 0, 0, 'A', () => viewport, 'auto', 'h264');
+  assert.deepEqual(params, [{ tabId: 'A', viewport, join: true, codec: 'h264' }]);
+  assert.deepEqual(r, { tabId: 'A', showJoinedTabNotice: false, codec: 'jpeg' }, 'a bridge without H.264 answers jpeg');
+});
