@@ -280,15 +280,21 @@ export function ChatSheet({ conn, events, runState, online, opts, prefs, onPrefs
                   void call(conn.request('agent.stop', { sessionId: sid }));
                   return;
                 }
+                const beforeRun = sessionRuns[sessionRuns.length - 1] ?? null;
+                const beforeLastRunId = beforeRun?.runId ?? null;
+                const detachedRunId = beforeRun && beforeRun.detached && runOutcome(beforeRun, userStopped) !== 'stopped' ? beforeRun.runId : null;
                 void call(conn.request('agent.stop', { sessionId: sid })).then((ok) => {
                   if (ok === undefined) return;
                   const snap = stopSnap.current;
                   const sidRuns = snap.runs.filter((r) => r.sessionId === sid);
+                  const afterLastRunId = sidRuns[sidRuns.length - 1]?.runId ?? null;
+                  if (afterLastRunId !== beforeLastRunId) return;
                   const sidRunning = sidRuns.some((r) => !r.done) || !!snap.live?.has(sid);
                   const sidHist = snap.history?.sessionId === sid ? snap.history : null;
                   setStoppedSessions((m) =>
                     recordUntrackedStop(m, sid, {
-                      lastRunId: sidRuns[sidRuns.length - 1]?.runId ?? null,
+                      lastRunId: beforeLastRunId,
+                      detachedRunId,
                       lastTurn: sidHist?.turns[sidHist.turns.length - 1] ?? null,
                       running: sidRunning,
                     }),

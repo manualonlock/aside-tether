@@ -81,6 +81,12 @@ export function runOutcome(r: Pick<Run, 'runId' | 'done' | 'failed' | 'stopped' 
  */
 export interface UntrackedStop {
   lastRunId: string | null;
+  /**
+   * Id of the latest local run only when it was detached (no `done` event yet, and not already
+   * showing "Stopped.") when Stop was sent. Only that run later receiving a real stopped `done`
+   * represents this Stop; an older already-stopped run never suppresses the new feedback.
+   */
+  detachedRunId: string | null;
   lastTurnIndex: number | null;
   lastTurnAnswered: boolean;
   /** True once the session was seen not running, so a later `running: true` means a new run. */
@@ -96,11 +102,12 @@ export interface UntrackedStopSnap {
 export function recordUntrackedStop(
   stops: ReadonlyMap<string, UntrackedStop>,
   sessionId: string,
-  snap: UntrackedStopSnap,
+  snap: UntrackedStopSnap & { detachedRunId?: string | null },
 ): ReadonlyMap<string, UntrackedStop> {
   const next = new Map(stops);
   next.set(sessionId, {
     lastRunId: snap.lastRunId,
+    detachedRunId: snap.detachedRunId ?? null,
     lastTurnIndex: snap.lastTurn?.index ?? null,
     lastTurnAnswered: snap.lastTurn !== null && snap.lastTurn.answer !== null,
     seenIdle: !snap.running,
@@ -124,20 +131,17 @@ export function syncUntrackedStop(entry: UntrackedStop, snap: UntrackedStopSnap)
 export function showUntrackedStopped(
   entry: UntrackedStop | undefined,
   ctx: UntrackedStopSnap & {
-    sessionRuns: readonly Pick<Run, 'runId' | 'done' | 'failed' | 'stopped' | 'answer' | 'startedAt' | 'doneAt'>[];
+    sessionRuns: readonly Pick<Run, 'runId' | 'done' | 'failed' | 'stopped' | 'detached' | 'answer' | 'startedAt' | 'doneAt'>[];
     userStopped?: ReadonlySet<string>;
   },
 ): boolean {
   if (!entry || ctx.running) return false;
   if (syncUntrackedStop(entry, ctx) === null) return false;
-  const lastRun = ctx.sessionRuns[ctx.sessionRuns.length - 1];
-  if (
-    lastRun &&
-    runOutcome(lastRun, ctx.userStopped) === 'stopped' &&
-    !lastRun.answer &&
-    (!ctx.lastTurn || ctx.lastTurn.startedAt <= (lastRun.doneAt ?? lastRun.startedAt))
-  ) {
-    return false;
+  if (entry.detachedRunId) {
+    const own = ctx.sessionRuns.find((r) => r.runId === entry.detachedRunId);
+    if (own && !own.detached && own.done && (runOutcome(own, ctx.userStopped) === 'stopped' || !!own.answer)) {
+      return false;
+    }
   }
   return true;
 }

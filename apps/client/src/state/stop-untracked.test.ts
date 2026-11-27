@@ -90,12 +90,62 @@ test('M2 B-052: Stop acknowledged after agent.state already cleared running show
   // Reload brings a newer turn with a real answer -> clears.
   const nextAnswered = { index: 1, answer: 'real answer', startedAt: 200 };
   assert.equal(syncUntrackedStop(stops.get('S')!, { lastRunId: null, lastTurn: nextAnswered, running: false }), null);
+});
 
-  // Never duplicates Stopped. when a local run already renders Stopped. at the end of the chat.
-  const stoppedRun = groupRuns([
-    { runId: 'r1', sessionId: 'S', seq: 1, ts: 10, kind: 'started', text: 'p' },
+test('M2 B-052: successful untracked Stop shows Stopped. even when an older stopped tracked run exists in the same chat', () => {
+  // User previously stopped tracked run r1 in session S.
+  const olderStopped = groupRuns([
+    { runId: 'r1', sessionId: 'S', seq: 1, ts: 10, kind: 'started', text: 'first prompt' },
     { runId: 'r1', sessionId: 'S', seq: 2, ts: 20, kind: 'done', exitCode: 1, stopped: true },
   ]);
-  const detachedStops = recordUntrackedStop(new Map(), 'S', { lastRunId: 'r1', lastTurn: null, running: false });
-  assert.equal(showUntrackedStopped(detachedStops.get('S'), { lastRunId: 'r1', lastTurn: null, running: false, sessionRuns: stoppedRun }), false);
+  const olderTurn = { index: 0, answer: null, startedAt: 15 };
+
+  // External follow-up starts in S while chat stays open, and user stops it before its turn is loaded.
+  const stops = recordUntrackedStop(new Map(), 'S', { lastRunId: 'r1', lastTurn: null, running: false });
+  assert.equal(
+    showUntrackedStopped(stops.get('S'), { lastRunId: 'r1', lastTurn: null, running: false, sessionRuns: olderStopped }),
+    true,
+    'older stopped run must not suppress feedback for a newly stopped external follow-up',
+  );
+  // Also stays shown when only the older turn (startedAt <= r1.doneAt) is loaded.
+  const stopsWithOlderTurn = recordUntrackedStop(new Map(), 'S', { lastRunId: 'r1', lastTurn: olderTurn, running: false });
+  assert.equal(
+    showUntrackedStopped(stopsWithOlderTurn.get('S'), { lastRunId: 'r1', lastTurn: olderTurn, running: false, sessionRuns: olderStopped }),
+    true,
+  );
+  // And stays shown once the 800 ms reload flushes the external follow-up as an interrupted turn.
+  const followUpInterrupted = { index: 1, answer: null, startedAt: 100 };
+  const afterReload = syncUntrackedStop(stopsWithOlderTurn.get('S')!, { lastRunId: 'r1', lastTurn: followUpInterrupted, running: false });
+  assert.ok(afterReload);
+  assert.equal(
+    showUntrackedStopped(afterReload, { lastRunId: 'r1', lastTurn: followUpInterrupted, running: false, sessionRuns: olderStopped }),
+    true,
+  );
+});
+
+test('M2 B-052: deduplicates only when a detached run that was live at Stop later receives its own stopped done', () => {
+  const detachedEvents: AgentEvent[] = [
+    { runId: 'r1', sessionId: 'S', seq: 1, ts: 10, kind: 'started', text: 'p' },
+  ];
+  const state = applyAgentState(null, detachedEvents, { runningSessionIds: ['S'], activeRunIds: [] }, 15);
+  const detachedRuns = groupRuns(detachedEvents, state.detached);
+  assert.equal(detachedRuns[0]?.detached, true);
+
+  // Stop sent while r1 was detached (no done event yet, not rendering Stopped.).
+  const stops = recordUntrackedStop(new Map(), 'S', { lastRunId: 'r1', detachedRunId: 'r1', lastTurn: null, running: false });
+  // While r1 stays detached (e.g. bridge restarted), r1 does not render Stopped. -> standalone Stopped. shows.
+  assert.equal(
+    showUntrackedStopped(stops.get('S'), { lastRunId: 'r1', lastTurn: null, running: false, sessionRuns: detachedRuns }),
+    true,
+  );
+
+  // If r1 subsequently receives its real done { stopped: true }, r1 itself renders Stopped. -> deduplicate.
+  const stoppedRuns = groupRuns([
+    ...detachedEvents,
+    { runId: 'r1', sessionId: 'S', seq: 2, ts: 25, kind: 'done', exitCode: 1, stopped: true },
+  ]);
+  assert.equal(
+    showUntrackedStopped(stops.get('S'), { lastRunId: 'r1', lastTurn: null, running: false, sessionRuns: stoppedRuns }),
+    false,
+  );
 });

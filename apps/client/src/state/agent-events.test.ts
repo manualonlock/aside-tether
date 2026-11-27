@@ -61,3 +61,20 @@ test('M1 B-046: a finished run drops its started event cleanly once its last lat
   assert.equal(runs.find((r) => r.runId === 'r1'), undefined);
   assert.equal(runs.find((r) => r.runId === 'r2')?.prompt, 'second prompt');
 });
+
+test('M1 B-046: hard 1000-event cap evicts older start-only entries while keeping starts of runs with retained later events', () => {
+  let events: AgentEvent[] = [];
+  for (let i = 1; i <= 1001; i++) {
+    events = appendAgentEvent(events, event(`start-${i}`, 1, 'started', { text: `prompt ${i}` }));
+  }
+  assert.equal(events.length, 1000);
+  assert.equal(events[0]?.runId, 'start-2');
+  assert.equal(events.at(-1)?.runId, 'start-1001');
+
+  // A later event for the oldest retained start keeps that run's started event and evicts the next start-only entry instead.
+  events = appendAgentEvent(events, event('start-2', 2, 'log', { text: 'still alive' }));
+  assert.equal(events.length, 1000);
+  assert.equal(events.some((e) => e.runId === 'start-2' && e.kind === 'started'), true);
+  assert.equal(events.some((e) => e.runId === 'start-2' && e.kind === 'log'), true);
+  assert.equal(events.some((e) => e.runId === 'start-3'), false);
+});

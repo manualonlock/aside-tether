@@ -22,7 +22,8 @@ export function appendAgentEvent(events: AgentEvent[], event: AgentEvent): Agent
   // `started` too so it never resurrects without `done`.
   const dropIndex = new Set<number>();
   const dropStartedOf = new Set<string>();
-  for (let i = 0; i < next.length && excess > 0; i++) {
+  const lastIndex = next.length - 1;
+  for (let i = 0; i < lastIndex && excess > 0; i++) {
     const e = next[i]!;
     if (e.kind === 'started') continue;
     dropIndex.add(i);
@@ -33,6 +34,21 @@ export function appendAgentEvent(events: AgentEvent[], event: AgentEvent): Agent
       dropStartedOf.add(e.runId);
       excess -= startedCount.get(e.runId) ?? 0;
     }
+  }
+  // Enforce the hard cap when non-started eviction was not enough: evict older start-only entries
+  // first so runs with retained later events keep their `started`.
+  for (let i = 0; i < lastIndex && excess > 0; i++) {
+    const e = next[i]!;
+    if (e.kind !== 'started' || dropIndex.has(i) || dropStartedOf.has(e.runId)) continue;
+    if ((nonStartedCount.get(e.runId) ?? 0) > 0) continue;
+    dropIndex.add(i);
+    excess--;
+  }
+  for (let i = 0; i < next.length && excess > 0; i++) {
+    const e = next[i]!;
+    if (dropIndex.has(i) || (e.kind === 'started' && dropStartedOf.has(e.runId))) continue;
+    dropIndex.add(i);
+    excess--;
   }
   return next.filter((e, i) => !dropIndex.has(i) && !(e.kind === 'started' && dropStartedOf.has(e.runId)));
 }
