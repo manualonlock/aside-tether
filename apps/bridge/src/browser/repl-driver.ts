@@ -25,6 +25,11 @@ const META_POLL_MS = 300;
  * painting because it is hidden) and the REPL takes one screenshot, at most this often.
  */
 const KEEPALIVE_SHOT_MS = 1000;
+/**
+ * With CDP frames: no screencast frame for this long, or a new URL, and the screencast is
+ * restarted, at most this often. Chromium can stop casting a tab after it navigates.
+ */
+const REARM_CAST_MS = 2000;
 
 /** What `__tether.pageState()` reports; history flags are missing when unknown (Back/Forward stay enabled). */
 type ReplPageState = { url: string; title: string; canGoBack?: boolean; canGoForward?: boolean };
@@ -146,6 +151,11 @@ export class ReplDriver extends EventEmitter<DriverEvents> implements BrowserDri
   private frames: CdpFrames | null;
   private offFrames: (() => void) | null = null;
   private lastShotAt = 0;
+  /** Last screencast frame shown (not merely received: stale sizes and background tabs do not count). */
+  private lastCastAt = 0;
+  private lastRearmAt = 0;
+  /** URL the screencast was last (re)started for. */
+  private castUrl: string | null = null;
   /**
    * The streamed tab is the one shown in its window (tab poll). A background tab still sends
    * screencast frames, but Chromium repaints only its scrolling layers: the rest goes stale or
@@ -416,7 +426,7 @@ export class ReplDriver extends EventEmitter<DriverEvents> implements BrowserDri
       // With a screencast running, the REPL only reads page state and dialogs, plus a keep-alive
       // screenshot while the screencast is silent (static or hidden page).
       const cast = (this.frames?.casting(s.tabId) ?? false) && this.streamInFront;
-      const shoot = !cast || (!this.frames!.fresh(s.tabId, KEEPALIVE_SHOT_MS) && started - this.lastShotAt >= KEEPALIVE_SHOT_MS);
+      const shoot = !cast || (started - this.lastCastAt > KEEPALIVE_SHOT_MS && started - this.lastShotAt >= KEEPALIVE_SHOT_MS);
       if (shoot) this.lastShotAt = started;
       try {
         // One round trip returns the frame plus page state and pending dialogs.
@@ -450,7 +460,10 @@ export class ReplDriver extends EventEmitter<DriverEvents> implements BrowserDri
           this.emit('frame', { data: Buffer.from(b64, 'base64'), codec: Codec.Jpeg, viewport: { width: vp.width, height: vp.height }, ts: started });
         }
         // A frame in flight during a tab switch reads the new page: drop its state, not just its picture.
-        if (this.stream === s) this.publishPage(toPageState(s.tabId, meta));
+        if (this.stream === s) {
+          this.publishPage(toPageState(s.tabId, meta));
+          if (cast) this.keepCastAlive(s.tabId, meta.url);
+        }
         for (const d of meta.dialogs ?? []) {
           if (!this.announcedDialogs.has(d.id)) {
             this.announcedDialogs.add(d.id);
@@ -504,6 +517,9 @@ export class ReplDriver extends EventEmitter<DriverEvents> implements BrowserDri
     const s = this.stream;
     if (!this.frames || !s) return;
     this.frontedAt = Date.now();
+    this.lastCastAt = 0;
+    this.castUrl = null;
+    this.lastRearmAt = Date.now();
     void this.frames.follow(s.tabId, { width: s.viewport.width, height: s.viewport.height, dpr: s.viewport.dpr, quality: s.quality, maxFps: s.maxFps }).then(() => {
       if (this.stream !== s) return;
       this.frontedAt = Date.now();
@@ -511,10 +527,22 @@ export class ReplDriver extends EventEmitter<DriverEvents> implements BrowserDri
     });
   }
 
+  /** Restart a screencast that went silent, or whose tab navigated (it may have stopped for good). */
+  private keepCastAlive(tabId: string, url: string): void {
+    const now = Date.now();
+    const navigated = this.castUrl !== null && url !== this.castUrl;
+    if (this.castUrl === null) this.castUrl = url;
+    if (!navigated && (now - this.lastCastAt <= REARM_CAST_MS || now - this.lastRearmAt < REARM_CAST_MS)) return;
+    this.castUrl = url;
+    this.lastRearmAt = now;
+    void this.frames!.rearm(tabId);
+  }
+
   /** A screencast frame of the streamed tab at the stream's size; others are stale (tab switch, resize). */
   private onCast(f: CastFrame): void {
     const s = this.stream;
     if (!s || !this.streamInFront || f.targetId !== s.tabId || f.viewport.width !== s.viewport.width || f.viewport.height !== s.viewport.height) return;
+    this.lastCastAt = Date.now();
     this.emit('frame', { data: f.data, codec: Codec.Jpeg, viewport: f.viewport, ts: f.ts });
   }
 

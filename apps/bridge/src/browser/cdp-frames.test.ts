@@ -99,6 +99,18 @@ test('a resize restarts the screencast on the same session; a tab switch moves i
   assert.equal(f.casting('B'), false);
 });
 
+test('rearm restarts the screencast of the cast tab on its session, and only that tab', async (t) => {
+  const { f, links } = frames(t);
+  await f.follow('A', opts);
+  await f.rearm('B');
+  await f.rearm('A');
+  assert.deepEqual(links[0]!.calls.slice(3), ['Page.stopScreencast @S1', 'Page.startScreencast 780x1400/2 @S1']);
+  await f.stop();
+  const n = links[0]!.calls.length;
+  await f.rearm('A');
+  assert.equal(links[0]!.calls.length, n, 'nothing to rearm once stopped');
+});
+
 test('a refused connection is retried later, not on every follow (each try may prompt the user)', async (t) => {
   let tries = 0;
   const { f, log } = frames(t, async () => {
@@ -158,6 +170,37 @@ test('REPL driver with CDP frames: pushed frames replace screenshots, stale size
   await waitFor(t, () => links[0]!.calls.includes('Page.startScreencast 720x1280/1 @S1'), 'the screencast follows the resize: ' + links[0]!.calls.join(' / '));
   await driver.stopStream();
   await waitFor(t, () => !f.casting('a'), 'stopping the stream stops the screencast');
+});
+
+test('REPL driver with CDP frames: the screencast is restarted after a navigation and when it goes silent', { timeout: 8000 }, async (t) => {
+  const fake = fakeRepl();
+  const { f, links } = frames(t);
+  const driver = new ReplDriver({ asideBin: fake.asideBin, profile: null, maxFps: 60, frames: f });
+  t.after(async () => {
+    await driver.close();
+    fake.cleanup();
+  });
+  await driver.connect();
+  await driver.startStream({ tabId: 'a', viewport, quality: 60, maxFps: 60 });
+  driver.setFrameDemand(true);
+  await waitFor(t, () => f.casting('a'), 'casting a', 2000);
+  const starts = () => links[0]!.calls.filter((c) => c.startsWith('Page.startScreencast')).length;
+  const keepFresh = setInterval(() => links[0]!.frame('S1', 390, 700, 'tick'), 100);
+  t.after(() => clearInterval(keepFresh));
+  await new Promise((r) => setTimeout(r, 500));
+  assert.equal(starts(), 1, 'a casting tab that keeps the URL is left alone');
+
+  // The page navigates: Chromium may have stopped casting it, so the screencast starts again.
+  fake.command('foreign-navigation');
+  await waitFor(t, () => starts() === 2, 'restarted after the navigation', 2000);
+  clearInterval(keepFresh);
+
+  // No frames at all (a dead screencast, or a still page): restarted about every 2 s.
+  await waitFor(t, () => starts() === 3, 'restarted after 2 s of silence', 3500);
+  // Frames of another size do not count as alive.
+  const wrongSize = setInterval(() => links[0]!.frame('S1', 360, 640, 'stale'), 100);
+  t.after(() => clearInterval(wrongSize));
+  await waitFor(t, () => starts() === 4, 'frames the driver drops do not keep the cast alive', 3500);
 });
 
 test('a streamed tab in the background of its window: screencast frames are ignored, screenshots take over', { timeout: 5000 }, async (t) => {
