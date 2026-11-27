@@ -4,6 +4,7 @@ import type { BridgeConnection } from '../net/connection.ts';
 import { sessionBadge, type RunState } from '../state/agent-events.ts';
 import { profileLabel } from '../state/options.ts';
 import { SessionQueries, mergeSessionPage } from '../state/sessions.ts';
+import { cardShowsStop } from '../state/stopping.ts';
 import { IconEdit } from './icons.tsx';
 
 const PAGE = 30;
@@ -15,13 +16,17 @@ interface Props {
   runState: RunState | null;
   /** Sessions of this phone's own live runs, used before the first agent.state. */
   runningIds: ReadonlySet<string>;
+  /** Whether this session's Stop is pending ("Stopping…"); shared with the chat's Stop. */
+  stopping: (sessionId: string, live: boolean) => boolean;
+  /** Stop a running session (same as the chat's Stop). */
+  onStop: (sessionId: string) => void;
   onOpen: (s: AgentSessionSummary) => void;
   onNew: () => void;
   onError: (msg: string) => void;
 }
 
 /** Sessions sheet: New session, profile filter, cards with profile + model chips, paging. */
-export function SessionsList({ conn, opts, runState, runningIds, onOpen, onNew, onError }: Props) {
+export function SessionsList({ conn, opts, runState, runningIds, stopping, onStop, onOpen, onNew, onError }: Props) {
   const [filter, setFilter] = useState<string | null>(null);
   const [items, setItems] = useState<AgentSessionSummary[]>([]);
   const [hasMore, setHasMore] = useState(false);
@@ -76,8 +81,10 @@ export function SessionsList({ conn, opts, runState, runningIds, onOpen, onNew, 
       <ul>
         {items.map((s) => {
           const { live: running, chip } = sessionBadge(s, runState, runningIds);
+          const showStop = cardShowsStop(s, runState, runningIds);
+          const pending = showStop && stopping(s.id, true);
           return (
-            <li key={s.id}>
+            <li key={s.id} class={showStop ? 'has-stop' : undefined}>
               <button class="session-card" onClick={() => onOpen(s)}>
                 <span class="session-title">
                   {running && <span class="live" aria-label="running" />}
@@ -101,6 +108,20 @@ export function SessionsList({ conn, opts, runState, runningIds, onOpen, onNew, 
                   <small>{relTime(s.updatedAt)}</small>
                 </span>
               </button>
+              {showStop && (
+                <button
+                  class={`pill small ${pending ? 'ghost' : 'danger'}`}
+                  disabled={pending}
+                  aria-busy={pending}
+                  aria-label={`Stop ${s.title || s.id}`}
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    onStop(s.id);
+                  }}
+                >
+                  {pending ? 'Stopping…' : 'Stop'}
+                </button>
+              )}
             </li>
           );
         })}

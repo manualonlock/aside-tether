@@ -219,6 +219,37 @@ export function ChatSheet({ conn, events, runState, online, opts, prefs, onPrefs
     });
   };
 
+  /** Stop a session (chat header or Sessions list): its local runs end as "Stopped.", untracked ones get a "Stopped." note. */
+  const stopSession = (sid: string) => {
+    const ownRuns = runs.filter((r) => r.sessionId === sid);
+    const liveLocal = ownRuns.filter((r) => !r.done).map((r) => r.runId);
+    if (liveLocal.length) {
+      setUserStopped((s) => new Set([...s, ...liveLocal]));
+      void requestStop(sid);
+      return;
+    }
+    const beforeRun = ownRuns[ownRuns.length - 1] ?? null;
+    const beforeLastRunId = beforeRun?.runId ?? null;
+    const detachedRunId = beforeRun && beforeRun.detached && runOutcome(beforeRun, userStopped) !== 'stopped' ? beforeRun.runId : null;
+    void requestStop(sid).then((ok) => {
+      if (ok === undefined) return;
+      const snap = stopSnap.current;
+      const sidRuns = snap.runs.filter((r) => r.sessionId === sid);
+      const afterLastRunId = sidRuns[sidRuns.length - 1]?.runId ?? null;
+      if (afterLastRunId !== beforeLastRunId) return;
+      const sidRunning = sidRuns.some((r) => !r.done) || !!snap.live?.has(sid);
+      const sidHist = snap.history?.sessionId === sid ? snap.history : null;
+      setStoppedSessions((m) =>
+        recordUntrackedStop(m, sid, {
+          lastRunId: beforeLastRunId,
+          detachedRunId,
+          lastTurn: sidHist?.turns[sidHist.turns.length - 1] ?? null,
+          running: sidRunning,
+        }),
+      );
+    });
+  };
+
   // A double tap on Hand back sends one request: the second tap joins the one in flight.
   const handBackReq = useRef<{ sessionId: string; note?: string } | null>(null);
   const handBackOnce = useMemo(() => singleFlight(() => conn.request('agent.handback', handBackReq.current!)), [conn]);
@@ -322,35 +353,7 @@ export function ChatSheet({ conn, events, runState, online, opts, prefs, onPrefs
               disabled={stopping}
               aria-busy={stopping}
               onPointerDown={stop}
-              onClick={() => {
-                const sid = sessionId!;
-                const liveLocal = sessionRuns.filter((r) => !r.done).map((r) => r.runId);
-                if (liveLocal.length) {
-                  setUserStopped((s) => new Set([...s, ...liveLocal]));
-                  void requestStop(sid);
-                  return;
-                }
-                const beforeRun = sessionRuns[sessionRuns.length - 1] ?? null;
-                const beforeLastRunId = beforeRun?.runId ?? null;
-                const detachedRunId = beforeRun && beforeRun.detached && runOutcome(beforeRun, userStopped) !== 'stopped' ? beforeRun.runId : null;
-                void requestStop(sid).then((ok) => {
-                  if (ok === undefined) return;
-                  const snap = stopSnap.current;
-                  const sidRuns = snap.runs.filter((r) => r.sessionId === sid);
-                  const afterLastRunId = sidRuns[sidRuns.length - 1]?.runId ?? null;
-                  if (afterLastRunId !== beforeLastRunId) return;
-                  const sidRunning = sidRuns.some((r) => !r.done) || !!snap.live?.has(sid);
-                  const sidHist = snap.history?.sessionId === sid ? snap.history : null;
-                  setStoppedSessions((m) =>
-                    recordUntrackedStop(m, sid, {
-                      lastRunId: beforeLastRunId,
-                      detachedRunId,
-                      lastTurn: sidHist?.turns[sidHist.turns.length - 1] ?? null,
-                      running: sidRunning,
-                    }),
-                  );
-                });
-              }}
+              onClick={() => stopSession(sessionId!)}
             >
               {stopping ? 'Stopping…' : 'Stop'}
             </button>
@@ -369,7 +372,17 @@ export function ChatSheet({ conn, events, runState, online, opts, prefs, onPrefs
       </div>
 
       {view === 'sessions' ? (
-        <SessionsList conn={conn} opts={opts} runState={runState} runningIds={runningIds} onOpen={openSession} onNew={startNew} onError={onError} />
+        <SessionsList
+          conn={conn}
+          opts={opts}
+          runState={runState}
+          runningIds={runningIds}
+          stopping={(sid, live) => isStopping(stops, sid, live, Date.now())}
+          onStop={stopSession}
+          onOpen={openSession}
+          onNew={startNew}
+          onError={onError}
+        />
       ) : (
         <div
           class="log"

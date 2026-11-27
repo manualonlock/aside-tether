@@ -1,3 +1,5 @@
+import { sessionBadge, type RunState } from './agent-events.ts';
+
 /**
  * "Stopping…" feedback for Stop buttons. A Stop press is pending from the tap until the bridge
  * confirms it: the `agent.stop` reply came back and the run is no longer running (its `done`
@@ -69,4 +71,9 @@ export function nextStopExpiry(m: PendingStops, now: number): number | null {
     if (min === null || left < min) min = left;
   }
   return min;
+}
+
+/** A Sessions-list card offers Stop exactly when it shows the live dot (see `sessionBadge`). */
+export function cardShowsStop(s: { id: string; status: string }, state: RunState | null, localRunning: ReadonlySet<string>): boolean {
+  return sessionBadge(s, state, localRunning).live;
 }

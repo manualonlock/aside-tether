@@ -1,6 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { STOP_PENDING_MAX_MS, beginStop, isStopping, nextStopExpiry, pruneStops, settleStop, type PendingStops } from './stopping.ts';
+import { applyAgentState, sessionBadge } from './agent-events.ts';
+import { STOP_PENDING_MAX_MS, beginStop, cardShowsStop, isStopping, nextStopExpiry, pruneStops, settleStop, type PendingStops } from './stopping.ts';
 
 const none: PendingStops = new Map();
 
@@ -48,4 +49,22 @@ test('G-004: keys are opaque, so a run id (Stop before the session id) works the
   const m = settleStop(beginStop(none, 'run-1', 0), 'run-1', true, 10);
   assert.equal(isStopping(m, 'run-1', true, 20), true);
   assert.equal(pruneStops(m, (k) => k !== 'run-1', 30).size, 0);
+});
+
+test('G-002: Sessions-list cards with the live dot offer Stop; the others do not', () => {
+  const state = applyAgentState(null, [], { runningSessionIds: ['A'], activeRunIds: [] }, 1);
+  const cards = [
+    { id: 'A', status: 'idle' }, // running per agent.state although the list snapshot is stale
+    { id: 'B', status: 'running' }, // stale snapshot: agent.state says it no longer runs
+    { id: 'C', status: 'interrupted' },
+  ];
+  assert.deepEqual(cards.filter((s) => cardShowsStop(s, state, new Set())).map((s) => s.id), ['A']);
+  // Same rule as the live dot.
+  for (const s of cards) assert.equal(cardShowsStop(s, state, new Set()), sessionBadge(s, state, new Set()).live);
+  // Before the first agent.state: this phone's own live runs and the snapshot.
+  assert.deepEqual(cards.filter((s) => cardShowsStop(s, null, new Set(['C']))).map((s) => s.id), ['B', 'C']);
+  // A card's Stop shares the chat's pending state for that session.
+  const pending = beginStop(none, 'A', 5);
+  assert.equal(isStopping(pending, 'A', cardShowsStop(cards[0]!, state, new Set()), 5), true);
+  assert.equal(isStopping(pending, 'C', cardShowsStop(cards[2]!, state, new Set()), 5), false);
 });

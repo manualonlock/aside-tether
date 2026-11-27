@@ -151,6 +151,9 @@ svg { display: block; flex: none; }
 .new-session svg { color: var(--muted); }
 .new-session:active { background: var(--raised); }
 .session-card { width: 100%; text-align: left; display: grid; gap: 6px; padding: 10px 10px; border-radius: 14px; transition: background 120ms; }
+.sessions li.has-stop { display: flex; align-items: center; gap: 4px; }
+.sessions li.has-stop .session-card { flex: 1; min-width: 0; }
+.sessions li.has-stop > .pill { margin-right: 6px; }
 .session-card:active { background: var(--raised); box-shadow: var(--shadow); }
 .session-title { display: flex; align-items: center; gap: 8px; min-width: 0; }
 .session-title strong { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-weight: 400; }
