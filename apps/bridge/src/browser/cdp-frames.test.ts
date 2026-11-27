@@ -228,6 +228,41 @@ test('a streamed tab in the background of its window: screencast frames are igno
   await waitFor(t, () => fake.count('picture b') >= shots + 3, 'screenshots at full rate again', 2000);
 });
 
+test('REPL driver with CDP frames: input goes to the cast tab over CDP, the REPL takes over when it is not cast', { timeout: 5000 }, async (t) => {
+  const fake = fakeRepl();
+  const { f, links } = frames(t);
+  const driver = new ReplDriver({ asideBin: fake.asideBin, profile: null, maxFps: 60, frames: f });
+  t.after(async () => {
+    await driver.close();
+    fake.cleanup();
+  });
+  await driver.connect();
+  await driver.startStream({ tabId: 'a', viewport, quality: 60, maxFps: 60 });
+  await waitFor(t, () => f.casting('a'), 'casting a', 2000);
+  const before = links[0]!.calls.length;
+  await driver.input({ type: 'scroll', x: 10, y: 20, dx: 0, dy: 120 });
+  await driver.input({ type: 'touch', phase: 'start', points: [{ id: 1, x: 5, y: 6 }] });
+  await driver.input({ type: 'touch', phase: 'end', points: [{ id: 1, x: 5, y: 6 }] });
+  await driver.input({ type: 'text', text: 'привет' });
+  await driver.input({ type: 'key', key: 'Enter', modifiers: 0 });
+  assert.deepEqual(links[0]!.calls.slice(before), [
+    'Input.dispatchMouseEvent @S1',
+    'Input.dispatchMouseEvent @S1',
+    'Input.dispatchMouseEvent @S1',
+    'Input.dispatchMouseEvent @S1',
+    'Input.dispatchMouseEvent @S1',
+    'Input.insertText @S1',
+    'Input.dispatchKeyEvent @S1',
+    'Input.dispatchKeyEvent @S1',
+  ]);
+  for (const title of ['Scroll', 'Tap', 'Release', 'Type', 'Key']) assert.equal(fake.count(`call ${title}`), 0, `${title} did not go through the REPL`);
+
+  await f.stop();
+  // The fake REPL has no mouse: the call reaching it is what counts here.
+  await driver.input({ type: 'scroll', x: 10, y: 20, dx: 0, dy: 120 }).catch(() => {});
+  await waitFor(t, () => fake.count('call Scroll') === 1, 'not cast: the REPL scrolls', 2000);
+});
+
 test('status follows the connection, and a pending Allow gets a reminder in the log', async (t) => {
   let accept!: (l: FakeLink) => void;
   const log: string[] = [];
