@@ -46,6 +46,9 @@ const invalidRequests = [
   ['nav.suggest', { q: 'x'.repeat(201) }],
   ['nav.suggest', { q: 'git', limit: 0 }],
   ['nav.suggest', { q: 'git', limit: 2.5 }],
+  ['bookmarks.list', { profileId: 5 }],
+  ['bookmarks.list', { profileId: '' }],
+  ['bookmarks.list', { profileId: '../Default' }],
   ['agent.sessions', { offset: 0.5 }],
   ['agent.sessions', { limit: Infinity }],
 ] as const;
@@ -59,6 +62,7 @@ for (const [type, params] of invalidRequests) {
     }
     t.mock.method(hub.history, 'page', dispatch);
     t.mock.method(hub.suggester, 'suggest', dispatch);
+    t.mock.method(hub.suggester, 'bookmarkTree', dispatch);
     t.mock.method((hub as unknown as { profiles: { list: () => unknown } }).profiles, 'list', dispatch);
     await assert.rejects(hub.handlers[type](client, params as never), { code: 'bad_request' });
   });
@@ -87,4 +91,20 @@ test('nav.suggest asks the suggester for the streamed profile, 8 rows by default
   assert.deepEqual(await hub.handlers['nav.suggest'](client, { q: 'git' }), { items: [{ url: 'https://github.com/', title: 'GitHub', source: 'history' }] });
   await hub.handlers['nav.suggest'](client, { q: 'git', limit: 3 });
   assert.deepEqual(calls, [['work-id', 'git', 8], ['work-id', 'git', 3]]);
+});
+
+test('bookmarks.list reads the streamed profile by default and any profile asked for, without switching the stream', async (t) => {
+  const hub = testHub(t);
+  (hub as unknown as { browserProfileId: string }).browserProfileId = 'work-id';
+  const asked: (string | null)[] = [];
+  const tree = [{ id: '1', title: 'Bookmarks bar', children: [{ id: '2', title: 'Jira', url: 'https://jira.example.com/' }] }];
+  t.mock.method(hub.suggester, 'bookmarkTree', (id: string | null) => {
+    asked.push(id);
+    return id === 'work-id' ? tree : [];
+  });
+  const switchProfile = t.mock.method(hub as unknown as { switchProfile: () => Promise<void> }, 'switchProfile', async () => {});
+  assert.deepEqual(await hub.handlers['bookmarks.list'](client, {}), { profileId: 'work-id', roots: tree });
+  assert.deepEqual(await hub.handlers['bookmarks.list'](client, { profileId: 'home-id' }), { profileId: 'home-id', roots: [] });
+  assert.deepEqual(asked, ['work-id', 'home-id']);
+  assert.equal(switchProfile.mock.callCount(), 0);
 });

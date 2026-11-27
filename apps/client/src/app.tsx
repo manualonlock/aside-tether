@@ -4,6 +4,7 @@ import { BridgeConnection, connMessage, type ConnState } from './net/connection.
 import { appendAgentEvent, applyAgentState, approvalBanner, approvalKey, type RunState } from './state/agent-events.ts';
 import { useAgentOptions, useRunPrefs } from './state/options.ts';
 import { caughtUp, noSwitch, passingThrough, sessionProfilePlan, switchTo, type ProfileSwitches } from './state/profile.ts';
+import type { TabSheetMode } from './state/bookmarks.ts';
 import { agentTab } from './state/tab-sheet.ts';
 import { tokenFromHash } from './state/token.ts';
 import { fpsOverlay, loadSharpness, loadShowFps, saveSharpness, saveShowFps, streamDpr, streamStats, videoSetting, type Sharpness } from './state/settings.ts';
@@ -110,6 +111,7 @@ function Remote({ token, onUnauthorized }: { token: string; onUnauthorized: () =
   /** What the bridge sends this socket now (a new socket starts with JPEG). */
   const bridgeCodec = useRef<VideoCodec>('jpeg');
   const [showTabs, setShowTabs] = useState(false);
+  const [tabSheetMode, setTabSheetMode] = useState<TabSheetMode>('tabs');
   const [showSettings, setShowSettings] = useState(false);
   const [showFps, setShowFps] = useState(loadShowFps);
   const [sharpness, setSharpness] = useState(loadSharpness);
@@ -389,6 +391,20 @@ function Remote({ token, onUnauthorized }: { token: string; onUnauthorized: () =
     }
   };
 
+  // "+ New" in the tab sheet, or a bookmark: a new tab in the streamed profile, then stream it.
+  const openNewTab = (url?: string) => {
+    setBusy('new-tab');
+    setView(bump(view.current));
+    const gen = view.current.gen;
+    void conn
+      .request('tabs.create', url ? { url } : {})
+      .then((t) => startView(t.id, gen), (e) => notify(e.message))
+      .finally(() => {
+        setBusy(null);
+        setShowTabs(false);
+      });
+  };
+
   const approval = approvalBanner(runState?.pendingApprovals);
   const approvalId = approvalKey(runState?.pendingApprovals);
 
@@ -501,18 +517,11 @@ function Remote({ token, onUnauthorized }: { token: string; onUnauthorized: () =
           }}
           onClose={(id) => void conn.request('tabs.close', { tabId: id }).catch((e) => notify(e.message))}
           onHint={notify}
-          onNew={() => {
-            setBusy('new-tab');
-            setView(bump(view.current));
-            const gen = view.current.gen;
-            void conn
-              .request('tabs.create', {})
-              .then((t) => startView(t.id, gen), (e) => notify(e.message))
-              .finally(() => {
-                setBusy(null);
-                setShowTabs(false);
-              });
-          }}
+          mode={tabSheetMode}
+          onMode={setTabSheetMode}
+          loadBookmarks={(profileId) => conn.request('bookmarks.list', profileId ? { profileId } : {}).then((r) => r.roots)}
+          onOpenUrl={(url) => openNewTab(url)}
+          onNew={() => openNewTab()}
         />
       )}
       {showSettings && (

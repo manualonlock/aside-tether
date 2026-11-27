@@ -294,6 +294,13 @@ svg { display: block; flex: none; }
 .segmented button.on { background: var(--raised); color: var(--text); font-weight: 500; box-shadow: var(--shadow); }
 .tabsheet .segmented { margin: 0 4px 10px; }
 .tabsheet .agent-tab { margin: 0 4px 10px; }
+.sheet-mode { display: flex; gap: 14px; }
+.sheet-mode button { font-size: 17px; font-weight: 400; letter-spacing: -0.01em; color: var(--faint); padding: 2px 0; }
+.sheet-mode button.on { color: var(--text); font-weight: 500; }
+.bookmarks .crumb { display: flex; align-items: center; gap: 6px; width: 100%; padding: 4px 10px 8px; color: var(--muted); font-size: 14px; min-width: 0; text-align: left; }
+.bookmarks .crumb strong { font-weight: 500; color: var(--text); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.bookmarks .crumb span { white-space: nowrap; }
+.folder-icon { display: inline-flex; width: 16px; justify-content: center; color: var(--muted); flex: none; }
 .video-stats { margin: 0; font-size: 12px; text-align: center; font-variant-numeric: tabular-nums; }
 
 /* Settings sheet */

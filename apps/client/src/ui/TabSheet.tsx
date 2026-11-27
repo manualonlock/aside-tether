@@ -1,6 +1,8 @@
-import type { AgentOptions, TabInfo } from '@aside-tether/protocol';
+import type { AgentOptions, BookmarkNode, TabInfo } from '@aside-tether/protocol';
+import { bookmarksProfile, type TabSheetMode } from '../state/bookmarks.ts';
 import { profileLabel } from '../state/options.ts';
 import { CLOSE_HINT, closeAction, profileButton } from '../state/tab-sheet.ts';
+import { BookmarkList } from './BookmarkList.tsx';
 import { IconClose, IconPlus } from './icons.tsx';
 import { Favicon } from './tabs.tsx';
 
@@ -15,6 +17,12 @@ interface Props {
   /** Tab a live agent run works in (null = none here): offered as "Show agent's tab". */
   agentTabId: string | null;
   busy: 'new-tab' | 'profile' | null;
+  /** Open tabs or the profile's bookmarks; the profile picker drives both. */
+  mode: TabSheetMode;
+  onMode: (mode: TabSheetMode) => void;
+  loadBookmarks: (profileId: string | null) => Promise<BookmarkNode[]>;
+  /** Open a bookmark in a new tab of the streamed profile. */
+  onOpenUrl: (url: string) => void;
   onProfile: (id: string) => void;
   onActivate: (id: string) => void;
   onClose: (id: string) => void;
@@ -24,12 +32,18 @@ interface Props {
   onDismiss: () => void;
 }
 
-export function TabSheet({ tabs, currentTabId, opts, profileId, pendingProfileId, agentTabId, busy, onProfile, onActivate, onClose, onHint, onNew, onDismiss }: Props) {
+export function TabSheet({ tabs, currentTabId, opts, profileId, pendingProfileId, agentTabId, busy, mode, onMode, loadBookmarks, onOpenUrl, onProfile, onActivate, onClose, onHint, onNew, onDismiss }: Props) {
   return (
     <div class="scrim" onClick={onDismiss}>
-      <section class="sheet tabsheet" role="dialog" aria-label="Tabs" onClick={(e) => e.stopPropagation()}>
+      <section class="sheet tabsheet" role="dialog" aria-label={mode === 'tabs' ? 'Tabs' : 'Bookmarks'} onClick={(e) => e.stopPropagation()}>
         <div class="sheet-head">
-          <h2>Tabs</h2>
+          <div class="sheet-mode" role="tablist" aria-label="List">
+            {(['tabs', 'bookmarks'] as const).map((m) => (
+              <button key={m} role="tab" aria-selected={mode === m} class={mode === m ? 'on' : ''} onClick={() => onMode(m)}>
+                {m === 'tabs' ? 'Tabs' : 'Bookmarks'}
+              </button>
+            ))}
+          </div>
           <button class="pill" onClick={onNew} disabled={busy !== null}>
             {busy === 'new-tab' ? (
               'Opening…'
@@ -59,13 +73,15 @@ export function TabSheet({ tabs, currentTabId, opts, profileId, pendingProfileId
             })}
           </div>
         )}
-        {busy !== 'profile' && agentTabId && agentTabId !== currentTabId && (
+        {mode === 'tabs' && busy !== 'profile' && agentTabId && agentTabId !== currentTabId && (
           <button class="pill small ghost agent-tab" onClick={() => onActivate(agentTabId)}>
             Show agent's tab
           </button>
         )}
         {busy === 'profile' ? (
           <p class="muted center">Switching profile…</p>
+        ) : mode === 'bookmarks' ? (
+          <BookmarkList profileId={bookmarksProfile(profileId, pendingProfileId)} load={loadBookmarks} onOpen={onOpenUrl} onError={onHint} />
         ) : (
           <ul>
             {tabs.map((t) => (
