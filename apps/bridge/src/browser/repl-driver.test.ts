@@ -186,3 +186,21 @@ test('a failed history read after a URL change reports unknown, not the old page
   assert.equal(next?.canGoBack, true);
   assert.equal(next?.canGoForward, true);
 });
+
+test('a capture taken before a resize is dropped, not labelled with the new size', { timeout: 5000 }, async (t) => {
+  const { fake, driver } = setup(t);
+  const frames: { label: string; picture: string }[] = [];
+  driver.on('frame', (f) => frames.push({ label: `${f.viewport.width}x${f.viewport.height}`, picture: f.data.toString().split(' ')[1]! }));
+  await driver.connect();
+  await driver.startStream(stream);
+  driver.setFrameDemand(true);
+  await waitFor(t, () => frames.length > 0, 'first frame', 2000);
+  fake.command('slow-shot');
+  await waitFor(t, () => fake.count('slow shot 390x700') === 1, 'a capture at the old size is in flight', 2000);
+  const resized = driver.updateViewport({ ...viewport, width: 360, height: 640 });
+  await resized;
+  await waitFor(t, () => frames.some((f) => f.label === '360x640'), 'frames at the new size', 2000);
+  driver.setFrameDemand(false);
+  for (const f of frames) assert.equal(f.label, f.picture, 'every frame is labelled with the size it shows');
+  assert.equal(frames.filter((f) => f.picture === '390x700').length, frames.findIndex((f) => f.label === '360x640'), 'old-size frames only before the first new one');
+});

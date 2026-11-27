@@ -1,0 +1,324 @@
+import assert from 'node:assert/strict';
+import { EventEmitter } from 'node:events';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { test, type TestContext } from 'node:test';
+import { setTimeout as sleep } from 'node:timers/promises';
+import { BinKind, Codec, FrameFlags, decodeFrame, encodeFrame, type ServerMessage, type Viewport } from '@aside-tether/protocol';
+import type { BrowserDriver, DriverEvents, RawFrame, StreamOptions } from '../browser/driver.ts';
+import type { Config } from '../config.ts';
+import type { ClientSession } from './client-session.ts';
+import { FramePump } from './frame-pump.ts';
+import { H264Encoder, type EncodedUnit, type FrameEncoder } from './h264-encoder.ts';
+import { alive, nalTypes, needsFfmpeg, probeSize, testJpegs } from './h264-testkit.ts';
+import { Hub, type HubDeps } from './hub.ts';
+
+const vpA: Viewport = { width: 390, height: 700, dpr: 2, mobile: true };
+const vpB: Viewport = { width: 360, height: 640, dpr: 2, mobile: true };
+
+class FakeDriver extends EventEmitter<DriverEvents> {
+  kind = 'repl' as const;
+  capabilities = { driver: 'repl' as const, touch: false, dialogs: false, mobileEmulation: false, maxFps: 15, agent: true };
+  async startStream(opts: StreamOptions): Promise<{ tabId: string }> {
+    return { tabId: opts.tabId ?? '1' };
+  }
+  async updateViewport(): Promise<void> {}
+  async stopStream(): Promise<void> {}
+  async close(): Promise<void> {}
+  setFrameDemand(): void {}
+}
+
+type Meta = { streamId: number; seq: number; viewport: { width: number; height: number }; captureTs: number; flags: number };
+
+/** Records what the hub asks of the encoder; `unit()` plays ffmpeg's output. */
+class FakeEncoder implements FrameEncoder<Meta> {
+  pushes: Meta[] = [];
+  keyRequests: ('now' | 'throttled')[] = [];
+  stops = 0;
+  running = false;
+  private emitted = 0;
+  private onUnit: (u: EncodedUnit<Meta>) => void;
+  constructor(onUnit: (u: EncodedUnit<Meta>) => void) {
+    this.onUnit = onUnit;
+  }
+  push(_jpeg: Buffer, meta: Meta): void {
+    this.running = true;
+    this.pushes.push(meta);
+  }
+  requestKeyframe(throttled = false, _reason?: string): void {
+    this.keyRequests.push(throttled ? 'throttled' : 'now');
+  }
+  async stop(): Promise<void> {
+    this.running = false;
+    this.stops++;
+  }
+  get inside(): number {
+    return Math.max(0, this.pushes.length - this.emitted);
+  }
+  unit(meta: Meta, key: boolean, epochStart = key): void {
+    this.emitted++;
+    this.onUnit({ data: Buffer.from([0, 0, 0, 1, key ? 0x65 : 0x41, meta.seq]), key, epochStart, epoch: 1, size: { width: 780, height: 1400 }, meta });
+  }
+}
+
+type Phone = ClientSession & { sent: ServerMessage[]; frames: Uint8Array[] };
+
+function testHub(t: TestContext, opts: { h264?: 'fake' | 'ffmpeg' | 'none'; window?: number } = {}) {
+  const asideHome = mkdtempSync(join(tmpdir(), 'tether-test-hub-h264-'));
+  let fake: FakeEncoder | null = null;
+  const deps: HubDeps = {};
+  if ((opts.h264 ?? 'fake') === 'fake') deps.h264Encoder = (onUnit) => (fake = new FakeEncoder(onUnit));
+  if (opts.h264 === 'ffmpeg') deps.h264Encoder = (onUnit) => new H264Encoder({ onUnit });
+  const hub = new Hub({ asideBin: join(asideHome, 'unused'), asideHome, asideProfile: null, jpegQuality: 60, maxFps: 24 } as Config, () => {}, deps);
+  const driver = new FakeDriver();
+  const internals = hub as unknown as { driver: BrowserDriver; driverStatus: string; wire(d: BrowserDriver): void };
+  internals.wire(driver as unknown as BrowserDriver);
+  internals.driver = driver as unknown as BrowserDriver;
+  internals.driverStatus = 'ready';
+  t.after(async () => {
+    await hub.shutdown();
+    rmSync(asideHome, { recursive: true, force: true });
+  });
+  const phone = (): Phone => {
+    const sent: ServerMessage[] = [];
+    const frames: Uint8Array[] = [];
+    const pump = new FramePump({ send: (bytes) => frames.push(bytes), bufferedAmount: () => 0 }, { maxInFlight: opts.window ?? 2 });
+    const s = { authed: true, viewing: false, viewport: null, codec: 'jpeg', sent, frames, pump, send: (m: ServerMessage) => sent.push(m), close: () => {} };
+    hub.add(s as unknown as ClientSession);
+    return s as unknown as Phone;
+  };
+  const frame = (data: Buffer = Buffer.from([0xff, 0xd8, 1, 2]), viewport = { width: vpA.width, height: vpA.height }, ts = 1000) => {
+    const f: RawFrame = { data, codec: Codec.Jpeg, viewport, ts };
+    driver.emit('frame', f);
+  };
+  return { hub, driver, phone, frame, encoder: () => fake, encoderInternal: () => (hub as unknown as { encoder: H264Encoder<Meta> | null }).encoder };
+}
+
+const decoded = (p: Phone) => p.frames.map((b) => decodeFrame(b));
+const ack = (hub: Hub, p: Phone, streamId: number, seq: number) => hub.onEvent(p, { t: 'frame.ack', streamId, seq });
+
+test('capabilities list h264 only when the bridge can encode it', (t) => {
+  assert.deepEqual(testHub(t, { h264: 'none' }).hub.capabilities.codecs, ['jpeg']);
+  assert.deepEqual(testHub(t).hub.capabilities.codecs, ['jpeg', 'h264']);
+});
+
+test('a JPEG and an H.264 viewer together: same stream, seq and viewport; JPEG bytes unchanged', async (t) => {
+  const { hub, phone, frame, encoder } = testHub(t);
+  const a = phone();
+  const b = phone();
+  const ra = await hub.handlers['view.start'](a, { tabId: '1', viewport: vpA });
+  const rb = await hub.handlers['view.start'](b, { viewport: vpA, codec: 'h264', join: true });
+  assert.deepEqual(ra, { streamId: 1, tabId: '1' }, 'a request without codec gets the old reply');
+  assert.deepEqual(rb, { streamId: 1, tabId: '1', joined: true, codec: 'h264' });
+
+  const jpeg = Buffer.from([0xff, 0xd8, 7, 7, 7]);
+  frame(jpeg, { width: 390, height: 700 }, 1234.5);
+  const expected = encodeFrame({ kind: BinKind.VideoFrame, codec: Codec.Jpeg, streamId: 1, seq: 1, viewportWidth: 390, viewportHeight: 700, flags: FrameFlags.StreamStart, captureTs: 1234.5 }, jpeg);
+  assert.deepEqual(a.frames, [expected], 'the JPEG viewer gets exactly the bytes it got before H.264 existed');
+  assert.deepEqual(b.frames, [], 'the H.264 viewer gets no JPEG');
+  const enc = encoder()!;
+  assert.deepEqual(enc.pushes, [{ streamId: 1, seq: 1, viewport: { width: 390, height: 700 }, captureTs: 1234.5, flags: FrameFlags.StreamStart }]);
+
+  enc.unit(enc.pushes[0]!, true);
+  assert.equal(a.frames.length, 1, 'the JPEG viewer gets no access unit');
+  const [au] = decoded(b);
+  assert.deepEqual(au!.header, { kind: 1, codec: Codec.H264, streamId: 1, seq: 1, viewportWidth: 390, viewportHeight: 700, flags: FrameFlags.StreamStart | FrameFlags.KeyFrame, captureTs: 1234.5 });
+  assert.deepEqual([...au!.payload], [0, 0, 0, 1, 0x65, 1]);
+
+  // Input from either phone is checked against the one shared stream.
+  assert.equal((hub as unknown as { acceptsInput(s: ClientSession, id: number): boolean }).acceptsInput(b, 1), true);
+});
+
+test('drop-until-key: a full window drops deltas until a keyframe and asks for one', async (t) => {
+  const { hub, phone, frame, encoder } = testHub(t);
+  const b = phone();
+  await hub.handlers['view.start'](b, { tabId: '1', viewport: vpA, codec: 'h264' });
+  frame();
+  const enc = encoder()!;
+  // Units that arrive faster than the window, whatever the cause (here played directly; normally
+  // the hub holds frames back before the encoder, so this is the safety net).
+  const meta = (seq: number) => ({ streamId: 1, seq, viewport: { width: 390, height: 700 }, captureTs: 1000, flags: 0 });
+  const [m1, m2, m3, m4, m5, m6] = [1, 2, 3, 4, 5, 6].map(meta);
+  enc.keyRequests = [];
+  enc.unit(m1!, true);
+  enc.unit(m2!, false);
+  enc.unit(m3!, false); // window (2) full: dropped, the chain is broken
+  assert.deepEqual(decoded(b).map((f) => f.header.seq), [1, 2]);
+  assert.deepEqual(enc.keyRequests, ['throttled']);
+  await ack(hub, b, 1, 2);
+  enc.unit(m4!, false); // room again, but 4 needs 3
+  assert.deepEqual(decoded(b).map((f) => f.header.seq), [1, 2]);
+  enc.unit(m5!, true, true);
+  enc.unit(m6!, false);
+  assert.deepEqual(decoded(b).map((f) => [f.header.seq, f.header.flags & FrameFlags.KeyFrame]), [[1, 2], [2, 0], [5, 2], [6, 0]]);
+});
+
+test('faster capture than the window: frames are skipped before the encoder, never mid-chain', async (t) => {
+  // CDP pushes 40+ fps; a phone acks ~2 frames per round trip. Dropping deltas after encoding would
+  // mean a keyframe wait (about 1 s) every time: the skip has to happen before the encoder.
+  const { hub, phone, frame, encoder } = testHub(t);
+  const b = phone();
+  await hub.handlers['view.start'](b, { tabId: '1', viewport: vpA, codec: 'h264' });
+  frame();
+  const enc = encoder()!;
+  enc.keyRequests = [];
+  enc.unit(enc.pushes[0]!, true); // seq 1 in flight
+  frame(); // seq 2: one slot left, nothing inside the encoder: encoded
+  frame(); // seq 3: the one slot is taken by seq 2 inside the encoder: held
+  enc.unit(enc.pushes[1]!, false); // seq 2 in flight: the window is full
+  frame(); // seq 4 replaces the held seq 3
+  assert.deepEqual(enc.pushes.map((m) => m.seq), [1, 2]);
+  await ack(hub, b, 1, 2);
+  assert.deepEqual(enc.pushes.map((m) => m.seq), [1, 2, 4], 'the newest held frame goes in on the ack');
+  enc.unit(enc.pushes[2]!, false);
+  assert.deepEqual(decoded(b).map((f) => f.header.seq), [1, 2, 4]);
+  assert.equal(b.pump.needKey, false, 'the chain never broke');
+  assert.deepEqual(enc.keyRequests, [], 'so no keyframe restart was asked for');
+});
+
+test('while a viewer waits for its keyframe, the encoder is not fed past its window either', async (t) => {
+  const { hub, phone, frame, encoder } = testHub(t);
+  const b = phone();
+  await hub.handlers['view.start'](b, { tabId: '1', viewport: vpA, codec: 'h264' });
+  for (let i = 0; i < 5; i++) frame(); // the viewer waits for a keyframe with an empty window (2)
+  const enc = encoder()!;
+  assert.deepEqual(enc.pushes.map((m) => m.seq), [1, 2], 'two frames fill the window; the rest wait');
+  enc.unit(enc.pushes[0]!, true);
+  enc.unit(enc.pushes[1]!, false);
+  await ack(hub, b, 1, 2);
+  assert.deepEqual(enc.pushes.map((m) => m.seq), [1, 2, 5], 'the newest waiting frame follows the ack');
+  enc.unit(enc.pushes[2]!, false);
+  assert.deepEqual(decoded(b).map((f) => f.header.seq), [1, 2, 5]);
+  assert.equal(b.pump.needKey, false, 'the chain that started with the keyframe holds');
+});
+
+test('a new encoder epoch makes every H.264 viewer wait for its keyframe', async (t) => {
+  const { hub, phone, frame, encoder } = testHub(t, { window: 10 });
+  const b = phone();
+  await hub.handlers['view.start'](b, { tabId: '1', viewport: vpA, codec: 'h264' });
+  for (let i = 0; i < 3; i++) frame();
+  const enc = encoder()!;
+  enc.unit(enc.pushes[0]!, true);
+  // ffmpeg restarted, and its IDR was lost on the way: the delta after it must not be decoded on top of seq 1.
+  enc.unit(enc.pushes[2]!, false, true);
+  assert.deepEqual(decoded(b).map((f) => f.header.seq), [1]);
+});
+
+test('the encoder runs only while an H.264 socket views', async (t) => {
+  const { hub, phone, frame, encoder } = testHub(t);
+  const a = phone();
+  const b = phone();
+  await hub.handlers['view.start'](a, { tabId: '1', viewport: vpA });
+  frame();
+  assert.equal(encoder(), null, 'JPEG-only: no encoder at all');
+
+  assert.deepEqual(await hub.handlers['view.codec'](b, { codec: 'h264' }), { streamId: 1, codec: 'h264' });
+  frame();
+  assert.equal(encoder(), null, 'a socket that does not view does not start it');
+  await hub.handlers['view.start'](b, { viewport: vpA, join: true });
+  assert.equal(b.codec, 'h264', 'a start without codec keeps the socket codec');
+  frame();
+  const enc = encoder()!;
+  assert.equal(enc.running, true);
+
+  await hub.onEvent(b, { t: 'view.stop' });
+  assert.equal(enc.running, false, 'stopped when the last H.264 viewer stops');
+  await hub.handlers['view.start'](b, { viewport: vpA, join: true });
+  frame();
+  assert.equal(enc.running, true);
+  hub.remove(b);
+  assert.equal(enc.running, false, 'stopped when the last H.264 viewer disconnects');
+  assert.equal(a.viewing, true);
+});
+
+test('view.codec switches one socket mid-stream; the stream and the other viewer stay', async (t) => {
+  const { hub, phone, frame, encoder } = testHub(t, { window: 10 });
+  const a = phone();
+  const b = phone();
+  await hub.handlers['view.start'](a, { tabId: '1', viewport: vpA });
+  await hub.handlers['view.start'](b, { viewport: vpA, join: true });
+  frame();
+  const startedBefore = [a.sent.length, b.sent.length];
+
+  assert.deepEqual(await hub.handlers['view.codec'](b, { codec: 'h264' }), { streamId: 1, codec: 'h264' });
+  frame();
+  const enc = encoder()!;
+  assert.equal(enc.pushes.length, 1, 'only the frame after the switch is encoded');
+  enc.unit(enc.pushes[0]!, true);
+  assert.deepEqual([a.sent.length, b.sent.length], startedBefore, 'no view.started for anyone');
+  assert.deepEqual(decoded(a).map((f) => [f.header.streamId, f.header.seq, f.header.codec]), [[1, 1, 1], [1, 2, 1]]);
+  assert.deepEqual(decoded(b).map((f) => [f.header.streamId, f.header.seq, f.header.codec]), [[1, 1, 1], [1, 2, 4]]);
+
+  // Back to JPEG: the latest frame comes at once, so the picture never waits for a capture.
+  assert.deepEqual(await hub.handlers['view.codec'](b, { codec: 'jpeg' }), { streamId: 1, codec: 'jpeg' });
+  assert.deepEqual(decoded(b).at(-1)!.header.codec, Codec.Jpeg);
+  assert.equal(decoded(b).at(-1)!.header.seq, 2);
+  assert.equal(enc.running, false);
+  await assert.rejects(hub.handlers['view.codec'](b, { codec: 'vp9' as 'h264' }), { code: 'bad_request' });
+});
+
+test('without H.264 support: view.start falls back to JPEG, view.codec is refused', async (t) => {
+  const { hub, phone } = testHub(t, { h264: 'none' });
+  const a = phone();
+  assert.deepEqual(await hub.handlers['view.start'](a, { tabId: '1', viewport: vpA, codec: 'h264' }), { streamId: 1, tabId: '1', codec: 'jpeg' });
+  await assert.rejects(hub.handlers['view.codec'](a, { codec: 'h264' }), { code: 'unsupported' });
+  assert.equal(a.codec, 'jpeg');
+});
+
+test('access units of a stream that ended are dropped; a new stream asks for a keyframe', async (t) => {
+  const { hub, phone, frame, encoder } = testHub(t, { window: 10 });
+  const b = phone();
+  await hub.handlers['view.start'](b, { tabId: '1', viewport: vpA, codec: 'h264' });
+  frame();
+  const enc = encoder()!;
+  enc.keyRequests = [];
+  await hub.onEvent(b, { t: 'view.resize', viewport: vpB });
+  assert.deepEqual(enc.keyRequests, ['now']);
+  enc.unit(enc.pushes[0]!, true); // encoded from stream 1, arrives during stream 2
+  assert.deepEqual(b.frames, []);
+  frame(undefined, { width: vpB.width, height: vpB.height });
+  enc.unit(enc.pushes[1]!, true);
+  assert.deepEqual(decoded(b).map((f) => [f.header.streamId, f.header.viewportWidth]), [[2, 360]]);
+});
+
+test('end to end with ffmpeg: keyframe first, restart on resize, no ffmpeg left after the last viewer', needsFfmpeg, async (t) => {
+  const { hub, phone, frame, encoderInternal } = testHub(t, { h264: 'ffmpeg', window: 100 });
+  const a = phone();
+  const b = phone();
+  await hub.handlers['view.start'](a, { tabId: '1', viewport: vpA });
+  await hub.handlers['view.start'](b, { viewport: vpA, join: true, codec: 'h264' });
+  const until = async (cond: () => boolean, what: string) => {
+    const end = Date.now() + 5000;
+    while (!cond()) {
+      assert.ok(Date.now() < end, what);
+      await sleep(10, undefined, { signal: t.signal });
+    }
+  };
+  for (const [i, jpeg] of testJpegs(780, 1400, 3).entries()) {
+    frame(jpeg, { width: 390, height: 700 }, 1000 + i);
+    await until(() => b.frames.length === i + 1, `access unit ${i + 1}`);
+  }
+  const first = decoded(b);
+  assert.deepEqual(first.map((f) => [f.header.streamId, f.header.seq, f.header.flags]), [[1, 1, FrameFlags.StreamStart | FrameFlags.KeyFrame], [1, 2, 0], [1, 3, 0]]);
+  assert.deepEqual(nalTypes(Buffer.from(first[0]!.payload)).slice(0, 2), [7, 8]);
+  assert.equal(probeSize(first.map((f) => Buffer.from(f.payload))), '780,1400');
+  assert.equal(a.frames.length, 3, 'the JPEG viewer got every frame too');
+  const pidA = encoderInternal()!.pid;
+
+  await hub.onEvent(a, { t: 'view.resize', viewport: vpB });
+  for (const [i, jpeg] of testJpegs(720, 1280, 2).entries()) {
+    frame(jpeg, { width: 360, height: 640 }, 2000 + i);
+    await until(() => b.frames.length === 4 + i, `access unit ${i + 1} after the resize`);
+  }
+  const after = decoded(b).slice(3);
+  assert.deepEqual(after.map((f) => [f.header.streamId, f.header.viewportWidth, f.header.flags & FrameFlags.KeyFrame]), [[2, 360, 2], [2, 360, 0]]);
+  assert.equal(probeSize(after.map((f) => Buffer.from(f.payload))), '720,1280');
+  const pidB = encoderInternal()!.pid;
+  assert.notEqual(pidB, pidA);
+  await until(() => !alive(pidA), 'the old ffmpeg exits');
+
+  hub.remove(b);
+  await until(() => !alive(pidB), 'no ffmpeg left after the last H.264 viewer leaves');
+  assert.equal(encoderInternal()!.running, false);
+});

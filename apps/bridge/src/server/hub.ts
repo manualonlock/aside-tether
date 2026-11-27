@@ -1,5 +1,6 @@
 import {
   BinKind,
+  Codec,
   FrameFlags,
   encodeFrame,
   type Capabilities,
@@ -11,6 +12,7 @@ import {
   type RequestType,
   type ServerMessage,
   type TabInfo,
+  type VideoCodec,
   type Viewport,
 } from '@aside-tether/protocol';
 import { AsideAgent } from '../agent/aside-agent.ts';
@@ -21,14 +23,24 @@ import type { Config } from '../config.ts';
 import type { BrowserDriver, RawFrame } from '../browser/driver.ts';
 import { connectDriver } from '../browser/select.ts';
 import { RequestError, type ClientSession } from './client-session.ts';
+import { H264Encoder, ffmpegHasH264, type EncodedUnit, type FrameEncoder } from './h264-encoder.ts';
 
 type Handlers = { [T in RequestType]: (s: ClientSession, p: RequestParams<T>) => Promise<RequestResult<T>> };
 type ValidatedProfile = { profileId: string; order: number };
+/** The JPEG frame an H.264 access unit was encoded from: its header fields carry over. */
+type FrameMeta = { streamId: number; seq: number; viewport: { width: number; height: number }; captureTs: number; flags: number };
+type EncoderFactory = (onUnit: (unit: EncodedUnit<FrameMeta>) => void) => FrameEncoder<FrameMeta>;
+
+export interface HubDeps {
+  /** H.264 encoder to use instead of looking for ffmpeg (tests). */
+  h264Encoder?: EncoderFactory;
+}
 
 const AGENT_STATE_POLL_MS = 2_000;
 /** A cached running set younger than this may go into a snapshot; older ones wait for a fresh read. */
 const AGENT_STATE_FRESH_MS = 2 * AGENT_STATE_POLL_MS;
 const NOT_RUNNING_MSG = 'Session is not running — send it as a follow-up';
+const STATS_EVERY_MS = 5_000;
 
 /**
  * Process-wide state: one browser driver, one agent wrapper, many phone sockets.
@@ -36,6 +48,8 @@ const NOT_RUNNING_MSG = 'Session is not running — send it as a follow-up';
  * joins a stream another phone views. The viewport belongs to the phone that last started it
  * explicitly and passes to a remaining viewer when that phone stops viewing;
  * each socket gets its own FramePump so one slow phone cannot slow the others.
+ * Each socket also picks its codec: JPEG frames go out as captured; H.264 sockets share one
+ * encoder that runs only while at least one of them views, and get the same stream, seq and viewport.
  */
 export class Hub {
   readonly cfg: Config;
@@ -80,6 +94,17 @@ export class Hub {
   private keyboardStreamId = 0;
   private keyboardReady = false;
   private demandTimer: NodeJS.Timeout | undefined;
+  /** Set when H.264 is available (TETHER_H264=1 and ffmpeg with libx264, or a test encoder). */
+  private makeEncoder: EncoderFactory | null;
+  private encoder: FrameEncoder<FrameMeta> | null = null;
+  /**
+   * Newest frame held back from the encoder because an H.264 viewer had no room: a delta that does
+   * not fit costs a keyframe wait, a frame skipped before encoding costs nothing. It goes in on the
+   * next ack, so a page that stops painting still shows its last picture.
+   */
+  private h264Held: { jpeg: Buffer; meta: FrameMeta } | null = null;
+  private dropLoggedAt = 0;
+  private statsTimer: NodeJS.Timeout | null = null;
 
   private tabs: TabInfo[] = [];
   private page: PageState | null = null;
@@ -89,9 +114,10 @@ export class Hub {
   /** Sessions that asked for the view and did not stop it since: only for these a pending start counts. */
   private wantsView = new WeakSet<ClientSession>();
 
-  constructor(cfg: Config, log: (m: string) => void) {
+  constructor(cfg: Config, log: (m: string) => void, deps: HubDeps = {}) {
     this.cfg = cfg;
     this.log = log;
+    this.makeEncoder = deps.h264Encoder ?? null;
     this.agent = new AsideAgent({ asideBin: cfg.asideBin, profile: cfg.asideProfile, asideHome: cfg.asideHome });
     this.agent.on('event', (event) => {
       this.broadcast({ t: 'agent.event', event });
@@ -107,23 +133,47 @@ export class Hub {
   }
 
   start(): void {
+    if (this.cfg.h264 && !this.makeEncoder) {
+      if (ffmpegHasH264(this.cfg.ffmpegBin)) {
+        const ffmpeg = this.cfg.ffmpegBin;
+        this.makeEncoder = (onUnit) => new H264Encoder({ onUnit, ffmpeg, log: this.log });
+        this.log('h264: available (ffmpeg with libx264)');
+      } else this.log(`h264: TETHER_H264=1 but ${this.cfg.ffmpegBin} with libx264 was not found; JPEG only`);
+    }
     this.skills.start();
     void this.connectLoop();
+    // What each phone actually got: the numbers for comparing codecs and networks (M4a phase 3).
+    this.statsTimer = setInterval(() => this.logVideoStats(STATS_EVERY_MS), STATS_EVERY_MS);
+    this.statsTimer.unref();
+  }
+
+  private logVideoStats(periodMs: number): void {
+    let n = 0;
+    for (const s of this.sessions) {
+      n++;
+      const st = s.pump.takeStats();
+      if (!s.viewing || st.frames === 0) continue;
+      const sec = periodMs / 1000;
+      this.log(`video phone ${n}: ${s.codec ?? 'jpeg'} · ${(st.frames / sec).toFixed(1)} fps sent · ${Math.round((st.bytes * 8) / sec / 1000)} kbit/s · ${st.dropped} dropped`);
+    }
   }
 
   async shutdown(): Promise<void> {
     this.closing = true;
+    if (this.statsTimer) clearInterval(this.statsTimer);
     this.settleProfileWaiters(new RequestError('driver_unavailable', 'bridge is shutting down'));
     this.refreshDemand();
     this.syncAgentPoll();
     this.skills.stop();
     for (const s of this.sessions) s.close('shutdown');
+    await this.encoder?.stop();
     await this.agent.shutdown();
     await this.driver?.close().catch(() => {});
   }
 
   get capabilities(): Capabilities {
-    return this.driver?.capabilities ?? { driver: 'repl', touch: false, dialogs: false, mobileEmulation: false, maxFps: 0, agent: true };
+    const caps = this.driver?.capabilities ?? { driver: 'repl', touch: false, dialogs: false, mobileEmulation: false, maxFps: 0, agent: true };
+    return { ...caps, codecs: this.makeEncoder ? ['jpeg', 'h264'] : ['jpeg'] };
   }
 
   get agentPollActive(): boolean {
@@ -138,16 +188,19 @@ export class Hub {
   }
 
   onClientAuthed(): void {
+    this.log(`phone connected (${this.sessions.size} socket${this.sessions.size === 1 ? '' : 's'})`);
     this.syncAgentPoll();
     if (this.hasAuthedClient()) void this.refreshAgentState();
   }
 
   remove(s: ClientSession): void {
+    if (s.authed) this.log(`phone disconnected${s.viewing ? ' while viewing' : ''}`);
     this.sessions.delete(s);
     this.awaitingAgentState.delete(s);
     this.syncAgentPoll();
     this.wantsView.delete(s);
     this.refreshDemand();
+    this.syncEncoder();
     if (![...this.sessions].some((x) => x.viewing)) void this.driver?.stopStream().catch(() => {});
     void this.handOverViewport(s).catch(() => {});
   }
@@ -193,6 +246,8 @@ export class Hub {
   readonly handlers: Handlers = this.withInputTransitions({
     'view.start': async (s, p) => {
       const d = this.mustDriver();
+      const codec = this.pickCodec(p.codec ?? s.codec);
+      const codecReply = p.codec !== undefined ? { codec } : {};
       const viewport = sanitizeViewport(p.viewport);
       s.viewport = viewport;
       this.wantsView.add(s);
@@ -201,11 +256,14 @@ export class Hub {
         // it joins that stream as it is (tab and viewport).
         s.viewing = true;
         this.lostView.delete(s);
+        this.setCodec(s, codec);
         s.pump.reset(this.streamId);
         s.send({ t: 'view.started', streamId: this.streamId, tabId: this.streamTabId, viewport: this.viewport });
-        if (this.lastFrame) s.pump.offer(this.streamId, this.seq, this.lastFrame);
+        if (codec === 'h264') this.encoder?.requestKeyframe(false, 'viewer joined');
+        else if (this.lastFrame) s.pump.offer(this.streamId, this.seq, this.lastFrame);
         this.refreshDemand();
-        return { streamId: this.streamId, tabId: this.streamTabId, joined: true };
+        this.syncEncoder();
+        return { streamId: this.streamId, tabId: this.streamTabId, joined: true, ...codecReply };
       }
       let tabId: string;
       try {
@@ -228,13 +286,29 @@ export class Hub {
         // stays stopped. Phones that still watch follow the shared stream; for nobody it is stopped.
         if ([...this.sessions].some((x) => x.viewing)) this.beginStream(tabId);
         else await d.stopStream().catch(() => {});
-        return { streamId: this.streamId, tabId };
+        return { streamId: this.streamId, tabId, ...codecReply };
       }
       s.viewing = true;
       this.lostView.delete(s);
       this.viewportOwner = s;
+      this.setCodec(s, codec);
       this.beginStream(tabId, s);
-      return { streamId: this.streamId, tabId };
+      this.syncEncoder();
+      return { streamId: this.streamId, tabId, ...codecReply };
+    },
+    'view.codec': async (s, p) => {
+      if (p.codec !== 'jpeg' && p.codec !== 'h264') throw new RequestError('bad_request', 'codec must be jpeg or h264');
+      if (p.codec === 'h264' && !this.makeEncoder) throw new RequestError('unsupported', 'This bridge cannot send H.264 (TETHER_H264=1 and ffmpeg with libx264 are needed).');
+      if ((s.codec ?? 'jpeg') !== p.codec) {
+        // Only this socket changes: the shared stream, its id and the other viewers stay as they are.
+        this.setCodec(s, p.codec);
+        s.pump.reset(this.streamId);
+        if (s.viewing && p.codec === 'h264') this.encoder?.requestKeyframe(false, 'viewer switched to h264');
+        else if (s.viewing && this.lastFrame) s.pump.offer(this.streamId, this.seq, this.lastFrame);
+        this.refreshDemand();
+        this.syncEncoder();
+      }
+      return { streamId: this.streamId, codec: p.codec };
     },
     nav: async (_s, p) => this.mustDriver().navigate(p.action, p.url),
     'tabs.list': async () => (this.tabs = await this.mustDriver().listTabs()),
@@ -451,16 +525,19 @@ export class Hub {
         return;
       }
       case 'view.stop':
+        if (s.viewing) this.log('a phone stopped viewing (app in the background)');
         s.viewing = false;
         this.lostView.delete(s);
         this.wantsView.delete(s);
         s.send({ t: 'view.stopped', streamId: this.streamId, reason: 'client' });
+        this.syncEncoder();
         if (![...this.sessions].some((x) => x.viewing)) await d?.stopStream();
         else await this.handOverViewport(s);
         this.refreshDemand();
         return;
       case 'frame.ack':
         s.pump.ack(msg.streamId, msg.seq);
+        if (s.codec === 'h264') this.feedEncoder();
         this.refreshDemand();
         return;
       case 'input.touch':
@@ -625,13 +702,17 @@ export class Hub {
       this.keyboardStreamId = this.streamId;
       this.keyboardReady = false;
     }
+    this.log(`stream ${this.streamId}: tab ${tabId.slice(0, 8)} at ${this.viewport?.width}x${this.viewport?.height}`);
     this.streamTabId = tabId;
     this.freshStream = true;
+    this.h264Held = null;
     for (const s of this.sessions) {
       if (!s.viewing) continue;
       s.pump.reset(this.streamId);
       s.send({ t: 'view.started', streamId: this.streamId, tabId, viewport: this.viewport!, ...(byOther && s !== by ? { byOther: true as const } : {}) });
     }
+    // H.264 viewers decode the new stream from its first frame on.
+    this.encoder?.requestKeyframe(false, 'new stream');
     this.refreshDemand();
   }
 
@@ -654,6 +735,7 @@ export class Hub {
   }
 
   private endStream(reason: 'tab_closed' | 'driver_lost'): void {
+    this.log(`stream ${this.streamId} ended: ${reason}`);
     for (const s of this.sessions) {
       if (!s.viewing) continue;
       s.viewing = false;
@@ -664,6 +746,7 @@ export class Hub {
     this.lastFrame = null;
     this.viewportOwner = null;
     this.refreshDemand();
+    this.syncEncoder();
     // Dialogs of a closed tab or a dead driver can no longer be answered (and their ids are reused).
     for (const id of [...this.dialogs.keys()]) this.closeDialog(id);
   }
@@ -674,6 +757,7 @@ export class Hub {
 
   private onFrame(f: RawFrame): void {
     this.frameViewport = f.viewport;
+    const flags = this.freshStream ? FrameFlags.StreamStart : 0;
     const bytes = encodeFrame(
       {
         kind: BinKind.VideoFrame,
@@ -682,7 +766,7 @@ export class Hub {
         seq: ++this.seq,
         viewportWidth: f.viewport.width,
         viewportHeight: f.viewport.height,
-        flags: this.freshStream ? FrameFlags.StreamStart : 0,
+        flags,
         captureTs: f.ts,
       },
       f.data,
@@ -690,8 +774,95 @@ export class Hub {
     this.freshStream = false;
     this.keyboardReady = true;
     if (this.streamTabId !== null) this.lastFrame = bytes;
-    for (const s of this.sessions) if (s.viewing) s.pump.offer(this.streamId, this.seq, bytes);
+    let h264 = false;
+    for (const s of this.sessions) {
+      if (!s.viewing) continue;
+      if (s.codec === 'h264') h264 = true;
+      else s.pump.offer(this.streamId, this.seq, bytes);
+    }
+    if (h264 && f.codec === Codec.Jpeg && this.makeEncoder) {
+      this.h264Held = { jpeg: f.data, meta: { streamId: this.streamId, seq: this.seq, viewport: f.viewport, captureTs: f.ts, flags } };
+      this.feedEncoder();
+    }
     this.refreshDemand();
+  }
+
+  /**
+   * Encode the held frame if every H.264 viewer has a free slot for it, counting the frames still
+   * inside the encoder. Also for viewers waiting for a keyframe: frames encoded past their window
+   * while they wait come out right behind the keyframe, do not fit, and break the new chain at once.
+   */
+  private feedEncoder(): void {
+    const held = this.h264Held;
+    if (!held || !this.makeEncoder) return;
+    if (held.meta.streamId !== this.streamId) return void (this.h264Held = null);
+    this.encoder ??= this.makeEncoder((unit) => this.onUnit(unit));
+    const inside = this.encoder.inside;
+    const now = Date.now();
+    for (const s of this.sessions) {
+      if (s.viewing && s.codec === 'h264' && s.pump.slots(now) <= inside) return;
+    }
+    this.h264Held = null;
+    this.encoder.push(held.jpeg, held.meta);
+  }
+
+  /** An access unit from the encoder: same stream, seq, viewport and capture time as its JPEG. */
+  private onUnit(u: EncodedUnit<FrameMeta>): void {
+    const m = u.meta;
+    // Encoded from a stream that has ended since (tab switch, resize): its viewers moved on.
+    if (this.closing || m.streamId !== this.streamId || this.streamTabId === null) return;
+    const viewers = [...this.sessions].filter((s) => s.viewing && s.codec === 'h264');
+    if (!viewers.length) return;
+    // A new encoder process: what follows refers only to its own IDR, not to what viewers have.
+    if (u.epochStart) for (const s of viewers) s.pump.requireKey();
+    const bytes = encodeFrame(
+      {
+        kind: BinKind.VideoFrame,
+        codec: Codec.H264,
+        streamId: m.streamId,
+        seq: m.seq,
+        viewportWidth: m.viewport.width,
+        viewportHeight: m.viewport.height,
+        flags: m.flags | (u.key ? FrameFlags.KeyFrame : 0),
+        captureTs: m.captureTs,
+      },
+      u.data,
+    );
+    let starved = false;
+    for (const s of viewers) {
+      const before = s.pump.state;
+      const wasSynced = !s.pump.needKey;
+      s.pump.offer(m.streamId, m.seq, bytes, u.key);
+      if (!s.pump.needKey) continue;
+      starved = true;
+      const now = Date.now();
+      if (wasSynced && now - this.dropLoggedAt > 1000) {
+        // Diagnostics for M4a phase 3: why a viewer that was in sync had to break its chain.
+        this.dropLoggedAt = now;
+        this.log(`h264: dropped seq ${m.seq} (${u.data.length} B) for a viewer: in flight ${before.inFlight}, socket buffer ${Math.round(before.buffered / 1024)} KB, encoder inside ${this.encoder?.inside ?? 0}`);
+      }
+    }
+    // A viewer had to drop a frame (or still waits for its first keyframe): restart, at most once a second.
+    if (starved) this.encoder?.requestKeyframe(true, 'a viewer dropped a frame');
+    this.refreshDemand();
+  }
+
+  /** For view.start: H.264 only when this bridge can encode it, JPEG otherwise. */
+  private pickCodec(requested: unknown): VideoCodec {
+    if (requested === undefined || requested === 'jpeg') return 'jpeg';
+    if (requested !== 'h264') throw new RequestError('bad_request', 'codec must be jpeg or h264');
+    return this.makeEncoder ? 'h264' : 'jpeg';
+  }
+
+  private setCodec(s: ClientSession, codec: VideoCodec): void {
+    s.codec = codec;
+    s.pump.setKeyed(codec === 'h264');
+  }
+
+  /** ffmpeg runs only while at least one H.264 socket views. */
+  private syncEncoder(): void {
+    if (!this.encoder?.running) return;
+    if (this.closing || ![...this.sessions].some((s) => s.viewing && s.codec === 'h264')) void this.encoder.stop();
   }
 
   private refreshDemand(): void {

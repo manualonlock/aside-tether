@@ -5,6 +5,11 @@
  * frame is parked and any older parked frame is dropped, so a slow phone always gets the
  * freshest picture instead of a growing backlog. The client acks after it has decoded and
  * painted a frame, which makes the window an end-to-end (network + decode) budget.
+ *
+ * Keyed mode (H.264): a delta frame needs every frame before it, so it can never be parked or
+ * replaced. When a delta does not fit, the pump drops it and every delta after it (`needKey`)
+ * until a keyframe arrives; the caller asks the encoder for one. Keyframes are parked latest-wins
+ * like JPEG frames. Acks and the window work exactly as in the default mode.
  */
 export interface PumpSink {
   send(bytes: Uint8Array): void;
@@ -13,7 +18,9 @@ export interface PumpSink {
 }
 
 export class FramePump {
-  readonly maxInFlight: number;
+  private window: number;
+  /** Keyed (H.264) frames are 5-10x smaller than JPEG: one more in flight costs little and lifts the fps cap. */
+  private keyedWindow: number;
   readonly maxBuffered: number;
   readonly ackTimeoutMs: number;
   private sink: PumpSink;
@@ -21,26 +28,57 @@ export class FramePump {
   private parked: { seq: number; bytes: Uint8Array } | null = null;
   private lastSentAt = 0;
   private streamId = -1;
+  private keyed = false;
+  /** Keyed mode: the chain is broken (or not started); deltas are dropped until a keyframe. */
+  needKey = true;
   dropped = 0;
+  private sent = { frames: 0, bytes: 0, dropped: 0 };
 
-  constructor(sink: PumpSink, opts: { maxInFlight?: number; maxBuffered?: number; ackTimeoutMs?: number } = {}) {
+  constructor(sink: PumpSink, opts: { maxInFlight?: number; keyedMaxInFlight?: number; maxBuffered?: number; ackTimeoutMs?: number } = {}) {
     this.sink = sink;
-    this.maxInFlight = opts.maxInFlight ?? 2;
+    this.window = opts.maxInFlight ?? 2;
+    this.keyedWindow = opts.keyedMaxInFlight ?? this.window;
     this.maxBuffered = opts.maxBuffered ?? 512 * 1024;
     this.ackTimeoutMs = opts.ackTimeoutMs ?? 2000;
   }
 
-  /** New stream: forget acks for the old one. */
+  /** New stream: forget acks for the old one. A keyed stream starts at a keyframe. */
   reset(streamId: number): void {
     this.streamId = streamId;
     this.inFlight = [];
     this.parked = null;
+    this.needKey = true;
+  }
+
+  /** Unacked frames allowed now: the window caps fps at about window / round trip. */
+  get maxInFlight(): number {
+    return this.keyed ? this.keyedWindow : this.window;
+  }
+
+  /** Switch between latest-wins (JPEG) and drop-until-keyframe (H.264). Call `reset` after it. */
+  setKeyed(keyed: boolean): void {
+    this.keyed = keyed;
+  }
+
+  /** Keyed mode: what follows does not continue the chain this socket has (a new encoder epoch). */
+  requireKey(): void {
+    this.needKey = true;
   }
 
   hasCapacity(now = Date.now()): boolean {
     // A lost ack must not wedge the stream forever.
     if (this.inFlight.length > 0 && now - this.lastSentAt > this.ackTimeoutMs) this.inFlight = [];
     return this.inFlight.length < this.maxInFlight && this.sink.bufferedAmount() < this.maxBuffered;
+  }
+
+  /** For logs: unacked frames and bytes waiting in the socket. */
+  get state(): { inFlight: number; buffered: number } {
+    return { inFlight: this.inFlight.length, buffered: this.sink.bufferedAmount() };
+  }
+
+  /** Frames that can still be sent now (0 while the socket buffer is too full). */
+  slots(now = Date.now()): number {
+    return this.hasCapacity(now) ? this.maxInFlight - this.inFlight.length : 0;
   }
 
   /** Delay until a full window expires, or a short recheck while the socket buffer drains. */
@@ -50,13 +88,39 @@ export class FramePump {
       : 100;
   }
 
-  offer(streamId: number, seq: number, bytes: Uint8Array): void {
+  /** `key` only matters in keyed mode: true for a keyframe. */
+  offer(streamId: number, seq: number, bytes: Uint8Array, key = false): void {
     if (streamId !== this.streamId) this.reset(streamId);
+    if (this.keyed) {
+      if (!key) return this.offerDelta(seq, bytes);
+      this.needKey = false;
+      // A parked frame is older than this keyframe and no longer needed.
+      if (this.parked && this.hasCapacity()) {
+        this.dropped++;
+        this.parked = null;
+      }
+    }
     if (this.hasCapacity()) this.transmit(seq, bytes);
     else {
       if (this.parked) this.dropped++;
       this.parked = { seq, bytes };
     }
+  }
+
+  private offerDelta(seq: number, bytes: Uint8Array): void {
+    if (this.needKey) {
+      this.dropped++;
+      return;
+    }
+    // A parked keyframe goes first; the delta follows only if the window still has room.
+    if (this.parked && this.hasCapacity()) {
+      const p = this.parked;
+      this.parked = null;
+      this.transmit(p.seq, p.bytes);
+    }
+    if (!this.parked && this.hasCapacity()) return this.transmit(seq, bytes);
+    this.dropped++;
+    this.needKey = true;
   }
 
   ack(streamId: number, seq: number): void {
@@ -69,7 +133,16 @@ export class FramePump {
     }
   }
 
+  /** Frames and bytes sent, and frames dropped, since the last call (for the bridge log). */
+  takeStats(): { frames: number; bytes: number; dropped: number } {
+    const out = { ...this.sent, dropped: this.dropped - this.sent.dropped };
+    this.sent = { frames: 0, bytes: 0, dropped: this.dropped };
+    return out;
+  }
+
   private transmit(seq: number, bytes: Uint8Array): void {
+    this.sent.frames++;
+    this.sent.bytes += bytes.byteLength;
     this.inFlight.push(seq);
     this.lastSentAt = Date.now();
     this.sink.send(bytes);

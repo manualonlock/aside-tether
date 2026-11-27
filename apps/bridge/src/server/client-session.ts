@@ -1,4 +1,4 @@
-import { CloseCode, PROTOCOL_VERSION, isRequestType, type ClientEvent, type ErrorCode, type RequestMessage, type ServerMessage, type Viewport } from '@aside-tether/protocol';
+import { CloseCode, PROTOCOL_VERSION, isRequestType, type ClientEvent, type ErrorCode, type RequestMessage, type ServerMessage, type VideoCodec, type Viewport } from '@aside-tether/protocol';
 import WebSocket from 'ws';
 import { tokenMatches } from './auth.ts';
 import { FramePump } from './frame-pump.ts';
@@ -13,6 +13,9 @@ export class RequestError extends Error {
 }
 
 const HELLO_TIMEOUT_MS = 5000;
+/** Unacked frames per socket: ~2 per round trip is ~30 fps at 60 ms; H.264 frames are small enough for 3. */
+const JPEG_WINDOW = 2;
+const H264_WINDOW = 3;
 
 /** Turn driver/CLI failures into messages a phone user can act on. */
 export function toRequestError(e: unknown): RequestError {
@@ -36,6 +39,8 @@ export class ClientSession {
   viewing = false;
   /** Last size this phone reported (view.start / view.resize); used when the viewport is handed to it. */
   viewport: Viewport | null = null;
+  /** What this socket receives: JPEG frames, or H.264 access units (its pump then drops until a keyframe). */
+  codec: VideoCodec = 'jpeg';
   private ws: WebSocket;
   private hub: Hub;
   private helloTimer: NodeJS.Timeout;
@@ -44,7 +49,7 @@ export class ClientSession {
     this.ws = ws;
     this.hub = hub;
     this.user = user;
-    this.pump = new FramePump({ send: (b) => ws.send(b, { binary: true }), bufferedAmount: () => ws.bufferedAmount });
+    this.pump = new FramePump({ send: (b) => ws.send(b, { binary: true }), bufferedAmount: () => ws.bufferedAmount }, { maxInFlight: JPEG_WINDOW, keyedMaxInFlight: H264_WINDOW });
     this.helloTimer = setTimeout(() => ws.close(CloseCode.HelloTimeout, 'hello timeout'), HELLO_TIMEOUT_MS);
     // ws closes the connection on protocol errors; the close listener handles cleanup.
     ws.on('error', () => {});

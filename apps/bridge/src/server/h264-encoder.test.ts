@@ -1,0 +1,126 @@
+import assert from 'node:assert/strict';
+import { test, type TestContext } from 'node:test';
+import { setTimeout as sleep } from 'node:timers/promises';
+import { Depacketizer, H264Encoder, jpegSize, parseRtp, type EncodedUnit, type RtpPacket } from './h264-encoder.ts';
+import { alive, nalTypes, needsFfmpeg, probeSize, testJpegs } from './h264-testkit.ts';
+
+function encoder(t: TestContext) {
+  const units: EncodedUnit<number>[] = [];
+  const enc = new H264Encoder<number>({ onUnit: (u) => units.push(u) });
+  t.after(() => enc.stop());
+  return { enc, units };
+}
+
+async function until(t: TestContext, cond: () => boolean, what: string, ms = 5000): Promise<void> {
+  const end = Date.now() + ms;
+  while (!cond()) {
+    assert.ok(Date.now() < end, what);
+    await sleep(10, undefined, { signal: t.signal });
+  }
+}
+
+test('reads the pixel size from a JPEG', { skip: needsFfmpeg.skip }, () => {
+  assert.deepEqual(jpegSize(testJpegs(78, 140, 1)[0]!), { width: 78, height: 140 });
+  assert.equal(jpegSize(Buffer.from('not a jpeg')), null);
+});
+
+test('encodes each JPEG into one access unit, keyframe with SPS/PPS first, meta in order', needsFfmpeg, async (t) => {
+  const { enc, units } = encoder(t);
+  const frames = testJpegs(320, 240, 6);
+  for (const [i, f] of frames.entries()) {
+    enc.push(f, i);
+    await until(t, () => units.length === i + 1, `unit ${i} should come out before the next frame goes in`);
+  }
+  assert.deepEqual(units.map((u) => u.meta), [0, 1, 2, 3, 4, 5]);
+  assert.equal(units[0]!.key, true);
+  assert.equal(units[0]!.epochStart, true);
+  assert.deepEqual(nalTypes(units[0]!.data).slice(0, 2), [7, 8], 'SPS and PPS in front of the IDR');
+  assert.ok(nalTypes(units[0]!.data).includes(5));
+  assert.ok(units.slice(1).every((u) => !u.key && !u.epochStart && u.epoch === 1));
+  assert.equal(probeSize(units.map((u) => u.data)), '320,240');
+});
+
+test('a size change restarts the encoder: a new epoch at the new size, starting with a keyframe', needsFfmpeg, async (t) => {
+  const { enc, units } = encoder(t);
+  const [a1, a2] = testJpegs(320, 240, 2);
+  const [b1, b2] = testJpegs(240, 320, 2);
+  enc.push(a1!, 1);
+  await until(t, () => units.length === 1, 'first unit');
+  const firstPid = enc.pid;
+  enc.push(a2!, 2);
+  await until(t, () => units.length === 2, 'second unit');
+  enc.push(b1!, 3);
+  assert.notEqual(enc.pid, firstPid);
+  await until(t, () => !alive(firstPid), 'the old ffmpeg exits');
+  await until(t, () => units.length === 3, 'first unit after the resize');
+  enc.push(b2!, 4);
+  await until(t, () => units.length === 4, 'second unit after the resize');
+  const after = units.slice(2);
+  assert.deepEqual(after.map((u) => [u.meta, u.epoch, u.key, u.epochStart]), [[3, 2, true, true], [4, 2, false, false]]);
+  assert.deepEqual(after[0]!.size, { width: 240, height: 320 });
+  assert.equal(probeSize(after.map((u) => u.data)), '240,320');
+});
+
+test('a keyframe request restarts at the same size; stop leaves no ffmpeg behind', needsFfmpeg, async (t) => {
+  const { enc, units } = encoder(t);
+  const frames = testJpegs(160, 120, 3);
+  enc.push(frames[0]!, 0);
+  await until(t, () => units.length === 1, 'first unit');
+  enc.requestKeyframe();
+  enc.push(frames[1]!, 1);
+  await until(t, () => units.length === 2, 'unit after the request');
+  assert.deepEqual([units[1]!.key, units[1]!.epochStart, units[1]!.epoch], [true, true, 2]);
+  enc.requestKeyframe(true); // throttled: the last restart was just now
+  enc.push(frames[2]!, 2);
+  await until(t, () => units.length === 3, 'third unit');
+  assert.equal(units[2]!.key, false, 'no second restart within minKeyGapMs');
+  const pid = enc.pid;
+  assert.ok(alive(pid));
+  await enc.stop();
+  assert.equal(enc.running, false);
+  assert.equal(alive(pid), false);
+});
+
+test('latest-wins in front of ffmpeg: a burst keeps at most 2 inside plus the newest waiting', needsFfmpeg, async (t) => {
+  const { enc, units } = encoder(t);
+  const frames = testJpegs(160, 120, 6);
+  frames.forEach((f, i) => enc.push(f, i));
+  await until(t, () => units.at(-1)?.meta === 5, 'the newest frame comes out');
+  assert.deepEqual(units.map((u) => u.meta), [0, 1, 5]);
+  assert.equal(enc.dropped, 3);
+});
+
+// ---------------------------------------------------------------- depacketizer (no ffmpeg)
+
+function rtp(seq: number, payload: number[], marker = false, ts = 1000): RtpPacket {
+  const b = Buffer.alloc(12 + payload.length);
+  b[0] = 0x80;
+  b[1] = (marker ? 0x80 : 0) | 96;
+  b.writeUInt16BE(seq, 2);
+  b.writeUInt32BE(ts, 4);
+  Buffer.from(payload).copy(b, 12);
+  return parseRtp(b)!;
+}
+
+test('depacketizes single NAL, STAP-A and FU-A packets into one Annex B access unit', () => {
+  const d = new Depacketizer();
+  const sps = [0x67, 1, 2];
+  const pps = [0x68, 3];
+  assert.equal(d.push(rtp(10, [0x18, 0, sps.length, ...sps, 0, pps.length, ...pps])), null); // STAP-A
+  assert.equal(d.push(rtp(11, [0x7c, 0x85, 0xaa, 0xbb])), null); // FU-A start, IDR (type 5)
+  assert.equal(d.push(rtp(12, [0x7c, 0x05, 0xcc])), null); // FU-A middle
+  const au = d.push(rtp(13, [0x7c, 0x45, 0xdd], true)); // FU-A end + marker
+  assert.ok(au && au !== 'lost');
+  assert.equal(au.key, true);
+  assert.deepEqual([...au.data], [0, 0, 0, 1, ...sps, 0, 0, 0, 1, ...pps, 0, 0, 0, 1, 0x65, 0xaa, 0xbb, 0xcc, 0xdd]);
+  const delta = d.push(rtp(14, [0x41, 9, 9], true, 4000)); // single NAL, non-IDR slice
+  assert.deepEqual(delta, { data: Buffer.from([0, 0, 0, 1, 0x41, 9, 9]), key: false });
+});
+
+test('a missing RTP packet drops the access unit in progress', () => {
+  const d = new Depacketizer();
+  assert.equal(d.push(rtp(1, [0x7c, 0x85, 1])), null);
+  assert.equal(d.push(rtp(3, [0x7c, 0x45, 3], true)), 'lost');
+  const next = d.push(rtp(4, [0x41, 7], true, 2000));
+  assert.deepEqual(next, { data: Buffer.from([0, 0, 0, 1, 0x41, 7]), key: false });
+});

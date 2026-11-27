@@ -1,0 +1,186 @@
+import assert from 'node:assert/strict';
+import { EventEmitter } from 'node:events';
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { test, type TestContext } from 'node:test';
+import { browserWsFromPortFile } from './cdp-client.ts';
+import { CdpFrames, type CastFrame } from './cdp-frames.ts';
+import { fakeRepl, viewport, waitFor } from './fake-repl-testkit.ts';
+import { ReplDriver } from './repl-driver.ts';
+
+/** A browser-level CDP connection: records calls, plays screencast frames. */
+class FakeLink extends EventEmitter {
+  calls: string[] = [];
+  closed = false;
+  private sessions = 0;
+  async send(method: string, params: { targetId?: string; maxWidth?: number; maxHeight?: number; everyNthFrame?: number } = {}, sessionId?: string): Promise<any> {
+    const detail = method === 'Page.startScreencast' ? ` ${params.maxWidth}x${params.maxHeight}/${params.everyNthFrame}` : method === 'Target.attachToTarget' ? ` ${params.targetId}` : '';
+    if (method !== 'Page.screencastFrameAck') this.calls.push(`${method}${detail}${sessionId ? ` @${sessionId}` : ''}`);
+    if (method === 'Target.attachToTarget') return { sessionId: `S${++this.sessions}` };
+    return {};
+  }
+  close(): void {
+    this.closed = true;
+  }
+  frame(sessionId: string, width: number, height: number, data = 'jpeg'): void {
+    this.emit('event', 'Page.screencastFrame', { sessionId: 7, data: Buffer.from(data).toString('base64'), metadata: { deviceWidth: width, deviceHeight: height, timestamp: 1_700_000_000 } }, sessionId);
+  }
+  lose(): void {
+    this.emit('close', new Error('CDP socket closed'));
+  }
+}
+
+const opts = { width: 390, height: 700, dpr: 2, quality: 60, maxFps: 30 };
+
+function frames(t: TestContext, connect?: () => Promise<FakeLink>) {
+  const links: FakeLink[] = [];
+  const log: string[] = [];
+  const f = new CdpFrames({
+    log: (m) => log.push(m),
+    connect:
+      connect ??
+      (async () => {
+        const l = new FakeLink();
+        links.push(l);
+        return l;
+      }),
+  });
+  const got: CastFrame[] = [];
+  f.onFrame((x) => got.push(x));
+  t.after(() => f.close());
+  return { f, links, log, got };
+}
+
+test('reads the browser websocket from DevToolsActivePort', (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'tether-test-cdp-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const file = join(dir, 'DevToolsActivePort');
+  assert.equal(browserWsFromPortFile(file), null, 'no file: remote debugging is off');
+  writeFileSync(file, '9222\n/devtools/browser/68551ffb-cdd6\n');
+  assert.equal(browserWsFromPortFile(file), 'ws://127.0.0.1:9222/devtools/browser/68551ffb-cdd6');
+  writeFileSync(file, 'garbage');
+  assert.equal(browserWsFromPortFile(file), null);
+});
+
+test('casts the followed tab at viewport x dpr and passes its frames on', async (t) => {
+  const { f, links, got } = frames(t);
+  await f.follow('A', opts);
+  const [l] = links;
+  assert.deepEqual(l!.calls, ['Target.attachToTarget A', 'Page.bringToFront @S1', 'Page.startScreencast 780x1400/2 @S1']);
+  l!.frame('S1', 390, 700);
+  l!.frame('S9', 390, 700); // another session: not ours
+  assert.deepEqual(got.map((x) => [x.targetId, x.viewport.width, x.data.toString(), x.ts]), [['A', 390, 'jpeg', 1_700_000_000_000]]);
+  assert.equal(f.fresh('A', 1000), true);
+  assert.equal(f.fresh('B', 1000), false);
+});
+
+test('a resize restarts the screencast on the same session; a tab switch moves it', async (t) => {
+  const { f, links } = frames(t);
+  await f.follow('A', opts);
+  await f.follow('A', { ...opts, width: 360, height: 640 });
+  await f.follow('B', opts);
+  await f.stop();
+  assert.deepEqual(links[0]!.calls, [
+    'Target.attachToTarget A',
+    'Page.bringToFront @S1',
+    'Page.startScreencast 780x1400/2 @S1',
+    'Page.stopScreencast @S1',
+    'Page.bringToFront @S1',
+    'Page.startScreencast 720x1280/2 @S1',
+    'Page.stopScreencast @S1',
+    'Target.detachFromTarget',
+    'Target.attachToTarget B',
+    'Page.bringToFront @S2',
+    'Page.startScreencast 780x1400/2 @S2',
+    'Page.stopScreencast @S2',
+    'Target.detachFromTarget',
+  ]);
+  assert.equal(f.casting('B'), false);
+});
+
+test('a refused connection is retried later, not on every follow (each try may prompt the user)', async (t) => {
+  let tries = 0;
+  const { f, log } = frames(t, async () => {
+    tries++;
+    throw new Error('CDP connection was not accepted within 60 s');
+  });
+  await f.follow('A', opts);
+  await f.follow('A', { ...opts, width: 360 });
+  assert.equal(tries, 1);
+  assert.equal(f.casting('A'), false);
+  assert.match(log.at(-1)!, /REPL screenshots, next try in 10 s/);
+});
+
+test('a lost connection is reopened and the tab cast again', async (t) => {
+  const { f, links } = frames(t);
+  await f.follow('A', opts);
+  links[0]!.lose();
+  await waitFor(t, () => links.length === 2 && f.casting('A'), 'reconnects and casts A again');
+  assert.deepEqual(links[1]!.calls, ['Target.attachToTarget A', 'Page.bringToFront @S1', 'Page.startScreencast 780x1400/2 @S1']);
+});
+
+// ---------------------------------------------------------------- with the REPL driver
+
+test('REPL driver with CDP frames: pushed frames replace screenshots, stale sizes are dropped', { timeout: 5000 }, async (t) => {
+  const fake = fakeRepl();
+  const { f, links } = frames(t);
+  const driver = new ReplDriver({ asideBin: fake.asideBin, profile: null, maxFps: 60, frames: f });
+  t.after(async () => {
+    await driver.close();
+    fake.cleanup();
+  });
+  assert.equal(driver.capabilities.maxFps, 60);
+  const got: string[] = [];
+  driver.on('frame', (x) => got.push(`${x.viewport.width}x${x.viewport.height} ${x.data.toString()}`));
+  await driver.connect();
+  await driver.startStream({ tabId: 'a', viewport, quality: 60, maxFps: 60 });
+  driver.setFrameDemand(true);
+  await waitFor(t, () => f.casting('a'), 'the screencast follows the attached tab', 2000);
+  for (let i = 0; i < 5; i++) links[0]!.frame('S1', 390, 700, `cast${i}`);
+  links[0]!.frame('S1', 360, 640, 'old-size'); // not the stream's size: a frame from a resize in flight
+  assert.deepEqual(got.filter((g) => g.includes('cast') || g.includes('old')), ['390x700 cast0', '390x700 cast1', '390x700 cast2', '390x700 cast3', '390x700 cast4']);
+
+  // While the screencast is fresh the REPL only polls page state: no screenshots.
+  const shots = fake.count('picture a');
+  const polls = fake.count('call Frame');
+  const keepFresh = setInterval(() => links[0]!.frame('S1', 390, 700, 'tick'), 100);
+  t.after(() => clearInterval(keepFresh));
+  await new Promise((r) => setTimeout(r, 700));
+  clearInterval(keepFresh);
+  assert.equal(fake.count('picture a'), shots, 'no screenshot while frames are pushed');
+  assert.ok(fake.count('call Frame') > polls, 'page state is still read');
+
+  // A silent screencast (static or hidden page) gets one keep-alive screenshot a second.
+  await waitFor(t, () => fake.count('picture a') > shots, 'keep-alive screenshot', 2500);
+
+  await driver.updateViewport({ ...viewport, width: 360, height: 640 });
+  await waitFor(t, () => links[0]!.calls.includes('Page.startScreencast 720x1280/1 @S1'), 'the screencast follows the resize: ' + links[0]!.calls.join(' / '));
+  await driver.stopStream();
+  await waitFor(t, () => !f.casting('a'), 'stopping the stream stops the screencast');
+});
+
+test('a streamed tab in the background of its window: screencast frames are ignored, screenshots take over', { timeout: 5000 }, async (t) => {
+  const fake = fakeRepl();
+  const { f, links } = frames(t);
+  const driver = new ReplDriver({ asideBin: fake.asideBin, profile: null, maxFps: 60, frames: f });
+  t.after(async () => {
+    await driver.close();
+    fake.cleanup();
+  });
+  const got: string[] = [];
+  driver.on('frame', (x) => got.push(x.data.toString()));
+  await driver.connect();
+  // In the fake, tab 'a' is the active one of the window and 'b' is in the background.
+  await driver.startStream({ tabId: 'b', viewport, quality: 60, maxFps: 60 });
+  driver.setFrameDemand(true);
+  await waitFor(t, () => f.casting('b'), 'casting b', 2000);
+  links[0]!.frame('S1', 390, 700, 'cast-before-poll');
+  assert.ok(got.includes('cast-before-poll'), 'right after the start the tab counts as in front');
+
+  await driver.listTabs(); // the tab poll: 'b' is not the active tab of its window
+  links[0]!.frame('S1', 390, 700, 'stale-cast');
+  assert.ok(!got.includes('stale-cast'), 'stale screencast frames of a background tab are not shown');
+  const shots = fake.count('picture b');
+  await waitFor(t, () => fake.count('picture b') >= shots + 3, 'screenshots at full rate again', 2000);
+});

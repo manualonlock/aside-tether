@@ -27,6 +27,7 @@ let context = newIsolate();
 let broken = false;
 let resetAfterSetup = false;
 let dialogOnShot = false;
+let slowShotMs = 0;
 
 function newIsolate() {
   const pages = tabs.map((tab) => Object.assign(new EventEmitter(), {
@@ -38,8 +39,10 @@ function newIsolate() {
       if (this.pending) throw new Error('page.title timed out');
       return tab.title;
     },
-    async setViewportSize() {
+    size: null,
+    async setViewportSize(size) {
       if (this.pending) throw new Error('page.setViewportSize timed out');
+      this.size = size;
     },
     async screenshot() {
       if (dialogOnShot) {
@@ -47,8 +50,16 @@ function newIsolate() {
         openDialog(this);
       }
       if (this.pending) throw new Error('page.screenshot timed out');
+      // The picture shows the size the page had when the shot started.
+      const size = this.size ? `${this.size.width}x${this.size.height}` : '?';
+      if (slowShotMs) {
+        const ms = slowShotMs;
+        slowShotMs = 0;
+        trace('slow shot ' + size);
+        await sleep(ms);
+      }
       trace('picture ' + this.targetId);
-      return Buffer.from(this.targetId);
+      return Buffer.from(`${this.targetId} ${size}`);
     },
     async evaluate(fn) {
       if (String(fn).includes('navigation')) trace('history ' + this.targetId);
@@ -114,6 +125,7 @@ for await (const line of createInterface({ input: process.stdin })) {
       if (command === 'repeat-reset') resetAfterSetup = true;
       if (command === 'dialog') openDialog(context.__tether.pg);
       if (command === 'dialog-on-shot') dialogOnShot = true;
+      if (command === 'slow-shot') slowShotMs = 300;
       const current = tabs.find((tab) => tab.targetId === context.__tether?.pg?.targetId);
       // The streamed tab opens a site with its own global `navigation`, one history entry behind it.
       if (command === 'foreign-navigation') Object.assign(current, { url: current.url + '/foreign', history: { length: 2, index: 1 }, foreignNavigation: true });

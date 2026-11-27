@@ -5,6 +5,8 @@ import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 export type DriverChoice = 'auto' | 'cdp' | 'repl';
+/** Where the REPL driver's frames come from: its own screenshots, or a CDP screencast of the same tab. */
+export type FrameSource = 'repl' | 'cdp';
 
 export interface Config {
   host: string;
@@ -14,6 +16,9 @@ export interface Config {
   allowedTailscaleUsers: string[];
   driver: DriverChoice;
   cdpUrl: string;
+  /** Chromium's DevToolsActivePort: where a browser with chrome://inspect remote debugging listens. */
+  cdpPortFile: string;
+  frames: FrameSource;
   asideBin: string;
   asideProfile: string | null;
   /** Aside account data dir (state.db, models cache, skills). Read-only. */
@@ -21,6 +26,9 @@ export interface Config {
   clientDist: string;
   jpegQuality: number;
   maxFps: number;
+  /** TETHER_H264=1: offer H.264 (needs ffmpeg with libx264). */
+  h264: boolean;
+  ffmpegBin: string;
 }
 
 const here = dirname(fileURLToPath(import.meta.url));
@@ -38,12 +46,16 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
     allowedTailscaleUsers: list(env.TETHER_TAILSCALE_USERS),
     driver,
     cdpUrl: env.TETHER_CDP_URL || 'http://127.0.0.1:9222',
+    cdpPortFile: env.TETHER_CDP_PORT_FILE || join(homedir(), 'Library', 'Application Support', 'Aside', 'DevToolsActivePort'),
+    frames: frameSource(env.TETHER_FRAMES),
     asideBin: env.TETHER_ASIDE_BIN || 'aside',
     asideProfile: env.TETHER_ASIDE_PROFILE || null,
     asideHome: env.TETHER_ASIDE_HOME || join(homedir(), '.aside', 'u', '0'),
     clientDist: resolve(here, '../../client/dist'),
     jpegQuality: clamp(int(env.TETHER_JPEG_QUALITY, 60), 30, 90),
     maxFps: clamp(int(env.TETHER_MAX_FPS, 24), 1, 60),
+    h264: env.TETHER_H264 === '1',
+    ffmpegBin: env.TETHER_FFMPEG || 'ffmpeg',
   };
 }
 
@@ -58,6 +70,12 @@ function resolveToken(fromEnv: string | undefined): { token: string; tokenSource
   writeFileSync(TOKEN_FILE, t + '\n', { mode: 0o600 });
   chmodSync(TOKEN_FILE, 0o600);
   return { token: t, tokenSource: 'generated' };
+}
+
+function frameSource(v: string | undefined): FrameSource {
+  if (!v || v === 'repl') return 'repl';
+  if (v === 'cdp') return 'cdp';
+  throw new Error(`TETHER_FRAMES must be repl|cdp, got ${v}`);
 }
 
 const int = (v: string | undefined, d: number) => (v && Number.isFinite(Number(v)) ? Math.trunc(Number(v)) : d);

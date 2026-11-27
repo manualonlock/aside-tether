@@ -1,0 +1,202 @@
+/**
+ * CDP screencast as a frame source next to the REPL driver (TETHER_FRAMES=cdp).
+ *
+ * The REPL keeps tabs, profiles, attach, viewport, navigation, dialogs and input; this class only
+ * turns the attached tab into pushed JPEG frames with `Page.startScreencast` on the same target
+ * (REPL tab ids are CDP target ids). Chromium sends a frame whenever the page paints, up to 60 Hz,
+ * without a round trip per frame, which is what caps REPL screenshots at ~15 fps.
+ *
+ * One browser-wide connection serves every driver the bridge creates (a profile switch restarts
+ * the REPL driver, not this): a browser whose remote debugging was switched on in
+ * chrome://inspect asks the user to allow every new connection. Until it is accepted, or when it
+ * is refused or lost, the REPL screenshots go on as before.
+ */
+
+export interface CastSize {
+  width: number;
+  height: number;
+  dpr: number;
+}
+
+export interface CastOptions extends CastSize {
+  quality: number;
+  maxFps: number;
+}
+
+export interface CastFrame {
+  targetId: string;
+  data: Buffer;
+  /** CSS viewport the frame shows (from Chromium's metadata). */
+  viewport: { width: number; height: number };
+  ts: number;
+}
+
+/** What this needs of a CdpConnection (tests pass a fake). */
+interface Link {
+  send<T = any>(method: string, params?: object, sessionId?: string): Promise<T>;
+  close(): void;
+  on(event: 'event', fn: (method: string, params: any, sessionId: string | undefined) => void): unknown;
+  on(event: 'close', fn: (err: Error) => void): unknown;
+}
+
+/** Longest wait between connection attempts after failures (each attempt may prompt the user). */
+const MAX_RETRY_MS = 5 * 60_000;
+
+export class CdpFrames {
+  private connectFn: () => Promise<Link>;
+  private log: (m: string) => void;
+  private link: Link | null = null;
+  private connecting: Promise<Link | null> | null = null;
+  private retryAt = 0;
+  private retryMs = 10_000;
+  /** What should be cast: the REPL's stream, applied once the link is up. */
+  private want: { targetId: string; opts: CastOptions } | null = null;
+  private cast: { targetId: string; sessionId: string; opts: CastOptions } | null = null;
+  /** Serialises attach/start/stop so a quick tab switch cannot leave two screencasts running. */
+  private chain: Promise<void> = Promise.resolve();
+  private listeners = new Set<(f: CastFrame) => void>();
+  private lastFrameAt = 0;
+
+  constructor(opts: { connect: () => Promise<Link>; log?: (m: string) => void }) {
+    this.connectFn = opts.connect;
+    this.log = opts.log ?? (() => {});
+  }
+
+  onFrame(fn: (f: CastFrame) => void): () => void {
+    this.listeners.add(fn);
+    return () => this.listeners.delete(fn);
+  }
+
+  /** The screencast of `targetId` is running and sent a frame within `withinMs`. */
+  fresh(targetId: string, withinMs: number, now = Date.now()): boolean {
+    return this.cast?.targetId === targetId && now - this.lastFrameAt <= withinMs;
+  }
+
+  /** The screencast of `targetId` is running (a static page may still send nothing). */
+  casting(targetId: string): boolean {
+    return this.cast?.targetId === targetId;
+  }
+
+  /** Cast `targetId` at this size (start, tab switch or resize). Never throws; the REPL covers failures. */
+  follow(targetId: string, opts: CastOptions): Promise<void> {
+    this.want = { targetId, opts };
+    return this.enqueue(() => this.apply());
+  }
+
+  /** Open the connection now (bridge start), so the user allows it at the laptop, not mid-stream. */
+  warmUp(): Promise<void> {
+    return this.enqueue(async () => {
+      await this.ensureLink();
+    });
+  }
+
+  stop(): Promise<void> {
+    this.want = null;
+    return this.enqueue(() => this.apply());
+  }
+
+  close(): void {
+    this.want = null;
+    this.cast = null;
+    this.link?.close();
+    this.link = null;
+  }
+
+  private enqueue(job: () => Promise<void>): Promise<void> {
+    const next = this.chain.then(job).catch((e) => this.log(`cdp frames: ${(e as Error).message}`));
+    this.chain = next;
+    return next;
+  }
+
+  private async apply(): Promise<void> {
+    const want = this.want;
+    const cur = this.cast;
+    if (cur && (!want || want.targetId !== cur.targetId)) {
+      this.cast = null;
+      await this.stopCast(cur);
+    }
+    if (!want) return;
+    const link = await this.ensureLink();
+    if (!link || this.want !== want) return;
+    let sessionId = this.cast?.targetId === want.targetId ? this.cast.sessionId : null;
+    if (!sessionId) ({ sessionId } = await link.send<{ sessionId: string }>('Target.attachToTarget', { targetId: want.targetId, flatten: true }));
+    else await link.send('Page.stopScreencast', {}, sessionId).catch(() => {});
+    const { width, height, dpr, quality, maxFps } = want.opts;
+    this.cast = { targetId: want.targetId, sessionId, opts: want.opts };
+    // Chromium fully repaints only the tab shown in its window; the REPL's bringToFront does not
+    // switch tabs in Aside. (Moves the laptop window to the streamed tab, like a tab pick there.)
+    await link.send('Page.bringToFront', {}, sessionId).catch(() => {});
+    this.lastFrameAt = 0;
+    await link.send(
+      'Page.startScreencast',
+      {
+        format: 'jpeg',
+        quality,
+        maxWidth: Math.round(width * dpr),
+        maxHeight: Math.round(height * dpr),
+        // Chromium paints at up to 60 Hz; skip frames to stay at or above maxFps.
+        everyNthFrame: Math.max(1, Math.floor(60 / maxFps)),
+      },
+      sessionId,
+    );
+  }
+
+  private async stopCast(c: { sessionId: string }): Promise<void> {
+    const link = this.link;
+    if (!link) return;
+    await link.send('Page.stopScreencast', {}, c.sessionId).catch(() => {});
+    await link.send('Target.detachFromTarget', { sessionId: c.sessionId }).catch(() => {});
+  }
+
+  private async ensureLink(): Promise<Link | null> {
+    if (this.link) return this.link;
+    if (Date.now() < this.retryAt) return null;
+    this.connecting ??= this.connectFn().then(
+      (link) => {
+        this.link = link;
+        this.retryMs = 10_000;
+        link.on('event', this.onEvent);
+        link.on('close', (err: Error) => {
+          if (this.link !== link) return;
+          this.link = null;
+          this.cast = null;
+          this.log(`cdp frames: connection lost (${err.message}); REPL screenshots until it is back`);
+          if (this.want) void this.enqueue(() => this.apply());
+        });
+        this.log('cdp frames: connected');
+        return link;
+      },
+      (e: Error) => {
+        this.retryAt = Date.now() + this.retryMs;
+        this.log(`cdp frames: ${e.message}; REPL screenshots, next try in ${Math.round(this.retryMs / 1000)} s`);
+        this.retryMs = Math.min(this.retryMs * 2, MAX_RETRY_MS);
+        return null;
+      },
+    );
+    try {
+      return await this.connecting;
+    } finally {
+      this.connecting = null;
+    }
+  }
+
+  private onEvent = (method: string, params: any, sessionId: string | undefined): void => {
+    const c = this.cast;
+    if (method === 'Target.detachedFromTarget' && c && params.sessionId === c.sessionId) {
+      this.cast = null;
+      return;
+    }
+    if (method !== 'Page.screencastFrame' || !c || sessionId !== c.sessionId) return;
+    // Ack first, always: an unacked frame stops Chromium from producing the next one.
+    void this.link?.send('Page.screencastFrameAck', { sessionId: params.sessionId }, sessionId).catch(() => {});
+    const m = params.metadata as { deviceWidth: number; deviceHeight: number; timestamp?: number };
+    this.lastFrameAt = Date.now();
+    const frame: CastFrame = {
+      targetId: c.targetId,
+      data: Buffer.from(params.data as string, 'base64'),
+      viewport: { width: Math.round(m.deviceWidth), height: Math.round(m.deviceHeight) },
+      ts: m.timestamp ? m.timestamp * 1000 : Date.now(),
+    };
+    for (const fn of this.listeners) fn(frame);
+  };
+}

@@ -1,7 +1,31 @@
 import type { Config } from '../config.ts';
+import { CdpConnection } from './cdp-client.ts';
 import { CdpDriver } from './cdp-driver.ts';
+import { CdpFrames } from './cdp-frames.ts';
 import type { BrowserDriver } from './driver.ts';
 import { ReplDriver } from './repl-driver.ts';
+
+/** How long a new CDP connection may wait for the user to allow it in the browser. */
+const CDP_ALLOW_TIMEOUT_MS = 5 * 60_000;
+
+let sharedFrames: CdpFrames | null = null;
+
+/**
+ * TETHER_FRAMES=cdp: one screencast source for every REPL driver of this process (a profile
+ * switch restarts the driver; a new CDP connection would ask the user to allow it again).
+ */
+export function framesFor(cfg: Config, log: (msg: string) => void): CdpFrames | null {
+  if (cfg.frames !== 'cdp') return null;
+  sharedFrames ??= new CdpFrames({
+    log,
+    connect: () => {
+      log('cdp frames: connecting; allow the connection in Aside if it asks');
+      return CdpConnection.connect(cfg.cdpUrl, 2000, { portFile: cfg.cdpPortFile, openTimeoutMs: CDP_ALLOW_TIMEOUT_MS });
+    },
+  });
+  void sharedFrames.warmUp();
+  return sharedFrames;
+}
 
 /**
  * auto: prefer raw CDP (screencast push, real touch, ~25-30 fps) and fall back to the
@@ -21,10 +45,11 @@ export async function connectDriver(cfg: Config, log: (msg: string) => void, pro
       log(`driver: CDP unavailable at ${cfg.cdpUrl} (${(e as Error).message}); falling back to aside mcp`);
     }
   }
-  const repl = new ReplDriver({ asideBin: cfg.asideBin, profile, maxFps: cfg.maxFps });
+  const frames = framesFor(cfg, log);
+  const repl = new ReplDriver({ asideBin: cfg.asideBin, profile, maxFps: cfg.maxFps, frames });
   try {
     await repl.connect();
-    log(`driver: repl via \`${cfg.asideBin} mcp\`${profile ? ` (profile ${profile})` : ''}`);
+    log(`driver: repl via \`${cfg.asideBin} mcp\`${profile ? ` (profile ${profile})` : ''}${frames ? ', frames from a CDP screencast' : ''}`);
     return repl;
   } catch (e) {
     errors.push(`repl: ${(e as Error).message}`);

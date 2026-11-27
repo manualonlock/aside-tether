@@ -3,7 +3,7 @@
 There is one WebSocket at `wss://<laptop>.<tailnet>.ts.net/ws` with compression off. Types live in `packages/protocol` and are the source of truth. This document explains them.
 
 - **Text frames** carry JSON objects with a `t` discriminator.
-- **Binary frames** (bridge to phone only) carry video: a 24-byte header followed by the image bytes.
+- **Binary frames** (bridge to phone only) carry video: a 24-byte header followed by the image bytes (or one H.264 access unit).
 
 ## 1. Session lifecycle
 
@@ -37,17 +37,19 @@ Little-endian.
 | Offset | Type | Field | Notes |
 |---:|---|---|---|
 | 0 | u8 | `kind` | `1` = video frame |
-| 1 | u8 | `codec` | `1` jpeg, `2` webp, `3` png |
+| 1 | u8 | `codec` | `1` jpeg, `2` webp, `3` png, `4` h264 |
 | 2 | u16 | `streamId` | Changes on every `view.start`, tab switch or resize. Drop frames from older streams. |
 | 4 | u32 | `seq` | Per-stream counter, echoed in `frame.ack` |
 | 8 | u16 | `viewportWidth` | Remote CSS viewport the frame shows |
 | 10 | u16 | `viewportHeight` | |
-| 12 | u16 | `flags` | bit0 `StreamStart` = first frame of a new stream |
+| 12 | u16 | `flags` | bit0 `StreamStart` = first frame of a new stream; bit1 `KeyFrame` = H.264 IDR with SPS/PPS in front |
 | 14 | u16 | reserved | 0 |
 | 16 | f64 | `captureTs` | Bridge wall clock in ms, used for the latency readout |
-| 24 | … | payload | Raw image bytes, no base64 |
+| 24 | … | payload | Raw image bytes, no base64. H.264: one Annex B access unit (start-code prefixed NAL units, baseline profile) |
 
-**Flow control.** The bridge keeps at most 2 unacked frames per socket. While the window is full, only the newest frame is kept and older ones are dropped. `frame.ack {streamId, seq}` acknowledges every seq up to and including `seq`. Send it after the frame is painted.
+**H.264** (`capabilities.codecs` lists `h264`; the bridge needs `TETHER_H264=1` and ffmpeg with libx264). A socket that asked for it receives access units instead of JPEG frames. Each unit is encoded from one captured frame and keeps that frame's `streamId`, `seq`, viewport and `captureTs`, so input mapping and acks work as for JPEG. Every new stream starts with a `KeyFrame`. A decoder can start only at a `KeyFrame`: the bridge sends nothing else to a socket until it has one, and whenever a delta frame does not fit the window it drops that frame and every delta after it until the next `KeyFrame` (it restarts the encoder for one, at most once a second). Seqs can therefore skip.
+
+**Flow control.** The bridge keeps at most 2 unacked frames per socket (3 for a socket on H.264, whose frames are much smaller). While the window is full, only the newest frame is kept and older ones are dropped. `frame.ack {streamId, seq}` acknowledges every seq up to and including `seq`. Send it after the frame is painted.
 
 ## 3. Requests (phone to bridge, answered by `result`)
 
@@ -55,7 +57,8 @@ Every request has a string `id` and gets exactly one `{t:'result', id, ok:true, 
 
 | `t` | Params | `data` |
 |---|---|---|
-| `view.start` | `{tabId?, viewport:{width,height,dpr,mobile}, quality?, maxFps?, join?}` | `{streamId, tabId, joined?}`. With `tabId` exactly that tab is streamed; if it is gone the request fails with `not_found` and no other tab is attached. Without `tabId` the laptop's active tab is streamed: the client does that only while it has no remembered tab (first pairing without `?tab=`, right after a profile switch). `join: true` marks an automatic start (reconnect, wake, driver ready, retry): while another device views a stream, this one joins it unchanged (same tab and viewport, nothing re-attached) and the reply is `joined: true` with that stream's `tabId`. Without `join` (a tab the user chose) the shared stream moves for every viewer. The viewport belongs to the device that last started the stream without `join`; when it stops viewing or disconnects, a remaining viewer's last reported size takes over. |
+| `view.start` | `{tabId?, viewport:{width,height,dpr,mobile}, quality?, maxFps?, join?, codec?}` | `{streamId, tabId, joined?, codec?}`. `codec` (`'jpeg'`\|`'h264'`) is what this socket receives; missing keeps the socket's current codec (`jpeg` on a new socket). `h264` on a bridge without it falls back to `jpeg`; the reply has `codec` when the request did. With `tabId` exactly that tab is streamed; if it is gone the request fails with `not_found` and no other tab is attached. Without `tabId` the laptop's active tab is streamed: the client does that only while it has no remembered tab (first pairing without `?tab=`, right after a profile switch). `join: true` marks an automatic start (reconnect, wake, driver ready, retry): while another device views a stream, this one joins it unchanged (same tab and viewport, nothing re-attached) and the reply is `joined: true` with that stream's `tabId`. Without `join` (a tab the user chose) the shared stream moves for every viewer. The viewport belongs to the device that last started the stream without `join`; when it stops viewing or disconnects, a remaining viewer's last reported size takes over. |
+| `view.codec` | `{codec:'jpeg'\|'h264'}` | `{streamId, codec}`. Switches this socket only: the shared stream keeps its `streamId`, tab and viewport, no `view.started` is sent, and the other viewers are unaffected. The next frames carry the new codec byte (H.264 starts with a `KeyFrame`; back to JPEG, the latest frame is sent at once). `h264` without bridge support fails with `unsupported`. |
 | `nav` | `{action:'back'\|'forward'\|'reload'\|'stop'\|'goto', url?}` | `PageState \| null` |
 | `tabs.list` | `{}` | `TabInfo[]` |
 | `tabs.activate` | `{tabId}` | `{streamId \| null, tabId?}`. `null`: nobody is viewing, nothing was started. A socket whose stream was ended by the bridge (`view.stopped: tab_closed` / `driver_lost`) views again on the picked tab. A tab that is gone fails with `not_found`. |
@@ -96,7 +99,7 @@ When `capabilities.touch` is `false` (REPL driver), the client sends a tap as `s
 
 | `t` | Fields |
 |---|---|
-| `welcome` | `protocol, serverVersion, capabilities, user` |
+| `welcome` | `protocol, serverVersion, capabilities, user`. `capabilities.codecs` lists the codecs `view.start`/`view.codec` accept (`['jpeg']` or `['jpeg','h264']`; missing on older bridges = `['jpeg']`). |
 | `driver.state` | `driver:'cdp'\|'repl'\|null, status:'connecting'\|'ready'\|'down', detail?, capabilities, profileId` |
 | `agent.skills` | `skills: SkillInfo[]`, pushed when Aside's skill folders change |
 | `view.started` | `streamId, tabId, viewport, byOther?` — `byOther: true`: another device moved the shared stream to this tab |

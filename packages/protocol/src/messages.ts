@@ -63,6 +63,9 @@ export interface PageState {
 
 export type DriverKind = 'cdp' | 'repl';
 
+/** Video codec a viewer receives: `jpeg` (one image per frame) or `h264` (Annex B access units). */
+export type VideoCodec = 'jpeg' | 'h264';
+
 export interface Capabilities {
   driver: DriverKind;
   /** Real touch events (CDP). false = bridge maps touches to mouse; client sends drags as scroll. */
@@ -73,6 +76,8 @@ export interface Capabilities {
   mobileEmulation: boolean;
   maxFps: number;
   agent: boolean;
+  /** Codecs `view.start` / `view.codec` accept. Missing (older bridges) means `['jpeg']`. */
+  codecs?: VideoCodec[];
 }
 
 export interface DialogInfo {
@@ -248,11 +253,20 @@ export interface RequestMap {
    * Without: the laptop's active tab. `fellBack` is no longer set.
    * `join`: an automatic start (reconnect, wake): while another device views a stream, this one
    * joins it (its tab and viewport stay) and the reply has `joined: true` and that stream's tab.
+   * `codec`: what this socket receives (missing: the socket's current codec, `jpeg` on a new socket).
+   * `h264` on a bridge that cannot encode it falls back to `jpeg`; the reply's `codec` (present
+   * when the request had one) says which is used.
    */
   'view.start': [
-    { tabId?: string; viewport: Viewport; quality?: number; maxFps?: number; join?: boolean },
-    { streamId: number; tabId: string; fellBack?: boolean; joined?: boolean },
+    { tabId?: string; viewport: Viewport; quality?: number; maxFps?: number; join?: boolean; codec?: VideoCodec },
+    { streamId: number; tabId: string; fellBack?: boolean; joined?: boolean; codec?: VideoCodec },
   ];
+  /**
+   * Switch this socket's codec mid-stream. The shared stream (its id, tab and viewport) and the other
+   * viewers are unchanged; frames with the new codec byte follow (h264: starting with a keyframe).
+   * `h264` without bridge support fails with `unsupported`.
+   */
+  'view.codec': [{ codec: VideoCodec }, { streamId: number; codec: VideoCodec }];
   'nav': [{ action: NavAction; url?: string }, PageState | null];
   'tabs.list': [{}, TabInfo[]];
   /**
@@ -377,6 +391,7 @@ export type ServerMessageOf<T extends ServerMessageType> = Extract<ServerMessage
 
 const REQUEST_TYPES: ReadonlySet<string> = new Set<RequestType>([
   'view.start',
+  'view.codec',
   'nav',
   'tabs.list',
   'tabs.activate',
