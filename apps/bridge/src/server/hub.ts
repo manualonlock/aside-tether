@@ -88,6 +88,8 @@ export class Hub {
   /** Phone whose size `viewport` is; only its resizes apply. */
   private viewportOwner: ClientSession | null = null;
   private frameViewport = { width: 0, height: 0 };
+  /** Sub-pixel scroll left over from earlier input.scroll messages (CSS px). */
+  private scrollRest = { x: 0, y: 0 };
   private freshStream = false;
   private inputTransitions = 0;
   /** Tab attaches in flight; a same-tab viewport change does not unbind the keyboard. */
@@ -559,7 +561,14 @@ export class Hub {
       case 'input.scroll': {
         if (!d || !this.acceptsInput(s, msg.streamId)) return;
         const at = this.toCss(msg.x, msg.y);
-        await d.input({ type: 'scroll', ...at, dx: Math.round(msg.dx * this.frameViewport.width), dy: Math.round(msg.dy * this.frameViewport.height) });
+        // A slow finger moves less than a pixel per message: carry the fraction instead of losing it.
+        const fx = msg.dx * this.frameViewport.width + this.scrollRest.x;
+        const fy = msg.dy * this.frameViewport.height + this.scrollRest.y;
+        const dx = Math.round(fx);
+        const dy = Math.round(fy);
+        this.scrollRest = { x: fx - dx, y: fy - dy };
+        if (!dx && !dy) return;
+        await d.input({ type: 'scroll', ...at, dx, dy });
         return;
       }
       case 'input.text':

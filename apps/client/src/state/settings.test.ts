@@ -30,13 +30,15 @@ test('the FPS overlay needs the setting on', () => {
   assert.equal(fpsOverlay(true, true, null, s), null);
 });
 
-test('sharpness: sharp casts at the phone\'s own density, fast at half of it', () => {
+test('sharpness: sharp is the laptop\'s 2x (less on a low-density phone), fast is 1.3x', () => {
   assert.equal(parseSharpness(null), 'sharp');
   assert.equal(parseSharpness('fast'), 'fast');
   assert.equal(parseSharpness('junk'), 'sharp');
-  assert.equal(streamDpr('sharp', 2.625), 2.63);
-  assert.equal(streamDpr('fast', 2.625), 1.31);
-  assert.equal(streamDpr('sharp', 3.5), 3, 'the bridge accepts up to 3');
-  assert.equal(streamDpr('fast', 1.5), 1, 'never below 1');
+  assert.equal(streamDpr('sharp', 2.625), 2);
+  assert.equal(streamDpr('fast', 2.625), 1.3);
+  assert.equal(streamDpr('sharp', 1.5), 1.5);
+  assert.equal(streamDpr('fast', 1.5), 1.3);
+  assert.equal(streamDpr('sharp', 1), 1);
+  assert.equal(streamDpr('fast', 1), 1, 'never above sharp');
   assert.equal(streamDpr('sharp', 0), 1);
 });

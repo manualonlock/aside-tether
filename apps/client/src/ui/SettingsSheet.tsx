@@ -122,7 +122,7 @@ export function SettingsSheet({ video, stats, showFps, onVideo, onShowFps, sharp
               </button>
             ))}
           </div>
-          <p class="muted setting-note">Sharp matches this screen. Fast sends a quarter of the pixels for a higher frame rate, a bit softer.</p>
+          <p class="muted setting-note">Sharp is the laptop's full resolution. Fast sends under half the pixels for a higher frame rate, a bit softer.</p>
         </div>
         <button class="setting setting-row" role="switch" aria-checked={showFps} onClick={() => onShowFps(!showFps)}>
           <span class="setting-text">

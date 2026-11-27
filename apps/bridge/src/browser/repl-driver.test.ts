@@ -204,3 +204,39 @@ test('a capture taken before a resize is dropped, not labelled with the new size
   for (const f of frames) assert.equal(f.label, f.picture, 'every frame is labelled with the size it shows');
   assert.equal(frames.filter((f) => f.picture === '390x700').length, frames.findIndex((f) => f.label === '360x640'), 'old-size frames only before the first new one');
 });
+
+test('ReplQueue: a waiting frame runs after each scroll, so a continuous drag cannot freeze the picture', async () => {
+  const { ReplQueue } = await import('./repl-driver.ts');
+  const q = new ReplQueue();
+  const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+  let frames = 0;
+  let scrolls = 0;
+  let dragging = true;
+  // The frame loop always has one capture waiting; each REPL call takes ~5 ms.
+  const loop = (async () => {
+    while (dragging) await q.frame(async () => (await sleep(5), frames++));
+  })();
+  // The phone sends a scroll faster than a REPL call takes, for the whole drag.
+  const start = Date.now();
+  while (Date.now() - start < 120) {
+    void q.coalesce('scroll', async () => (await sleep(5), scrolls++), { dx: 0, dy: 1 });
+    await sleep(1);
+  }
+  const framesDuringDrag = frames;
+  dragging = false;
+  await loop;
+  assert.ok(scrolls >= 5, `scrolls ran: ${scrolls}`);
+  assert.ok(framesDuringDrag >= 5, `frames kept coming during the drag: ${framesDuringDrag}`);
+});
+
+test('ReplQueue: other input still goes before frames', async () => {
+  const { ReplQueue } = await import('./repl-driver.ts');
+  const q = new ReplQueue();
+  const ran: string[] = [];
+  const job = (name: string) => async () => void ran.push(name);
+  const a = q.frame(job('frame'));
+  const b = q.input(job('tap'));
+  const c = q.input(job('type'));
+  await Promise.all([a, b, c]);
+  assert.deepEqual(ran, ['frame', 'tap', 'type']);
+});
