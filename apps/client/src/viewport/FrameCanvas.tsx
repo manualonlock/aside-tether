@@ -117,7 +117,7 @@ export function FrameCanvas({ conn, touch, codec, onStats, onFirstFrame, onVideo
       reported = {
         fps: Math.round((painted * 1000) / (now - statsAt)),
         latencyMs: painted ? Math.round(latencySum / painted) : 0,
-        kbps: Math.round((bytes * 8) / (now - statsAt)),
+        kbps: shownCodec === 'rtc' && link ? link.kbps : Math.round((bytes * 8) / (now - statsAt)),
         codec: shownCodec,
       };
       statsRef.current?.(reported);

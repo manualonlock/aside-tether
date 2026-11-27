@@ -622,9 +622,6 @@ export class Hub {
         });
         return;
       }
-      case 'rtc.ice':
-        if (s.rtc?.peer && s.rtc.peer.pcId === msg.pcId) await s.rtc.peer.addCandidate(msg.candidate);
-        return;
       case 'view.stop':
         if (s.viewing) this.log('a phone stopped viewing (app in the background)');
         s.viewing = false;

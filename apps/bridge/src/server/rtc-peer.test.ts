@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { acceptCandidate, filterSdpCandidates, isTailnetIPv4, loadWeriftFactory } from './rtc-peer.ts';
+import { acceptCandidate, filterSdpCandidates, isTailnetIPv4, loadWeriftFactory, withoutCandidates } from './rtc-peer.ts';
 
 test('only tailnet IPv4 UDP candidates are accepted', () => {
   assert.equal(isTailnetIPv4('100.64.0.1'), true);
@@ -22,6 +22,11 @@ test('only tailnet IPv4 UDP candidates are accepted', () => {
 test('filterSdpCandidates keeps every other line', () => {
   const sdp = ['v=0', 'm=video 9 UDP/TLS/RTP/SAVPF 96', 'a=candidate:1 1 udp 1 100.100.1.1 5000 typ host', 'a=candidate:2 1 udp 1 10.0.0.1 5000 typ host', 'a=mid:0', ''].join('\r\n');
   assert.equal(filterSdpCandidates(sdp), ['v=0', 'm=video 9 UDP/TLS/RTP/SAVPF 96', 'a=candidate:1 1 udp 1 100.100.1.1 5000 typ host', 'a=mid:0', ''].join('\r\n'));
+});
+
+test('the answer loses all its candidates: the bridge never dials the phone', () => {
+  const sdp = ['v=0', 'a=candidate:1 1 udp 1 100.100.1.1 5000 typ host', 'a=candidate:2 1 udp 1 192.168.0.5 5000 typ host', 'a=end-of-candidates', 'a=mid:0', ''].join('\r\n');
+  assert.equal(withoutCandidates(sdp), ['v=0', 'a=mid:0', ''].join('\r\n'));
 });
 
 const hasWerift = await import('werift').then(() => true, () => false);

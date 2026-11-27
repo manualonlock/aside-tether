@@ -19,7 +19,6 @@ export interface RtcPeerEvents {
 export interface RtcPeer {
   readonly pcId: string;
   setAnswer(sdp: string): Promise<void>;
-  addCandidate(c: RtcCandidate): Promise<void>;
   /** One access unit as RTP payloads (`packetizeH264`): marker on the last, all with `rtpTs`. */
   send(payloads: Buffer[], rtpTs: number): void;
   close(): Promise<void>;
@@ -30,7 +29,6 @@ export type RtcFactory = (events: RtcPeerEvents) => Promise<{ peer: RtcPeer; sdp
 
 const MAX_SDP = 64 * 1024;
 const MAX_CANDIDATE = 1024;
-const MAX_REMOTE_CANDIDATES = 64;
 
 /** 100.64.0.0/10: Tailscale (CGNAT) addresses. */
 export function isTailnetIPv4(ip: string): boolean {
@@ -45,21 +43,32 @@ export function tailnetIPv4(): string | null {
   return null;
 }
 
-/**
- * Only UDP candidates on a tailnet IPv4 address are used: no LAN, no IPv6, and no `.local`
- * (an mDNS name would make werift open port 5353 on every interface).
- */
+/** Only UDP candidates on a tailnet IPv4 address are offered: no LAN, no IPv6, no `.local`. */
 export function acceptCandidate(candidate: string): boolean {
   if (candidate.length > MAX_CANDIDATE) return false;
   const f = candidate.replace(/^a=/, '').replace(/^candidate:/, '').trim().split(/\s+/);
   return f.length >= 8 && f[2]!.toLowerCase() === 'udp' && isTailnetIPv4(f[4]!);
 }
 
-/** The answer's own candidate lines go through the same filter. */
+/** Our offer advertises only tailnet candidates. */
 export function filterSdpCandidates(sdp: string): string {
   return sdp
     .split('\r\n')
     .filter((l) => !l.startsWith('a=candidate:') || acceptCandidate(l))
+    .join('\r\n');
+}
+
+/**
+ * The bridge never dials the phone: the answer's candidates are dropped and none are trickled.
+ * The phone's checks reach the bridge on the tailnet, and ICE answers on that path (a
+ * peer-reflexive candidate). Dialing out does not help and can hurt: a Mac or phone whose
+ * endpoint security drops unsolicited inbound UDP (seen with an EDR on a laptop client) then
+ * also blocks the phone's own checks on that 5-tuple, and ICE never connects.
+ */
+export function withoutCandidates(sdp: string): string {
+  return sdp
+    .split('\r\n')
+    .filter((l) => !l.startsWith('a=candidate:') && l !== 'a=end-of-candidates')
     .join('\r\n');
 }
 
@@ -100,7 +109,6 @@ export async function loadWeriftFactory(opts: { host: string; ports: [number, nu
     const pcId = randomBytes(6).toString('base64url');
     const tr = pc.addTransceiver('video', { direction: 'sendonly' });
     let seq = randomBytes(2).readUInt16BE(0);
-    let remoteCandidates = 0;
     let closed = false;
 
     tr.sender.onKeyFrameRequest.subscribe((kind: unknown) => events.onKeyFrameRequest(String(kind)));
@@ -108,6 +116,7 @@ export async function loadWeriftFactory(opts: { host: string; ports: [number, nu
       const json = c?.toJSON();
       if (json?.candidate && acceptCandidate(json.candidate)) events.onCandidate({ candidate: json.candidate, sdpMid: json.sdpMid ?? null, sdpMLineIndex: json.sdpMLineIndex ?? null });
     });
+    pc.iceConnectionStateChange.subscribe((s) => opts.log(`rtc ${pcId}: ice ${s}`));
     pc.connectionStateChange.subscribe((s) => {
       if (s === 'connected' || s === 'disconnected' || s === 'failed' || s === 'closed') events.onState(s);
     });
@@ -119,11 +128,7 @@ export async function loadWeriftFactory(opts: { host: string; ports: [number, nu
       pcId,
       async setAnswer(answer) {
         if (answer.length > MAX_SDP) throw new Error('answer too large');
-        await pc.setRemoteDescription({ type: 'answer', sdp: filterSdpCandidates(answer) });
-      },
-      async addCandidate(c) {
-        if (!c?.candidate || !acceptCandidate(c.candidate) || ++remoteCandidates > MAX_REMOTE_CANDIDATES) return;
-        await pc.addIceCandidate({ candidate: c.candidate, sdpMid: c.sdpMid ?? undefined, sdpMLineIndex: c.sdpMLineIndex ?? undefined }).catch((e: Error) => opts.log(`rtc ${pcId}: candidate refused: ${e.message}`));
+        await pc.setRemoteDescription({ type: 'answer', sdp: withoutCandidates(answer) });
       },
       send(payloads, rtpTs) {
         if (closed) return;

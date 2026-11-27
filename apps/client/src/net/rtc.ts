@@ -1,4 +1,4 @@
-import type { RtcCandidate, ServerMessageOf } from '@aside-tether/protocol';
+import type { ServerMessageOf } from '@aside-tether/protocol';
 import type { BridgeConnection } from './connection.ts';
 
 /** The bridge closes a peer 6 s after the answer; this side gives up a little later. */
@@ -37,12 +37,15 @@ export async function ensureTailnetCandidates(ua = navigator.userAgent): Promise
  */
 export class RtcLink {
   pcId: string | null = null;
+  /** Track bitrate, sampled once a second while live (the WebSocket byte count no longer applies). */
+  kbps = 0;
+  private sampler: number | undefined;
   private conn: BridgeConnection;
   private video: HTMLVideoElement;
   private ev: RtcLinkEvents;
   private pc: RTCPeerConnection | null = null;
   private remoteSet = false;
-  private pendingIce: RtcCandidate[] = [];
+  private pendingIce: RTCIceCandidateInit[] = [];
   private offs: (() => void)[] = [];
   private timer: number | undefined;
   private done = false;
@@ -66,6 +69,7 @@ export class RtcLink {
         if (m.state === 'closed') return this.finish(m.reason ?? 'closed by the bridge');
         clearTimeout(this.timer);
         this.timer = window.setTimeout(() => this.stop(`no picture within ${FIRST_PICTURE_MS / 1000} s`), FIRST_PICTURE_MS);
+        this.sampleBitrate();
         this.ev.onLive();
       }),
       conn.on('rtc.stream', (m) => {
@@ -84,9 +88,7 @@ export class RtcLink {
         this.video.srcObject = e.streams[0] ?? new MediaStream([e.track]);
         void this.video.play().catch(() => {});
       };
-      pc.onicecandidate = (e) => {
-        if (e.candidate && !this.done) conn.send({ t: 'rtc.ice', pcId, candidate: e.candidate.toJSON() as RtcCandidate });
-      };
+      // No candidates go to the bridge: it never dials the phone, it answers this side's checks.
       pc.onconnectionstatechange = () => {
         if (pc.connectionState === 'failed') this.stop('ICE failed');
       };
@@ -102,6 +104,21 @@ export class RtcLink {
       const err = e as Error;
       this.stop(err.name === 'NotAllowedError' ? 'microphone permission denied' : err.message || String(e));
     }
+  }
+
+  private sampleBitrate(): void {
+    let last: { bytes: number; at: number } | null = null;
+    clearInterval(this.sampler);
+    this.sampler = window.setInterval(async () => {
+      const stats = await this.pc?.getStats().catch(() => null);
+      let bytes = 0;
+      stats?.forEach((r) => {
+        if (r.type === 'inbound-rtp' && r.kind === 'video') bytes += r.bytesReceived ?? 0;
+      });
+      const at = performance.now();
+      if (last && at > last.at) this.kbps = Math.round(((bytes - last.bytes) * 8) / (at - last.at));
+      last = { bytes, at };
+    }, 1000);
   }
 
   /** A track frame was painted: the first one ends the wait for a picture. */
@@ -121,6 +138,7 @@ export class RtcLink {
     if (this.done) return;
     this.done = true;
     clearTimeout(this.timer);
+    clearInterval(this.sampler);
     this.offs.forEach((off) => off());
     this.offs = [];
     this.pc?.close();

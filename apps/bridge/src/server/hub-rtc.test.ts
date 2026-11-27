@@ -4,7 +4,7 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test, type TestContext } from 'node:test';
-import { Codec, decodeFrame, type RtcCandidate, type ServerMessage, type Viewport } from '@aside-tether/protocol';
+import { Codec, decodeFrame, type ServerMessage, type Viewport } from '@aside-tether/protocol';
 import type { BrowserDriver, DriverEvents, RawFrame, StreamOptions } from '../browser/driver.ts';
 import type { Config } from '../config.ts';
 import type { ClientSession } from './client-session.ts';
@@ -73,7 +73,6 @@ class FakePeer implements RtcPeer {
   readonly pcId: string;
   events: RtcPeerEvents;
   answer: string | null = null;
-  candidates: RtcCandidate[] = [];
   /** Access units as the phone's depacketizer sees them. */
   units: { key: boolean; rtpTs: number; seq: number }[] = [];
   closed = 0;
@@ -85,9 +84,6 @@ class FakePeer implements RtcPeer {
   }
   async setAnswer(sdp: string): Promise<void> {
     this.answer = sdp;
-  }
-  async addCandidate(c: RtcCandidate): Promise<void> {
-    this.candidates.push(c);
   }
   send(payloads: Buffer[], rtpTs: number): void {
     payloads.forEach((payload, i) => {
@@ -298,12 +294,9 @@ test('not connected within 6 s of the answer: closed, the WebSocket never stoppe
   assert.match(msgs(p, 'rtc.state').at(-1)!.reason!, /not connected/);
 });
 
-test('ICE candidates go to the matching peer only; stale pcIds are ignored', async (t) => {
-  const { hub, livePhone } = testHub(t);
+test('bridge candidates trickled after the offer go to the phone with their pcId', async (t) => {
+  const { livePhone } = testHub(t);
   const { p, peer } = await livePhone();
-  await hub.onEvent(p, { t: 'rtc.ice', pcId: peer.pcId, candidate: { candidate: 'candidate:1 1 udp 1 100.100.1.1 5000 typ host' } });
-  await hub.onEvent(p, { t: 'rtc.ice', pcId: 'old', candidate: { candidate: 'candidate:2 1 udp 1 100.100.1.2 5000 typ host' } });
-  assert.equal(peer.candidates.length, 1);
   peer.events.onCandidate({ candidate: 'candidate:9 1 udp 1 100.64.0.9 6000 typ host', sdpMid: '0', sdpMLineIndex: 0 });
   assert.deepEqual(msgs(p, 'rtc.ice').at(-1), { t: 'rtc.ice', pcId: peer.pcId, candidate: { candidate: 'candidate:9 1 udp 1 100.64.0.9 6000 typ host', sdpMid: '0', sdpMLineIndex: 0 } });
 });

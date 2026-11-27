@@ -367,9 +367,7 @@ export type ClientEvent =
   /** UTF-8 text committed by the phone keyboard/IME; inserted as-is (Cyrillic, emoji ok). */
   | { t: 'input.text'; streamId?: number; text: string }
   | { t: 'input.key'; streamId?: number; key: KeyName; modifiers?: Modifiers }
-  | { t: 'dialog.respond'; dialogId: string; accept: boolean; promptText?: string }
-  /** Trickled ICE candidate of the phone's peer. */
-  | { t: 'rtc.ice'; pcId: string; candidate: RtcCandidate };
+  | { t: 'dialog.respond'; dialogId: string; accept: boolean; promptText?: string };
 
 export type ClientMessage = RequestMessage | ClientEvent;
 
@@ -420,7 +418,10 @@ export type ServerMessage =
     }
   /** Aside's skill folders changed. */
   | { t: 'agent.skills'; skills: SkillInfo[] }
-  /** Trickled ICE candidate of the bridge's peer. */
+  /**
+   * Trickled ICE candidate of the bridge's peer. There is no message the other way: the bridge
+   * never dials the phone, it answers the phone's own checks (see rtc-peer.ts).
+   */
   | { t: 'rtc.ice'; pcId: string; candidate: RtcCandidate }
   /** `live`: video goes over the track, not the WebSocket. `closed`: back on the WebSocket (`reason` says why). */
   | { t: 'rtc.state'; pcId: string; state: 'live' | 'closed'; reason?: string }
