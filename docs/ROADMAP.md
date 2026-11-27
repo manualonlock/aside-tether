@@ -86,7 +86,7 @@ Meaning: you're looking at one tab but want the agent to work with **another** t
 
 ## M7: Chat polish (found in testing)
 
-- [ ] "Hand back" shows after a plain question-and-answer. It should show only when the agent is waiting for the user, meaning the run ended asking for something, or `status === 'waiting'`.
+- [x] "Hand back" showed after a plain question-and-answer. It now shows only once input actually reached the page since the last run or open (`handBackOffered` in `apps/client/src/state/handback.ts`). A `status === 'waiting'` check was not used: Aside has no such status, and Hand back must also work during a live run.
 - [ ] Fix "1 steps" so the plural is correct.
 - [ ] The first message in a new session doesn't show the selected profile or model. Show it as a small caption under the prompt.
 - [ ] "+ New tab" takes 15–20 s because `openTab` waits for the page to become interactive. Show a spinner and switch the stream as soon as the tab exists.
