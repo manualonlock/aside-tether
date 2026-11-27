@@ -55,7 +55,7 @@ export async function connectDriver(cfg: Config, log: (msg: string) => void, pro
     }
   }
   const frames = framesFor(cfg, log);
-  const repl = new ReplDriver({ asideBin: cfg.asideBin, profile, maxFps: cfg.maxFps, frames });
+  const repl = new ReplDriver({ asideBin: cfg.asideBin, profile, maxFps: cfg.maxFps, frames, sitePatchesDir: cfg.sitePatchesDir });
   try {
     await repl.connect();
     log(`driver: repl via \`${cfg.asideBin} mcp\`${profile ? ` (profile ${profile})` : ''}${frames ? ', frames from a CDP screencast' : ''}`);

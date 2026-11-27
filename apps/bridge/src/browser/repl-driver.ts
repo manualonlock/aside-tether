@@ -3,6 +3,7 @@ import { Codec, type Capabilities, type DialogInfo, type NavAction, type PageSta
 import type { CastFrame, CdpFrames } from './cdp-frames.ts';
 import { KEY_CODES, normalizeUrl, type BrowserDriver, type DriverEvents, type DriverInput, type StreamOptions } from './driver.ts';
 import { McpStdioClient } from './mcp-stdio.ts';
+import { loadSitePatches, matchSitePatch } from './site-patches.ts';
 
 const MARK = '@@TETHER@@';
 const HELPER_MISSING = /^(?:MCP error:\s*)?(?:Error:\s*)?(?:ReferenceError:\s*)?['"`]?__tether['"`]?\s+is not defined\b/im;
@@ -122,6 +123,55 @@ __tether.wake = async (url) => {
   __tether.open.set(id, p);
   return { pg: p, id };
 };
+// Site patches (site-patches.ts): CSS/JS applied to the tab only while a phone views it.
+// CSS goes in a constructed stylesheet (no CSP check, survives the page rewriting <head>); JS runs
+// once per document via a string evaluate (CDP, so no CSP eval check) and may set
+// window.__tetherPatchCleanup to undo itself.
+__tether.sitePatches ??= {};
+__tether.patchedPg ??= null;
+__tether.matchSitePatch = ${matchSitePatch.toString()};
+__tether.applyPatch = async (pg) => {
+  const p = __tether.matchSitePatch(__tether.sitePatches, pg.url());
+  if (!p || __tether.hasDialog(pg)) return;
+  const code = '(() => { const css = ' + JSON.stringify(p.css ?? '') + ';'
+    + 'document.documentElement?.setAttribute("data-tether-phone", "");'
+    + 'if (css) { const s = window.__tetherSheet ??= new CSSStyleSheet(); s.replaceSync(css);'
+    + ' if (!document.adoptedStyleSheets.includes(s)) document.adoptedStyleSheets = [...document.adoptedStyleSheets, s]; }'
+    + (p.js ? 'if (!window.__tetherPatchJs) { window.__tetherPatchJs = true; try {\\n' + p.js + '\\n} catch (e) { console.warn("Aside Tether site patch", e); } }' : '')
+    + '})()';
+  try { await pg.evaluate(code); } catch {}
+};
+__tether.removePatch = async (pg) => {
+  if (!pg || pg.isClosed?.() || __tether.hasDialog(pg)) return;
+  try {
+    await pg.evaluate(() => {
+      document.documentElement?.removeAttribute('data-tether-phone');
+      const s = window.__tetherSheet;
+      if (s) document.adoptedStyleSheets = document.adoptedStyleSheets.filter((x) => x !== s);
+      if (window.__tetherPatchJs) {
+        window.__tetherPatchJs = false;
+        try { window.__tetherPatchCleanup?.(); } catch {}
+        window.__tetherPatchCleanup = undefined;
+      }
+    });
+  } catch {}
+};
+// The page the phone views (null: none). The previous one gets its page back.
+__tether.setPatchTarget = async (pg) => {
+  const prev = __tether.patchedPg;
+  if (prev && prev !== pg) await __tether.removePatch(prev);
+  __tether.patchedPg = pg;
+  if (pg) await __tether.applyPatch(pg);
+};
+globalThis.__tetherPatchHooked ??= new WeakSet();
+// A reload or navigation drops the patch with the document. The REPL aborts page calls made from an
+// event listener, so the listener only marks the page and the next frame call puts the patch back.
+__tether.patchStale ??= new WeakSet();
+__tether.refreshPatch = async (pg) => {
+  if (pg !== __tether.patchedPg || !__tether.patchStale.has(pg) || __tether.hasDialog(pg)) return;
+  __tether.patchStale.delete(pg);
+  await __tether.applyPatch(pg);
+};
 'ready'
 `;
 
@@ -135,6 +185,8 @@ export class ReplDriver extends EventEmitter<DriverEvents> implements BrowserDri
   readonly capabilities: Capabilities;
   private bin: string;
   private profile: string | null;
+  /** Directory of site patches (site-patches.ts); null = off. */
+  private sitePatchesDir: string | null;
   private mcp: McpStdioClient | null = null;
   private queue = new ReplQueue();
   private stream: { tabId: string; viewport: Viewport; quality: number; maxFps: number } | null = null;
@@ -166,8 +218,9 @@ export class ReplDriver extends EventEmitter<DriverEvents> implements BrowserDri
   /** URL the screencast was last (re)started for. */
   private castUrl: string | null = null;
 
-  constructor(opts: { asideBin: string; profile: string | null; maxFps: number; frames?: CdpFrames | null }) {
+  constructor(opts: { asideBin: string; profile: string | null; maxFps: number; frames?: CdpFrames | null; sitePatchesDir?: string | null }) {
     super();
+    this.sitePatchesDir = opts.sitePatchesDir ?? null;
     this.bin = opts.asideBin;
     this.profile = opts.profile;
     this.frames = opts.frames ?? null;
@@ -304,8 +357,14 @@ export class ReplDriver extends EventEmitter<DriverEvents> implements BrowserDri
             state.dialogs.push({ id: dlgId, type: d.type(), message: d.message(), defaultPrompt: d.defaultValue(), url: pg.url(), d, pg });
           });
         }
+        if (!__tetherPatchHooked.has(pg)) {
+          __tetherPatchHooked.add(pg);
+          pg.on('domcontentloaded', () => { globalThis.__tether?.patchStale?.add(pg); });
+        }
         __tether.viewportPending = true;
         await __tether.prepareViewport(pg, { width: ${opts.viewport.width}, height: ${opts.viewport.height} });
+        __tether.sitePatches = ${JSON.stringify(loadSitePatches(this.sitePatchesDir))};
+        await __tether.setPatchTarget(pg);
         console.log('${MARK}' + JSON.stringify({ id: tid ?? pg.targetId ?? pg.url(), ...await __tether.pageState(pg, true) }));
       }`;
   }
@@ -326,6 +385,10 @@ export class ReplDriver extends EventEmitter<DriverEvents> implements BrowserDri
     this.stream = null;
     void this.frames?.stop();
     // Attached user tabs keep the emulated size until reset; there is no "clear" in the REPL API.
+    // Site patches do come off: the laptop gets the site as it was.
+    if (this.mcp && this.sitePatchesDir) {
+      await this.queue.input(() => this.exec(`if (__tether.patchedPg) await __tether.setPatchTarget(null);`, 'Remove site patch')).catch(() => {});
+    }
   }
 
   setFrameDemand(wanted: boolean): void {
@@ -518,6 +581,7 @@ export class ReplDriver extends EventEmitter<DriverEvents> implements BrowserDri
             `{ const pg = __tether.pg;
                let b;
                await __tether.prepareViewport(pg, { width: ${vp.width}, height: ${vp.height} });
+               await __tether.refreshPatch(pg);
                if (${shoot} && !__tether.hasDialog(pg)) {
                  try { b = await pg.screenshot({ type: 'jpeg', quality: ${s.quality}, timeout: ${SHOT_TIMEOUT_MS} }); }
                  catch (e) { if (!__tether.hasDialog(pg)) throw e; }
