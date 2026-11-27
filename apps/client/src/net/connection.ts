@@ -230,11 +230,15 @@ export class BridgeConnection {
   private reconnectNow = (): void => {
     if (this.stopped || this.state === 'unauthorized' || this.state === 'outdated') return;
     const ws = this.ws;
-    if (ws?.readyState === WebSocket.OPEN && performance.now() - this.lastSeen > DEAD_AFTER_MS) {
-      // Looks open but has heard nothing past the dead timeout (phone slept, network changed):
-      // a half-open socket would stay "connected" until the next ping check. Replace it now.
+    if (
+      ws &&
+      (ws.readyState === WebSocket.CLOSING ||
+        (ws.readyState === WebSocket.OPEN && performance.now() - this.lastSeen > DEAD_AFTER_MS))
+    ) {
+      // Half-open socket (silent past the dead timeout, or already sent close() by the heartbeat
+      // with no close event coming back): detach and replace it now instead of waiting for onclose.
       this.detach();
-      ws.close();
+      if (ws.readyState === WebSocket.OPEN) ws.close();
     }
     if (!this.ws || this.ws.readyState === WebSocket.CLOSED) {
       this.retry = 0;

@@ -97,6 +97,53 @@ test('foregrounding with an OPEN socket that has been silent past the dead timeo
   assert.equal(sockets.length, 2);
 });
 
+test('foregrounding replaces a half-open socket the heartbeat already moved to CLOSING', async (t) => {
+  const { conn } = connected(t);
+  const pending = conn.request('tabs.list', {});
+  for (let i = 0; i < 4; i++) {
+    clock += 10_000;
+    t.mock.timers.tick(10_000);
+  }
+  assert.equal(sockets[0]!.readyState, FakeSocket.CLOSING);
+  assert.equal(conn.state, 'open');
+  foreground();
+  assert.equal(sockets.length, 2, 'a fresh socket replaces the CLOSING one');
+  await assert.rejects(pending, /connection lost/);
+  assert.notEqual(conn.state, 'open');
+  // The abandoned socket closing late must not disturb the new one.
+  sockets[0]!.drop(1006);
+  sockets[1]!.accept();
+  assert.equal(conn.state, 'open');
+  assert.equal(sockets.length, 2);
+});
+
+test('coming online replaces a half-open socket the heartbeat already moved to CLOSING', async (t) => {
+  const { conn } = connected(t);
+  const pending = conn.request('tabs.list', {});
+  for (let i = 0; i < 4; i++) {
+    clock += 10_000;
+    t.mock.timers.tick(10_000);
+  }
+  assert.equal(sockets[0]!.readyState, FakeSocket.CLOSING);
+  win.dispatchEvent(new Event('online'));
+  assert.equal(sockets.length, 2, 'online replaces the CLOSING socket');
+  await assert.rejects(pending, /connection lost/);
+  assert.notEqual(conn.state, 'open');
+  sockets[0]!.drop(1006);
+  sockets[1]!.accept();
+  assert.equal(conn.state, 'open');
+  assert.equal(sockets.length, 2);
+});
+
+test('a socket closed by the client is not replaced on foreground or online', (t) => {
+  const { conn } = connected(t);
+  conn.close();
+  assert.equal(sockets[0]!.readyState, FakeSocket.CLOSING);
+  foreground();
+  win.dispatchEvent(new Event('online'));
+  assert.equal(sockets.length, 1);
+});
+
 test('foregrounding with a socket that spoke recently keeps it', (t) => {
   connected(t);
   clock += 5_000;
