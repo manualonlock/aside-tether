@@ -34,7 +34,18 @@ Not covered: cellular (the owner expects it to work), the installed PWA, and the
 
 **Design change found in testing:** with the bridge adding the phone's candidates, ICE never connected from the laptop client (0 of 6): the bridge's own checks hit the laptop's EDR, which drops unsolicited inbound UDP and then the client's checks on that 5-tuple too. The bridge now never dials: the answer's candidates are dropped, the phone sends none, and ICE answers the phone's checks (peer-reflexive). Connected 3 of 3 after the change, and every run since.
 
-Not covered here: the Pixel on cellular with the PWA build (the spike on Wi-Fi connected over the `vpn` pair), and CDP frames (they need an Allow click in Aside on homemac).
+After the council review (fixes in `cc01ed8`), an independent test run on the same rig passed: REPL driver; Settings switch with no blank frame; fallback; flag off (no UDP socket at all); WebRTC + JPEG phones together; unit tests (bridge 241, client 205).
+
+| Also checked | Result |
+|---|---|
+| Raw CDP driver (headless Chrome with `--remote-debugging-port`, no Aside Allow needed) | Live in 0.5 s, ~55 ms capture to paint, taps land before and after a resize |
+| Still page, CDP driver, `--max-fps=60` | Picture at cut-over and after a resize without new captures; tap lands |
+| Android 15 emulator, Chrome (on homemac) | Microphone path taken (`granted`), track live, taps land, rotation gives new markers and taps land, Home + return re-opens a live peer without a toast. Run on `7d32f06`, before the last council fixes |
+
+Open:
+- **CDP driver, still page, default `--max-fps=24`:** no picture with any codec, so WebRTC never starts. `everyNthFrame` = 3 at `cdp-driver.ts:234` (similar code at `cdp-frames.ts:199`) makes Chrome skip the single frame a still page produces. This bug was already there before this branch.
+- The stats line of a re-encoded still frame shows its original capture time (1–2 s "latency").
+- Not run: a real Pixel with this build, cellular. The spike reached a Pixel on Wi-Fi over the `vpn` pair.
 
 ## Flags
 
