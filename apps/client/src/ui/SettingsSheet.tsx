@@ -1,7 +1,7 @@
-import type { VideoCodec } from '@aside-tether/protocol';
 import { useEffect, useRef, useState } from 'preact/hooks';
 import { closesOnRelease, pullOffset, shadeLeft } from '../state/dismiss-sheet.ts';
 import type { Sharpness, VideoSetting } from '../state/settings.ts';
+import type { VideoPref } from '../state/video.ts';
 import { IconClose } from './icons.tsx';
 
 interface Props {
@@ -10,7 +10,7 @@ interface Props {
   /** Live numbers of the stream ("H.264 · 15 fps · 55 ms · 714 kbit/s"); null when nothing streams. */
   stats: string | null;
   showFps: boolean;
-  onVideo: (c: VideoCodec) => void;
+  onVideo: (c: VideoPref) => void;
   onShowFps: (on: boolean) => void;
   sharpness: Sharpness;
   /** The dpr each choice casts at on this phone (labels). */
@@ -99,9 +99,9 @@ export function SettingsSheet({ video, stats, showFps, onVideo, onShowFps, sharp
             </span>
             {video.supported ? (
               <div class="segmented" role="radiogroup" aria-labelledby="set-video">
-                {(['jpeg', 'h264'] as const).map((c) => (
+                {(video.rtc ? (['jpeg', 'h264', 'rtc'] as const) : (['jpeg', 'h264'] as const)).map((c) => (
                   <button key={c} role="radio" aria-checked={video.value === c} class={video.value === c ? 'on' : ''} onClick={() => onVideo(c)}>
-                    {c === 'jpeg' ? 'JPEG' : 'H.264'}
+                    {c === 'jpeg' ? 'JPEG' : c === 'h264' ? 'H.264' : 'WebRTC'}
                   </button>
                 ))}
               </div>

@@ -199,7 +199,7 @@ for (const kind of ['repl', 'cdp'] as const) {
     assert.equal(p.frames.length, 1, 'nothing more over the WebSocket');
     assert.deepEqual(peer.units.map((u) => [u.key, u.seq]), [[true, 2], [false, 3]]);
     const mark = msgs(p, 'rtc.stream');
-    assert.deepEqual(mark, [{ t: 'rtc.stream', pcId, streamId: 1, rtpTs: peer.units[0]!.rtpTs }], 'one marker, before the first track frame');
+    assert.deepEqual(mark, [{ t: 'rtc.stream', pcId, streamId: 1, rtpTs: peer.units[0]!.rtpTs, captureTs: 1066 + 66 }], 'one marker, before the first track frame');
     assert.ok(((peer.units[1]!.rtpTs - peer.units[0]!.rtpTs) | 0) > 0, 'RTP time goes forward');
     assert.equal(driver.demand.at(-1), true, 'a track viewer never blocks capture');
   });

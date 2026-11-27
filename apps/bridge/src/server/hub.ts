@@ -991,7 +991,7 @@ export class Hub {
       slot.needKey = false;
       if (slot.streamMarked !== u.meta.streamId) {
         // Before the stream's first track frame: the phone maps rtpTimestamp to the stream for input.
-        s.send({ t: 'rtc.stream', pcId: slot.peer.pcId, streamId: u.meta.streamId, rtpTs });
+        s.send({ t: 'rtc.stream', pcId: slot.peer.pcId, streamId: u.meta.streamId, rtpTs, captureTs: u.meta.captureTs });
         slot.streamMarked = u.meta.streamId;
       }
       payloads ??= packetizeH264(u.data);

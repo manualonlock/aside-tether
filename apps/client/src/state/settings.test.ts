@@ -16,6 +16,8 @@ test('the Video row shows only when the bridge lists H.264', () => {
   assert.equal(videoSetting(['jpeg'], true, 'jpeg'), null, 'bridge without H.264');
   assert.deepEqual(videoSetting(['jpeg', 'h264'], true, 'h264'), { value: 'h264', supported: true });
   assert.deepEqual(videoSetting(['jpeg', 'h264'], false, 'jpeg'), { value: 'jpeg', supported: false }, 'browser without a decoder: the note');
+  assert.deepEqual(videoSetting(['jpeg', 'h264'], true, 'rtc', true), { value: 'rtc', supported: true, rtc: true }, 'WebRTC offered');
+  assert.deepEqual(videoSetting(['jpeg', 'h264'], true, 'rtc'), { value: 'h264', supported: true }, 'WebRTC chosen but not offered here: H.264 is what runs');
 });
 
 test('stats show only while a tab streams', () => {

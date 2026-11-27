@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { deviceDecodesH264, effectiveCodec, h264Offered, idleStats, parseVideoPref, startCodec, statsLine } from './video.ts';
+import { deviceDecodesH264, deviceDoesRtc, effectiveCodec, h264Offered, idleStats, parseVideoPref, rtcOffered, startCodec, statsLine } from './video.ts';
 
 test('a stored preference is h264 only when it says so', () => {
   assert.equal(parseVideoPref('h264'), 'h264');
@@ -51,4 +51,21 @@ test('no frames for a while: one 0 fps report, then nothing until frames come ba
   const idle = idleStats(live, 1600);
   assert.deepEqual(idle, { fps: 0, latencyMs: 0, kbps: 0, codec: 'h264' });
   assert.equal(idleStats(idle!, 5000), null, 'already reported');
+});
+
+test('WebRTC: stored, used as H.264 on the socket, offered only with the bridge flag and a capable browser', () => {
+  assert.equal(parseVideoPref('rtc'), 'rtc');
+  assert.equal(effectiveCodec('rtc', ['jpeg', 'h264'], true), 'h264');
+  assert.equal(effectiveCodec('rtc', ['jpeg'], true), 'jpeg', 'no H.264 on the bridge: JPEG');
+  assert.equal(effectiveCodec('rtc', ['jpeg', 'h264'], false), 'jpeg', 'no decoder: JPEG');
+  assert.equal(rtcOffered(true, 'h264', true), true);
+  assert.equal(rtcOffered(undefined, 'h264', true), false, 'bridge without --rtc');
+  assert.equal(rtcOffered(true, 'jpeg', true), false, 'H.264 is its fallback');
+  assert.equal(rtcOffered(true, 'h264', false), false);
+  class Video {}
+  (Video.prototype as { requestVideoFrameCallback?: unknown }).requestVideoFrameCallback = () => 0;
+  assert.equal(deviceDoesRtc({ RTCPeerConnection: class {}, HTMLVideoElement: Video }), true);
+  assert.equal(deviceDoesRtc({ RTCPeerConnection: class {}, HTMLVideoElement: class {} }), false, 'no rVFC: no way to map frames to streams');
+  assert.equal(deviceDoesRtc({ HTMLVideoElement: Video }), false);
+  assert.equal(statsLine({ fps: 15, latencyMs: 86, kbps: 1946, codec: 'rtc' }), 'WebRTC · 15 fps · 86 ms · 1946 kbit/s');
 });

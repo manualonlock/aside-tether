@@ -1,20 +1,25 @@
 import type { VideoCodec } from '@aside-tether/protocol';
 
 /**
- * The "Video: JPEG / H.264" setting (pure logic plus its storage; no preact, no DOM imports).
+ * The "Video: JPEG / H.264 / WebRTC" setting (pure logic plus its storage; no preact, no DOM imports).
  * H.264 is used only when the user chose it, the bridge offers it and this device can decode it.
+ * WebRTC is H.264 over a track instead of the WebSocket: the socket's codec is still `h264`, which
+ * is also the fallback when the track does not connect.
  */
+
+/** The user's choice; `rtc` is experimental (bridge started with --rtc). */
+export type VideoPref = VideoCodec | 'rtc';
 
 const KEY = 'tether.video.v1';
 
 /** What our bridge's encoder produces (libx264 baseline, level 4.0). */
 export const BRIDGE_AVC = 'avc1.42C028';
 
-export function parseVideoPref(raw: string | null): VideoCodec {
-  return raw === 'h264' ? 'h264' : 'jpeg';
+export function parseVideoPref(raw: string | null): VideoPref {
+  return raw === 'h264' || raw === 'rtc' ? raw : 'jpeg';
 }
 
-export function loadVideoPref(): VideoCodec {
+export function loadVideoPref(): VideoPref {
   try {
     return parseVideoPref(localStorage.getItem(KEY));
   } catch {
@@ -22,7 +27,7 @@ export function loadVideoPref(): VideoCodec {
   }
 }
 
-export function saveVideoPref(c: VideoCodec): void {
+export function saveVideoPref(c: VideoPref): void {
   try {
     localStorage.setItem(KEY, c);
   } catch {
@@ -36,8 +41,18 @@ export function h264Offered(bridgeCodecs: readonly VideoCodec[] | undefined, dev
 }
 
 /** The codec this socket should receive now. */
-export function effectiveCodec(pref: VideoCodec, bridgeCodecs: readonly VideoCodec[] | undefined, deviceOk: boolean): VideoCodec {
-  return pref === 'h264' && h264Offered(bridgeCodecs, deviceOk) ? 'h264' : 'jpeg';
+export function effectiveCodec(pref: VideoPref, bridgeCodecs: readonly VideoCodec[] | undefined, deviceOk: boolean): VideoCodec {
+  return (pref === 'h264' || pref === 'rtc') && h264Offered(bridgeCodecs, deviceOk) ? 'h264' : 'jpeg';
+}
+
+/** This browser can take a WebRTC track and read each frame's rtpTimestamp (which stream it shows). */
+export function deviceDoesRtc(g: { RTCPeerConnection?: unknown; HTMLVideoElement?: { prototype: object } } = globalThis as never): boolean {
+  return typeof g.RTCPeerConnection === 'function' && !!g.HTMLVideoElement && 'requestVideoFrameCallback' in g.HTMLVideoElement.prototype;
+}
+
+/** The WebRTC option is offered: the bridge has it (and H.264, its fallback) and this device can do both. */
+export function rtcOffered(bridgeRtc: boolean | undefined, codec: VideoCodec, deviceOk: boolean): boolean {
+  return !!bridgeRtc && codec === 'h264' && deviceOk;
 }
 
 /**
@@ -63,7 +78,8 @@ export interface VideoStats {
   fps: number;
   latencyMs: number;
   kbps: number;
-  codec: VideoCodec | null;
+  /** What is on screen: `rtc` is H.264 over the WebRTC track. */
+  codec: VideoCodec | 'rtc' | null;
 }
 
 export const noStats: VideoStats = { fps: 0, latencyMs: 0, kbps: 0, codec: null };
@@ -82,7 +98,7 @@ export function idleStats(last: VideoStats, sinceMs: number): VideoStats | null 
 
 /** "H.264 · 15 fps · 55 ms · 714 kbit/s"; "H.264 · 0 fps" while the page is still. */
 export function statsLine(s: VideoStats): string {
-  const name = s.codec === 'h264' ? 'H.264' : s.codec === 'jpeg' ? 'JPEG' : '—';
+  const name = s.codec === 'rtc' ? 'WebRTC' : s.codec === 'h264' ? 'H.264' : s.codec === 'jpeg' ? 'JPEG' : '—';
   if (s.fps === 0) return `${name} · 0 fps`;
   const rate = s.kbps >= 10_000 ? `${(s.kbps / 1000).toFixed(1)} Mbit/s` : `${s.kbps} kbit/s`;
   return `${name} · ${s.fps} fps · ${s.latencyMs} ms · ${rate}`;

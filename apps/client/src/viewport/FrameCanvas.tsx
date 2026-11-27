@@ -1,10 +1,12 @@
-import { Codec, CodecMime, FrameFlags, type FrameHeader, type VideoCodec } from '@aside-tether/protocol';
+import { BinKind, Codec, CodecMime, FrameFlags, type FrameHeader, type VideoCodec } from '@aside-tether/protocol';
 import { useLayoutEffect, useRef } from 'preact/hooks';
 import type { BridgeConnection } from '../net/connection.ts';
+import { RtcLink } from '../net/rtc.ts';
 import { idleStats, noStats, STATS_IDLE_MS, type VideoStats } from '../state/video.ts';
 import { FrameGate, type FrameStream } from './frame-gate.ts';
 import { attachGestures, type DrawnRect } from './gestures.ts';
 import { H264Sink } from './h264.ts';
+import { RtcMarks } from './rtc-marks.ts';
 
 interface Props {
   conn: BridgeConnection;
@@ -17,6 +19,13 @@ interface Props {
   onFirstFrame?: (streamId: number) => void;
   /** H.264 cannot be shown here (decoder error, unsupported config, no picture in time): use JPEG. */
   onVideoError?: (reason: string) => void;
+  /**
+   * Experimental: take the H.264 video over a WebRTC track (bridge with --rtc). Tried once per
+   * connection, after the first H.264 picture; H.264 over the WebSocket stays the fallback.
+   */
+  rtc?: boolean;
+  /** The track closed without this side asking (failed, timed out, bridge closed it). */
+  onRtcClosed?: (reason: string) => void;
 }
 
 /** No H.264 picture this long after a stream started (or the switch to H.264): give up on it. */
@@ -34,7 +43,7 @@ type Meta = { h: FrameHeader; stream: FrameStream };
  * older one never paints over a newer one. The ack is sent after painting, which is what closes
  * the bridge's flow-control window.
  */
-export function FrameCanvas({ conn, touch, codec, onStats, onFirstFrame, onVideoError }: Props) {
+export function FrameCanvas({ conn, touch, codec, onStats, onFirstFrame, onVideoError, rtc = false, onRtcClosed }: Props) {
   const firstRef = useRef(onFirstFrame);
   firstRef.current = onFirstFrame;
   const errorRef = useRef(onVideoError);
@@ -42,12 +51,18 @@ export function FrameCanvas({ conn, touch, codec, onStats, onFirstFrame, onVideo
   const statsRef = useRef(onStats);
   statsRef.current = onStats;
   const codecRef = useRef(codec);
+  const rtcRef = useRef(rtc);
+  const rtcClosedRef = useRef(onRtcClosed);
+  rtcClosedRef.current = onRtcClosed;
   const canvasRef = useRef<HTMLCanvasElement>(null);
+  const videoRef = useRef<HTMLVideoElement>(null);
   const rectRef = useRef<DrawnRect>({ x: 0, y: 0, w: 0, h: 0, streamId: -1 });
   const touchRef = useRef(touch);
   touchRef.current = touch;
   /** Set by the effect: (re)start or stop the H.264 first-picture watchdog for the wanted codec. */
   const codecChanged = useRef<(c: VideoCodec) => void>(() => {});
+  /** Set by the effect: start or stop WebRTC when the prop changes. */
+  const rtcChanged = useRef<(on: boolean) => void>(() => {});
 
   useLayoutEffect(() => {
     const canvas = canvasRef.current!;
@@ -61,7 +76,7 @@ export function FrameCanvas({ conn, touch, codec, onStats, onFirstFrame, onVideo
     let painted = 0;
     let latencySum = 0;
     let bytes = 0;
-    let shownCodec: VideoCodec | null = null;
+    let shownCodec: VideoStats['codec'] = null;
     let statsAt = performance.now();
     let paintedAt = performance.now();
     let receivedAt = performance.now();
@@ -112,8 +127,8 @@ export function FrameCanvas({ conn, touch, codec, onStats, onFirstFrame, onVideo
       statsAt = now;
     };
 
-    /** Paint a decoded picture of frame `h`; takes ownership of `pic`. */
-    const show = (pic: Picture, h: FrameHeader, stream: FrameStream): void => {
+    /** Paint a decoded picture of frame `h`; takes ownership of `pic`. `viaRtc`: from the WebRTC track. */
+    const show = (pic: Picture, h: FrameHeader, stream: FrameStream, viaRtc = false): void => {
       if (!gate.current(stream) || (newest?.stream === stream && h.seq < newest.seq)) {
         pic.close();
         return;
@@ -127,8 +142,9 @@ export function FrameCanvas({ conn, touch, codec, onStats, onFirstFrame, onVideo
       conn.paintedStreamId = h.streamId;
       conn.keyboard.painted(h.streamId);
       if (isFirst) firstRef.current?.(h.streamId);
-      shownCodec = h.codec === Codec.H264 ? 'h264' : 'jpeg';
-      if (shownCodec === 'h264') clearTimeout(watchdog);
+      shownCodec = viaRtc ? 'rtc' : h.codec === Codec.H264 ? 'h264' : 'jpeg';
+      if (h.codec === Codec.H264) clearTimeout(watchdog);
+      if (shownCodec === 'h264') maybeStartRtc();
       painted++;
       paintedAt = performance.now();
       latencySum += Date.now() - h.captureTs;
@@ -161,10 +177,87 @@ export function FrameCanvas({ conn, touch, codec, onStats, onFirstFrame, onVideo
       const was = codecRef.current;
       codecRef.current = c;
       if (c === was) return;
+      if (c !== 'h264') stopRtc('codec changed');
       if (c === 'h264') {
         h264.revive();
         arm();
       } else clearTimeout(watchdog);
+    };
+
+    // ---- WebRTC (experimental): the same H.264, over a track, painted through show() like the rest.
+    const video = videoRef.current!;
+    const marks = new RtcMarks();
+    let link: RtcLink | null = null;
+    /** One attempt per connection; a new socket may try again. */
+    let rtcTried = false;
+    let rtcLive = false;
+    let vfcHandle = 0;
+
+    const onVideoFrame = (_now: number, md: VideoFrameCallbackMetadata) => {
+      if (!link || !rtcLive) return;
+      vfcHandle = video.requestVideoFrameCallback(onVideoFrame);
+      const rtpTs = (md as { rtpTimestamp?: number }).rtpTimestamp;
+      if (rtpTs === undefined) return link.stop('this browser does not report rtpTimestamp');
+      const at = marks.find(rtpTs);
+      const stream = at ? gate.forFrame(at.streamId) : null;
+      if (!at || !stream) return; // a frame of a stream that is over (or its marker is still on the way)
+      let pic: VideoFrame;
+      try {
+        pic = new VideoFrame(video, { timestamp: Math.round(md.mediaTime * 1e6) });
+      } catch {
+        return;
+      }
+      const seq = newest?.stream === stream ? newest.seq : 0;
+      const h: FrameHeader = { kind: BinKind.VideoFrame, codec: Codec.H264, streamId: at.streamId, seq, viewportWidth: md.width, viewportHeight: md.height, flags: 0, captureTs: Math.round(at.captureTs) };
+      link.painted();
+      paintedAt = performance.now();
+      receivedAt = paintedAt;
+      show(pic, h, stream, true);
+      reportStats();
+    };
+
+    const stopRtc = (reason: string) => {
+      const l = link;
+      link = null;
+      rtcLive = false;
+      marks.clear();
+      if (vfcHandle) video.cancelVideoFrameCallback(vfcHandle);
+      vfcHandle = 0;
+      l?.stop(reason);
+    };
+
+    function maybeStartRtc(): void {
+      if (!rtcRef.current || link || rtcTried || !gate.active || conn.state !== 'open' || codecRef.current !== 'h264') return;
+      rtcTried = true;
+      const l = new RtcLink(conn, video, {
+        onLive: () => {
+          if (link !== l) return;
+          rtcLive = true;
+          vfcHandle = video.requestVideoFrameCallback(onVideoFrame);
+        },
+        onMark: (m) => marks.add(m),
+        onClosed: (reason) => {
+          if (link === l) {
+            link = null;
+            rtcLive = false;
+            marks.clear();
+            if (vfcHandle) video.cancelVideoFrameCallback(vfcHandle);
+            vfcHandle = 0;
+          }
+          if (!userStopped.has(reason)) rtcClosedRef.current?.(reason);
+        },
+      });
+      link = l;
+      void l.start();
+    }
+    const userStopped = new Set(['turned off', 'socket closed', 'view stopped', 'phone stopped it', 'codec changed', 'unmounted']);
+    rtcChanged.current = (on) => {
+      rtcRef.current = on;
+      if (!on) stopRtc('turned off');
+      else {
+        rtcTried = false;
+        if (shownCodec === 'h264') maybeStartRtc();
+      }
     };
 
     const drain = async () => {
@@ -241,6 +334,8 @@ export function FrameCanvas({ conn, touch, codec, onStats, onFirstFrame, onVideo
       }),
       conn.onState((state) => {
         if (state !== 'open') {
+          stopRtc('socket closed');
+          rtcTried = false;
           conn.keyboard.stopped();
           clear();
         }
@@ -262,6 +357,8 @@ export function FrameCanvas({ conn, touch, codec, onStats, onFirstFrame, onVideo
     return () => {
       conn.onFrame = null;
       codecChanged.current = () => {};
+      rtcChanged.current = () => {};
+      stopRtc('unmounted');
       offs.forEach((off) => off());
       clearInterval(idleTimer);
       ro.disconnect();
@@ -273,6 +370,13 @@ export function FrameCanvas({ conn, touch, codec, onStats, onFirstFrame, onVideo
   }, [conn]);
 
   useLayoutEffect(() => codecChanged.current(codec), [codec]);
+  useLayoutEffect(() => rtcChanged.current(rtc), [rtc]);
 
-  return <canvas ref={canvasRef} class="frame" />;
+  return (
+    <>
+      <canvas ref={canvasRef} class="frame" />
+      {/* The WebRTC track plays here; its frames are painted on the canvas. Not display:none, or no frames are decoded. */}
+      <video ref={videoRef} class="rtc-video" muted playsInline autoplay aria-hidden="true" />
+    </>
+  );
 }

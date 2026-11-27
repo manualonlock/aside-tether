@@ -426,9 +426,10 @@ export type ServerMessage =
   | { t: 'rtc.state'; pcId: string; state: 'live' | 'closed'; reason?: string }
   /**
    * Sent before the first track frame of each stream: frames whose rtpTimestamp is at or after
-   * `rtpTs` (32-bit wrap) belong to `streamId`, earlier ones to the stream before.
+   * `rtpTs` (32-bit wrap) belong to `streamId`, earlier ones to the stream before. `captureTs`: the
+   * capture time (bridge clock, ms) of the frame at `rtpTs`; the clock runs at 90 kHz from there.
    */
-  | { t: 'rtc.stream'; pcId: string; streamId: number; rtpTs: number };
+  | { t: 'rtc.stream'; pcId: string; streamId: number; rtpTs: number; captureTs: number };
 
 export type ServerMessageType = ServerMessage['t'];
 export type ServerMessageOf<T extends ServerMessageType> = Extract<ServerMessage, { t: T }>;

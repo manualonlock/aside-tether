@@ -1,5 +1,5 @@
 import type { VideoCodec } from '@aside-tether/protocol';
-import { h264Offered, statsLine, type VideoStats } from './video.ts';
+import { h264Offered, statsLine, type VideoPref, type VideoStats } from './video.ts';
 
 /**
  * The Settings sheet (pure logic plus its storage; no preact, no DOM imports).
@@ -69,13 +69,16 @@ export function streamDpr(v: Sharpness, deviceDpr: number): number {
 
 /** The Video row: null when the bridge has no H.264; `supported: false` when this browser cannot decode it. */
 export interface VideoSetting {
-  value: VideoCodec;
+  value: VideoPref;
   supported: boolean;
+  /** The experimental WebRTC choice is shown too. */
+  rtc?: true;
 }
 
-export function videoSetting(bridgeCodecs: readonly VideoCodec[] | undefined, deviceOk: boolean, codec: VideoCodec): VideoSetting | null {
+/** `value`: what is used now (`rtc` only while it is offered). */
+export function videoSetting(bridgeCodecs: readonly VideoCodec[] | undefined, deviceOk: boolean, value: VideoPref, rtcOk = false): VideoSetting | null {
   if (!bridgeCodecs?.includes('h264')) return null;
-  return { value: codec, supported: h264Offered(bridgeCodecs, deviceOk) };
+  return { value: value === 'rtc' && !rtcOk ? 'h264' : value, supported: h264Offered(bridgeCodecs, deviceOk), ...(rtcOk ? { rtc: true as const } : {}) };
 }
 
 /** The live stats line, or null when nothing streams (offline, no tab). */
