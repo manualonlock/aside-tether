@@ -1,5 +1,5 @@
 import type { Config } from '../config.ts';
-import { CdpConnection } from './cdp-client.ts';
+import { browserWsFromPortFile, CdpConnection } from './cdp-client.ts';
 import { CdpDriver } from './cdp-driver.ts';
 import { CdpFrames } from './cdp-frames.ts';
 import type { BrowserDriver } from './driver.ts';
@@ -7,6 +7,8 @@ import { ReplDriver } from './repl-driver.ts';
 
 /** How long a new CDP connection may wait for the user to allow it in the browser. */
 const CDP_ALLOW_TIMEOUT_MS = 5 * 60_000;
+/** When to remind that the connection still waits for that Allow. */
+const CDP_WAIT_NOTICE_MS = 15_000;
 
 let sharedFrames: CdpFrames | null = null;
 
@@ -18,10 +20,17 @@ export function framesFor(cfg: Config, log: (msg: string) => void): CdpFrames | 
   if (cfg.frames !== 'cdp') return null;
   sharedFrames ??= new CdpFrames({
     log,
-    connect: () => {
-      log('cdp frames: connecting; allow the connection in Aside if it asks');
-      return CdpConnection.connect(cfg.cdpUrl, 2000, { portFile: cfg.cdpPortFile, openTimeoutMs: CDP_ALLOW_TIMEOUT_MS });
+    connect: async () => {
+      const viaPortFile = !!browserWsFromPortFile(cfg.cdpPortFile);
+      log(viaPortFile ? 'cdp frames: connecting; click Allow in Aside when it asks' : `cdp frames: no DevToolsActivePort at ${cfg.cdpPortFile}; trying ${cfg.cdpUrl}`);
+      try {
+        return await CdpConnection.connect(cfg.cdpUrl, 2000, { portFile: cfg.cdpPortFile, openTimeoutMs: CDP_ALLOW_TIMEOUT_MS });
+      } catch (e) {
+        if (viaPortFile) throw e;
+        throw new Error(`remote debugging looks off (${(e as Error).message}): turn on "Allow remote debugging for this browser instance" in aside://inspect/#remote-debugging`);
+      }
     },
+    waitNoticeMs: CDP_WAIT_NOTICE_MS,
   });
   void sharedFrames.warmUp();
   return sharedFrames;

@@ -1,17 +1,32 @@
+import { CliError, describeVideo, parseCli, USAGE } from './cli.ts';
 import { loadConfig } from './config.ts';
 import { ensureTailscaleServe, localOrigin, pairingBase, pairingUrl } from './pairing.ts';
 import { createBridgeServer } from './server/http.ts';
 import { Hub } from './server/hub.ts';
 
 const log = (m: string) => console.log(`[aside-tether ${new Date().toISOString().slice(11, 19)}] ${m}`);
-const useTailscale = process.argv.includes('--ts');
 
-const cfg = loadConfig();
+let cli;
+let cfg;
+try {
+  cli = parseCli(process.argv.slice(2));
+  if (cli.help) {
+    console.log(USAGE);
+    process.exit(0);
+  }
+  cfg = loadConfig({ ...process.env, ...cli.env });
+} catch (e) {
+  console.error(`aside-tether: ${(e as Error).message}`);
+  if (e instanceof CliError) console.error(`\n${USAGE}`);
+  process.exit(2);
+}
+const useTailscale = cli.tailscale;
 const hub = new Hub(cfg, log);
 const server = createBridgeServer(hub, log);
 
 server.listen(cfg.port, cfg.host, async () => {
-  log(`bridge listening on http://${cfg.host}:${cfg.port} (driver=${cfg.driver})`);
+  log(`bridge listening on http://${cfg.host}:${cfg.port}`);
+  for (const line of describeVideo(cfg, cli, process.env)) log(line);
   if (cfg.tokenSource === 'generated') log('generated a new pairing token in ~/.aside-tether/token');
   if (useTailscale) {
     const ts = await ensureTailscaleServe(cfg.port);

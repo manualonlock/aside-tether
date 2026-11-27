@@ -16,6 +16,8 @@
     "dev:client": "npm run dev -w @aside-tether/client",
     "build": "npm run build -w @aside-tether/client",
     "start": "npm run start -w @aside-tether/bridge --",
+    "start:repl": "npm run start -w @aside-tether/bridge -- --frames=repl",
+    "start:cdp": "npm run start -w @aside-tether/bridge -- --frames=cdp",
     "pair": "npm run --silent pair -w @aside-tether/bridge --",
     "typecheck": "npm run typecheck --workspaces --if-present",
     "test": "npm test --workspaces --if-present"

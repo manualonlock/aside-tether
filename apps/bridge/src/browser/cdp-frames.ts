@@ -42,6 +42,9 @@ interface Link {
 /** Longest wait between connection attempts after failures (each attempt may prompt the user). */
 const MAX_RETRY_MS = 5 * 60_000;
 
+/** idle: not asked yet; waiting: connecting (Aside may be waiting for Allow); retrying: failed, next try later. */
+export type CdpFramesStatus = 'idle' | 'waiting' | 'connected' | 'retrying';
+
 export class CdpFrames {
   private connectFn: () => Promise<Link>;
   private log: (m: string) => void;
@@ -56,10 +59,18 @@ export class CdpFrames {
   private chain: Promise<void> = Promise.resolve();
   private listeners = new Set<(f: CastFrame) => void>();
   private lastFrameAt = 0;
+  private waitNoticeMs: number;
+  private _status: CdpFramesStatus = 'idle';
 
-  constructor(opts: { connect: () => Promise<Link>; log?: (m: string) => void }) {
+  /** `waitNoticeMs`: log a reminder when a connection attempt is still pending after this long (0 = never). */
+  constructor(opts: { connect: () => Promise<Link>; log?: (m: string) => void; waitNoticeMs?: number }) {
     this.connectFn = opts.connect;
     this.log = opts.log ?? (() => {});
+    this.waitNoticeMs = opts.waitNoticeMs ?? 0;
+  }
+
+  get status(): CdpFramesStatus {
+    return this._status;
   }
 
   onFrame(fn: (f: CastFrame) => void): () => void {
@@ -100,6 +111,7 @@ export class CdpFrames {
     this.cast = null;
     this.link?.close();
     this.link = null;
+    this._status = 'idle';
   }
 
   private enqueue(job: () => Promise<void>): Promise<void> {
@@ -151,8 +163,24 @@ export class CdpFrames {
   private async ensureLink(): Promise<Link | null> {
     if (this.link) return this.link;
     if (Date.now() < this.retryAt) return null;
-    this.connecting ??= this.connectFn().then(
+    this.connecting ??= this.connectAttempt();
+    try {
+      return await this.connecting;
+    } finally {
+      this.connecting = null;
+    }
+  }
+
+  private connectAttempt(): Promise<Link | null> {
+    this._status = 'waiting';
+    const notice = this.waitNoticeMs > 0
+      ? setTimeout(() => this.log(`cdp frames: still waiting for Allow in Aside after ${Math.round(this.waitNoticeMs / 1000)} s; REPL screenshots meanwhile`), this.waitNoticeMs)
+      : null;
+    notice?.unref();
+    return this.connectFn().then(
       (link) => {
+        if (notice) clearTimeout(notice);
+        this._status = 'connected';
         this.link = link;
         this.retryMs = 10_000;
         link.on('event', this.onEvent);
@@ -160,24 +188,22 @@ export class CdpFrames {
           if (this.link !== link) return;
           this.link = null;
           this.cast = null;
+          this._status = 'idle';
           this.log(`cdp frames: connection lost (${err.message}); REPL screenshots until it is back`);
           if (this.want) void this.enqueue(() => this.apply());
         });
-        this.log('cdp frames: connected');
+        this.log('cdp frames: connected; frames now come from the CDP screencast');
         return link;
       },
       (e: Error) => {
+        if (notice) clearTimeout(notice);
+        this._status = 'retrying';
         this.retryAt = Date.now() + this.retryMs;
         this.log(`cdp frames: ${e.message}; REPL screenshots, next try in ${Math.round(this.retryMs / 1000)} s`);
         this.retryMs = Math.min(this.retryMs * 2, MAX_RETRY_MS);
         return null;
       },
     );
-    try {
-      return await this.connecting;
-    } finally {
-      this.connecting = null;
-    }
   }
 
   private onEvent = (method: string, params: any, sessionId: string | undefined): void => {
