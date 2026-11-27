@@ -1,8 +1,8 @@
 import type { PageState } from '@beside/protocol';
 import { useEffect, useState } from 'preact/hooks';
-import { settleNav, shownUrl, submitNav, type PendingNav } from '../state/url-bar.ts';
+import { navButtons, settleNav, shownUrl, submitNav, type PendingNav } from '../state/url-bar.ts';
 import { preserveKeyboardFocus } from '../viewport/keyboard-toggle.ts';
-import { IconBack, IconKeyboard, IconReload } from './icons.tsx';
+import { IconBack, IconForward, IconKeyboard, IconReload } from './icons.tsx';
 
 interface Props {
   page: PageState | null;
@@ -23,11 +23,15 @@ export function TopBar({ page, tabCount, status, keyboardOpen, onNav, onTabs, on
   useEffect(() => {
     if (!editing) setUrl(shownUrl(page?.url ?? '', pending));
   }, [page?.url, editing, pending]);
+  const can = navButtons(page);
 
   return (
     <header class="topbar">
-      <button class="icon" aria-label="Back" disabled={!page?.canGoBack} onClick={() => onNav('back')}>
+      <button class="icon" aria-label="Back" disabled={!can.back} onClick={() => onNav('back')}>
         <IconBack />
+      </button>
+      <button class="icon" aria-label="Forward" disabled={!can.forward} onClick={() => onNav('forward')}>
+        <IconForward />
       </button>
       <form
         class="url"

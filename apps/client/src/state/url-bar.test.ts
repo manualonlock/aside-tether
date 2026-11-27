@@ -15,3 +15,10 @@ test('B-027: the pending URL is dropped when its navigation completes or fails, 
   assert.equal(settleNav(second, second), null);
   assert.equal(shownUrl('https://b.test/', settleNav(second, second)), 'https://b.test/');
 });
+
+test('G-009: Forward is offered next to Back and follows the page history', async () => {
+  const { navButtons } = await import('./url-bar.ts');
+  assert.deepEqual(navButtons({ canGoBack: true, canGoForward: true }), { back: true, forward: true });
+  assert.deepEqual(navButtons({ canGoBack: true, canGoForward: false }), { back: true, forward: false });
+  assert.deepEqual(navButtons(null), { back: false, forward: false }, 'no page yet: nothing to go to');
+});

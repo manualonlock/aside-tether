@@ -17,3 +17,8 @@ export function settleNav(cur: PendingNav | null, done: PendingNav): PendingNav 
 export function shownUrl(pageUrl: string, pending: PendingNav | null): string {
   return pending?.url ?? pageUrl;
 }
+
+/** Back / Forward enabled from the page's history (none without a page). */
+export function navButtons(page: { canGoBack: boolean; canGoForward: boolean } | null): { back: boolean; forward: boolean } {
+  return { back: !!page?.canGoBack, forward: !!page?.canGoForward };
+}

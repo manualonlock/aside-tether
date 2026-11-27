@@ -17,6 +17,12 @@ export const IconBack = (p: P) => (
   </Svg>
 );
 
+export const IconForward = (p: P) => (
+  <Svg {...p}>
+    <path d="M9 5l7 7-7 7" />
+  </Svg>
+);
+
 export const IconReload = (p: P) => (
   <Svg {...p}>
     <path d="M19.5 12a7.5 7.5 0 1 1-2.2-5.3" />
