@@ -8,7 +8,7 @@ import { setTimeout } from 'node:timers/promises';
 export const viewport = { width: 390, height: 700, dpr: 2, mobile: true };
 
 export function fakeRepl() {
-  const dir = mkdtempSync(join(tmpdir(), 'beside-test-repl-'));
+  const dir = mkdtempSync(join(tmpdir(), 'tether-test-repl-'));
   const asideBin = join(dir, 'fake-repl.mjs');
   const trace = join(dir, 'trace');
   copyFileSync(new URL('./fake-repl.mjs', import.meta.url), asideBin);

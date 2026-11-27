@@ -1,4 +1,4 @@
-import type { AgentEvent, RunMeta } from '@beside/protocol';
+import type { AgentEvent, RunMeta } from '@aside-tether/protocol';
 
 /**
  * Pure chat-target and send logic for ChatSheet (no preact, type-only imports: `node --test` runs it).

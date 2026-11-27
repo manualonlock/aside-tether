@@ -12,7 +12,7 @@ const sessionId = 'testSession01';
 const client = {} as ClientSession;
 
 function testHub(t: TestContext): Hub {
-  const asideHome = mkdtempSync(join(tmpdir(), 'beside-test-hub-'));
+  const asideHome = mkdtempSync(join(tmpdir(), 'tether-test-hub-'));
   const hub = new Hub({ asideBin: join(asideHome, 'unused'), asideHome, asideProfile: null } as Config, () => {});
   t.after(async () => {
     await hub.shutdown();

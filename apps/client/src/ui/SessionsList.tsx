@@ -1,4 +1,4 @@
-import type { AgentOptions, AgentSessionSummary } from '@beside/protocol';
+import type { AgentOptions, AgentSessionSummary } from '@aside-tether/protocol';
 import { useEffect, useRef, useState } from 'preact/hooks';
 import type { BridgeConnection } from '../net/connection.ts';
 import { sessionBadge, type RunState } from '../state/agent-events.ts';
@@ -101,7 +101,7 @@ export function SessionsList({ conn, opts, runState, runningIds, stopping, onSto
                   )}
                   {chip && <span class="chip tiny warn">{chip}</span>}
                   {s.source === 'cli' && (
-                    <span class="chip tiny" title="Started from the CLI or Beside; hidden in Aside's sidebar unless `aside settings save-sessions enable`">
+                    <span class="chip tiny" title="Started from the CLI or Aside Tether; hidden in Aside's sidebar unless `aside settings save-sessions enable`">
                       CLI
                     </span>
                   )}

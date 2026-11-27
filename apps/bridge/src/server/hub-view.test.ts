@@ -4,7 +4,7 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test, type TestContext } from 'node:test';
-import type { DialogInfo, ServerMessage, Viewport } from '@beside/protocol';
+import type { DialogInfo, ServerMessage, Viewport } from '@aside-tether/protocol';
 import type { BrowserDriver, DriverEvents, StreamOptions } from '../browser/driver.ts';
 import type { Config } from '../config.ts';
 import type { ClientSession } from './client-session.ts';
@@ -38,7 +38,7 @@ type Phone = ClientSession & { sent: ServerMessage[] };
 
 /** A Hub with a ready fake driver, wired the way connectLoop wires a real one. */
 function testHub(t: TestContext): { hub: Hub; driver: FakeDriver; phone: () => Phone } {
-  const asideHome = mkdtempSync(join(tmpdir(), 'beside-test-hub-view-'));
+  const asideHome = mkdtempSync(join(tmpdir(), 'tether-test-hub-view-'));
   const hub = new Hub({ asideBin: join(asideHome, 'unused'), asideHome, asideProfile: null, jpegQuality: 60, maxFps: 24 } as Config, () => {});
   const driver = new FakeDriver();
   const internals = hub as unknown as { driver: BrowserDriver; driverStatus: string; wire(d: BrowserDriver): void };

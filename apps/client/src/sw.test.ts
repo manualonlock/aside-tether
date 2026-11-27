@@ -12,12 +12,12 @@ function loadWorker(network: (url: string) => Response) {
     self: { addEventListener: (type: string, fn: (e: unknown) => void) => listeners.set(type, fn), skipWaiting: () => {}, clients: { claim: async () => {} } },
     caches: { open: async () => cache, match: async () => undefined },
     fetch: async (req: Request) => network(req.url),
-    location: { origin: 'https://beside.test' },
+    location: { origin: 'https://tether.test' },
     URL,
   });
   const dispatch = async (path: string) => {
     let answer: Promise<Response> | undefined;
-    listeners.get('fetch')!({ request: new Request('https://beside.test' + path), respondWith: (p: Promise<Response>) => { answer = p; } });
+    listeners.get('fetch')!({ request: new Request('https://tether.test' + path), respondWith: (p: Promise<Response>) => { answer = p; } });
     const res = await answer!;
     await new Promise((resolve) => setTimeout(resolve, 0));
     return res;

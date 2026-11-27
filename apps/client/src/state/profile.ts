@@ -1,4 +1,4 @@
-import type { ProfileInfo } from '@beside/protocol';
+import type { ProfileInfo } from '@aside-tether/protocol';
 import { profileSeen, requestProfile, type Ask, type ViewIntent } from './view.ts';
 
 /**

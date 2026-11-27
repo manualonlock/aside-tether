@@ -6,7 +6,7 @@ import { Socket } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
-import { PROTOCOL_VERSION } from '@beside/protocol';
+import { PROTOCOL_VERSION } from '@aside-tether/protocol';
 import WebSocket from 'ws';
 import type { ClientSession } from './client-session.ts';
 import { createBridgeServer } from './http.ts';
@@ -86,7 +86,7 @@ for (const paired of [false, true]) {
 }
 
 test('file stream open errors close the response', { timeout: 1000 }, async (t) => {
-  const clientDist = mkdtempSync(join(tmpdir(), 'beside-test-http-'));
+  const clientDist = mkdtempSync(join(tmpdir(), 'tether-test-http-'));
   t.after(() => rmSync(clientDist, { recursive: true, force: true }));
   const hub = {
     cfg: { clientDist, token: 'unit-test', allowedTailscaleUsers: [] },
@@ -108,7 +108,7 @@ test('file stream open errors close the response', { timeout: 1000 }, async (t) 
 });
 
 test('SPA fallback serves index.html for navigation paths only; missing assets and files are 404', (t) => {
-  const clientDist = mkdtempSync(join(tmpdir(), 'beside-test-http-'));
+  const clientDist = mkdtempSync(join(tmpdir(), 'tether-test-http-'));
   t.after(() => rmSync(clientDist, { recursive: true, force: true }));
   mkdirSync(join(clientDist, 'assets'));
   writeFileSync(join(clientDist, 'index.html'), '<!doctype html>');

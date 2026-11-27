@@ -1,6 +1,6 @@
 import { closeSync, existsSync, openSync, readFileSync, readSync, readdirSync, statSync } from 'node:fs';
 import { join } from 'node:path';
-import type { HistoryImage, HistoryTurn } from '@beside/protocol';
+import type { HistoryImage, HistoryTurn } from '@aside-tether/protocol';
 
 const SESSION_ID = /^[A-Za-z0-9_-]{6,64}$/;
 const FILE_NAME = /^[A-Za-z0-9._-]{1,200}$/;

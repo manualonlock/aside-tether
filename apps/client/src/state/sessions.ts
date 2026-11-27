@@ -1,4 +1,4 @@
-import type { AgentSessionSummary } from '@beside/protocol';
+import type { AgentSessionSummary } from '@aside-tether/protocol';
 
 /**
  * Pure paging logic of the Sessions sheet (no preact, no DOM, type-only imports: `node --test` runs it).

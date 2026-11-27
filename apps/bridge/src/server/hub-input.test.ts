@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { Codec, type ClientEvent } from '@beside/protocol';
+import { Codec, type ClientEvent } from '@aside-tether/protocol';
 import type { BrowserDriver, DriverInput, RawFrame, StreamOptions } from '../browser/driver.ts';
 import type { Config } from '../config.ts';
 import type { ClientSession } from './client-session.ts';

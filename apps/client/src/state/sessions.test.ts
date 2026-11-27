@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import type { AgentSessionSummary } from '@beside/protocol';
+import type { AgentSessionSummary } from '@aside-tether/protocol';
 import { SessionQueries, mergeSessionPage } from './sessions.ts';
 
 const s = (id: string): AgentSessionSummary => ({ id, title: id, status: 'idle', createdAt: '', updatedAt: '' });

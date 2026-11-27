@@ -3,7 +3,7 @@ import { writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { test, type TestContext } from 'node:test';
 import { setTimeout } from 'node:timers/promises';
-import type { ServerMessage } from '@beside/protocol';
+import type { ServerMessage } from '@aside-tether/protocol';
 import { fakeRepl, viewport, waitFor } from '../browser/fake-repl-testkit.ts';
 import { loadConfig } from '../config.ts';
 import type { ClientSession } from './client-session.ts';
@@ -19,8 +19,8 @@ function setup(t: TestContext, ackTimeoutMs = 2000) {
   const frames: number[] = [];
   const logs: string[] = [];
   const hub = new Hub(loadConfig({
-    BESIDE_DRIVER: 'repl', BESIDE_ASIDE_BIN: fake.asideBin, BESIDE_ASIDE_HOME: fake.dir,
-    BESIDE_ASIDE_PROFILE: 'p1', BESIDE_TOKEN: 'test-token', BESIDE_PORT: '18800',
+    TETHER_DRIVER: 'repl', TETHER_ASIDE_BIN: fake.asideBin, TETHER_ASIDE_HOME: fake.dir,
+    TETHER_ASIDE_PROFILE: 'p1', TETHER_TOKEN: 'test-token', TETHER_PORT: '18800',
   }), (message) => logs.push(message));
   const addSession = (received: ServerMessage[]) => {
     const pump = new FramePump({ send: () => frames.push(Date.now()), bufferedAmount: () => 0 }, { ackTimeoutMs });

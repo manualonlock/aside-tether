@@ -1,5 +1,5 @@
 import { EventEmitter } from 'node:events';
-import { Codec, type Capabilities, type DialogInfo, type NavAction, type PageState, type TabInfo, type Viewport } from '@beside/protocol';
+import { Codec, type Capabilities, type DialogInfo, type NavAction, type PageState, type TabInfo, type Viewport } from '@aside-tether/protocol';
 import { CdpConnection } from './cdp-client.ts';
 import { KEY_CODES, normalizeUrl, type BrowserDriver, type DriverEvents, type DriverInput, type RawFrame, type StreamOptions } from './driver.ts';
 

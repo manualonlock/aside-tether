@@ -1,4 +1,4 @@
-import type { DialogInfo } from '@beside/protocol';
+import type { DialogInfo } from '@aside-tether/protocol';
 import { useState } from 'preact/hooks';
 
 export function DialogModal({ dialog, onRespond }: { dialog: DialogInfo; onRespond: (accept: boolean, text?: string) => void }) {

@@ -1,4 +1,4 @@
-import type { TouchPoint } from '@beside/protocol';
+import type { TouchPoint } from '@aside-tether/protocol';
 import type { BridgeConnection } from '../net/connection.ts';
 
 /** Where the last frame was painted inside the canvas (CSS px), and which stream it belonged to. */

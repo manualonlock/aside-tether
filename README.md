@@ -1,6 +1,6 @@
-<img src="assets/icon.svg" width="64" height="64" alt="">
+<img src="assets/icon.jpg" width="64" height="64" alt="">
 
-# Beside
+# Aside Tether
 
 A pocket remote for the **Aside** browser running on your laptop. Chat with the Aside agent, watch the live tab, and take over for CAPTCHAs, 2FA or payment steps. Everything (cookies, VPN, memory, agents) stays on the laptop. The phone connects over Tailscale.
 
@@ -23,7 +23,7 @@ You need Node 24 or later, the `aside` CLI signed in, and Tailscale.
 
 ```bash
 npm install
-cp .env.example .env          # set BESIDE_ASIDE_PROFILE (see `aside host profiles`)
+cp .env.example .env          # set TETHER_ASIDE_PROFILE (see `aside host profiles`)
 npm run build                 # build the PWA into apps/client/dist
 npm start                     # bridge on 127.0.0.1:8787; prints the pairing link
 tailscale serve --bg 8787     # once: https://<laptop>.<tailnet>.ts.net -> bridge
@@ -37,6 +37,6 @@ Other commands: `npm run typecheck` and `npm test`.
 
 ## Drivers
 
-- `BESIDE_DRIVER=auto` (the default) tries CDP at `BESIDE_CDP_URL` and falls back to `aside mcp`.
+- `TETHER_DRIVER=auto` (the default) tries CDP at `TETHER_CDP_URL` and falls back to `aside mcp`.
 - The REPL fallback works with a stock Aside and has been measured at about 15 fps.
 - For screencast push and real touch, start Aside with `--remote-debugging-port=9222`. See the architecture doc for the caveat.

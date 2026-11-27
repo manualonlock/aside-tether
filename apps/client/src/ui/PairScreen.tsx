@@ -7,7 +7,7 @@ export function PairScreen({ error, onPair }: { error?: string; onPair: (token: 
       <img src="/icon.svg" alt="" width={56} height={56} />
       <h1>Pair with your laptop</h1>
       <p>
-        Run <code>npm run pair</code> on the laptop and scan the QR code. Or paste the token from <code>~/.beside/token</code> (or <code>BESIDE_TOKEN</code> in <code>.env</code>, if set).
+        Run <code>npm run pair</code> on the laptop and scan the QR code. Or paste the token from <code>~/.aside-tether/token</code> (or <code>TETHER_TOKEN</code> in <code>.env</code>, if set).
       </p>
       {error && <p class="err">{error}</p>}
       <form

@@ -12,7 +12,7 @@ import {
   type ServerMessage,
   type ServerMessageOf,
   type ServerMessageType,
-} from '@beside/protocol';
+} from '@aside-tether/protocol';
 import { isPageInput } from '../state/handback.ts';
 import { KeyboardStream } from '../viewport/keyboard-stream.ts';
 

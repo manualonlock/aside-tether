@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test, type TestContext } from 'node:test';
 import vm from 'node:vm';
-import type { ServerMessage, Viewport } from '@beside/protocol';
+import type { ServerMessage, Viewport } from '@aside-tether/protocol';
 import type { Config } from '../config.ts';
 import type { ClientSession } from '../server/client-session.ts';
 import { FramePump } from '../server/frame-pump.ts';
@@ -55,7 +55,7 @@ class FakePage {
 
 /**
  * A ReplDriver whose `aside mcp` is an in-process REPL: the driver's real snippets run in one
- * persistent scope against a fake browser with the REPL globals Beside uses.
+ * persistent scope against a fake browser with the REPL globals Aside Tether uses.
  */
 async function replDriver(t: TestContext): Promise<{ driver: ReplDriver; pages: Map<string, FakePage> }> {
   const pages = new Map<string, FakePage>(['A', 'B'].map((id) => [id, new FakePage(id)]));
@@ -113,7 +113,7 @@ async function until(what: string, ok: () => boolean, poke = () => {}): Promise<
 
 test('B-033 REPL: a tab the phone opened and the laptop closed is reported as gone, not attached from the cache', async (t) => {
   const { driver, pages } = await replDriver(t);
-  const tab = await driver.createTab('https://example.com/new'); // cached in __beside.open
+  const tab = await driver.createTab('https://example.com/new'); // cached in __tether.open
   await driver.startStream({ tabId: tab.id, viewport, quality: 60, maxFps: 15 });
   pages.get(tab.id)!.closed = true; // closed on the laptop
 
@@ -124,7 +124,7 @@ test('B-033 REPL: a tab the phone opened and the laptop closed is reported as go
 
 test('B-013 REPL: close a tab with an open dialog, start another tab, reconnect: the dead dialog is not announced again', async (t) => {
   const { driver, pages } = await replDriver(t);
-  const asideHome = mkdtempSync(join(tmpdir(), 'beside-test-repl-tabs-'));
+  const asideHome = mkdtempSync(join(tmpdir(), 'tether-test-repl-tabs-'));
   const hub = new Hub({ asideBin: join(asideHome, 'unused'), asideHome, asideProfile: null, jpegQuality: 60, maxFps: 24 } as Config, () => {});
   const internals = hub as unknown as { driver: BrowserDriver; driverStatus: string; wire(d: BrowserDriver): void };
   internals.wire(driver);
@@ -174,7 +174,7 @@ test('B-013 REPL: close a tab with an open dialog, start another tab, reconnect:
 
 test('B-013 REPL: a tab with an open dialog is closed while another tab is streamed: its dialog is closed for the phones', async (t) => {
   const { driver, pages } = await replDriver(t);
-  const asideHome = mkdtempSync(join(tmpdir(), 'beside-test-repl-tabs-'));
+  const asideHome = mkdtempSync(join(tmpdir(), 'tether-test-repl-tabs-'));
   const hub = new Hub({ asideBin: join(asideHome, 'unused'), asideHome, asideProfile: null, jpegQuality: 60, maxFps: 24 } as Config, () => {});
   const internals = hub as unknown as { driver: BrowserDriver; driverStatus: string; wire(d: BrowserDriver): void };
   internals.wire(driver);
@@ -206,11 +206,11 @@ test('B-013 REPL: a tab with an open dialog is closed while another tab is strea
   assert.equal(phone.viewing, true, 'tab B is still streamed');
 });
 
-test('G-011 REPL: tabs Beside did not open are listed as not closeable, and closing one that stays open is an error', async (t) => {
+test('G-011 REPL: tabs Aside Tether did not open are listed as not closeable, and closing one that stays open is an error', async (t) => {
   const { driver, pages } = await replDriver(t);
   const own = await driver.createTab('https://example.com/new');
   const tabs = await driver.listTabs();
-  assert.equal(tabs.find((x) => x.id === own.id)?.closeable, undefined, 'a tab Beside opened can be closed');
+  assert.equal(tabs.find((x) => x.id === own.id)?.closeable, undefined, 'a tab Aside Tether opened can be closed');
   assert.equal(tabs.find((x) => x.id === 'A')?.closeable, false, 'a tab the laptop or the agent opened cannot');
 
   pages.get('B')!.foreign = true;

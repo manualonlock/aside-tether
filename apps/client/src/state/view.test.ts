@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import type { DialogInfo, Viewport } from '@beside/protocol';
+import type { DialogInfo, Viewport } from '@aside-tether/protocol';
 import {
   afterActivate,
   applied,

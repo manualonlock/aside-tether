@@ -1,7 +1,7 @@
 import { existsSync } from 'node:fs';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
-import type { AgentSessionSummary, ModelRef } from '@beside/protocol';
+import type { AgentSessionSummary, ModelRef } from '@aside-tether/protocol';
 
 interface Row {
   id: string;
@@ -15,7 +15,7 @@ interface Row {
   updated_at: number;
 }
 
-// CLI runs (including Beside's) are stored ephemeral while `aside settings save-sessions` is
+// CLI runs (including Aside Tether's) are stored ephemeral while `aside settings save-sessions` is
 // off, which hides them from Aside's sidebar. They are still real, resumable sessions: keep them.
 // REPL/MCP sessions (incl. the bridge's own browser driver) are incognito plumbing, not chats.
 const VISIBLE_WHERE = [

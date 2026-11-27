@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import type { AgentEvent, HistoryTurn } from '@beside/protocol';
+import type { AgentEvent, HistoryTurn } from '@aside-tether/protocol';
 import { groupRuns, type Run } from './chat.ts';
 import { applyPage, beginLoad, failLoad, reconcile, type HistoryRequest, type HistoryState, type TranscriptItem } from './history.ts';
 
@@ -214,7 +214,7 @@ test('M2: a transcript loaded while the run was still going does not absorb it w
   assert.equal(c.state!.turns[0]!.answer, 'the answer');
 });
 
-test('M2/M4: a turn that started just before the run (not from Beside) is not taken as the run\'s turn', () => {
+test('M2/M4: a turn that started just before the run (not from Aside Tether) is not taken as the run\'s turn', () => {
   const earlier = turn(0, T - 1000, { user: 'from elsewhere', answer: 'elsewhere answer' });
   const own = turn(1, T + 100, { user: 'p', answer: null });
   // Live run: its own turn is hidden (prompt once), the earlier turn stays.

@@ -1,4 +1,4 @@
-import type { PageState } from '@beside/protocol';
+import type { PageState } from '@aside-tether/protocol';
 import { useEffect, useState } from 'preact/hooks';
 import { navButtons, navLoading, navSettled, navStarted, settleNav, shownUrl, submitNav, type PendingNav } from '../state/url-bar.ts';
 import { preserveKeyboardFocus } from '../viewport/keyboard-toggle.ts';

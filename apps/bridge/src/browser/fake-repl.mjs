@@ -108,13 +108,13 @@ for await (const line of createInterface({ input: process.stdin })) {
     if (command && (command !== 'exit-on-list' || title === 'List tabs')) {
       unlinkSync(control);
       if (command === 'exit-on-list') process.exit(1);
-      if (command === 'delete-helper') delete context.__beside;
+      if (command === 'delete-helper') delete context.__tether;
       if (command === 'reset' || command === 'brick' || command === 'repeat-reset') context = newIsolate();
       if (command === 'brick') broken = true;
       if (command === 'repeat-reset') resetAfterSetup = true;
-      if (command === 'dialog') openDialog(context.__beside.pg);
+      if (command === 'dialog') openDialog(context.__tether.pg);
       if (command === 'dialog-on-shot') dialogOnShot = true;
-      const current = tabs.find((tab) => tab.targetId === context.__beside?.pg?.targetId);
+      const current = tabs.find((tab) => tab.targetId === context.__tether?.pg?.targetId);
       // The streamed tab opens a site with its own global `navigation`, one history entry behind it.
       if (command === 'foreign-navigation') Object.assign(current, { url: current.url + '/foreign', history: { length: 2, index: 1 }, foreignNavigation: true });
       // The streamed tab moves to another document and history reads fail there.
@@ -123,9 +123,9 @@ for await (const line of createInterface({ input: process.stdin })) {
     }
     output = [];
     try {
-      if (broken && title === 'Beside bridge setup') throw new Error('setup failed');
+      if (broken && title === 'Aside Tether bridge setup') throw new Error('setup failed');
       await runInContext(`(async () => { ${code}\n })()`, context);
-      if (resetAfterSetup && title === 'Beside bridge setup') context = newIsolate();
+      if (resetAfterSetup && title === 'Aside Tether bridge setup') context = newIsolate();
       result = { content: [{ type: 'text', text: output.join('\n') }] };
     } catch (err) {
       const error = err.name === 'ReferenceError' ? `ReferenceError: '${err.message.split(' ')[0]}' is not defined` : `Error: ${err.message}`;

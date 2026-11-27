@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import type { ClientEvent } from '@beside/protocol';
+import type { ClientEvent } from '@aside-tether/protocol';
 import { HANDBACK_NOTE_MAX, handBackOffered, handBackParams, isPageInput, singleFlight } from './handback.ts';
 
 test('B-014: only input sent to the page counts as interaction', () => {

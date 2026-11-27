@@ -3,14 +3,14 @@ import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'no
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test, type TestContext } from 'node:test';
-import type { AgentEvent } from '@beside/protocol';
+import type { AgentEvent } from '@aside-tether/protocol';
 import type { Config } from '../config.ts';
 import type { ClientSession } from './client-session.ts';
 import { Hub } from './hub.ts';
 
 /** Hub over a fake `aside` CLI and no state.db (the running set comes from `session list --json`). */
 function fixtureHub(t: TestContext, script: (home: string) => string) {
-  const asideHome = mkdtempSync(join(tmpdir(), 'beside-stop-before-id-'));
+  const asideHome = mkdtempSync(join(tmpdir(), 'tether-stop-before-id-'));
   const asideBin = join(asideHome, 'fake-aside');
   writeFileSync(asideBin, '#!/usr/bin/env node\n' + script(asideHome), { mode: 0o700 });
   const hub = new Hub({ asideBin, asideHome, asideProfile: null, token: 'test-token' } as Config, () => {});

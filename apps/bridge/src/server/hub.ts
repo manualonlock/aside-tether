@@ -12,7 +12,7 @@ import {
   type ServerMessage,
   type TabInfo,
   type Viewport,
-} from '@beside/protocol';
+} from '@aside-tether/protocol';
 import { AsideAgent } from '../agent/aside-agent.ts';
 import { ModelCatalog, ProfileCatalog, SkillWatcher, readDefaultModel } from '../agent/catalog.ts';
 import { SessionHistory } from '../agent/history.ts';

@@ -1,4 +1,4 @@
-import type { AgentEvent, AgentOptions, AgentSessionSummary, HistoryImage, RunMeta, TabInfo } from '@beside/protocol';
+import type { AgentEvent, AgentOptions, AgentSessionSummary, HistoryImage, RunMeta, TabInfo } from '@aside-tether/protocol';
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'preact/hooks';
 import type { BridgeConnection } from '../net/connection.ts';
 import type { RunState } from '../state/agent-events.ts';

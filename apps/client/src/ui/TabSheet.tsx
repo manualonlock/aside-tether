@@ -1,4 +1,4 @@
-import type { AgentOptions, TabInfo } from '@beside/protocol';
+import type { AgentOptions, TabInfo } from '@aside-tether/protocol';
 import { profileLabel } from '../state/options.ts';
 import { CLOSE_HINT, closeAction, profileButton } from '../state/tab-sheet.ts';
 import { IconClose, IconPlus } from './icons.tsx';

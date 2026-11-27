@@ -1,10 +1,10 @@
 import { EventEmitter } from 'node:events';
-import { Codec, type Capabilities, type DialogInfo, type NavAction, type PageState, type TabInfo, type Viewport } from '@beside/protocol';
+import { Codec, type Capabilities, type DialogInfo, type NavAction, type PageState, type TabInfo, type Viewport } from '@aside-tether/protocol';
 import { normalizeUrl, type BrowserDriver, type DriverEvents, type DriverInput, type StreamOptions } from './driver.ts';
 import { McpStdioClient } from './mcp-stdio.ts';
 
-const MARK = '@@BESIDE@@';
-const HELPER_MISSING = /^(?:MCP error:\s*)?(?:Error:\s*)?(?:ReferenceError:\s*)?['"`]?__beside['"`]?\s+is not defined\b/im;
+const MARK = '@@TETHER@@';
+const HELPER_MISSING = /^(?:MCP error:\s*)?(?:Error:\s*)?(?:ReferenceError:\s*)?['"`]?__tether['"`]?\s+is not defined\b/im;
 const TAB_POLL_MS = 3000;
 /**
  * A screenshot normally takes 20-70 ms. Some tabs stop drawing and never answer one; without
@@ -18,7 +18,7 @@ const SHOT_TIMEOUT_MS = 3000;
  */
 const NEW_TAB_URL = 'https://www.google.com/';
 
-/** What `__beside.pageState()` reports; history flags are missing when unknown (Back/Forward stay enabled). */
+/** What `__tether.pageState()` reports; history flags are missing when unknown (Back/Forward stay enabled). */
 type ReplPageState = { url: string; title: string; canGoBack?: boolean; canGoForward?: boolean };
 
 function toPageState(tabId: string, meta: ReplPageState): PageState {
@@ -30,15 +30,15 @@ function toPageState(tabId: string, meta: ReplPageState): PageState {
  * top-level scope, so the helpers live on globalThis and calls stay in block scope.
  */
 const BOOTSTRAP = `
-globalThis.__beside ??= { pg: null, dialogs: [], dialogSeq: 0, open: new Map(), titles: new WeakMap(), viewportPending: false };
-__beside.history ??= new WeakMap();
+globalThis.__tether ??= { pg: null, dialogs: [], dialogSeq: 0, open: new Map(), titles: new WeakMap(), viewportPending: false };
+__tether.history ??= new WeakMap();
 // Page handles and their listeners can outlive the helper.
-globalThis.__besideHookedPages ??= new WeakSet();
-__beside.hasDialog = (pg) => __beside.dialogs.some((dialog) => dialog.pg === pg);
+globalThis.__tetherHookedPages ??= new WeakSet();
+__tether.hasDialog = (pg) => __tether.dialogs.some((dialog) => dialog.pg === pg);
 // Back/Forward from the page's history. navigation.canGoBack is exact only when the Navigation API
 // sees every entry (same-origin history); otherwise only "one entry" (a fresh tab) is certain. A page
 // can define its own global "navigation", so the in-page read must not throw on it.
-__beside.readHistory = (pg) => (async () => pg.evaluate(() => {
+__tether.readHistory = (pg) => (async () => pg.evaluate(() => {
   let n = 2;
   try { n = history.length; } catch {}
   try {
@@ -51,62 +51,62 @@ __beside.readHistory = (pg) => (async () => pg.evaluate(() => {
 // History is re-read only when forced (attach, after navigate), on a URL change, or when the last read
 // is older than 1 s; title() and the history read share one 500 ms bound. A value read for another URL
 // is never reported: unknown (no answer, dialog open) leaves Back/Forward enabled.
-__beside.pageState = async (pg, force = false) => {
+__tether.pageState = async (pg, force = false) => {
   const url = pg.url();
   // A dialog can open during title(), which has no timeout option.
-  if (!__beside.hasDialog(pg)) {
-    const last = __beside.history.get(pg);
+  if (!__tether.hasDialog(pg)) {
+    const last = __tether.history.get(pg);
     const due = force || !last || last.url !== url || Date.now() - last.at > 1000;
     let timer;
     try {
       const bound = new Promise((resolve) => { timer = setTimeout(resolve, 500); });
       const [title, h] = await Promise.all([
         Promise.race([pg.title().catch(() => undefined), bound]),
-        due ? Promise.race([__beside.readHistory(pg), bound]) : undefined,
+        due ? Promise.race([__tether.readHistory(pg), bound]) : undefined,
       ]);
-      if (title !== undefined) __beside.titles.set(pg, title);
-      if (h) __beside.history.set(pg, { ...h, url, at: Date.now() });
+      if (title !== undefined) __tether.titles.set(pg, title);
+      if (h) __tether.history.set(pg, { ...h, url, at: Date.now() });
     } finally { clearTimeout(timer); }
   }
-  const h = __beside.history.get(pg);
+  const h = __tether.history.get(pg);
   const known = h?.url === url;
-  return { url, title: __beside.titles.get(pg) ?? '', canGoBack: known ? h.back : true, canGoForward: known ? h.forward : true };
+  return { url, title: __tether.titles.get(pg) ?? '', canGoBack: known ? h.back : true, canGoForward: known ? h.forward : true };
 };
-__beside.prepareViewport = async (pg, viewport) => {
-  if (!__beside.viewportPending || __beside.hasDialog(pg)) return;
+__tether.prepareViewport = async (pg, viewport) => {
+  if (!__tether.viewportPending || __tether.hasDialog(pg)) return;
   try { await pg.setViewportSize(viewport); }
-  catch (e) { if (__beside.hasDialog(pg)) return; throw e; }
-  __beside.viewportPending = false;
-  if (!__beside.hasDialog(pg)) {
+  catch (e) { if (__tether.hasDialog(pg)) return; throw e; }
+  __tether.viewportPending = false;
+  if (!__tether.hasDialog(pg)) {
     try { await pg.bringToFront?.(); } catch {}
   }
 };
 // Tabs Chrome unloaded to save memory ("discarded") hang attachBrowserTab() on Page.enable for
 // 30 s+ and can stall the whole REPL. chrome.tabs.query() (allowed) tells which ones are asleep;
 // listBrowserTabs() ids differ, so match on url + windowId.
-__beside.tabs = async () => {
+__tether.tabs = async () => {
   const bt = await listBrowserTabs();
   let ct = [];
   try { ct = await chrome.tabs.query({}); } catch {}
   return bt.map((t) => {
     const c = ct.find((c) => c.url === t.url && c.windowId === t.windowId);
     return { targetId: t.targetId, title: (c?.title || t.title || '').trim(), url: t.url, active: !!t.active,
-      faviconUrl: t.faviconUrl, asleep: !!c && (c.status === 'unloaded' || !!c.discarded), own: __beside.open.has(t.targetId) };
+      faviconUrl: t.faviconUrl, asleep: !!c && (c.status === 'unloaded' || !!c.discarded), own: __tether.open.has(t.targetId) };
   });
 };
 // Every attach races a timeout: a hung attach must not lock the REPL.
-__beside.attach = async (tid, ms = 10000) => {
+__tether.attach = async (tid, ms = 10000) => {
   let timer;
   try {
     return await Promise.race([attachBrowserTab(tid), new Promise((_, rj) => { timer = setTimeout(() => rj(new Error('ATTACH_TIMEOUT')), ms); })]);
   } finally { clearTimeout(timer); }
 };
 // The only way to wake a sleeping tab from the REPL is to open its URL again.
-__beside.wake = async (url) => {
+__tether.wake = async (url) => {
   let p;
   try { p = await openTab(url); } catch (e) { throw new Error('NO_BROWSER_WINDOW: ' + String(e)); }
   const id = p.targetId ?? p.url();
-  __beside.open.set(id, p);
+  __tether.open.set(id, p);
   return { pg: p, id };
 };
 'ready'
@@ -148,7 +148,7 @@ export class ReplDriver extends EventEmitter<DriverEvents> implements BrowserDri
     this.mcp = mcp;
     mcp.once('exit', (err) => this.disconnect(mcp, err));
     try {
-      await this.rawExec(mcp, BOOTSTRAP, 'Beside bridge setup');
+      await this.rawExec(mcp, BOOTSTRAP, 'Aside Tether bridge setup');
     } catch (err) {
       this.disconnect(mcp, err as Error);
       throw err;
@@ -179,7 +179,7 @@ export class ReplDriver extends EventEmitter<DriverEvents> implements BrowserDri
   /** Unqueued: only call from inside a queue job. */
   private async readTabs(): Promise<TabInfo[]> {
     const tabs = await this.json<{ targetId: string; title: string; url: string; active: boolean; faviconUrl?: string; asleep: boolean; own: boolean }[]>(
-      `console.log('${MARK}' + JSON.stringify(await __beside.tabs()))`,
+      `console.log('${MARK}' + JSON.stringify(await __tether.tabs()))`,
       'List tabs',
     );
     // The REPL can close only the tabs its own session opened; closeTab() on any other one just detaches it.
@@ -192,7 +192,7 @@ export class ReplDriver extends EventEmitter<DriverEvents> implements BrowserDri
     const target = JSON.stringify(url ? normalizeUrl(url) : NEW_TAB_URL);
     const t = await this.queue.input(() =>
       this.json<{ id: string; url: string; title: string }>(
-        `{ const p = await openTab(${target}); __beside.open.set(p.targetId ?? p.url(), p); console.log('${MARK}' + JSON.stringify({ id: p.targetId ?? p.url(), url: p.url(), title: await p.title() })) }`,
+        `{ const p = await openTab(${target}); __tether.open.set(p.targetId ?? p.url(), p); console.log('${MARK}' + JSON.stringify({ id: p.targetId ?? p.url(), url: p.url(), title: await p.title() })) }`,
         'Open tab',
         45_000,
       ),
@@ -204,7 +204,7 @@ export class ReplDriver extends EventEmitter<DriverEvents> implements BrowserDri
     const id = JSON.stringify(tabId);
     const { left } = await this.queue.input(() =>
       this.json<{ left: boolean }>(
-        `{ const p = __beside.open.get(${id}) ?? getTabByTargetId(${id}); if (p) { await closeTab(p); __beside.open.delete(${id}); }
+        `{ const p = __tether.open.get(${id}) ?? getTabByTargetId(${id}); if (p) { await closeTab(p); __tether.open.delete(${id}); }
            console.log('${MARK}' + JSON.stringify({ left: (await listBrowserTabs()).some((t) => t.targetId === ${id}) })) }`,
         'Close tab',
       ),
@@ -220,7 +220,7 @@ export class ReplDriver extends EventEmitter<DriverEvents> implements BrowserDri
   async startStream(opts: StreamOptions): Promise<{ tabId: string }> {
     const { id, ...page } = await this.queue.input(() => this.json<{ id: string } & ReplPageState>(
       this.attachCode(opts),
-      'Attach tab for Beside',
+      'Attach tab for Aside Tether',
     ));
     this.stream = { tabId: id, viewport: opts.viewport, quality: opts.quality, maxFps: Math.min(opts.maxFps, this.capabilities.maxFps) };
     this.mouseAt = null;
@@ -236,37 +236,37 @@ export class ReplDriver extends EventEmitter<DriverEvents> implements BrowserDri
     return `{
         const id = ${target};
         let tid = id;
-        let pg = tid ? __beside.open.get(tid) : null;
-        // A tab Beside opened and the laptop closed: the cached page is dead, look the tab up again.
-        if (pg?.isClosed?.()) { __beside.open.delete(tid); pg = null; }
-        if (${restoring}) pg = await __beside.attach(tid);
+        let pg = tid ? __tether.open.get(tid) : null;
+        // A tab Aside Tether opened and the laptop closed: the cached page is dead, look the tab up again.
+        if (pg?.isClosed?.()) { __tether.open.delete(tid); pg = null; }
+        if (${restoring}) pg = await __tether.attach(tid);
         else if (!pg) {
-          const all = await __beside.tabs();
+          const all = await __tether.tabs();
           // "Active" needs a focused window, and an unfocused profile window has none: prefer the
           // active awake tab, then any awake tab. Never attach a sleeping tab: reopen its URL.
           const want = tid ? all.find((t) => t.targetId === tid) : (all.find((t) => t.active && !t.asleep) ?? all.find((t) => !t.asleep) ?? all[0]);
           if (tid && !want) throw new Error('No open browser tab found for targetId ' + tid);
-          if (!want) ({ pg, id: tid } = await __beside.wake(${JSON.stringify(NEW_TAB_URL)}));
-          else if (want.asleep) ({ pg, id: tid } = await __beside.wake(want.url));
+          if (!want) ({ pg, id: tid } = await __tether.wake(${JSON.stringify(NEW_TAB_URL)}));
+          else if (want.asleep) ({ pg, id: tid } = await __tether.wake(want.url));
           else {
             tid = want.targetId;
-            try { pg = await __beside.attach(tid); }
-            catch (e) { if (String(e).includes('ATTACH_TIMEOUT')) ({ pg, id: tid } = await __beside.wake(want.url)); else throw e; }
+            try { pg = await __tether.attach(tid); }
+            catch (e) { if (String(e).includes('ATTACH_TIMEOUT')) ({ pg, id: tid } = await __tether.wake(want.url)); else throw e; }
           }
         }
-        __beside.pg = pg;
-        if (!__besideHookedPages.has(pg)) {
-          __besideHookedPages.add(pg);
+        __tether.pg = pg;
+        if (!__tetherHookedPages.has(pg)) {
+          __tetherHookedPages.add(pg);
           pg.on('dialog', (d) => {
-            const state = globalThis.__beside;
+            const state = globalThis.__tether;
             if (!state) return;
             const dlgId = 'dlg-' + (++state.dialogSeq);
             state.dialogs.push({ id: dlgId, type: d.type(), message: d.message(), defaultPrompt: d.defaultValue(), url: pg.url(), d, pg });
           });
         }
-        __beside.viewportPending = true;
-        await __beside.prepareViewport(pg, { width: ${opts.viewport.width}, height: ${opts.viewport.height} });
-        console.log('${MARK}' + JSON.stringify({ id: tid ?? pg.targetId ?? pg.url(), ...await __beside.pageState(pg, true) }));
+        __tether.viewportPending = true;
+        await __tether.prepareViewport(pg, { width: ${opts.viewport.width}, height: ${opts.viewport.height} });
+        console.log('${MARK}' + JSON.stringify({ id: tid ?? pg.targetId ?? pg.url(), ...await __tether.pageState(pg, true) }));
       }`;
   }
 
@@ -274,8 +274,8 @@ export class ReplDriver extends EventEmitter<DriverEvents> implements BrowserDri
     if (!this.stream) return;
     this.stream.viewport = viewport;
     await this.queue.input(() => this.exec(
-      `{ const pg = __beside.pg;
-         if (__beside.hasDialog(pg)) __beside.viewportPending = true;
+      `{ const pg = __tether.pg;
+         if (__tether.hasDialog(pg)) __tether.viewportPending = true;
          else await pg.setViewportSize({ width: ${viewport.width}, height: ${viewport.height} }); }`,
       'Resize',
     ));
@@ -298,31 +298,31 @@ export class ReplDriver extends EventEmitter<DriverEvents> implements BrowserDri
         // No touch API in the REPL: emulate with the mouse (tap = click, drag = drag-select).
         const p = ev.points[0];
         if (!p) {
-          if (ev.phase === 'end' || ev.phase === 'cancel') return this.act(`await __beside.pg.mouse.up()`, 'Release');
+          if (ev.phase === 'end' || ev.phase === 'cancel') return this.act(`await __tether.pg.mouse.up()`, 'Release');
           return;
         }
         const { x, y } = p;
-        if (ev.phase === 'start') return this.act(`{ const m = __beside.pg.mouse; await m.move(${x}, ${y}); await m.down(); }`, 'Tap');
-        if (ev.phase === 'move') return this.queue.coalesce('move', () => this.exec(`await __beside.pg.mouse.move(${x}, ${y})`, 'Drag'));
-        return this.act(`{ const m = __beside.pg.mouse; await m.move(${x}, ${y}); await m.up(); }`, 'Release');
+        if (ev.phase === 'start') return this.act(`{ const m = __tether.pg.mouse; await m.move(${x}, ${y}); await m.down(); }`, 'Tap');
+        if (ev.phase === 'move') return this.queue.coalesce('move', () => this.exec(`await __tether.pg.mouse.move(${x}, ${y})`, 'Drag'));
+        return this.act(`{ const m = __tether.pg.mouse; await m.move(${x}, ${y}); await m.up(); }`, 'Release');
       }
       case 'scroll': {
         const { x, y } = ev;
         return this.queue.coalesce(
           'scroll',
           (d) => {
-            const move = this.mouseAt?.x === x && this.mouseAt?.y === y ? '' : `await __beside.pg.mouse.move(${x}, ${y});`;
+            const move = this.mouseAt?.x === x && this.mouseAt?.y === y ? '' : `await __tether.pg.mouse.move(${x}, ${y});`;
             this.mouseAt = { x, y };
-            return this.exec(`{ ${move} await __beside.pg.mouse.wheel(${d?.dx ?? 0}, ${d?.dy ?? 0}); }`, 'Scroll');
+            return this.exec(`{ ${move} await __tether.pg.mouse.wheel(${d?.dx ?? 0}, ${d?.dy ?? 0}); }`, 'Scroll');
           },
           { dx: ev.dx, dy: ev.dy },
         );
       }
       case 'text':
-        return this.act(`await __beside.pg.keyboard.insertText(${JSON.stringify(ev.text)})`, 'Type');
+        return this.act(`await __tether.pg.keyboard.insertText(${JSON.stringify(ev.text)})`, 'Type');
       case 'key': {
         const mods = [ev.modifiers & 2 ? 'Control+' : '', ev.modifiers & 1 ? 'Alt+' : '', ev.modifiers & 4 ? 'Meta+' : '', ev.modifiers & 8 ? 'Shift+' : ''].join('');
-        return this.act(`await __beside.pg.keyboard.press(${JSON.stringify(mods + ev.key)})`, 'Key');
+        return this.act(`await __tether.pg.keyboard.press(${JSON.stringify(mods + ev.key)})`, 'Key');
       }
     }
   }
@@ -330,13 +330,13 @@ export class ReplDriver extends EventEmitter<DriverEvents> implements BrowserDri
   async navigate(action: NavAction, url?: string): Promise<PageState | null> {
     if (!this.stream) return null;
     const code = {
-      goto: `await __beside.pg.goto(${JSON.stringify(url ? normalizeUrl(url) : 'about:blank')})`,
-      reload: `await __beside.pg.reload()`,
+      goto: `await __tether.pg.goto(${JSON.stringify(url ? normalizeUrl(url) : 'about:blank')})`,
+      reload: `await __tether.pg.reload()`,
       // goBack()/goForward() wait for a load event and time out on bfcache/same-document
       // navigations; fire-and-forget history calls are enough, the frame loop reports the new URL.
-      back: `await __beside.pg.evaluate(() => history.back())`,
-      forward: `await __beside.pg.evaluate(() => history.forward())`,
-      stop: `await __beside.pg.evaluate(() => window.stop())`,
+      back: `await __tether.pg.evaluate(() => history.back())`,
+      forward: `await __tether.pg.evaluate(() => history.forward())`,
+      stop: `await __tether.pg.evaluate(() => window.stop())`,
     }[action];
     await this.queue.input(() => this.exec(code, 'Navigate', 45_000));
     return this.readPageState();
@@ -345,8 +345,8 @@ export class ReplDriver extends EventEmitter<DriverEvents> implements BrowserDri
   async respondDialog(dialogId: string, accept: boolean, promptText?: string): Promise<void> {
     await this.queue.input(() =>
       this.exec(
-        `{ const i = __beside.dialogs.findIndex((x) => x.id === ${JSON.stringify(dialogId)});
-           if (i >= 0) { const [x] = __beside.dialogs.splice(i, 1); ${accept ? `await x.d.accept(${JSON.stringify(promptText ?? '')})` : 'await x.d.dismiss()'}; } }`,
+        `{ const i = __tether.dialogs.findIndex((x) => x.id === ${JSON.stringify(dialogId)});
+           if (i >= 0) { const [x] = __tether.dialogs.splice(i, 1); ${accept ? `await x.d.accept(${JSON.stringify(promptText ?? '')})` : 'await x.d.dismiss()'}; } }`,
         'Answer dialog',
       ),
     );
@@ -375,16 +375,16 @@ export class ReplDriver extends EventEmitter<DriverEvents> implements BrowserDri
         // One round trip returns the frame plus page state and pending dialogs.
         const out = await this.queue.frame(() =>
           this.exec(
-            `{ const pg = __beside.pg;
+            `{ const pg = __tether.pg;
                let b;
-               await __beside.prepareViewport(pg, { width: ${s.viewport.width}, height: ${s.viewport.height} });
-               if (!__beside.hasDialog(pg)) {
+               await __tether.prepareViewport(pg, { width: ${s.viewport.width}, height: ${s.viewport.height} });
+               if (!__tether.hasDialog(pg)) {
                  try { b = await pg.screenshot({ type: 'jpeg', quality: ${s.quality}, timeout: ${SHOT_TIMEOUT_MS} }); }
-                 catch (e) { if (!__beside.hasDialog(pg)) throw e; }
+                 catch (e) { if (!__tether.hasDialog(pg)) throw e; }
                }
                // A dialog of a tab that is closed cannot be answered any more: never announce it (again).
-               __beside.dialogs = __beside.dialogs.filter((x) => !x.pg?.isClosed?.());
-               const meta = { ...await __beside.pageState(pg), dialogs: __beside.dialogs.map(({ d, pg, ...rest }) => rest) };
+               __tether.dialogs = __tether.dialogs.filter((x) => !x.pg?.isClosed?.());
+               const meta = { ...await __tether.pageState(pg), dialogs: __tether.dialogs.map(({ d, pg, ...rest }) => rest) };
                console.log('${MARK}' + JSON.stringify(meta));
                if (b) console.log('${MARK}' + b.toString('base64')); }`,
             'Frame',
@@ -430,7 +430,7 @@ export class ReplDriver extends EventEmitter<DriverEvents> implements BrowserDri
           if (!failed.reloaded) {
             failed.reloaded = true;
             const ok = await this.queue
-              .input(() => this.exec(`await __beside.pg.reload({ waitUntil: 'domcontentloaded', timeout: 15000 })`, 'Reload tab that stopped drawing', 20_000))
+              .input(() => this.exec(`await __tether.pg.reload({ waitUntil: 'domcontentloaded', timeout: 15000 })`, 'Reload tab that stopped drawing', 20_000))
               .then(() => true, () => false);
             if (ok && this.stream === s) this.emit('stalled', s.tabId, true);
             continue;
@@ -452,7 +452,7 @@ export class ReplDriver extends EventEmitter<DriverEvents> implements BrowserDri
     const s = this.stream;
     if (!s) return null;
     const meta = await this.queue.input(() =>
-      this.json<ReplPageState>(`console.log('${MARK}' + JSON.stringify(await __beside.pageState(__beside.pg, true)))`, 'Page state'),
+      this.json<ReplPageState>(`console.log('${MARK}' + JSON.stringify(await __tether.pageState(__tether.pg, true)))`, 'Page state'),
     );
     const page = toPageState(s.tabId, meta);
     this.publishPage(page);
@@ -504,10 +504,10 @@ export class ReplDriver extends EventEmitter<DriverEvents> implements BrowserDri
     }
     // Recovery stays inside the current queue job so no other snippet sees a half-restored helper.
     try {
-      await this.rawExec(mcp, BOOTSTRAP, 'Beside bridge setup');
+      await this.rawExec(mcp, BOOTSTRAP, 'Aside Tether bridge setup');
       this.clearAnnouncedDialogs();
       if (this.stream) {
-        await this.rawExec(mcp, this.attachCode(this.stream, true), 'Attach tab for Beside');
+        await this.rawExec(mcp, this.attachCode(this.stream, true), 'Attach tab for Aside Tether');
         this.mouseAt = null;
       }
       return await this.rawExec(mcp, code, title, timeoutMs);

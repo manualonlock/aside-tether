@@ -4,7 +4,7 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test, type TestContext } from 'node:test';
-import type { ServerMessage, TabInfo } from '@beside/protocol';
+import type { ServerMessage, TabInfo } from '@aside-tether/protocol';
 import type { BrowserDriver, DriverEvents } from '../browser/driver.ts';
 import type { Config } from '../config.ts';
 import type { ClientSession } from './client-session.ts';
@@ -28,7 +28,7 @@ class FakeDriver extends EventEmitter<DriverEvents> {
 }
 
 function testHub(t: TestContext) {
-  const asideHome = mkdtempSync(join(tmpdir(), 'beside-test-hub-tabs-'));
+  const asideHome = mkdtempSync(join(tmpdir(), 'tether-test-hub-tabs-'));
   const hub = new Hub({ asideBin: join(asideHome, 'unused'), asideHome, asideProfile: null, jpegQuality: 60, maxFps: 24 } as Config, () => {});
   const driver = new FakeDriver();
   const internals = hub as unknown as { driver: BrowserDriver; driverStatus: string; wire(d: BrowserDriver): void };

@@ -43,7 +43,7 @@ export class McpStdioClient extends EventEmitter<{ exit: [Error] }> {
     await client.request('initialize', {
       protocolVersion: '2025-06-18',
       capabilities: {},
-      clientInfo: { name: 'beside-bridge', version: '0.1.0' },
+      clientInfo: { name: 'aside-tether-bridge', version: '0.1.0' },
     });
     client.notify('notifications/initialized');
     return client;

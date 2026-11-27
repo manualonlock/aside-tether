@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import type { AgentEvent } from '@beside/protocol';
+import type { AgentEvent } from '@aside-tether/protocol';
 import { appendAgentEvent } from './agent-events.ts';
 import { groupRuns, runOutcome } from './chat.ts';
 

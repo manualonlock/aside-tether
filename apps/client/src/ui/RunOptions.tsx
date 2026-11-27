@@ -1,4 +1,4 @@
-import type { AgentOptions } from '@beside/protocol';
+import type { AgentOptions } from '@aside-tether/protocol';
 import { useMemo, useState } from 'preact/hooks';
 import { effortForModel, findModel, profileLabel, type RunPrefs } from '../state/options.ts';
 import { IconChevronDown } from './icons.tsx';

@@ -137,7 +137,7 @@ test('groupTurns renumbers indices contiguously after filtering empty turns', ()
 
 for (const emptyCount of [3, 10]) {
   test(`page() with ${emptyCount} empty lifecycle-only turns pages strictly backwards without duplicates`, () => {
-    const home = mkdtempSync(join(tmpdir(), 'beside-hist-'));
+    const home = mkdtempSync(join(tmpdir(), 'tether-hist-'));
     try {
       const sid = `sessPage${emptyCount}A`;
       writeTranscript(home, sid, makeRows(emptyCount, 19));
@@ -178,7 +178,7 @@ for (const emptyCount of [3, 10]) {
 }
 
 test('page() clamps negative and out-of-range before values', () => {
-  const home = mkdtempSync(join(tmpdir(), 'beside-hist-'));
+  const home = mkdtempSync(join(tmpdir(), 'tether-hist-'));
   try {
     const sid = 'sessClamp1';
     writeTranscript(home, sid, makeRows(0, 5));
@@ -194,7 +194,7 @@ test('page() clamps negative and out-of-range before values', () => {
 });
 
 test('SessionHistory invalidates cache when an image is added to artifacts/ or tmp/ without touching messages.jsonl', () => {
-  const home = mkdtempSync(join(tmpdir(), 'beside-hist-'));
+  const home = mkdtempSync(join(tmpdir(), 'tether-hist-'));
   try {
     const sid = 'sessMedia1';
     const dir = writeTranscript(home, sid, makeRows(0, 1));
@@ -225,7 +225,7 @@ test('SessionHistory invalidates cache when an image is added to artifacts/ or t
 });
 
 test('SessionHistory skips dangling symlinks in artifacts/ and tmp/ on cache invalidation', () => {
-  const home = mkdtempSync(join(tmpdir(), 'beside-hist-'));
+  const home = mkdtempSync(join(tmpdir(), 'tether-hist-'));
   try {
     const sid = 'sessDangle1';
     const dir = writeTranscript(home, sid, makeRows(0, 1));

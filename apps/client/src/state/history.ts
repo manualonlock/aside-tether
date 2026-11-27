@@ -1,4 +1,4 @@
-import type { HistoryTurn } from '@beside/protocol';
+import type { HistoryTurn } from '@aside-tether/protocol';
 import type { Run } from './chat.ts';
 
 /**
@@ -89,7 +89,7 @@ export type TranscriptItem = { kind: 'turn'; turn: HistoryTurn } | { kind: 'run'
  * The transcript turns a run produced, among the unclaimed ones. The bridge stamps `started` right
  * after spawning Aside, so the run's first turn is the first that started within `[startedAt, doneAt]`;
  * a turn up to `slack` earlier counts only when its prompt shows it is this run's (an earlier turn from
- * outside Beside is not). A steer is written inside the same Aside turn, which the bridge splits at the
+ * outside Aside Tether is not). A steer is written inside the same Aside turn, which the bridge splits at the
  * steer's message, so every further unclaimed turn that started before the run ended (and before the
  * next run started) is the run's too. A run whose `started` rolled out of the event buffer has no start
  * time: its turn is the last one that started before it ended.

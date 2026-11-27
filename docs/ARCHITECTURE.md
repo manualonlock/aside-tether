@@ -1,10 +1,10 @@
-# Beside: architecture and stack
+# Aside Tether: architecture and stack
 
 ## Decision
 
 | Layer | Choice | Why |
 |---|---|---|
-| Bridge | **Node 24+ / TypeScript**, run directly with Node's built-in type stripping (no build step); one runtime dependency, `ws` | Same language as the client, so `@beside/protocol` types are shared and checked on both sides. CDP and MCP are JSON over sockets/stdio, which Node handles well. Go would be faster to start up, but here latency comes from capture and the network, not the runtime. |
+| Bridge | **Node 24+ / TypeScript**, run directly with Node's built-in type stripping (no build step); one runtime dependency, `ws` | Same language as the client, so `@aside-tether/protocol` types are shared and checked on both sides. CDP and MCP are JSON over sockets/stdio, which Node handles well. Go would be faster to start up, but here latency comes from capture and the network, not the runtime. |
 | Client | **PWA: Vite + Preact + TypeScript**, `<canvas>` renderer | ~13 KB gzipped, no app store, installs to the home screen over Tailscale HTTPS. `createImageBitmap` decodes JPEG off the main thread. A native Android app (SurfaceView/MediaCodec) only pays off with the WebRTC upgrade (milestone 4). |
 | Transport | **One WebSocket**: binary video frames plus JSON control and chat, `perMessageDeflate` off | One connection to keep alive, reconnect and authenticate. JPEG doesn't compress further, and deflate only adds latency. |
 | Network | **Tailscale Serve** in front of a loopback-only bridge | Gives tailnet-only HTTPS (needed to install the PWA and for the service worker), a `Tailscale-User-Login` identity header, and no open LAN port. |
@@ -18,7 +18,7 @@ The brief assumes Aside exposes CDP on `127.0.0.1:9222`. It doesn't by default:
 - Aside's own loopback port needs an internal `Authorization` header, so we don't touch it.
 - The `aside repl` sandbox has no `newCDPSession` and no `chrome.debugger`.
 
-So the bridge has a **pluggable `BrowserDriver`** and chooses one at startup (`BESIDE_DRIVER=auto`):
+So the bridge has a **pluggable `BrowserDriver`** and chooses one at startup (`TETHER_DRIVER=auto`):
 
 | | `CdpDriver` (preferred) | `ReplDriver` (works today) |
 |---|---|---|
@@ -62,7 +62,7 @@ Both drivers act on the **real** tab, so mobile emulation also changes that tab'
 
 ## Data read from Aside (read-only)
 
-Beside reads Aside's own files instead of making N CLI calls. All of these are undocumented internals, and each one has a fallback:
+Aside Tether reads Aside's own files instead of making N CLI calls. All of these are undocumented internals, and each one has a fallback:
 
 | Data | Source | Fallback |
 |---|---|---|
@@ -74,14 +74,14 @@ Beside reads Aside's own files instead of making N CLI calls. All of these are u
 
 **Sleeping tabs.** Chrome unloads background tabs to save memory (`discarded`, `status: unloaded`). Attaching to one hangs on `Page.enable` for 30 s or more and blocks the REPL. The REPL driver reads sleep state from `chrome.tabs.query()`, never attaches to a sleeping tab, and puts a 10 s timeout on every attach. Streaming a sleeping tab "wakes" it by reopening its URL with `openTab()`, because `chrome.tabs.reload/update/create` are blocked in the REPL. Tabs opened this way, and "+ New" tabs (which open `google.com`, since `about:blank` takes 5–30 s to count as loaded), belong to the bridge's `aside mcp` session and close when the bridge restarts.
 
-CLI-started sessions, including Beside's own, are `ephemeral` while `aside settings save-sessions` is off. Beside still lists them, with a "CLI" chip. Incognito REPL sessions, such as the bridge's own driver, are hidden from the list.
+CLI-started sessions, including Aside Tether's own, are `ephemeral` while `aside settings save-sessions` is off. Aside Tether still lists them, with a "CLI" chip. Incognito REPL sessions, such as the bridge's own driver, are hidden from the list.
 
 ## Security
 
 - The bridge binds to `127.0.0.1` only, and remote access goes only through `tailscale serve`.
-- Every WebSocket upgrade checks two things: the `Origin` must match the `Host` (this blocks cross-site WebSocket hijacking), and the user must be on the optional `BESIDE_TAILSCALE_USERS` allowlist.
+- Every WebSocket upgrade checks two things: the `Origin` must match the `Host` (this blocks cross-site WebSocket hijacking), and the user must be on the optional `TETHER_TAILSCALE_USERS` allowlist.
 - The first message must be `hello` with the bridge token, compared in constant time, within 5 s. Otherwise the socket closes with 4001 or 4003.
-- The token is created once in `~/.beside/token` (mode 600). It reaches the phone through the `#token=` fragment, which the server never receives, and is then removed from the URL and history.
+- The token is created once in `~/.aside-tether/token` (mode 600). It reaches the phone through the `#token=` fragment, which the server never receives, and is then removed from the URL and history.
 - Inbound JSON is capped at 256 KB per message and `input.text` at 10 KB. Viewport sizes are clamped.
 
 ## Roadmap mapping

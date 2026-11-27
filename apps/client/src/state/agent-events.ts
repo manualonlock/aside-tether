@@ -1,4 +1,4 @@
-import type { AgentEvent } from '@beside/protocol';
+import type { AgentEvent } from '@aside-tether/protocol';
 
 const EVENT_LIMIT = 1000;
 

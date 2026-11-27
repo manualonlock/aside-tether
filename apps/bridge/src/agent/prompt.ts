@@ -1,4 +1,4 @@
-import type { TabInfo } from '@beside/protocol';
+import type { TabInfo } from '@aside-tether/protocol';
 
 const MODEL_REF = /^[a-z0-9][a-z0-9-]*\/[A-Za-z0-9][A-Za-z0-9._-]*$/;
 const EFFORTS = new Set(['off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'ultrabrowse']);
@@ -19,7 +19,7 @@ export function validateRunOptions(o: { model?: string; effort?: string; speed?:
 }
 
 /**
- * Prepend Beside context to the user's prompt. Aside has no --skill flag and no tab-attachment
+ * Prepend Aside Tether context to the user's prompt. Aside has no --skill flag and no tab-attachment
  * option, so both travel as a short, clearly delimited preamble the agent can act on
  * (e.g. `attachBrowserTab(targetId)` for referenced tabs).
  */
@@ -31,7 +31,7 @@ export function buildPrompt(prompt: string, ctx: { skills?: string[]; tabs?: Pic
     ctx.tabs.forEach((t, i) => lines.push(`[${i + 1}] ${oneLine(t.title) || 'Untitled'} | ${t.url} | targetId ${t.id}`));
   }
   if (!lines.length) return prompt;
-  return `[Context from Beside]\n${lines.join('\n')}\n[/Context]\n\n${prompt}`;
+  return `[Context from Aside Tether]\n${lines.join('\n')}\n[/Context]\n\n${prompt}`;
 }
 
 const oneLine = (s: string) => s.replace(/\s+/g, ' ').trim().slice(0, 200);

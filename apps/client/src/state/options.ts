@@ -1,4 +1,4 @@
-import type { AgentOptions, ModelInfo } from '@beside/protocol';
+import type { AgentOptions, ModelInfo } from '@aside-tether/protocol';
 import { useEffect, useState } from 'preact/hooks';
 import type { BridgeConnection, ConnState } from '../net/connection.ts';
 import { resolveProfile } from './profile.ts';
@@ -30,13 +30,13 @@ export interface RunPrefs {
   skills: string[];
 }
 
-const KEY = 'beside.runPrefs.v1';
+const KEY = 'tether.runPrefs.v1';
 
 type Stored = { lastProfileId: string | null; byProfile: Record<string, Omit<RunPrefs, 'profileId'>> };
 
 const isObject = (v: unknown): v is Record<string, unknown> => typeof v === 'object' && v !== null && !Array.isArray(v);
 
-/** Stored prefs from `beside.runPrefs.v1`; a missing or corrupt value (e.g. 'null') gives empty prefs. */
+/** Stored prefs from `tether.runPrefs.v1`; a missing or corrupt value (e.g. 'null') gives empty prefs. */
 export function parseRunPrefs(raw: string | null): Stored {
   const empty: Stored = { lastProfileId: null, byProfile: {} };
   let v: unknown;

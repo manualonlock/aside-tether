@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import type { ProfileInfo, TabInfo, Viewport } from '@beside/protocol';
+import type { ProfileInfo, TabInfo, Viewport } from '@aside-tether/protocol';
 import { caughtUp, noSwitch, passingThrough, requested, resolveProfile, sessionProfilePlan, settled, switchTo, type ProfileCatalog } from './profile.ts';
 import { applied, asking, autoStart, choose, initialView, sessionAnchor, startFor, started, stopped, unasked, type Ask, type StartKind } from './view.ts';
 

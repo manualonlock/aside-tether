@@ -17,5 +17,5 @@ Related technical choice: **restart** one `aside mcp` on each switch (less memor
 ## Other parked ideas
 
 - Change the model of an existing session from the phone (`aside.sessions.update(id, { model })` in the REPL).
-- User-defined labels per browser window ("Work", "Shopping"), stored in `~/.beside/windows.json`.
+- User-defined labels per browser window ("Work", "Shopping"), stored in `~/.aside-tether/windows.json`.
 - Ask the Aside team for a first-class `--skill` flag or a `runtimeConfig` option, so selecting a skill is enforced rather than a hint in the prompt.

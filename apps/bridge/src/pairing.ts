@@ -15,7 +15,7 @@ export interface PairingBase {
  * port, so a non-default HTTPS port (e.g. `:8443` when `:443` serves something else) is included.
  */
 export async function pairingBase(host: string, port: number, env: NodeJS.ProcessEnv = process.env): Promise<PairingBase> {
-  const override = env.BESIDE_PUBLIC_URL?.replace(/\/$/, '');
+  const override = env.TETHER_PUBLIC_URL?.replace(/\/$/, '');
   if (override) return { base: override, via: 'env' };
   const served = await servedOrigin(port);
   if (served) return { base: served, via: 'serve' };

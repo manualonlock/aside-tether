@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { test, type TestContext } from 'node:test';
-import { PROTOCOL_VERSION, type AgentEvent, type ServerMessage, type ServerMessageOf } from '@beside/protocol';
+import { PROTOCOL_VERSION, type AgentEvent, type ServerMessage, type ServerMessageOf } from '@aside-tether/protocol';
 import type WebSocket from 'ws';
 import type { Config } from '../config.ts';
 import { ClientSession } from './client-session.ts';
@@ -74,7 +74,7 @@ function createFixtureHub(
   t: TestContext,
   opts: { rows?: SeedRow[]; withDb?: boolean; script?: string | ((asideHome: string) => string); token?: string } = {},
 ) {
-  const asideHome = mkdtempSync(join(tmpdir(), 'beside-runstate-'));
+  const asideHome = mkdtempSync(join(tmpdir(), 'tether-runstate-'));
   const db = opts.withDb === false ? null : createStateDb(asideHome, opts.rows ?? []);
   const src = typeof opts.script === 'function' ? opts.script(asideHome) : (opts.script ?? 'process.exit(0);\n');
   const asideBin = writeFakeAside(asideHome, src);

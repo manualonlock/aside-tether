@@ -1,4 +1,4 @@
-import type { TabInfo } from '@beside/protocol';
+import type { TabInfo } from '@aside-tether/protocol';
 import { IconCheck } from './icons.tsx';
 import { Favicon } from './tabs.tsx';
 

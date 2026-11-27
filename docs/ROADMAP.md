@@ -1,4 +1,4 @@
-# Beside roadmap
+# Aside Tether roadmap
 
 Status as of 2026-11-26. M1–M3, M5, M6 and M7 are implemented. Next is M4 (WebRTC) or the ideas in [IDEAS.md](IDEAS.md). The checklists below are kept as the design record.
 
@@ -16,7 +16,7 @@ Status as of 2026-11-26. M1–M3, M5, M6 and M7 are implemented. Next is M4 (Web
 
 ## M5: Session window, required
 
-Today, "Sessions" is a flat list of `{title, status, date}`, and every new run uses `BESIDE_ASIDE_PROFILE` with Aside's default model. The goal is a **New session** sheet with explicit choices, and session cards that show which profile and model each session uses.
+Today, "Sessions" is a flat list of `{title, status, date}`, and every new run uses `TETHER_ASIDE_PROFILE` with Aside's default model. The goal is a **New session** sheet with explicit choices, and session cards that show which profile and model each session uses.
 
 ### What Aside already provides (checked 2026-11-26)
 
@@ -36,7 +36,7 @@ Today, "Sessions" is a flat list of `{title, status, date}`, and every new run u
 
 - [ ] Bridge: add `agent.options` → `{ profiles, defaultProfileId }` from `host profiles --json`, cached for 60 s.
 - [ ] Protocol: add `profileId?` to `agent.run`. Use it only for a new session, and reject it on resume when it differs from the session's own profile.
-- [ ] `AsideAgent.run`: pass `--profile <profileId>`, falling back to `BESIDE_ASIDE_PROFILE`.
+- [ ] `AsideAgent.run`: pass `--profile <profileId>`, falling back to `TETHER_ASIDE_PROFILE`.
 - [ ] Enrich session summaries with `profileId` from `session inspect`. Cache the result per `(id, updatedAt)` so the list doesn't call inspect N times on every open.
 - [ ] UI: a profile picker (segmented control or dropdown) in the New session sheet, remembering the last choice. Each session card gets a profile chip such as "nShift" or "Home".
 - [ ] **Stream follows the profile.** `ReplDriver` runs one `aside mcp --profile X`. When a session in another profile is opened, either restart the driver with that profile or keep one MCP process per profile, and stream that profile's tabs. *Decide in the design spike: restarting is simpler, a pool switches faster.*

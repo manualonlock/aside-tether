@@ -24,26 +24,26 @@ export interface Config {
 }
 
 const here = dirname(fileURLToPath(import.meta.url));
-const TOKEN_FILE = join(homedir(), '.beside', 'token');
+const TOKEN_FILE = join(homedir(), '.aside-tether', 'token');
 
 export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
-  const { token, tokenSource } = resolveToken(env.BESIDE_TOKEN);
-  const driver = (env.BESIDE_DRIVER ?? 'auto') as DriverChoice;
-  if (!['auto', 'cdp', 'repl'].includes(driver)) throw new Error(`BESIDE_DRIVER must be auto|cdp|repl, got ${driver}`);
+  const { token, tokenSource } = resolveToken(env.TETHER_TOKEN);
+  const driver = (env.TETHER_DRIVER ?? 'auto') as DriverChoice;
+  if (!['auto', 'cdp', 'repl'].includes(driver)) throw new Error(`TETHER_DRIVER must be auto|cdp|repl, got ${driver}`);
   return {
-    host: env.BESIDE_HOST || '127.0.0.1',
-    port: int(env.BESIDE_PORT, 8787),
+    host: env.TETHER_HOST || '127.0.0.1',
+    port: int(env.TETHER_PORT, 8787),
     token,
     tokenSource,
-    allowedTailscaleUsers: list(env.BESIDE_TAILSCALE_USERS),
+    allowedTailscaleUsers: list(env.TETHER_TAILSCALE_USERS),
     driver,
-    cdpUrl: env.BESIDE_CDP_URL || 'http://127.0.0.1:9222',
-    asideBin: env.BESIDE_ASIDE_BIN || 'aside',
-    asideProfile: env.BESIDE_ASIDE_PROFILE || null,
-    asideHome: env.BESIDE_ASIDE_HOME || join(homedir(), '.aside', 'u', '0'),
+    cdpUrl: env.TETHER_CDP_URL || 'http://127.0.0.1:9222',
+    asideBin: env.TETHER_ASIDE_BIN || 'aside',
+    asideProfile: env.TETHER_ASIDE_PROFILE || null,
+    asideHome: env.TETHER_ASIDE_HOME || join(homedir(), '.aside', 'u', '0'),
     clientDist: resolve(here, '../../client/dist'),
-    jpegQuality: clamp(int(env.BESIDE_JPEG_QUALITY, 60), 30, 90),
-    maxFps: clamp(int(env.BESIDE_MAX_FPS, 24), 1, 60),
+    jpegQuality: clamp(int(env.TETHER_JPEG_QUALITY, 60), 30, 90),
+    maxFps: clamp(int(env.TETHER_MAX_FPS, 24), 1, 60),
   };
 }
 

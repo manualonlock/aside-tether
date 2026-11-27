@@ -3,7 +3,7 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
-import type { ServerMessage, Viewport } from '@beside/protocol';
+import type { ServerMessage, Viewport } from '@aside-tether/protocol';
 import type { Config } from '../config.ts';
 import type { ClientSession } from '../server/client-session.ts';
 import { FramePump } from '../server/frame-pump.ts';
@@ -196,7 +196,7 @@ test('B-013 CDP: a dialog of a detached session is closed and never answered int
 
 test('B-039 CDP: two tab picks that overlap: the later pick is the stream and the last view.started', async (t) => {
   const { driver, calls, frame, holdCall } = cdpDriver();
-  const asideHome = mkdtempSync(join(tmpdir(), 'beside-test-cdp-'));
+  const asideHome = mkdtempSync(join(tmpdir(), 'tether-test-cdp-'));
   const hub = new Hub({ asideBin: join(asideHome, 'unused'), asideHome, asideProfile: null, jpegQuality: 60, maxFps: 24 } as Config, () => {});
   const internals = hub as unknown as { driver: BrowserDriver; driverStatus: string; wire(d: BrowserDriver): void };
   internals.wire(driver);

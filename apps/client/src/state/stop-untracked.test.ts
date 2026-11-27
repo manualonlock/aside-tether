@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import type { AgentEvent } from '@beside/protocol';
+import type { AgentEvent } from '@aside-tether/protocol';
 import { applyAgentState } from './agent-events.ts';
 import { canStop, createSender, groupRuns, planSend, recordUntrackedStop, resolveChat, showUntrackedStopped, syncUntrackedStop, type UntrackedStop } from './chat.ts';
 

@@ -1,4 +1,4 @@
-# Beside wire protocol v1
+# Aside Tether wire protocol v1
 
 There is one WebSocket at `wss://<laptop>.<tailnet>.ts.net/ws` with compression off. Types live in `packages/protocol` and are the source of truth. This document explains them.
 

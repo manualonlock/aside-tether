@@ -61,7 +61,7 @@ test('front matter: quoted and bare values', () => {
 test('prompt: unchanged without context, delimited preamble with skills and tabs', () => {
   assert.equal(buildPrompt('hi', {}), 'hi');
   const p = buildPrompt('compare them', { skills: ['slack'], tabs: [{ id: 'T1', title: 'Jira\nboard', url: 'https://x' }] });
-  assert.match(p, /^\[Context from Beside\]\nUse these Aside skills for this task: slack\./);
+  assert.match(p, /^\[Context from Aside Tether\]\nUse these Aside skills for this task: slack\./);
   assert.match(p, /\[1\] Jira board \| https:\/\/x \| targetId T1/);
   assert.ok(p.endsWith('[/Context]\n\ncompare them'));
 });
@@ -121,7 +121,7 @@ test('session ID extraction ignores status lines before the announcement', () =>
 });
 
 function testAgent(t: TestContext, script: string): AsideAgent {
-  const asideHome = mkdtempSync(join(tmpdir(), 'beside-test-agent-'));
+  const asideHome = mkdtempSync(join(tmpdir(), 'tether-test-agent-'));
   const asideBin = join(asideHome, 'fake-aside');
   writeFileSync(asideBin, '#!/usr/bin/env node\n' + script, { mode: 0o700 });
   const agent = new AsideAgent({ asideBin, asideHome, profile: null });

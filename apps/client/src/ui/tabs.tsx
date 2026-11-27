@@ -1,4 +1,4 @@
-import type { TabInfo } from '@beside/protocol';
+import type { TabInfo } from '@aside-tether/protocol';
 import { useState } from 'preact/hooks';
 import { IconClose } from './icons.tsx';
 
@@ -10,11 +10,11 @@ export interface TabRef {
 }
 
 /**
- * Split the `[Context from Beside]` preamble the bridge prepends to prompts (see bridge
+ * Split the `[Context from …]` preamble the bridge prepends to prompts (see bridge
  * `buildPrompt`) back into the user's text, the referenced tabs and the requested skills.
  */
-export function parseBesideContext(text: string): { text: string; tabs: TabRef[]; skills: string[] } {
-  const m = /^\[Context from Beside\]\n([\s\S]*?)\n\[\/Context\]\n*/.exec(text);
+export function parseTetherContext(text: string): { text: string; tabs: TabRef[]; skills: string[] } {
+  const m = /^\[Context from [^\]\n]+\]\n([\s\S]*?)\n\[\/Context\]\n*/.exec(text);
   if (!m) return { text, tabs: [], skills: [] };
   const tabs: TabRef[] = [];
   let skills: string[] = [];

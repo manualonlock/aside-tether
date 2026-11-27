@@ -2,7 +2,7 @@ import { spawn, type ChildProcess } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { EventEmitter } from 'node:events';
 import { createInterface } from 'node:readline';
-import type { AgentEvent, AgentSessionSummary, RunMeta } from '@beside/protocol';
+import type { AgentEvent, AgentSessionSummary, RunMeta } from '@aside-tether/protocol';
 import { SessionStore } from './session-store.ts';
 
 interface Run {
@@ -68,7 +68,7 @@ export class AsideAgent extends EventEmitter<{ event: [AgentEvent]; state: [] }>
 
   /**
    * New session, or a follow-up turn when sessionId is given. Returns immediately with a runId.
-   * `prompt` is what the CLI receives (may include Beside context); `display` is what the chat shows.
+   * `prompt` is what the CLI receives (may include Aside Tether context); `display` is what the chat shows.
    * Profile, model, effort and speed only apply to new sessions: a resumed session keeps its own.
    */
   run(opts: {

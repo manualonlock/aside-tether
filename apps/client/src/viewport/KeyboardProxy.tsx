@@ -1,4 +1,4 @@
-import type { KeyName } from '@beside/protocol';
+import type { KeyName } from '@aside-tether/protocol';
 import { useEffect, useRef } from 'preact/hooks';
 import type { BridgeConnection } from '../net/connection.ts';
 

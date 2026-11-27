@@ -1,5 +1,5 @@
 import type { EventEmitter } from 'node:events';
-import type { Capabilities, Codec, DialogInfo, DriverKind, KeyName, Modifiers, NavAction, PageState, TabInfo, Viewport } from '@beside/protocol';
+import type { Capabilities, Codec, DialogInfo, DriverKind, KeyName, Modifiers, NavAction, PageState, TabInfo, Viewport } from '@aside-tether/protocol';
 
 /** A captured frame, already decoded from base64. */
 export interface RawFrame {

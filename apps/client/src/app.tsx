@@ -1,4 +1,4 @@
-import type { AgentEvent, AgentSessionSummary, DialogInfo, DriverKind, PageState, TabInfo, Viewport } from '@beside/protocol';
+import type { AgentEvent, AgentSessionSummary, DialogInfo, DriverKind, PageState, TabInfo, Viewport } from '@aside-tether/protocol';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'preact/hooks';
 import { BridgeConnection, connMessage, type ConnState } from './net/connection.ts';
 import { appendAgentEvent, applyAgentState, type RunState } from './state/agent-events.ts';
@@ -15,7 +15,7 @@ import { TopBar } from './ui/TopBar.tsx';
 import { FrameCanvas } from './viewport/FrameCanvas.tsx';
 import { KeyboardProxy } from './viewport/KeyboardProxy.tsx';
 
-const TOKEN_KEY = 'beside.token';
+const TOKEN_KEY = 'tether.token';
 
 function readToken(): string | null {
   const { found, token: t } = tokenFromHash(location.hash);

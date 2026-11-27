@@ -3,7 +3,7 @@ import { EventEmitter } from 'node:events';
 import { existsSync, readFileSync, readdirSync, statSync, watch, type FSWatcher } from 'node:fs';
 import { join } from 'node:path';
 import { promisify } from 'node:util';
-import type { ModelInfo, ModelRef, ProfileInfo, SkillInfo } from '@beside/protocol';
+import type { ModelInfo, ModelRef, ProfileInfo, SkillInfo } from '@aside-tether/protocol';
 
 const run = promisify(execFile);
 const CLI_ENV = { ...process.env, NO_COLOR: '1', NO_UPDATE_NOTIFIER: '1', CI: '1' };

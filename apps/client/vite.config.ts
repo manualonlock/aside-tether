@@ -1,7 +1,7 @@
 import preact from '@preact/preset-vite';
 import { defineConfig } from 'vite';
 
-const bridge = `http://127.0.0.1:${process.env.BESIDE_PORT ?? 8787}`;
+const bridge = `http://127.0.0.1:${process.env.TETHER_PORT ?? 8787}`;
 
 export default defineConfig({
   plugins: [preact()],

@@ -1,8 +1,8 @@
-import type { HistoryImage, HistoryTurn, TabInfo } from '@beside/protocol';
+import type { HistoryImage, HistoryTurn, TabInfo } from '@aside-tether/protocol';
 import { useEffect, useRef, useState } from 'preact/hooks';
 import type { BridgeConnection } from '../net/connection.ts';
 import { inlineImageNames, renderMarkdown } from './markdown.ts';
-import { parseBesideContext, TabCards, type TabRef } from './tabs.tsx';
+import { parseTetherContext, TabCards, type TabRef } from './tabs.tsx';
 
 /** Past turns of a session from Aside's transcript: prompt, steps, images, answer. */
 export function HistoryTurns({ conn, turns, tabs, onImage }: { conn: BridgeConnection; turns: HistoryTurn[]; tabs: TabInfo[]; onImage: (img: HistoryImage) => void }) {
@@ -38,10 +38,10 @@ export function HistoryTurns({ conn, turns, tabs, onImage }: { conn: BridgeConne
 
 /**
  * A user turn the way Aside shows it: attached tabs as icon cards above the bubble, and the
- * `[Context from Beside]` preamble folded into those cards (and a skills caption) instead of raw text.
+ * `[Context from Aside Tether]` preamble folded into those cards (and a skills caption) instead of raw text.
  */
 export function UserMessage({ text, refs, open }: { text: string; refs: TabRef[]; open: TabInfo[] }) {
-  const ctx = parseBesideContext(text);
+  const ctx = parseTetherContext(text);
   const seen = new Set<string>();
   const cards = [...refs, ...ctx.tabs].filter((t) => {
     const k = t.id ?? t.url;

@@ -1,4 +1,4 @@
-import type { DialogInfo, RequestParams, RequestResult, RequestType, TabInfo, Viewport } from '@beside/protocol';
+import type { DialogInfo, RequestParams, RequestResult, RequestType, TabInfo, Viewport } from '@aside-tether/protocol';
 
 /**
  * Pure tab-intent logic for the stream (no preact, no DOM, type-only imports: `node --test` runs it).

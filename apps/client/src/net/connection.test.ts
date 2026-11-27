@@ -1,6 +1,6 @@
 import { test, type TestContext } from 'node:test';
 import assert from 'node:assert/strict';
-import { CloseCode, type ServerMessage } from '@beside/protocol';
+import { CloseCode, type ServerMessage } from '@aside-tether/protocol';
 
 /** Browser stand-ins: connection.ts only touches window timers/events, document visibility, WebSocket and performance.now. */
 let clock = 0;

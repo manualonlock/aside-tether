@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import type { ModelInfo } from '@beside/protocol';
+import type { ModelInfo } from '@aside-tether/protocol';
 import { effortForModel, parseRunPrefs } from './options.ts';
 
 const model = (thinkingLevels: string[]): ModelInfo => ({ ref: 'p/m', provider: 'p', modelId: 'm', name: 'M', thinkingLevels, fastMode: false }) as unknown as ModelInfo;
@@ -18,7 +18,7 @@ test('B-025: an effort the new model lacks still falls back to medium, else the 
   assert.equal(effortForModel(model(['low']), null), null);
 });
 
-test('B-040: a corrupt beside.runPrefs.v1 falls back to empty prefs instead of throwing', () => {
+test('B-040: a corrupt tether.runPrefs.v1 falls back to empty prefs instead of throwing', () => {
   const empty = { lastProfileId: null, byProfile: {} };
   for (const raw of [null, '', 'null', '42', '"x"', '[]', '{', '{"lastProfileId":"a"}', '{"byProfile":null}', '{"byProfile":[]}', '{"lastProfileId":5,"byProfile":{}}']) {
     assert.deepEqual(parseRunPrefs(raw), empty, `raw=${raw}`);

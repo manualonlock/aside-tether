@@ -1,4 +1,4 @@
-import type { ClientEvent } from '@beside/protocol';
+import type { ClientEvent } from '@aside-tether/protocol';
 
 /**
  * Input that actually reached the page: taps, scrolls, typed text and keys. Opening or closing the

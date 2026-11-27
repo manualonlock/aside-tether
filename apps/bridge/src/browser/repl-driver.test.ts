@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { test, type TestContext } from 'node:test';
-import type { DialogInfo } from '@beside/protocol';
+import type { DialogInfo } from '@aside-tether/protocol';
 import { fakeRepl, viewport, waitFor } from './fake-repl-testkit.ts';
 import { ReplDriver } from './repl-driver.ts';
 
@@ -27,8 +27,8 @@ test('restores the helper and current stream before retrying a tab call', { time
   await driver.startStream(stream);
   fake.command('reset');
   assert.deepEqual((await driver.listTabs()).map((tab) => tab.id), ['a', 'b']);
-  assert.equal(fake.count('call Beside bridge setup'), 2);
-  assert.equal(fake.count('call Attach tab for Beside'), 2);
+  assert.equal(fake.count('call Aside Tether bridge setup'), 2);
+  assert.equal(fake.count('call Attach tab for Aside Tether'), 2);
   driver.setFrameDemand(true);
   await waitFor(t, () => fake.count('picture a') > 0, 'the recovered stream should capture the original tab');
 });
@@ -44,7 +44,7 @@ test('emits down once after failed REPL recovery and bootstraps on reconnect', {
   await driver.connect();
   assert.deepEqual((await driver.listTabs()).map((tab) => tab.id), ['a', 'b']);
   assert.equal(losses.length, 1);
-  assert.equal(fake.count('call Beside bridge setup'), 3);
+  assert.equal(fake.count('call Aside Tether bridge setup'), 3);
 });
 
 test('retries only once if the helper disappears again after setup', { timeout: 3000 }, async (t) => {
@@ -53,9 +53,9 @@ test('retries only once if the helper disappears again after setup', { timeout: 
   driver.on('down', () => losses++);
   await driver.connect();
   fake.command('repeat-reset');
-  await assert.rejects(driver.listTabs(), /__beside/);
+  await assert.rejects(driver.listTabs(), /__tether/);
   assert.equal(fake.count('call List tabs'), 2);
-  assert.equal(fake.count('call Beside bridge setup'), 2);
+  assert.equal(fake.count('call Aside Tether bridge setup'), 2);
   assert.equal(losses, 1);
 });
 

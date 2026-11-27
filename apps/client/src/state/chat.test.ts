@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import type { AgentEvent } from '@beside/protocol';
+import type { AgentEvent } from '@aside-tether/protocol';
 import { LATEST, compose, createSender, groupRuns, openChat, pinFor, resolveChat, settleSend, type ChatSel, type Composer, type SendMode, type Sendable } from './chat.ts';
 
 let clock = 0;

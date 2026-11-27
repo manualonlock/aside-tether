@@ -1,4 +1,4 @@
-import { CodecMime, type FrameHeader } from '@beside/protocol';
+import { CodecMime, type FrameHeader } from '@aside-tether/protocol';
 import { useLayoutEffect, useRef } from 'preact/hooks';
 import type { BridgeConnection } from '../net/connection.ts';
 import { FrameGate, type FrameStream } from './frame-gate.ts';

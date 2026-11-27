@@ -1,5 +1,5 @@
 {
-  "name": "beside",
+  "name": "aside-tether",
   "private": true,
   "type": "module",
   "description": "Pocket remote control for the Aside browser over Tailscale",
@@ -11,12 +11,12 @@
     "node": ">=24"
   },
   "scripts": {
-    "dev": "npm run dev -w @beside/bridge & npm run dev -w @beside/client & wait",
-    "dev:bridge": "npm run dev -w @beside/bridge",
-    "dev:client": "npm run dev -w @beside/client",
-    "build": "npm run build -w @beside/client",
-    "start": "npm run start -w @beside/bridge",
-    "pair": "npm run --silent pair -w @beside/bridge --",
+    "dev": "npm run dev -w @aside-tether/bridge & npm run dev -w @aside-tether/client & wait",
+    "dev:bridge": "npm run dev -w @aside-tether/bridge",
+    "dev:client": "npm run dev -w @aside-tether/client",
+    "build": "npm run build -w @aside-tether/client",
+    "start": "npm run start -w @aside-tether/bridge",
+    "pair": "npm run --silent pair -w @aside-tether/bridge --",
     "typecheck": "npm run typecheck --workspaces --if-present",
     "test": "npm test --workspaces --if-present"
   }
