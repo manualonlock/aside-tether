@@ -14,8 +14,12 @@ class FakeLink extends EventEmitter {
   calls: string[] = [];
   closed = false;
   private sessions = 0;
-  async send(method: string, params: { targetId?: string; maxWidth?: number; maxHeight?: number; everyNthFrame?: number } = {}, sessionId?: string): Promise<any> {
-    const detail = method === 'Page.startScreencast' ? ` ${params.maxWidth}x${params.maxHeight}/${params.everyNthFrame}` : method === 'Target.attachToTarget' ? ` ${params.targetId}` : '';
+  async send(method: string, params: { targetId?: string; maxWidth?: number; maxHeight?: number; everyNthFrame?: number; width?: number; height?: number; deviceScaleFactor?: number } = {}, sessionId?: string): Promise<any> {
+    const detail =
+      method === 'Page.startScreencast' ? ` ${params.maxWidth}x${params.maxHeight}/${params.everyNthFrame}`
+      : method === 'Target.attachToTarget' ? ` ${params.targetId}`
+      : method === 'Emulation.setDeviceMetricsOverride' ? ` ${params.width}x${params.height}@${params.deviceScaleFactor}`
+      : '';
     if (method !== 'Page.screencastFrameAck') this.calls.push(`${method}${detail}${sessionId ? ` @${sessionId}` : ''}`);
     if (method === 'Target.attachToTarget') return { sessionId: `S${++this.sessions}` };
     return {};
@@ -67,7 +71,7 @@ test('casts the followed tab at viewport x dpr and passes its frames on', async 
   const { f, links, got } = frames(t);
   await f.follow('A', opts);
   const [l] = links;
-  assert.deepEqual(l!.calls, ['Target.attachToTarget A', 'Page.bringToFront @S1', 'Page.startScreencast 780x1400/2 @S1']);
+  assert.deepEqual(l!.calls, ['Target.attachToTarget A', 'Emulation.setDeviceMetricsOverride 390x700@2 @S1', 'Page.bringToFront @S1', 'Page.startScreencast 780x1400/2 @S1']);
   l!.frame('S1', 390, 700);
   l!.frame('S9', 390, 700); // another session: not ours
   assert.deepEqual(got.map((x) => [x.targetId, x.viewport.width, x.data.toString(), x.ts]), [['A', 390, 'jpeg', 1_700_000_000_000]]);
@@ -83,20 +87,35 @@ test('a resize restarts the screencast on the same session; a tab switch moves i
   await f.stop();
   assert.deepEqual(links[0]!.calls, [
     'Target.attachToTarget A',
+    'Emulation.setDeviceMetricsOverride 390x700@2 @S1',
     'Page.bringToFront @S1',
     'Page.startScreencast 780x1400/2 @S1',
     'Page.stopScreencast @S1',
+    'Emulation.setDeviceMetricsOverride 360x640@2 @S1',
     'Page.bringToFront @S1',
     'Page.startScreencast 720x1280/2 @S1',
     'Page.stopScreencast @S1',
+    'Emulation.clearDeviceMetricsOverride @S1',
     'Target.detachFromTarget',
     'Target.attachToTarget B',
+    'Emulation.setDeviceMetricsOverride 390x700@2 @S2',
     'Page.bringToFront @S2',
     'Page.startScreencast 780x1400/2 @S2',
     'Page.stopScreencast @S2',
+    'Emulation.clearDeviceMetricsOverride @S2',
     'Target.detachFromTarget',
   ]);
   assert.equal(f.casting('B'), false);
+});
+
+test('the tab renders at the phone-picked dpr: 2.6x is cast at 2.6, 1.3x at 1.3', async (t) => {
+  const { f, links } = frames(t);
+  await f.follow('A', { ...opts, width: 411, height: 722, dpr: 2.6 });
+  await f.follow('A', { ...opts, width: 411, height: 722, dpr: 1.3 });
+  assert.deepEqual(
+    links[0]!.calls.filter((c) => c.startsWith('Emulation') || c.startsWith('Page.startScreencast')),
+    ['Emulation.setDeviceMetricsOverride 411x722@2.6 @S1', 'Page.startScreencast 1069x1877/2 @S1', 'Emulation.setDeviceMetricsOverride 411x722@1.3 @S1', 'Page.startScreencast 534x939/2 @S1'],
+  );
 });
 
 test('rearm restarts the screencast of the cast tab on its session, and only that tab', async (t) => {
@@ -104,7 +123,7 @@ test('rearm restarts the screencast of the cast tab on its session, and only tha
   await f.follow('A', opts);
   await f.rearm('B');
   await f.rearm('A');
-  assert.deepEqual(links[0]!.calls.slice(3), ['Page.stopScreencast @S1', 'Page.startScreencast 780x1400/2 @S1']);
+  assert.deepEqual(links[0]!.calls.slice(4), ['Page.stopScreencast @S1', 'Page.startScreencast 780x1400/2 @S1']);
   await f.stop();
   const n = links[0]!.calls.length;
   await f.rearm('A');
@@ -129,7 +148,7 @@ test('a lost connection is reopened and the tab cast again', async (t) => {
   await f.follow('A', opts);
   links[0]!.lose();
   await waitFor(t, () => links.length === 2 && f.casting('A'), 'reconnects and casts A again');
-  assert.deepEqual(links[1]!.calls, ['Target.attachToTarget A', 'Page.bringToFront @S1', 'Page.startScreencast 780x1400/2 @S1']);
+  assert.deepEqual(links[1]!.calls, ['Target.attachToTarget A', 'Emulation.setDeviceMetricsOverride 390x700@2 @S1', 'Page.bringToFront @S1', 'Page.startScreencast 780x1400/2 @S1']);
 });
 
 // ---------------------------------------------------------------- with the REPL driver
@@ -238,7 +257,7 @@ test('REPL driver with CDP frames: input goes to the cast tab over CDP, the REPL
   });
   await driver.connect();
   await driver.startStream({ tabId: 'a', viewport, quality: 60, maxFps: 60 });
-  await waitFor(t, () => f.casting('a'), 'casting a', 2000);
+  await waitFor(t, () => links[0]?.calls.some((c) => c.startsWith('Page.startScreencast')) ?? false, 'casting a', 2000);
   const before = links[0]!.calls.length;
   await driver.input({ type: 'scroll', x: 10, y: 20, dx: 0, dy: 120 });
   await driver.input({ type: 'touch', phase: 'start', points: [{ id: 1, x: 5, y: 6 }] });

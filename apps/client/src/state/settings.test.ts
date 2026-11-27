@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { fpsOverlay, parseShowFps, streamStats, videoSetting } from './settings.ts';
+import { fpsOverlay, parseSharpness, parseShowFps, streamDpr, streamStats, videoSetting } from './settings.ts';
 
 const s = { fps: 15, latencyMs: 55, kbps: 714, codec: 'h264' as const };
 
@@ -28,4 +28,15 @@ test('the FPS overlay needs the setting on', () => {
   assert.equal(fpsOverlay(false, true, 'tab-1', s), null);
   assert.equal(fpsOverlay(true, true, 'tab-1', s), 'H.264 · 15 fps · 55 ms · 714 kbit/s');
   assert.equal(fpsOverlay(true, true, null, s), null);
+});
+
+test('sharpness: sharp casts at the phone\'s own density, fast at half of it', () => {
+  assert.equal(parseSharpness(null), 'sharp');
+  assert.equal(parseSharpness('fast'), 'fast');
+  assert.equal(parseSharpness('junk'), 'sharp');
+  assert.equal(streamDpr('sharp', 2.625), 2.63);
+  assert.equal(streamDpr('fast', 2.625), 1.31);
+  assert.equal(streamDpr('sharp', 3.5), 3, 'the bridge accepts up to 3');
+  assert.equal(streamDpr('fast', 1.5), 1, 'never below 1');
+  assert.equal(streamDpr('sharp', 0), 1);
 });
