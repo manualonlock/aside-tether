@@ -139,7 +139,7 @@ export class ReplDriver extends EventEmitter<DriverEvents> implements BrowserDri
     super();
     this.bin = opts.asideBin;
     this.profile = opts.profile;
-    this.capabilities = { driver: 'repl', touch: false, dialogs: true, mobileEmulation: false, maxFps: Math.min(opts.maxFps, 15), agent: true };
+    this.capabilities = { driver: 'repl', touch: false, dialogs: false, mobileEmulation: false, maxFps: Math.min(opts.maxFps, 15), agent: true };
   }
 
   async connect(): Promise<void> {

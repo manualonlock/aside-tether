@@ -16,6 +16,11 @@ function setup(t: TestContext) {
   return { fake, driver };
 }
 
+test('does not advertise page dialog support for the REPL driver', () => {
+  const driver = new ReplDriver({ asideBin: 'unused', profile: null, maxFps: 15 });
+  assert.equal(driver.capabilities.dialogs, false);
+});
+
 test('restores the helper and current stream before retrying a tab call', { timeout: 3000 }, async (t) => {
   const { fake, driver } = setup(t);
   await driver.connect();

@@ -108,6 +108,8 @@ When `capabilities.touch` is `false` (REPL driver), the client sends a tap as `s
 | `agent.state` | `runningSessionIds: string[], activeRunIds: string[]`. `runningSessionIds` is the union of Aside sessions with `status = 'running'` and live runs in this bridge that already have a `sessionId`; `activeRunIds` are run ids whose CLI child is alive in this bridge. Sent in the connect snapshot (after replayed `agent.event`s) and whenever either set changes. |
 | `error` | `error: {code, message}` (not fatal) |
 
+The REPL driver reports `capabilities.dialogs: false` because Aside handles page dialogs before they reach the phone, dismissing alerts and accepting confirms.
+
 ## 6. Session images over HTTP
 
 `GET /media/<sessionId>/<tmp|artifacts>/<file>` with the header `Authorization: Bearer <token>`. The token goes in the header, never in the URL. The bridge serves only files inside that session's folders whose first bytes show they are PNG, JPEG, WebP or GIF, up to 15 MB. Anything else returns 401 or 404. The client turns the response into a `blob:` URL. Answers that embed `![alt](/…/sessions/<date>_<id>/tmp/x.png)` render those images inline through the same route.

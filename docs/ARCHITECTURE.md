@@ -27,7 +27,7 @@ So the bridge has a **pluggable `BrowserDriver`** and chooses one at startup (`B
 | Measured | not measured yet (Chromium caps it at 60 Hz, `everyNthFrame` sets the pacing) | **14.6 fps, ~81 KB/frame** at 390×700@2x, one `aside mcp` call per frame (~65–75 ms) |
 | Input | `Input.dispatchTouchEvent` (real touch, native scrolling and pinch), `insertText`, `dispatchKeyEvent` | Mouse emulation: tap becomes a click, drag becomes `mouse.wheel`, plus `keyboard.insertText` and `press` |
 | Mobile emulation | `Emulation.setDeviceMetricsOverride` (mobile UA layout, dpr, touch) | `setViewportSize` only, which is enough for responsive layouts |
-| Dialogs | `Page.javascriptDialogOpening` | `page.on('dialog')`, queued in the REPL and collected with each frame |
+| Dialogs | `Page.javascriptDialogOpening` | Aside dismisses alerts and accepts confirms without showing them on the phone. |
 
 To try CDP: quit Aside, then run `open -a Aside --args --remote-debugging-port=9222` and check `curl -s 127.0.0.1:9222/json/version`. Recent Chromium ignores this flag for the browser's default profile directory. Whether Aside counts as that hasn't been tested, because testing means restarting the browser. If CDP isn't there, `auto` falls back to the REPL silently.
 
