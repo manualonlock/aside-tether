@@ -1,7 +1,7 @@
-import type { AgentOptions, TabInfo, VideoCodec } from '@aside-tether/protocol';
+import type { AgentOptions, TabInfo } from '@aside-tether/protocol';
 import { profileLabel } from '../state/options.ts';
 import { CLOSE_HINT, closeAction, profileButton } from '../state/tab-sheet.ts';
-import { IconClose, IconPlus } from './icons.tsx';
+import { IconClose, IconPlus, IconSettings } from './icons.tsx';
 import { Favicon } from './tabs.tsx';
 
 interface Props {
@@ -14,10 +14,6 @@ interface Props {
   pendingProfileId: string | null;
   /** Tab a live agent run works in (null = none here): offered as "Show agent's tab". */
   agentTabId: string | null;
-  /** The Video setting; null when the bridge has no H.264. `supported: false`: this browser cannot decode it. */
-  video: { value: VideoCodec; supported: boolean; onChange: (c: VideoCodec) => void } | null;
-  /** Live numbers of the stream ("H.264 · 15 fps · 55 ms · 714 kbit/s"); null when nothing streams. */
-  stats: string | null;
   busy: 'new-tab' | 'profile' | null;
   onProfile: (id: string) => void;
   onActivate: (id: string) => void;
@@ -25,15 +21,19 @@ interface Props {
   /** Explain something without a request (✕ on a tab the bridge cannot close). */
   onHint: (msg: string) => void;
   onNew: () => void;
+  onSettings: () => void;
   onDismiss: () => void;
 }
 
-export function TabSheet({ tabs, currentTabId, opts, profileId, pendingProfileId, agentTabId, video, stats, busy, onProfile, onActivate, onClose, onHint, onNew, onDismiss }: Props) {
+export function TabSheet({ tabs, currentTabId, opts, profileId, pendingProfileId, agentTabId, busy, onProfile, onActivate, onClose, onHint, onNew, onSettings, onDismiss }: Props) {
   return (
     <div class="scrim" onClick={onDismiss}>
       <section class="sheet tabsheet" role="dialog" aria-label="Tabs" onClick={(e) => e.stopPropagation()}>
         <div class="sheet-head">
           <h2>Tabs</h2>
+          <button class="icon settings-open" aria-label="Settings" onClick={onSettings}>
+            <IconSettings />
+          </button>
           <button class="pill" onClick={onNew} disabled={busy !== null}>
             {busy === 'new-tab' ? (
               'Opening…'
@@ -61,21 +61,6 @@ export function TabSheet({ tabs, currentTabId, opts, profileId, pendingProfileId
                 </button>
               );
             })}
-          </div>
-        )}
-        {(video || stats) && (
-          <div class="video-row">
-            {video && !video.supported && <p class="muted video-stats">H.264 isn't available in this browser (no WebCodecs H.264 decoder).</p>}
-            {video?.supported && (
-              <div class="segmented" role="radiogroup" aria-label="Video">
-                {(['jpeg', 'h264'] as const).map((c) => (
-                  <button key={c} role="radio" aria-checked={video.value === c} class={video.value === c ? 'on' : ''} onClick={() => video.onChange(c)}>
-                    {c === 'jpeg' ? 'JPEG' : 'H.264'}
-                  </button>
-                ))}
-              </div>
-            )}
-            {stats && <p class="muted video-stats">{stats}</p>}
           </div>
         )}
         {busy !== 'profile' && agentTabId && agentTabId !== currentTabId && (

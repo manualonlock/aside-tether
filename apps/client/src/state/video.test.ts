@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { deviceDecodesH264, effectiveCodec, h264Offered, parseVideoPref, startCodec, statsLine } from './video.ts';
+import { deviceDecodesH264, effectiveCodec, h264Offered, idleStats, parseVideoPref, startCodec, statsLine } from './video.ts';
 
 test('a stored preference is h264 only when it says so', () => {
   assert.equal(parseVideoPref('h264'), 'h264');
@@ -38,4 +38,17 @@ test('device support comes from VideoDecoder.isConfigSupported for the bridge pr
 test('the stats line names the codec and the bitrate', () => {
   assert.equal(statsLine({ fps: 15, latencyMs: 55, kbps: 714, codec: 'h264' }), 'H.264 · 15 fps · 55 ms · 714 kbit/s');
   assert.equal(statsLine({ fps: 15, latencyMs: 53, kbps: 16_707, codec: 'jpeg' }), 'JPEG · 15 fps · 53 ms · 16.7 Mbit/s');
+});
+
+test('a still page reads 0 fps, without a stale latency or bitrate', () => {
+  assert.equal(statsLine({ fps: 0, latencyMs: 0, kbps: 0, codec: 'jpeg' }), 'JPEG · 0 fps');
+  assert.equal(statsLine({ fps: 0, latencyMs: 0, kbps: 0, codec: null }), '— · 0 fps');
+});
+
+test('no frames for a while: one 0 fps report, then nothing until frames come back', () => {
+  const live = { fps: 15, latencyMs: 55, kbps: 714, codec: 'h264' as const };
+  assert.equal(idleStats(live, 1000), null, 'a frame was painted recently');
+  const idle = idleStats(live, 1600);
+  assert.deepEqual(idle, { fps: 0, latencyMs: 0, kbps: 0, codec: 'h264' });
+  assert.equal(idleStats(idle!, 5000), null, 'already reported');
 });

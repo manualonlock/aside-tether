@@ -68,9 +68,22 @@ export interface VideoStats {
 
 export const noStats: VideoStats = { fps: 0, latencyMs: 0, kbps: 0, codec: null };
 
-/** "H.264 · 15 fps · 55 ms · 714 kbit/s" */
+/** No frame for this long: the stats drop to 0 fps (a still page sends no frames). */
+export const STATS_IDLE_MS = 1500;
+
+/**
+ * Stats for a stretch without frames, or null when nothing needs reporting: the last report already
+ * said 0 fps, or the last frame is too recent.
+ */
+export function idleStats(last: VideoStats, sinceMs: number): VideoStats | null {
+  if (sinceMs < STATS_IDLE_MS || last.fps === 0) return null;
+  return { fps: 0, latencyMs: 0, kbps: 0, codec: last.codec };
+}
+
+/** "H.264 · 15 fps · 55 ms · 714 kbit/s"; "H.264 · 0 fps" while the page is still. */
 export function statsLine(s: VideoStats): string {
   const name = s.codec === 'h264' ? 'H.264' : s.codec === 'jpeg' ? 'JPEG' : '—';
+  if (s.fps === 0) return `${name} · 0 fps`;
   const rate = s.kbps >= 10_000 ? `${(s.kbps / 1000).toFixed(1)} Mbit/s` : `${s.kbps} kbit/s`;
   return `${name} · ${s.fps} fps · ${s.latencyMs} ms · ${rate}`;
 }

@@ -1,7 +1,7 @@
 import { Codec, CodecMime, FrameFlags, type FrameHeader, type VideoCodec } from '@aside-tether/protocol';
 import { useLayoutEffect, useRef } from 'preact/hooks';
 import type { BridgeConnection } from '../net/connection.ts';
-import type { VideoStats } from '../state/video.ts';
+import { idleStats, noStats, STATS_IDLE_MS, type VideoStats } from '../state/video.ts';
 import { FrameGate, type FrameStream } from './frame-gate.ts';
 import { attachGestures, type DrawnRect } from './gestures.ts';
 import { H264Sink } from './h264.ts';
@@ -63,6 +63,9 @@ export function FrameCanvas({ conn, touch, codec, onStats, onFirstFrame, onVideo
     let bytes = 0;
     let shownCodec: VideoCodec | null = null;
     let statsAt = performance.now();
+    let paintedAt = performance.now();
+    let receivedAt = performance.now();
+    let reported: VideoStats = noStats;
     let watchdog: number | undefined;
 
     const size = (pic: Picture) => ('displayWidth' in pic ? { w: pic.displayWidth, h: pic.displayHeight } : { w: pic.width, h: pic.height });
@@ -96,12 +99,13 @@ export function FrameCanvas({ conn, touch, codec, onStats, onFirstFrame, onVideo
     const reportStats = () => {
       const now = performance.now();
       if (now - statsAt <= 1000) return;
-      statsRef.current?.({
+      reported = {
         fps: Math.round((painted * 1000) / (now - statsAt)),
         latencyMs: painted ? Math.round(latencySum / painted) : 0,
         kbps: Math.round((bytes * 8) / (now - statsAt)),
         codec: shownCodec,
-      });
+      };
+      statsRef.current?.(reported);
       painted = 0;
       latencySum = 0;
       bytes = 0;
@@ -126,6 +130,7 @@ export function FrameCanvas({ conn, touch, codec, onStats, onFirstFrame, onVideo
       shownCodec = h.codec === Codec.H264 ? 'h264' : 'jpeg';
       if (shownCodec === 'h264') clearTimeout(watchdog);
       painted++;
+      paintedAt = performance.now();
       latencySum += Date.now() - h.captureTs;
     };
 
@@ -183,6 +188,15 @@ export function FrameCanvas({ conn, touch, codec, onStats, onFirstFrame, onVideo
     conn.onFrame = (h, p) => {
       const stream = gate.forFrame(h.streamId);
       if (!stream) return;
+      // Frames again after a still page: measure from now, not from the start of the pause.
+      const now = performance.now();
+      if (now - receivedAt >= STATS_IDLE_MS) {
+        statsAt = now;
+        painted = 0;
+        latencySum = 0;
+        bytes = 0;
+      }
+      receivedAt = now;
       bytes += p.byteLength;
       if (h.codec === Codec.H264) {
         h264.push(p, (h.flags & FrameFlags.KeyFrame) !== 0, { h, stream });
@@ -232,12 +246,24 @@ export function FrameCanvas({ conn, touch, codec, onStats, onFirstFrame, onVideo
         }
       }),
     ];
+    // A still page sends no frames, so nothing above reports: say 0 fps once instead of the last rate.
+    const idleTimer = window.setInterval(() => {
+      const idle = idleStats(reported, performance.now() - paintedAt);
+      if (!idle) return;
+      reported = idle;
+      painted = 0;
+      latencySum = 0;
+      bytes = 0;
+      statsAt = performance.now();
+      statsRef.current?.(idle);
+    }, 500);
     const ro = new ResizeObserver(() => last && paint(last));
     ro.observe(canvas);
     return () => {
       conn.onFrame = null;
       codecChanged.current = () => {};
       offs.forEach((off) => off());
+      clearInterval(idleTimer);
       ro.disconnect();
       conn.keyboard.stopped();
       clear();

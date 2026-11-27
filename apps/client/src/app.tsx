@@ -6,11 +6,13 @@ import { useAgentOptions, useRunPrefs } from './state/options.ts';
 import { caughtUp, noSwitch, passingThrough, sessionProfilePlan, switchTo, type ProfileSwitches } from './state/profile.ts';
 import { agentTab } from './state/tab-sheet.ts';
 import { tokenFromHash } from './state/token.ts';
-import { deviceDecodesH264, effectiveCodec, h264Offered, loadVideoPref, noStats, saveVideoPref, startCodec, statsLine, type VideoStats } from './state/video.ts';
+import { fpsOverlay, loadShowFps, saveShowFps, streamStats, videoSetting } from './state/settings.ts';
+import { deviceDecodesH264, effectiveCodec, loadVideoPref, noStats, saveVideoPref, startCodec, statsLine, type VideoStats } from './state/video.ts';
 import { afterActivate, applied, asking, autoStart, bump, choose, failed, initialView, profileSeen, reduceDialogs, retryAfterClose, sessionAnchor, startFor, started, stopped, switchRefused, unasked, type StartKind, type ViewIntent } from './state/view.ts';
 import { ChatSheet } from './ui/ChatSheet.tsx';
 import { DialogModal } from './ui/DialogModal.tsx';
 import { PairScreen } from './ui/PairScreen.tsx';
+import { SettingsSheet } from './ui/SettingsSheet.tsx';
 import { TabSheet } from './ui/TabSheet.tsx';
 import { TopBar } from './ui/TopBar.tsx';
 import { FrameCanvas } from './viewport/FrameCanvas.tsx';
@@ -108,6 +110,8 @@ function Remote({ token, onUnauthorized }: { token: string; onUnauthorized: () =
   /** What the bridge sends this socket now (a new socket starts with JPEG). */
   const bridgeCodec = useRef<VideoCodec>('jpeg');
   const [showTabs, setShowTabs] = useState(false);
+  const [showSettings, setShowSettings] = useState(false);
+  const [showFps, setShowFps] = useState(loadShowFps);
   // Tab switch in progress: the old picture is cleared and an overlay waits for the first frame.
   const [switching, setSwitching] = useState<{ tabId: string; streamId: number | null } | null>(null);
   const [kbd, setKbd] = useState(false);
@@ -122,6 +126,11 @@ function Remote({ token, onUnauthorized }: { token: string; onUnauthorized: () =
   const chooseVideo = (c: VideoCodec) => {
     saveVideoPref(c);
     setVideoPref(c);
+  };
+
+  const chooseShowFps = (on: boolean) => {
+    saveShowFps(on);
+    setShowFps(on);
   };
 
   // H.264 did not work on this phone: back to JPEG (the picture on screen stays until JPEG paints).
@@ -378,6 +387,8 @@ function Remote({ token, onUnauthorized }: { token: string; onUnauthorized: () =
         ? { tone: 'warn' as const, label: `browser ${driver.status}${driver.detail ? `: ${driver.detail}` : ''}` }
         : { tone: 'ok' as const, label: `${driver.kind} · ${statsLine(stats)} · rtt ${conn.rttMs} ms` };
 
+  const overlayStats = fpsOverlay(showFps, conState === 'open', streamTab, stats);
+
   return (
     <div class="app">
       <TopBar
@@ -401,6 +412,11 @@ function Remote({ token, onUnauthorized }: { token: string; onUnauthorized: () =
           onStats={setStats}
           onFirstFrame={(id) => setSwitching((w) => (w && (w.streamId === null || id === w.streamId) ? null : w))}
         />
+        {overlayStats && (
+          <div class="fps-overlay" aria-hidden="true">
+            {overlayStats}
+          </div>
+        )}
         {switching && conState === 'open' && driver.status === 'ready' && <div class="overlay delayed">Opening tab…</div>}
         {needPick && !switching && conState === 'open' && driver.status === 'ready' && <div class="overlay">That tab was closed. Pick a tab.</div>}
         {conState !== 'open' && <div class="overlay">{connMessage(conState)}</div>}
@@ -439,8 +455,6 @@ function Remote({ token, onUnauthorized }: { token: string; onUnauthorized: () =
           profileId={driver.profileId}
           pendingProfileId={switches.current.pending}
           agentTabId={agentTabId}
-          video={driver.codecs?.includes('h264') ? { value: codec, supported: h264Offered(driver.codecs, deviceH264), onChange: chooseVideo } : null}
-          stats={conState === 'open' && streamTab ? statsLine(stats) : null}
           busy={busy}
           onProfile={(id) => void switchProfile(id, null)}
           onDismiss={() => setShowTabs(false)}
@@ -466,6 +480,10 @@ function Remote({ token, onUnauthorized }: { token: string; onUnauthorized: () =
           }}
           onClose={(id) => void conn.request('tabs.close', { tabId: id }).catch((e) => notify(e.message))}
           onHint={notify}
+          onSettings={() => {
+            setShowTabs(false);
+            setShowSettings(true);
+          }}
           onNew={() => {
             setBusy('new-tab');
             setView(bump(view.current));
@@ -478,6 +496,16 @@ function Remote({ token, onUnauthorized }: { token: string; onUnauthorized: () =
                 setShowTabs(false);
               });
           }}
+        />
+      )}
+      {showSettings && (
+        <SettingsSheet
+          video={videoSetting(driver.codecs, deviceH264, codec)}
+          stats={streamStats(conState === 'open', streamTab, stats)}
+          showFps={showFps}
+          onVideo={chooseVideo}
+          onShowFps={chooseShowFps}
+          onDismiss={() => setShowSettings(false)}
         />
       )}
       {dialogs[0] && (
