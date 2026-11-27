@@ -19,7 +19,24 @@ cp .env.example .env          # set TETHER_ASIDE_PROFILE (see `aside host profil
 npm run build                 # build the PWA into apps/client/dist
 npm start                     # bridge on 127.0.0.1:8787; prints the localhost link with token
 npm start -- --ts             # same, plus starts `tailscale serve` and prints the tailnet link
+npm start -- --help           # all startup flags
 ```
+
+## Frame Source
+The bridge gets the tab's picture in one of two ways, chosen when it starts (a flag beats `.env`, which beats the default):
+
+| | `--frames=repl` (default) | `--frames=cdp` |
+|---|---|---|
+| How | screenshots through `aside mcp` | CDP screencast of the same tab |
+| Speed | ~15 fps | up to ~45-60 fps while the page moves (add `--max-fps=60`) |
+| Setup | none | once: turn on "Allow remote debugging for this browser instance" in `aside://inspect/#remote-debugging`; then click **Allow** in Aside every time the bridge starts |
+
+```bash
+npm start -- --frames=cdp --max-fps=60 --h264   # or: npm run start:cdp
+npm start -- --frames=repl                       # or: npm run start:repl
+```
+
+With `cdp`, the phone gets REPL screenshots until you click Allow (or if you refuse). The log says which one is in use: `video: frames=cdp (flag) …`, then `cdp frames: connected; frames now come from the CDP screencast`, or why it is not connected. `--h264` adds H.264 next to JPEG (needs ffmpeg with libx264). Tabs, input and navigation always go through `aside mcp`; `--driver=cdp` (raw CDP for everything) is only for a Chromium started with `--remote-debugging-port`.
 
 ## Phone Pairing
 run `npm run pair` to print the QR code. Run `npm run pair -- --copy` to copy into buffer. Then use "Add to Home Screen" to add as PWA.

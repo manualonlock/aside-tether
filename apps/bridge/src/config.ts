@@ -36,7 +36,8 @@ const TOKEN_FILE = join(homedir(), '.aside-tether', 'token');
 
 export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
   const { token, tokenSource } = resolveToken(env.TETHER_TOKEN);
-  const driver = (env.TETHER_DRIVER ?? 'auto') as DriverChoice;
+  // repl by default: Aside serves no /json/version, and `auto` would drive any Chromium on TETHER_CDP_URL.
+  const driver = (env.TETHER_DRIVER || 'repl') as DriverChoice;
   if (!['auto', 'cdp', 'repl'].includes(driver)) throw new Error(`TETHER_DRIVER must be auto|cdp|repl, got ${driver}`);
   return {
     host: env.TETHER_HOST || '127.0.0.1',

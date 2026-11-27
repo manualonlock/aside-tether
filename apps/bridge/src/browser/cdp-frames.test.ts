@@ -184,3 +184,32 @@ test('a streamed tab in the background of its window: screencast frames are igno
   const shots = fake.count('picture b');
   await waitFor(t, () => fake.count('picture b') >= shots + 3, 'screenshots at full rate again', 2000);
 });
+
+test('status follows the connection, and a pending Allow gets a reminder in the log', async (t) => {
+  let accept!: (l: FakeLink) => void;
+  const log: string[] = [];
+  const f = new CdpFrames({ log: (m) => log.push(m), waitNoticeMs: 20, connect: () => new Promise<FakeLink>((r) => (accept = r)) });
+  t.after(() => f.close());
+  assert.equal(f.status, 'idle');
+  const warm = f.warmUp();
+  await waitFor(t, () => f.status === 'waiting', 'connecting');
+  await waitFor(t, () => log.some((m) => /still waiting for Allow in Aside/.test(m)), 'reminder logged');
+  const link = new FakeLink();
+  accept(link);
+  await warm;
+  assert.equal(f.status, 'connected');
+  assert.ok(log.includes('cdp frames: connected; frames now come from the CDP screencast'));
+  link.lose();
+  assert.equal(f.status, 'idle');
+});
+
+test('a refused connection is retrying and logs no reminder', async (t) => {
+  const log: string[] = [];
+  const f = new CdpFrames({ log: (m) => log.push(m), waitNoticeMs: 30, connect: async () => { throw new Error('CDP connection was not accepted within 300 s'); } });
+  t.after(() => f.close());
+  await f.warmUp();
+  assert.equal(f.status, 'retrying');
+  await new Promise((r) => setTimeout(r, 60));
+  assert.ok(!log.some((m) => /still waiting/.test(m)), log.join('\n'));
+  assert.match(log.join('\n'), /not accepted within 300 s; REPL screenshots, next try in 10 s/);
+});

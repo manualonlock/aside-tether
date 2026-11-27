@@ -18,7 +18,7 @@ The brief assumes Aside exposes CDP on `127.0.0.1:9222`. It doesn't by default:
 - Aside's own loopback port needs an internal `Authorization` header, so we don't touch it.
 - The `aside repl` sandbox has no `newCDPSession` and no `chrome.debugger`.
 
-So the bridge has a **pluggable `BrowserDriver`** and chooses one at startup (`TETHER_DRIVER=auto`):
+So the bridge has a **pluggable `BrowserDriver`**, chosen at startup with `--driver` / `TETHER_DRIVER` (default `repl`). With the REPL driver, `--frames=cdp` / `TETHER_FRAMES=cdp` takes only the frames from a CDP screencast (`CdpFrames`), over the connection Aside opens when "Allow remote debugging for this browser instance" is on in `aside://inspect/#remote-debugging`. That setting serves no `/json/version`, so the raw `CdpDriver` below cannot use it.
 
 | | `CdpDriver` (preferred) | `ReplDriver` (works today) |
 |---|---|---|
@@ -29,7 +29,7 @@ So the bridge has a **pluggable `BrowserDriver`** and chooses one at startup (`T
 | Mobile emulation | `Emulation.setDeviceMetricsOverride` (mobile UA layout, dpr, touch) | `setViewportSize` only, which is enough for responsive layouts |
 | Dialogs | `Page.javascriptDialogOpening` | Aside dismisses alerts and accepts confirms without showing them on the phone. |
 
-To try CDP: quit Aside, then run `open -a Aside --args --remote-debugging-port=9222` and check `curl -s 127.0.0.1:9222/json/version`. Recent Chromium ignores this flag for the browser's default profile directory. Whether Aside counts as that hasn't been tested, because testing means restarting the browser. If CDP isn't there, `auto` falls back to the REPL silently.
+To try CDP: quit Aside, then run `open -a Aside --args --remote-debugging-port=9222` and check `curl -s 127.0.0.1:9222/json/version`. Recent Chromium ignores this flag for the browser's default profile directory. Whether Aside counts as that hasn't been tested, because testing means restarting the browser. `TETHER_DRIVER=auto` (try raw CDP, fall back to the REPL) is deprecated: it probes `TETHER_CDP_URL` on every connect and would drive any other Chromium listening there.
 
 Both drivers act on the **real** tab, so mobile emulation also changes that tab's layout on the laptop while a phone is watching. `CdpDriver` clears the override when streaming stops. The REPL API has no way to clear it, so the tab keeps the phone size until it is resized or reloaded.
 
