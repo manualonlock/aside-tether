@@ -66,6 +66,8 @@ export class Hub {
   private streamId = 0;
   private seq = 0;
   private streamTabId: string | null = null;
+  /** Latest encoded frame of this stream, for a join that may not trigger a repaint. */
+  private lastFrame: Uint8Array | null = null;
   private viewport: Viewport | null = null;
   /** Phone whose size `viewport` is; only its resizes apply. */
   private viewportOwner: ClientSession | null = null;
@@ -201,6 +203,7 @@ export class Hub {
         this.lostView.delete(s);
         s.pump.reset(this.streamId);
         s.send({ t: 'view.started', streamId: this.streamId, tabId: this.streamTabId, viewport: this.viewport });
+        if (this.lastFrame) s.pump.offer(this.streamId, this.seq, this.lastFrame);
         this.refreshDemand();
         return { streamId: this.streamId, tabId: this.streamTabId, joined: true };
       }
@@ -240,10 +243,15 @@ export class Hub {
       // A phone whose stream the bridge ended (tab closed, driver lost) is still watching: its pick resumes the view.
       const resume = this.lostView.has(s);
       if ((!resume && ![...this.sessions].some((x) => x.viewing)) || !this.viewport) return { streamId: null };
+      const resumeViewport = resume && !this.viewportOwner?.viewing ? s.viewport : null;
       const { tabId } = await d
-        .startStream({ tabId: p.tabId, viewport: this.viewport, quality: this.cfg.jpegQuality, maxFps: this.cfg.maxFps })
+        .startStream({ tabId: p.tabId, viewport: resumeViewport ?? this.viewport, quality: this.cfg.jpegQuality, maxFps: this.cfg.maxFps })
         .catch((e) => Promise.reject(tabGone(e)));
-      if (this.lostView.delete(s)) s.viewing = true;
+      if (resumeViewport) this.viewport = resumeViewport;
+      if (this.lostView.delete(s)) {
+        s.viewing = true;
+        if (resumeViewport) this.viewportOwner = s;
+      }
       this.beginStream(tabId, s);
       return { streamId: this.streamId, tabId };
     },
@@ -419,7 +427,7 @@ export class Hub {
         const viewport = sanitizeViewport(msg.viewport);
         s.viewport = viewport;
         // Another phone owns the viewport: this size is kept for when it is handed over.
-        if (!d || !s.viewing || (this.viewportOwner && this.viewportOwner !== s)) return;
+        if (!d || !s.viewing || (this.viewportOwner?.viewing && this.viewportOwner !== s)) return;
         this.viewportOwner = s;
         await this.pauseInput(async () => {
           this.viewport = viewport;
@@ -598,6 +606,7 @@ export class Hub {
     const byOther = by !== undefined && this.streamTabId !== null && tabId !== this.streamTabId;
     this.streamId = (this.streamId + 1) & 0xffff;
     this.seq = 0;
+    this.lastFrame = null;
     if (tabId !== this.streamTabId) {
       this.keyboardStreamId = this.streamId;
       this.keyboardReady = false;
@@ -638,6 +647,8 @@ export class Hub {
       s.send({ t: 'view.stopped', streamId: this.streamId, reason });
     }
     this.streamTabId = null;
+    this.lastFrame = null;
+    this.viewportOwner = null;
     this.refreshDemand();
     // Dialogs of a closed tab or a dead driver can no longer be answered (and their ids are reused).
     for (const id of [...this.dialogs.keys()]) this.closeDialog(id);
@@ -664,6 +675,7 @@ export class Hub {
     );
     this.freshStream = false;
     this.keyboardReady = true;
+    if (this.streamTabId !== null) this.lastFrame = bytes;
     for (const s of this.sessions) if (s.viewing) s.pump.offer(this.streamId, this.seq, bytes);
     this.refreshDemand();
   }

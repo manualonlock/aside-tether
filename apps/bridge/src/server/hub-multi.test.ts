@@ -4,7 +4,7 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test, type TestContext } from 'node:test';
-import type { ServerMessage, Viewport } from '@beside/protocol';
+import { Codec, type ServerMessage, type Viewport } from '@beside/protocol';
 import type { BrowserDriver, DriverEvents, StreamOptions } from '../browser/driver.ts';
 import type { Config } from '../config.ts';
 import type { ClientSession } from './client-session.ts';
@@ -35,7 +35,7 @@ class FakeDriver extends EventEmitter<DriverEvents> {
   setFrameDemand(): void {}
 }
 
-type Phone = ClientSession & { sent: ServerMessage[] };
+type Phone = ClientSession & { sent: ServerMessage[]; frames: Uint8Array[] };
 
 function testHub(t: TestContext): { hub: Hub; driver: FakeDriver; phone: () => Phone } {
   const asideHome = mkdtempSync(join(tmpdir(), 'beside-test-hub-multi-'));
@@ -51,7 +51,8 @@ function testHub(t: TestContext): { hub: Hub; driver: FakeDriver; phone: () => P
   });
   const phone = (): Phone => {
     const sent: ServerMessage[] = [];
-    const s = { authed: true, viewing: false, viewport: null, sent, pump: new FramePump({ send: () => {}, bufferedAmount: () => 0 }), send: (m: ServerMessage) => sent.push(m), close: () => {} };
+    const frames: Uint8Array[] = [];
+    const s = { authed: true, viewing: false, viewport: null, sent, frames, pump: new FramePump({ send: (bytes) => frames.push(bytes), bufferedAmount: () => 0 }), send: (m: ServerMessage) => sent.push(m), close: () => {} };
     hub.add(s as unknown as ClientSession);
     return s as unknown as Phone;
   };
@@ -82,6 +83,34 @@ test('B-031 a single phone that starts automatically streams the tab it asked fo
   const r = await hub.handlers['view.start'](a, { tabId: '2', viewport: vpA, join: true });
   assert.deepEqual(r, { streamId: 1, tabId: '2' });
   assert.deepEqual(driver.starts, [{ tabId: '2', viewport: vpA }]);
+});
+
+test('B-031 a phone joining a static stream receives the last frame without a repaint', async (t) => {
+  const { hub, driver, phone } = testHub(t);
+  const a = phone();
+  const b = phone();
+  await hub.handlers['view.start'](a, { tabId: '1', viewport: vpA });
+  driver.emit('frame', { data: Buffer.from('still image'), codec: Codec.Jpeg, viewport: vpA, ts: Date.now() });
+  assert.equal(a.frames.length, 1);
+
+  await hub.handlers['view.start'](b, { tabId: '2', viewport: vpB, join: true });
+  assert.equal(b.frames.length, 1, 'the joiner receives a frame before the driver emits another');
+  assert.deepEqual(b.frames[0], a.frames[0]);
+  assert.equal(a.frames.length, 1, 'the original viewer receives no duplicate');
+});
+
+test('B-031 joining a new stream before its first frame does not replay the old picture', async (t) => {
+  const { hub, driver, phone } = testHub(t);
+  const a = phone();
+  const b = phone();
+  await hub.handlers['view.start'](a, { tabId: '1', viewport: vpA });
+  driver.emit('frame', { data: Buffer.from('old tab'), codec: Codec.Jpeg, viewport: vpA, ts: Date.now() });
+  await hub.handlers['view.start'](a, { tabId: '2', viewport: vpA });
+
+  await hub.handlers['view.start'](b, { tabId: '2', viewport: vpB, join: true });
+  assert.deepEqual(b.frames, []);
+  driver.emit('frame', { data: Buffer.from('new tab'), codec: Codec.Jpeg, viewport: vpA, ts: Date.now() });
+  assert.deepEqual(b.frames, [a.frames[1]]);
 });
 
 test('B-031 an explicit start moves the shared stream and tells the other phone', async (t) => {
@@ -160,4 +189,22 @@ test('B-031 when the owner goes to the background (view.stop), the viewport goes
   assert.equal(r.joined, true);
   assert.deepEqual(driver.viewports, [vpB]);
   assert.equal(driver.starts.length, 1);
+});
+
+test('B-031 after a tab closes the phone that resumes can resize its view', async (t) => {
+  const { hub, driver, phone } = testHub(t);
+  const a = phone();
+  const b = phone();
+  await hub.handlers['view.start'](a, { tabId: '1', viewport: vpA });
+  await hub.handlers['view.start'](b, { tabId: '1', viewport: vpB, join: true });
+  driver.emit('streamLost', '1');
+
+  await hub.handlers['tabs.activate'](b, { tabId: '2' });
+  assert.equal(a.viewing, false);
+  assert.equal(b.viewing, true);
+  const resized = { ...vpB, height: 500 };
+  await hub.onEvent(b, { t: 'view.resize', viewport: resized });
+  assert.deepEqual(driver.viewports, [resized]);
+  assert.deepEqual(driver.starts.at(-1), { tabId: '2', viewport: vpB });
+  assert.equal(started(b).at(-1)?.viewport.height, resized.height);
 });

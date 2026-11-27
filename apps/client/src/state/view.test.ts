@@ -264,7 +264,7 @@ test('B-039 a start of the latest choice is sent, and its reply counts only whil
   const start = startFor(ask, gen, v.gen, 'B', () => viewport);
   assert.deepEqual(sent, [{ t: 'view.start', tabId: 'B' }]);
   release('view.start', { streamId: 3, tabId: 'B2' });
-  assert.equal(await start, 'B2', 'the id the bridge streams (a woken tab comes back under a new one)');
+  assert.equal((await start)?.tabId, 'B2', 'the id the bridge streams (a woken tab comes back under a new one)');
 
   const late = startFor(ask, gen, v.gen, 'B', () => viewport);
   v = choose(v, 'C', P); // the user moved on while the reply was on its way
@@ -362,4 +362,20 @@ test('B-031 automatic starts (reconnect, wake, driver ready, retry) ask to join;
     { tabId: 'B', viewport },
     { tabId: 'B', viewport },
   ]);
+});
+
+test('B-031 a woken tab can get a new id without a notice about another device', async () => {
+  const { ask, release } = heldRequests();
+  const start = startFor(ask, () => 0, 0, 'A', () => viewport, 'auto');
+  release('view.start', { streamId: 1, tabId: 'B' });
+  assert.deepEqual(await start, { tabId: 'B', showJoinedTabNotice: false });
+});
+
+test('B-031 joining another tab shows a notice when the bridge confirms the join', async () => {
+  const { ask, release } = heldRequests();
+  for (const tabId of ['B', 'A']) {
+    const start = startFor(ask, () => 0, 0, 'A', () => viewport, 'auto');
+    release('view.start', { streamId: 1, tabId, joined: true });
+    assert.deepEqual(await start, { tabId, showJoinedTabNotice: tabId !== 'A' });
+  }
 });

@@ -136,12 +136,11 @@ function Remote({ token, onUnauthorized }: { token: string; onUnauthorized: () =
     async (tabId?: string, gen = view.current.gen, kind: StartKind = 'explicit') => {
       try {
         // Not sent at all once the user chose something else (a New tab that opened too late).
-        const streamed = await startFor((t, p) => conn.request(t, p), () => view.current.gen, gen, tabId, viewport, kind);
-        if (streamed === null) return; // the user chose something else meanwhile
-        // An automatic start joined the stream another device views, on another tab.
-        if (kind === 'auto' && tabId !== undefined && streamed !== tabId) notify('Another device is using the browser. Showing its tab.');
-        setView(applied(view.current, gen, streamed, profileRef.current));
-        setStreamTab(streamed);
+        const result = await startFor((t, p) => conn.request(t, p), () => view.current.gen, gen, tabId, viewport, kind);
+        if (result === null) return; // the user chose something else meanwhile
+        if (result.showJoinedTabNotice) notify('Another device is using the browser. Showing its tab.');
+        setView(applied(view.current, gen, result.tabId, profileRef.current));
+        setStreamTab(result.tabId);
       } catch (e) {
         startFailed(e, gen, tabId);
       }

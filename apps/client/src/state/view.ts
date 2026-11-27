@@ -88,7 +88,8 @@ export type StartKind = 'auto' | 'explicit';
 /**
  * `view.start` for the user choice numbered `mine`. Once a newer choice exists nothing is sent
  * (a start that reaches the bridge moves the stream, whatever happens to its reply) and a reply
- * that is already on its way no longer counts. Returns the streamed tab id, or null when superseded.
+ * that is already on its way no longer counts. Returns the streamed tab and notice decision,
+ * or null when superseded.
  */
 export async function startFor(
   ask: Ask,
@@ -97,10 +98,11 @@ export async function startFor(
   tabId: string | undefined,
   viewport: () => Viewport,
   kind: StartKind = 'explicit',
-): Promise<string | null> {
+): Promise<{ tabId: string; showJoinedTabNotice: boolean } | null> {
   if (gen() !== mine) return null;
   const r = await ask('view.start', kind === 'auto' ? { tabId, viewport: viewport(), join: true } : { tabId, viewport: viewport() });
-  return gen() === mine ? r.tabId : null;
+  if (gen() !== mine) return null;
+  return { tabId: r.tabId, showJoinedTabNotice: r.joined === true && tabId !== undefined && r.tabId !== tabId };
 }
 
 /**
