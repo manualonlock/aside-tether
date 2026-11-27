@@ -93,6 +93,20 @@ export interface ModelRef {
   fastMode?: boolean;
 }
 
+/**
+ * An Aside session paused on a prompt only the Mac can answer: Aside accepts native (computer-use)
+ * approvals from its own window or its paid Remote Control relay, never from the CLI.
+ */
+export interface PendingApproval {
+  /** Aside's suspension id (falls back to its tool call id): a new prompt gets a new id. */
+  id: string;
+  sessionId: string;
+  /** Aside's suspension kind: `approval`, `action-confirmation`, `ask-user-question`, ... */
+  kind: string;
+  /** The app a computer-use approval is for ("Company Portal"), when Aside names one. */
+  app?: string;
+}
+
 export interface AgentSessionSummary {
   id: string;
   title: string;
@@ -344,7 +358,7 @@ export type ServerMessage =
   | { t: 'dialog.closed'; dialogId: string }
   | { t: 'agent.event'; event: AgentEvent }
   /** Authoritative running sessions (Aside status ∪ live bridge runs) and alive CLI runs in this bridge. */
-  | { t: 'agent.state'; runningSessionIds: string[]; activeRunIds: string[] }
+  | { t: 'agent.state'; runningSessionIds: string[]; activeRunIds: string[]; pendingApprovals?: PendingApproval[] }
   /** Sent on connect and whenever the browser driver changes; capabilities supersede the ones in `welcome`. */
   | {
       t: 'driver.state';

@@ -765,7 +765,8 @@ export class Hub {
   }
 }
 
-const agentStateKey = (s: { runningSessionIds: string[]; activeRunIds: string[] }) => JSON.stringify([s.runningSessionIds, s.activeRunIds]);
+const agentStateKey = (s: { runningSessionIds: string[]; activeRunIds: string[]; pendingApprovals?: unknown[] }) =>
+  JSON.stringify([s.runningSessionIds, s.activeRunIds, s.pendingApprovals ?? []]);
 
 /** A driver error that means "this tab id does not exist (any more)" becomes `not_found`; others pass through. */
 function tabGone(e: unknown): unknown {

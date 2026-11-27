@@ -831,3 +831,26 @@ test('(s) after a completed Stop, a failed status lookup never lets the cached r
   await hub.handlers['agent.steer']({} as ClientSession, { sessionId: 'sessStale0001', prompt: 'confirmed running' });
   assert.deepEqual(actions().map((a) => a[1]), ['steer']);
 });
+
+test('(t) a Mac-only prompt alone changes agent.state: snapshot carries it, poll broadcasts appear and clear once', { timeout: 5000 }, async (t) => {
+  const { hub, db } = createFixtureHub(t, { rows: [{ id: 'sessSusp0001', status: 'running' }] });
+  db!.exec('ALTER TABLE sessions ADD COLUMN suspension TEXT');
+  const prompt = JSON.stringify({ id: 'susp-1', kind: 'approval', toolCallId: 't1', request: { scope: { type: 'computer', app: { name: 'Calculator' } } } });
+  db!.prepare("UPDATE sessions SET status = 'suspended', suspension = ? WHERE id = ?").run(prompt, 'sessSusp0001');
+
+  const c = connectClient(hub);
+  const states = () => c.ws.sent.filter((m): m is Extract<ServerMessage, { t: 'agent.state' }> => m.t === 'agent.state');
+  assert.deepEqual(states().at(-1)?.pendingApprovals, [{ id: 'susp-1', sessionId: 'sessSusp0001', kind: 'approval', app: 'Calculator' }]);
+  assert.deepEqual(states().at(-1)?.runningSessionIds, ['sessSusp0001'], 'a suspended session stays running');
+
+  const before = states().length;
+  await hub.refreshAgentState();
+  assert.equal(states().length, before, 'unchanged prompt is not re-broadcast');
+
+  const answered = JSON.stringify({ ...JSON.parse(prompt), response: { verdict: 'allow' }, resolvedAt: '2026-11-27T07:00:00Z' });
+  db!.prepare("UPDATE sessions SET status = 'running', suspension = ? WHERE id = ?").run(answered, 'sessSusp0001');
+  await hub.refreshAgentState();
+  assert.equal(states().length, before + 1, 'answering only the prompt broadcasts once');
+  assert.deepEqual(states().at(-1)?.pendingApprovals, []);
+  assert.deepEqual(states().at(-1)?.runningSessionIds, ['sessSusp0001']);
+});

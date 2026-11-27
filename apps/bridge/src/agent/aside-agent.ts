@@ -2,7 +2,7 @@ import { spawn, type ChildProcess } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { EventEmitter } from 'node:events';
 import { createInterface } from 'node:readline';
-import type { AgentEvent, AgentSessionSummary, RunMeta } from '@beside/protocol';
+import type { AgentEvent, AgentSessionSummary, PendingApproval, RunMeta } from '@beside/protocol';
 import { SessionStore } from './session-store.ts';
 
 interface Run {
@@ -27,6 +27,9 @@ const KILL_GRACE_MS = 1_000;
 const STOP_WATCH_MS = 10_000;
 const STOP_WATCH_POLL_MS = 500;
 
+/** Aside statuses of a session that is still going: a `suspended` one waits on a prompt and resumes. */
+const LIVE = new Set(['running', 'suspended']);
+
 /** Replay budget across runs. Every active run keeps its started event. */
 const REPLAY_LIMIT = 500;
 
@@ -43,6 +46,8 @@ export class AsideAgent extends EventEmitter<{ event: [AgentEvent]; state: [] }>
   private history: AgentEvent[] = [];
   private store: SessionStore;
   private externalRunningIds: string[] = [];
+  /** Prompts waiting on the Mac (state.db only; the CLI fallback cannot see them, so the last read is kept). */
+  private pendingApprovals: PendingApproval[] = [];
   /** Read order: each SQLite read / fallback start takes a ticket; only a newer ticket may overwrite the set. */
   private externalTicket = 0;
   private externalAppliedTicket = 0;
@@ -143,6 +148,7 @@ export class AsideAgent extends EventEmitter<{ event: [AgentEvent]; state: [] }>
     try {
       const ids = this.store.runningIds();
       this.applyExternal(ticket, ids, this.stopEpoch);
+      this.pendingApprovals = this.readPendingApprovals();
       return true;
     } catch {
       return false;
@@ -176,9 +182,12 @@ export class AsideAgent extends EventEmitter<{ event: [AgentEvent]; state: [] }>
         if (Array.isArray(out.sessions)) {
           this.applyExternal(
             ticket,
-            out.sessions.filter((s): s is { id: string; status: string } => typeof s?.id === 'string' && s.status === 'running').map((s) => s.id),
+            out.sessions.filter((s): s is { id: string; status: string } => typeof s?.id === 'string' && LIVE.has(s.status as string)).map((s) => s.id),
             startEpoch,
           );
+          // The CLI list has no suspensions: keep only prompts of sessions that are still live.
+          const live = new Set(this.externalRunningIds);
+          this.pendingApprovals = this.pendingApprovals.filter((p) => live.has(p.sessionId));
         }
       } catch {
         // Keep the last known set on fallback error (never falsely clear).
@@ -193,7 +202,7 @@ export class AsideAgent extends EventEmitter<{ event: [AgentEvent]; state: [] }>
     }
   }
 
-  state(opts: { refreshSync?: boolean } = {}): { runningSessionIds: string[]; activeRunIds: string[] } {
+  state(opts: { refreshSync?: boolean } = {}): { runningSessionIds: string[]; activeRunIds: string[]; pendingApprovals: PendingApproval[] } {
     if (opts.refreshSync) this.tryRefreshExternalSync();
     const running = new Set<string>(this.externalRunningIds);
     const active: string[] = [];
@@ -205,6 +214,7 @@ export class AsideAgent extends EventEmitter<{ event: [AgentEvent]; state: [] }>
     return {
       runningSessionIds: [...running].sort(),
       activeRunIds: active.sort(),
+      pendingApprovals: this.pendingApprovals,
     };
   }
 
@@ -373,6 +383,14 @@ export class AsideAgent extends EventEmitter<{ event: [AgentEvent]; state: [] }>
     this.externalRunningIds = ids;
     this.externalReadEpoch = startEpoch;
     this.externalAt = Date.now();
+  }
+
+  private readPendingApprovals(): PendingApproval[] {
+    try {
+      return this.store.pendingApprovals();
+    } catch {
+      return [];
+    }
   }
 
   private readStoreStatus(sessionId: string): string | null {

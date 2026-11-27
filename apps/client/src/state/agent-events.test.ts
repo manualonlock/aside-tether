@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import type { AgentEvent } from '@beside/protocol';
-import { appendAgentEvent } from './agent-events.ts';
+import { appendAgentEvent, applyAgentState, approvalBanner, approvalKey, sessionBadge } from './agent-events.ts';
 import { groupRuns, runOutcome } from './chat.ts';
 
 const event = (runId: string, seq: number, kind: AgentEvent['kind'], extra: Partial<AgentEvent> = {}): AgentEvent => ({ runId, seq, kind, ts: seq, ...extra });
@@ -77,4 +77,36 @@ test('M1 B-046: hard 1000-event cap evicts older start-only entries while keepin
   assert.equal(events.some((e) => e.runId === 'start-2' && e.kind === 'started'), true);
   assert.equal(events.some((e) => e.runId === 'start-2' && e.kind === 'log'), true);
   assert.equal(events.some((e) => e.runId === 'start-3'), false);
+});
+
+test('approvalBanner names the app a computer-use approval is for', () => {
+  assert.equal(approvalBanner(undefined), null);
+  assert.equal(approvalBanner([]), null);
+  assert.equal(approvalBanner([{ id: 'a', sessionId: 's1', kind: 'approval', app: 'Company Portal' }]), 'Aside wants to use Company Portal. Answer it on the Mac.');
+  assert.equal(approvalBanner([{ id: 'a', sessionId: 's1', kind: 'approval' }]), 'Aside is waiting for approval. Answer it on the Mac.');
+  assert.equal(approvalBanner([{ id: 'a', sessionId: 's1', kind: 'action-confirmation' }]), 'Aside is waiting for confirmation. Answer it on the Mac.');
+  assert.equal(
+    approvalBanner([
+      { id: 'a', sessionId: 's1', kind: 'ask-user-question' },
+      { id: 'b', sessionId: 's2', kind: 'approval' },
+    ]),
+    'Aside asked a question (+1 more). Answer it on the Mac.',
+  );
+});
+
+test('approvalKey changes when a new prompt replaces an old one', () => {
+  assert.equal(approvalKey(undefined), '');
+  assert.notEqual(approvalKey([{ id: 'a', sessionId: 's1', kind: 'approval' }]), approvalKey([{ id: 'b', sessionId: 's1', kind: 'approval' }]));
+});
+
+test('applyAgentState keeps pending approvals and defaults them to none', () => {
+  const pending = [{ id: 'a', sessionId: 's1', kind: 'approval', app: 'Company Portal' }];
+  assert.deepEqual(applyAgentState(null, [], { runningSessionIds: [], activeRunIds: [], pendingApprovals: pending }, 0).pendingApprovals, pending);
+  assert.deepEqual(applyAgentState(null, [], { runningSessionIds: [], activeRunIds: [] }, 0).pendingApprovals, []);
+});
+
+test('sessionBadge: a suspended session in a stale list snapshot gets no stuck chip', () => {
+  const state = applyAgentState(null, [], { runningSessionIds: [], activeRunIds: [] }, 0);
+  assert.deepEqual(sessionBadge({ id: 's1', status: 'suspended' }, state, new Set()), { live: false, chip: null });
+  assert.deepEqual(sessionBadge({ id: 's1', status: 'suspended' }, null, new Set()), { live: true, chip: null });
 });

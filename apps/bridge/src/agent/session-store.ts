@@ -1,7 +1,7 @@
 import { existsSync } from 'node:fs';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
-import type { AgentSessionSummary, ModelRef } from '@beside/protocol';
+import type { AgentSessionSummary, ModelRef, PendingApproval } from '@beside/protocol';
 
 interface Row {
   id: string;
@@ -18,6 +18,19 @@ interface Row {
 // CLI runs (including Beside's) are stored ephemeral while `aside settings save-sessions` is
 // off, which hides them from Aside's sidebar. They are still real, resumable sessions: keep them.
 // REPL/MCP sessions (incl. the bridge's own browser driver) are incognito plumbing, not chats.
+/** A session waiting on a prompt is `suspended` in Aside, but it is still live: it resumes once answered. */
+const LIVE_STATUSES = "('running', 'suspended')";
+
+interface Suspension {
+  id?: unknown;
+  kind?: unknown;
+  toolCallId?: unknown;
+  request?: { scope?: { type?: unknown; app?: { name?: unknown } } };
+  response?: unknown;
+  error?: unknown;
+  resolvedAt?: unknown;
+}
+
 const VISIBLE_WHERE = [
   'archived_at IS NULL',
   'parent_id IS NULL',
@@ -72,9 +85,32 @@ export class SessionStore {
   runningIds(): string[] {
     const db = this.open();
     const rows = db
-      .prepare(`SELECT id FROM sessions WHERE ${[...VISIBLE_WHERE, "status = 'running'"].join(' AND ')} ORDER BY updated_at DESC`)
+      .prepare(`SELECT id FROM sessions WHERE ${[...VISIBLE_WHERE, `status IN ${LIVE_STATUSES}`].join(' AND ')} ORDER BY updated_at DESC`)
       .all() as unknown as { id: string }[];
     return rows.map((r) => r.id);
+  }
+
+  /**
+   * Sessions waiting on an unanswered Aside prompt. Aside sets a waiting session `suspended` and keeps
+   * the answered suspension (with `response`/`error`/`resolvedAt`) after it resumes. Sub-agent rows
+   * count too: their prompt blocks the parent. JSON is parsed per row, so one bad value hides nothing
+   * else. Older schemas have no `suspension` column: callers treat a throw as "none known".
+   */
+  pendingApprovals(): PendingApproval[] {
+    const rows = this.open()
+      .prepare(
+        `SELECT id, suspension FROM sessions
+          WHERE archived_at IS NULL AND incognito = 0
+            AND status IN ${LIVE_STATUSES} AND suspension IS NOT NULL
+          ORDER BY updated_at DESC, id ASC`,
+      )
+      .all() as unknown as { id: string; suspension: string }[];
+    const out: PendingApproval[] = [];
+    for (const r of rows) {
+      const p = pendingFrom(r.id, parse<Suspension>(r.suspension));
+      if (p) out.push(p);
+    }
+    return out;
   }
 
   status(sessionId: string): string | null {
@@ -104,6 +140,17 @@ export function toSummary(r: Row): AgentSessionSummary {
     anchorTargetId: binding?.anchorTargetId ?? r.active_tab_target_id ?? undefined,
     source: r.source ?? undefined,
   };
+}
+
+function pendingFrom(sessionId: string, s: Suspension | null): PendingApproval | null {
+  if (!s || typeof s !== 'object' || Array.isArray(s)) return null;
+  if (typeof s.kind !== 'string' || !s.kind) return null;
+  if (s.response != null || s.error != null || s.resolvedAt != null) return null;
+  const id = typeof s.id === 'string' && s.id ? s.id : typeof s.toolCallId === 'string' && s.toolCallId ? s.toolCallId : null;
+  if (!id) return null;
+  const scope = s.request?.scope;
+  const app = scope?.type === 'computer' && typeof scope.app?.name === 'string' && scope.app.name.trim() ? scope.app.name.trim() : undefined;
+  return { id, sessionId, kind: s.kind, ...(app ? { app } : {}) };
 }
 
 function parse<T>(json: string | null): T | null {
