@@ -1,0 +1,103 @@
+/*
+ * Microsoft Teams (new Teams web, teams.cloud.microsoft) on a phone through Aside Tether.
+ *
+ * Teams already switches to a one-column layout below ~500px: the chat list OR the open
+ * conversation, a "Return to list" back button and the app rail behind the hamburger. So this patch
+ * does not rebuild the layout; it makes that narrow mode usable by touch:
+ *   - 16px text instead of 14px (chat list, messages, compose),
+ *   - 44px chat-list rows and tap targets of at least 40px in the headers and the compose toolbar,
+ *   - less vertical chrome (slimmer title bar, header and filter row) so more messages fit.
+ *
+ * Selectors use data-tid / data-testid / roles and Fluent UI's static `fui-*` class names, never
+ * the hashed `___xxxx` / `fxxxx` atomic classes, which change with every Teams build.
+ * Every rule is scoped to html[data-tether-phone], so it can only apply while a phone views the tab.
+ */
+
+/* ---------- Title bar (hamburger, search, more, profile): 48px -> 40px ---------- */
+/* The layout grid's rows are content-sized (inline grid-template), so shrinking the bar shrinks its row. */
+html[data-tether-phone] [data-tid="app-layout-area--title-bar"],
+html[data-tether-phone] [data-tid="title-bar"] {
+  height: 40px !important;
+  min-height: 40px !important;
+}
+/* Only the visible buttons: hidden ones (waffle, window controls) must stay 0 wide. */
+html[data-tether-phone] [data-tid="hamburger-button"],
+html[data-tether-phone] [data-tid="title-bar-toggle-search-btn"],
+html[data-tether-phone] [data-tid="more-options-header"] {
+  min-width: 40px !important;
+  min-height: 36px !important;
+}
+
+/* ---------- Page header: "Chat" list header and the conversation header ---------- */
+/* Icon buttons only: the "Chat" tab button under the title must keep its size, or the title wraps. */
+html[data-tether-phone] [data-tid="layout-navigation-controls"],
+html[data-tether-phone] [data-tid="default-chat-call-audio-button"],
+html[data-tether-phone] [data-tid="dropdown-calling-toggle-more-options-btn"],
+html[data-tether-phone] [data-tid="chat-header-more-menu-trigger"],
+html[data-tether-phone] [data-tid="app-layout-area--mid-nav"] button[aria-label="More list options"],
+html[data-tether-phone] [data-tid="app-layout-area--mid-nav"] button[aria-label="Show filter text box"],
+html[data-tether-phone] [data-tid="app-layout-area--mid-nav"] button[aria-label="New message"] {
+  min-width: 40px !important;
+  min-height: 40px !important;
+}
+
+/* ---------- Chat list ---------- */
+/* Rows: 32px -> 44px, 16px names, 28px avatars. The tree item has a fixed 32px height, so it has
+   to grow too, or the taller layouts overlap the next row (and its tap area). */
+html[data-tether-phone] [data-tid="simple-collab-dnd-rail"] [role="treeitem"]:not([data-conversation-folder]) {
+  height: auto !important;
+  min-height: 44px !important;
+}
+html[data-tether-phone] [data-tid="simple-collab-dnd-rail"] [role="treeitem"] > .fui-TreeItemLayout {
+  min-height: 44px !important;
+  font-size: 16px !important;
+}
+html[data-tether-phone] [data-tid="simple-collab-dnd-rail"] .fui-TreeItemLayout__main,
+html[data-tether-phone] [data-tid="simple-collab-dnd-rail"] .fui-TreeItemLayout__main * {
+  font-size: 16px !important;
+  line-height: 22px !important;
+}
+html[data-tether-phone] [data-tid="simple-collab-dnd-rail"] [data-inp="simple-collab-chat-switch"] .fui-TreeItemLayout__iconBefore {
+  transform: scale(1.4);
+  margin-inline-end: 6px;
+}
+/* The per-row "..." button is 24px: give it a real target. */
+html[data-tether-phone] [data-tid="simple-collab-dnd-rail"] [data-testid="more-menu-trigger"] {
+  min-width: 36px !important;
+  min-height: 36px !important;
+}
+/* Filter pills (Unread / Channels / Chats / Meeting chats): 24px -> 32px. */
+html[data-tether-phone] [data-tid="app-layout-area--mid-nav"] [role="toolbar"] .fui-ToggleButton,
+html[data-tether-phone] [data-tid="app-layout-area--mid-nav"] [role="radiogroup"] .fui-ToggleButton,
+html[data-tether-phone] [data-tid="app-layout-area--mid-nav"] .fui-ToggleButton {
+  min-height: 32px !important;
+  font-size: 15px !important;
+}
+
+/* ---------- Conversation ---------- */
+html[data-tether-phone] [data-tid="chat-pane-message"],
+html[data-tether-phone] [data-tid="chat-pane-message"] * {
+  font-size: 16px !important;
+  line-height: 23px !important;
+}
+/* Code blocks and pre stay a little smaller so they wrap less. */
+html[data-tether-phone] [data-tid="chat-pane-message"] pre,
+html[data-tether-phone] [data-tid="chat-pane-message"] pre *,
+html[data-tether-phone] [data-tid="chat-pane-message"] code {
+  font-size: 13px !important;
+  line-height: 18px !important;
+}
+html[data-tether-phone] [data-tid="message-author-name"] {
+  font-size: 14px !important;
+}
+
+/* ---------- Compose box ---------- */
+html[data-tether-phone] [data-tid="ckeditor"],
+html[data-tether-phone] [data-tid="ckeditor"] * {
+  font-size: 16px !important;
+  line-height: 22px !important;
+}
+html[data-tether-phone] [data-tid="message-pane-footer"] button[data-tid^="newMessageCommands-"] {
+  min-width: 40px !important;
+  min-height: 40px !important;
+}

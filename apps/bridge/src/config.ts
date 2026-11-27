@@ -31,6 +31,8 @@ export interface Config {
   /** TETHER_H264=1: offer H.264 (needs ffmpeg with libx264). */
   h264: boolean;
   ffmpegBin: string;
+  /** Site patches directory (TETHER_SITE_PATCHES, default <repo>/patches; `off` disables). */
+  sitePatchesDir: string | null;
 }
 
 const here = dirname(fileURLToPath(import.meta.url));
@@ -61,6 +63,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
     maxFps: clamp(int(env.TETHER_MAX_FPS, 24), 1, 60),
     h264: env.TETHER_H264 === '1',
     ffmpegBin: env.TETHER_FFMPEG || 'ffmpeg',
+    sitePatchesDir: env.TETHER_SITE_PATCHES === 'off' ? null : resolve(env.TETHER_SITE_PATCHES || resolve(here, '../../../patches')),
   };
 }
 
