@@ -12,6 +12,8 @@ interface Props {
   profileId: string | null;
   /** Profile this phone's latest switch asked for while it is pending; null = none. */
   pendingProfileId: string | null;
+  /** Tab a live agent run works in (null = none here): offered as "Show agent's tab". */
+  agentTabId: string | null;
   busy: 'new-tab' | 'profile' | null;
   onProfile: (id: string) => void;
   onActivate: (id: string) => void;
@@ -22,7 +24,7 @@ interface Props {
   onDismiss: () => void;
 }
 
-export function TabSheet({ tabs, currentTabId, opts, profileId, pendingProfileId, busy, onProfile, onActivate, onClose, onHint, onNew, onDismiss }: Props) {
+export function TabSheet({ tabs, currentTabId, opts, profileId, pendingProfileId, agentTabId, busy, onProfile, onActivate, onClose, onHint, onNew, onDismiss }: Props) {
   return (
     <div class="scrim" onClick={onDismiss}>
       <section class="sheet tabsheet" role="dialog" aria-label="Tabs" onClick={(e) => e.stopPropagation()}>
@@ -56,6 +58,11 @@ export function TabSheet({ tabs, currentTabId, opts, profileId, pendingProfileId
               );
             })}
           </div>
+        )}
+        {busy !== 'profile' && agentTabId && agentTabId !== currentTabId && (
+          <button class="pill small ghost agent-tab" onClick={() => onActivate(agentTabId)}>
+            Show agent's tab
+          </button>
         )}
         {busy === 'profile' ? (
           <p class="muted center">Switching profile…</p>

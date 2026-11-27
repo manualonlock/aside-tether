@@ -1,4 +1,4 @@
-import type { TabInfo } from '@beside/protocol';
+import type { AgentSessionSummary, TabInfo } from '@beside/protocol';
 
 /**
  * Pure tab-sheet logic (no preact, no DOM, type-only imports: `node --test` runs it).
@@ -26,4 +26,18 @@ export function profileButton(
 ): { checked: boolean; disabled: boolean; sends: boolean } {
   const chosen = pending ?? reported;
   return { checked: p.id === chosen, disabled: !p.connected || busy === 'new-tab', sends: p.id !== chosen };
+}
+
+/**
+ * The tab the agent works in, for "Show agent's tab": among the sessions with a live run (`running`,
+ * from `agent.state`; null = not known yet), the most recently updated one in this profile whose
+ * anchor tab (`browserBinding.anchorTargetId`, else the session's active tab) is open here.
+ * `profileId` null: the driver has no profile notion (CDP), any live run counts.
+ */
+export function agentTab(sessions: AgentSessionSummary[], running: ReadonlySet<string> | null, tabs: Pick<TabInfo, 'id'>[], profileId: string | null): string | null {
+  if (!running?.size) return null;
+  const hit = sessions
+    .filter((s) => running.has(s.id) && s.anchorTargetId && (profileId === null || s.profileId === profileId) && tabs.some((t) => t.id === s.anchorTargetId))
+    .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt))[0];
+  return hit?.anchorTargetId ?? null;
 }

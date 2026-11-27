@@ -4,6 +4,7 @@ import { BridgeConnection, connMessage, type ConnState } from './net/connection.
 import { appendAgentEvent, applyAgentState, type RunState } from './state/agent-events.ts';
 import { useAgentOptions, useRunPrefs } from './state/options.ts';
 import { caughtUp, noSwitch, passingThrough, sessionProfilePlan, switchTo, type ProfileSwitches } from './state/profile.ts';
+import { agentTab } from './state/tab-sheet.ts';
 import { tokenFromHash } from './state/token.ts';
 import { afterActivate, applied, asking, autoStart, bump, choose, failed, initialView, profileSeen, reduceDialogs, retryAfterClose, sessionAnchor, startFor, started, stopped, switchRefused, unasked, type StartKind, type ViewIntent } from './state/view.ts';
 import { ChatSheet } from './ui/ChatSheet.tsx';
@@ -257,6 +258,22 @@ function Remote({ token, onUnauthorized }: { token: string; onUnauthorized: () =
     };
   }, [conn]);
 
+  // Sessions of this profile, read when the tab sheet opens during a live run: the tab the agent works in.
+  const [sheetSessions, setSheetSessions] = useState<AgentSessionSummary[]>([]);
+  const runningKey = runState ? [...runState.runningSessionIds].sort().join(',') : '';
+  useEffect(() => {
+    if (!showTabs || !runningKey || conState !== 'open') return setSheetSessions([]);
+    let current = true;
+    void conn.request('agent.sessions', { profileId: driver.profileId ?? undefined, limit: 50 }).then(
+      (r) => current && setSheetSessions(r.items),
+      () => current && setSheetSessions([]),
+    );
+    return () => {
+      current = false;
+    };
+  }, [conn, showTabs, runningKey, driver.profileId, conState]);
+  const agentTabId = showTabs ? agentTab(sheetSessions, runState?.runningSessionIds ?? null, tabs, driver.profileId) : null;
+
   const agentOpts = useAgentOptions(conn, conState);
   const [prefs, setPrefs] = useRunPrefs(agentOpts);
 
@@ -362,6 +379,7 @@ function Remote({ token, onUnauthorized }: { token: string; onUnauthorized: () =
           opts={agentOpts}
           profileId={driver.profileId}
           pendingProfileId={switches.current.pending}
+          agentTabId={agentTabId}
           busy={busy}
           onProfile={(id) => void switchProfile(id, null)}
           onDismiss={() => setShowTabs(false)}

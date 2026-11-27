@@ -252,6 +252,7 @@ svg { display: block; flex: none; }
 .segmented button { flex: 1; height: 32px; border-radius: 10px; font-size: 14px; color: var(--muted); transition: background 120ms, color 120ms; }
 .segmented button.on { background: var(--raised); color: var(--text); font-weight: 500; box-shadow: var(--shadow); }
 .tabsheet .segmented { margin: 0 4px 10px; }
+.tabsheet .agent-tab { margin: 0 4px 10px; }
 .opts-summary { display: inline-flex; align-items: center; gap: 4px; min-width: 0; height: 34px; padding: 0 6px 0 8px; border-radius: 17px; font-size: 13px; color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .opts-summary:active { background: var(--panel-2); }
 .check { width: 20px; height: 20px; border-radius: 6px; border: 1.5px solid var(--line); display: grid; place-items: center; flex: none; color: var(--on-accent); }

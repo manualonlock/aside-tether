@@ -22,3 +22,20 @@ test('G-012: a pending or failing profile switch never blocks picking another pr
   assert.equal(profileButton({ id: 'off', connected: false }, 'home', null, null).disabled, true, 'a disconnected profile stays disabled');
   assert.equal(profileButton(work, 'home', null, 'new-tab').disabled, true, 'a new tab being opened still holds the sheet');
 });
+
+test('G-015: while an agent run is live in this profile the sheet offers the tab it works in', async () => {
+  const { agentTab } = await import('./tab-sheet.ts');
+  const tab = (id: string) => ({ id, title: id, url: `https://${id}.test/`, active: false });
+  const tabs = [tab('t1'), tab('t2'), tab('t3')];
+  const s = (id: string, anchorTargetId: string | undefined, updatedAt: string, profileId = 'home') => ({ id, title: id, status: 'running', createdAt: '', updatedAt, profileId, anchorTargetId });
+  const running = new Set(['run1', 'run2']);
+  const sessions = [s('idle1', 't1', '2026-11-27T10:05:00Z'), s('run1', 't2', '2026-11-27T10:01:00Z'), s('run2', 't3', '2026-11-27T10:03:00Z')];
+
+  assert.equal(agentTab(sessions, running, tabs, 'home'), 't3', 'the most recently active live run; idle sessions never count');
+  assert.equal(agentTab(sessions, new Set(), tabs, 'home'), null, 'no live run: no offer');
+  assert.equal(agentTab(sessions, null, tabs, 'home'), null, 'run state not known yet');
+  assert.equal(agentTab([s('run1', 'gone', '2026-11-27T10:01:00Z')], running, tabs, 'home'), null, 'its tab is not open in this profile');
+  assert.equal(agentTab([s('run1', undefined, '2026-11-27T10:01:00Z')], running, tabs, 'home'), null, 'no anchor tab known');
+  assert.equal(agentTab([s('run1', 't2', '2026-11-27T10:01:00Z', 'work')], running, tabs, 'home'), null, 'a run in another profile');
+  assert.equal(agentTab([s('run1', 't2', '2026-11-27T10:01:00Z', 'work')], running, tabs, null), 't2', 'no profile notion (CDP)');
+});
