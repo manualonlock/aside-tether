@@ -1,7 +1,7 @@
 import type { VideoCodec } from '@aside-tether/protocol';
 import { useEffect, useRef, useState } from 'preact/hooks';
 import { closesOnRelease, pullOffset, shadeLeft } from '../state/dismiss-sheet.ts';
-import type { VideoSetting } from '../state/settings.ts';
+import type { Sharpness, VideoSetting } from '../state/settings.ts';
 import { IconClose } from './icons.tsx';
 
 interface Props {
@@ -12,6 +12,10 @@ interface Props {
   showFps: boolean;
   onVideo: (c: VideoCodec) => void;
   onShowFps: (on: boolean) => void;
+  sharpness: Sharpness;
+  /** The dpr each choice casts at on this phone (labels). */
+  dpr: Record<Sharpness, number>;
+  onSharpness: (v: Sharpness) => void;
   /** Called once the sheet has slid away. */
   onDismiss: () => void;
 }
@@ -20,7 +24,7 @@ interface Props {
 const CLOSE_MS = 220;
 const reducedMotion = () => typeof matchMedia === 'function' && matchMedia('(prefers-reduced-motion: reduce)').matches;
 
-export function SettingsSheet({ video, stats, showFps, onVideo, onShowFps, onDismiss }: Props) {
+export function SettingsSheet({ video, stats, showFps, onVideo, onShowFps, sharpness, dpr, onSharpness, onDismiss }: Props) {
   const sheetRef = useRef<HTMLElement>(null);
   const [closing, setClosing] = useState(false);
   /** Pulled down by this many px while the finger is on the handle; null = not dragging. */
@@ -107,6 +111,19 @@ export function SettingsSheet({ video, stats, showFps, onVideo, onShowFps, onDis
             {stats && <p class="muted video-stats">{stats}</p>}
           </div>
         )}
+        <div class="setting">
+          <span class="setting-label" id="set-sharpness">
+            Picture
+          </span>
+          <div class="segmented" role="radiogroup" aria-labelledby="set-sharpness">
+            {(['sharp', 'fast'] as const).map((v) => (
+              <button key={v} role="radio" aria-checked={sharpness === v} class={sharpness === v ? 'on' : ''} onClick={() => onSharpness(v)}>
+                {v === 'sharp' ? 'Sharp' : 'Fast'} {dpr[v]}x
+              </button>
+            ))}
+          </div>
+          <p class="muted setting-note">Sharp matches this screen. Fast sends a quarter of the pixels for a higher frame rate, a bit softer.</p>
+        </div>
         <button class="setting setting-row" role="switch" aria-checked={showFps} onClick={() => onShowFps(!showFps)}>
           <span class="setting-text">
             <span>Show FPS</span>

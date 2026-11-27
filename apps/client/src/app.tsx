@@ -6,7 +6,7 @@ import { useAgentOptions, useRunPrefs } from './state/options.ts';
 import { caughtUp, noSwitch, passingThrough, sessionProfilePlan, switchTo, type ProfileSwitches } from './state/profile.ts';
 import { agentTab } from './state/tab-sheet.ts';
 import { tokenFromHash } from './state/token.ts';
-import { fpsOverlay, loadShowFps, saveShowFps, streamStats, videoSetting } from './state/settings.ts';
+import { fpsOverlay, loadSharpness, loadShowFps, saveSharpness, saveShowFps, streamDpr, streamStats, videoSetting, type Sharpness } from './state/settings.ts';
 import { deviceDecodesH264, effectiveCodec, loadVideoPref, noStats, saveVideoPref, startCodec, statsLine, type VideoStats } from './state/video.ts';
 import { afterActivate, applied, asking, autoStart, bump, choose, failed, initialView, profileSeen, reduceDialogs, retryAfterClose, sessionAnchor, startFor, started, stopped, switchRefused, unasked, type StartKind, type ViewIntent } from './state/view.ts';
 import { ChatSheet } from './ui/ChatSheet.tsx';
@@ -112,6 +112,9 @@ function Remote({ token, onUnauthorized }: { token: string; onUnauthorized: () =
   const [showTabs, setShowTabs] = useState(false);
   const [showSettings, setShowSettings] = useState(false);
   const [showFps, setShowFps] = useState(loadShowFps);
+  const [sharpness, setSharpness] = useState(loadSharpness);
+  const sharpRef = useRef(sharpness);
+  sharpRef.current = sharpness;
   // Tab switch in progress: the old picture is cleared and an overlay waits for the first frame.
   const [switching, setSwitching] = useState<{ tabId: string; streamId: number | null } | null>(null);
   const [kbd, setKbd] = useState(false);
@@ -131,6 +134,15 @@ function Remote({ token, onUnauthorized }: { token: string; onUnauthorized: () =
   const chooseShowFps = (on: boolean) => {
     saveShowFps(on);
     setShowFps(on);
+  };
+
+  const chooseSharpness = (v: Sharpness) => {
+    if (v === sharpRef.current) return;
+    saveSharpness(v);
+    setSharpness(v);
+    sharpRef.current = v;
+    // Same size, new dpr: the bridge re-renders and re-casts the tab at it.
+    if (conn.state === 'open' && stageRef.current) conn.send({ t: 'view.resize', viewport: viewport() });
   };
 
   // H.264 did not work on this phone: back to JPEG (the picture on screen stays until JPEG paints).
@@ -155,7 +167,7 @@ function Remote({ token, onUnauthorized }: { token: string; onUnauthorized: () =
 
   const viewport = (): Viewport => {
     const r = stageRef.current!.getBoundingClientRect();
-    return { width: Math.round(r.width), height: Math.round(r.height), dpr: Math.min(2, window.devicePixelRatio || 1), mobile: true };
+    return { width: Math.round(r.width), height: Math.round(r.height), dpr: streamDpr(sharpRef.current, window.devicePixelRatio || 1), mobile: true };
   };
 
   // The wanted tab is gone: an empty stage and the tab sheet to pick from.
@@ -510,6 +522,9 @@ function Remote({ token, onUnauthorized }: { token: string; onUnauthorized: () =
           showFps={showFps}
           onVideo={chooseVideo}
           onShowFps={chooseShowFps}
+          sharpness={sharpness}
+          dpr={{ sharp: streamDpr('sharp', window.devicePixelRatio || 1), fast: streamDpr('fast', window.devicePixelRatio || 1) }}
+          onSharpness={chooseSharpness}
           onDismiss={() => setShowSettings(false)}
         />
       )}
