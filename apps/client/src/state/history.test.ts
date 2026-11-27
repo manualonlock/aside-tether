@@ -1,7 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import type { AgentEvent, HistoryTurn } from '@beside/protocol';
-import { appendAgentEvent } from './agent-events.ts';
 import { groupRuns, type Run } from './chat.ts';
 import { applyPage, beginLoad, failLoad, reconcile, type HistoryRequest, type HistoryState, type TranscriptItem } from './history.ts';
 
@@ -261,18 +260,19 @@ test('M2: a stopped steered run keeps both parts hidden behind it', () => {
   assert.deepEqual(kinds(reconcile(c.state, runs)), ['run:r1']);
 });
 
-test('M2: a finished run whose started event rolled out of the event buffer is not shown next to its turn', () => {
-  // Two 60 s runs with 600 log lines each: the buffer (1000 events) drops r1's `started` first.
-  let events: AgentEvent[] = [];
-  const add = (e: AgentEvent) => (events = appendAgentEvent(events, e));
+test('M2: a finished run whose started event rolled out of the bridge replay buffer is not shown next to its turn', () => {
+  // Replayed after the bridge's 500-event buffer dropped r1's `started`: r1 arrives headless.
   const t1 = T;
   const t2 = T + 2 * MIN;
-  for (const [runId, at, prompt] of [['r1', t1, 'one'], ['r2', t2, 'two']] as const) {
-    add(ev('started', at, { runId, text: prompt }));
-    for (let i = 0; i < 600; i++) add(ev('log', at + 100 + i * 100, { runId, text: `step ${i}` }));
-    add(ev('answer', at + 60_200, { runId, text: `answer ${prompt}` }));
-    add(ev('done', at + 60_300, { runId, exitCode: 0 }));
-  }
+  const events: AgentEvent[] = [
+    ev('log', t1 + 30_000, { runId: 'r1', text: 'step 300' }),
+    ev('answer', t1 + 60_200, { runId: 'r1', text: 'answer one' }),
+    ev('done', t1 + 60_300, { runId: 'r1', exitCode: 0 }),
+    ev('started', t2, { runId: 'r2', text: 'two' }),
+    ev('log', t2 + 100, { runId: 'r2', text: 'step 0' }),
+    ev('answer', t2 + 60_200, { runId: 'r2', text: 'answer two' }),
+    ev('done', t2 + 60_300, { runId: 'r2', exitCode: 0 }),
+  ];
   const runs = groupRuns(events);
   assert.equal(runs.find((r) => r.runId === 'r1')!.prompt, '', 'fixture: r1 lost its started event');
   const c = chat();
