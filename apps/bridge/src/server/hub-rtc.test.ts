@@ -401,6 +401,35 @@ test('a failed offer leaves no slot behind; an answer after going live arms no t
   void livePhone;
 });
 
+test('after a long still spell the stream marker is renewed (the phone compares 32-bit RTP times)', async (t) => {
+  const { driver, frame, livePhone, encoder } = testHub(t);
+  const { p } = await livePhone();
+  frame();
+  const enc = encoder();
+  enc.unit(enc.pushes.at(-1)!, true);
+  const later = (ms: number) => driver.emit('frame', { data: Buffer.from([0xff, 0xd8, 9]), codec: Codec.Jpeg, viewport: { width: vpA.width, height: vpA.height }, ts: 1000 + ms });
+  later(3600_000);
+  enc.unit(enc.pushes.at(-1)!, false, false);
+  assert.equal(msgs(p, 'rtc.stream').length, 1, 'an hour later: same marker');
+  later(4 * 3600_000);
+  enc.unit(enc.pushes.at(-1)!, false, false);
+  const marks = msgs(p, 'rtc.stream');
+  assert.equal(marks.length, 2, 'four hours later: renewed');
+  assert.equal(marks[1]!.streamId, marks[0]!.streamId);
+});
+
+test('a track waiting for a keyframe asks for one outside the encoder key gap', async (t) => {
+  const { hub, frame, livePhone, encoder } = testHub(t);
+  const { p } = await livePhone();
+  frame();
+  const enc = encoder();
+  enc.unit(enc.pushes.at(-1)!, true);
+  await hub.handlers['view.start'](p, { tabId: '2', viewport: vpA, codec: 'h264' });
+  frame();
+  enc.unit(enc.pushes.at(-1)!, false, false);
+  assert.ok(enc.keyRequests.includes('now track waits for a keyframe'), enc.keyRequests.join(' | '));
+});
+
 test('a JPEG viewer next to a track viewer gets its frames byte for byte as before', async (t) => {
   const { hub, phone, frame, livePhone } = testHub(t);
   await livePhone();

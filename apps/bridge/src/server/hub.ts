@@ -356,6 +356,7 @@ export class Hub {
         else if (s.viewing && this.lastFrame) s.pump.offer(this.streamId, this.seq, this.lastFrame);
         this.refreshDemand();
         this.syncEncoder();
+        this.feedHeld();
       }
       return { streamId: this.streamId, codec: p.codec };
     },
@@ -1018,10 +1019,13 @@ export class Hub {
         continue;
       }
       slot.needKey = false;
-      if (slot.streamMarked !== u.meta.streamId) {
+      // Again after a long still spell: the phone compares rtpTimestamps to the marker in 32-bit
+      // signed arithmetic, so a marker more than ~3 h of RTP time old is renewed.
+      if (slot.streamMarked !== u.meta.streamId || ((rtpTs - (slot.markRtpTs ?? rtpTs)) >>> 0) > 0x40000000) {
         // Before the stream's first track frame: the phone maps rtpTimestamp to the stream for input.
         s.send({ t: 'rtc.stream', pcId: slot.peer.pcId, streamId: u.meta.streamId, rtpTs, captureTs: u.meta.captureTs });
         slot.streamMarked = u.meta.streamId;
+        slot.markRtpTs = rtpTs;
       }
       payloads ??= packetizeH264(u.data);
       slot.peer.send(payloads, rtpTs);
@@ -1032,7 +1036,9 @@ export class Hub {
     const now = Date.now();
     if (waiting && now - this.trackKeyAt > 1000) {
       this.trackKeyAt = now;
-      this.kickEncoder('track waits for a keyframe', true);
+      // Not throttled by the encoder's key gap: a throttled request inside it would only re-encode
+      // a delta, and a still page sends nothing to try again with.
+      this.kickEncoder('track waits for a keyframe');
     }
   }
 

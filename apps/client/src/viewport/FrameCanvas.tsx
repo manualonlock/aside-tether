@@ -205,30 +205,36 @@ export function FrameCanvas({ conn, touch, codec, onStats, onFirstFrame, onVideo
       vfcHandle = video.requestVideoFrameCallback(onVideoFrame);
       const rtpTs = (md as { rtpTimestamp?: number }).rtpTimestamp;
       if (rtpTs === undefined) return link.stop('this browser does not report rtpTimestamp');
-      paintTrack(rtpTs, md);
+      let pic: VideoFrame;
+      try {
+        // Captured now: by the time a late marker arrives the video may show a newer frame.
+        pic = new VideoFrame(video, { timestamp: Math.round(md.mediaTime * 1e6) });
+      } catch {
+        return;
+      }
+      paintTrack(rtpTs, md, pic);
     };
 
-    /** Frame shown in `video` that no marker matched yet: its marker may come after it (TCP vs UDP). */
-    let unmatched: { rtpTs: number; md: VideoFrameCallbackMetadata } | null = null;
+    /** Frame that no marker matched yet: its marker may come after it (TCP vs UDP). */
+    let unmatched: { rtpTs: number; md: VideoFrameCallbackMetadata; pic: VideoFrame } | null = null;
+    const dropUnmatched = () => {
+      unmatched?.pic.close();
+      unmatched = null;
+    };
 
-    /** Paint what the video shows now as the frame `rtpTs`, if it belongs to the current stream. */
-    function paintTrack(rtpTs: number, md: VideoFrameCallbackMetadata): void {
-      if (!link) return;
+    /** Paint track frame `pic` (rtpTimestamp `rtpTs`) if it belongs to the current stream; takes ownership. */
+    function paintTrack(rtpTs: number, md: VideoFrameCallbackMetadata, pic: VideoFrame): void {
+      if (!link) return pic.close();
       const at = marks.find(rtpTs);
       const stream = at ? gate.forFrame(at.streamId) : null;
       if (!at || !stream) {
         // A stream that is over, or its marker is still on the way: on a still page this frame is
         // the only one, so it is painted when the marker (or the view.started) arrives.
-        unmatched = { rtpTs, md };
+        dropUnmatched();
+        unmatched = { rtpTs, md, pic };
         return;
       }
-      unmatched = null;
-      let pic: VideoFrame;
-      try {
-        pic = new VideoFrame(video, { timestamp: Math.round(md.mediaTime * 1e6) });
-      } catch {
-        return;
-      }
+      dropUnmatched();
       const seq = newest?.stream === stream ? newest.seq : 0;
       const h: FrameHeader = { kind: BinKind.VideoFrame, codec: Codec.H264, streamId: at.streamId, seq, viewportWidth: md.width, viewportHeight: md.height, flags: 0, captureTs: Math.round(at.captureTs) };
       link.painted();
@@ -239,14 +245,16 @@ export function FrameCanvas({ conn, touch, codec, onStats, onFirstFrame, onVideo
     }
     const retryUnmatched = () => {
       const u = unmatched;
-      if (u && rtcLive && video.readyState >= 2) paintTrack(u.rtpTs, u.md);
+      if (!u || !rtcLive) return;
+      unmatched = null;
+      paintTrack(u.rtpTs, u.md, u.pic);
     };
 
     function stopRtc(reason: string): void {
       const l = link;
       link = null;
       rtcLive = false;
-      unmatched = null;
+      dropUnmatched();
       marks.clear();
       if (vfcHandle) video.cancelVideoFrameCallback(vfcHandle);
       vfcHandle = 0;

@@ -14,6 +14,8 @@ export interface RtcSlot {
   needKey: boolean;
   /** Stream whose `rtc.stream` marker this phone got. */
   streamMarked: number | null;
+  /** rtpTs of that marker. */
+  markRtpTs?: number;
   timer?: NodeJS.Timeout;
   sent: { frames: number; bytes: number };
 }
