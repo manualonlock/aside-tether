@@ -85,6 +85,8 @@ export class RtcLink {
       // Host candidates only: the bridge is on the tailnet, and asks no STUN server either.
       const pc = (this.pc = new RTCPeerConnection({ iceServers: [] }));
       pc.ontrack = (e) => {
+        // A remote screen, not a call: show each frame as soon as it decodes, never buffer for smoothness.
+        (e.receiver as RTCRtpReceiver & { jitterBufferTarget?: number | null }).jitterBufferTarget = 0;
         this.video.srcObject = e.streams[0] ?? new MediaStream([e.track]);
         void this.video.play().catch(() => {});
       };

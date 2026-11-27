@@ -25,7 +25,7 @@ import type { BrowserDriver, RawFrame } from '../browser/driver.ts';
 import { connectDriver } from '../browser/select.ts';
 import { RequestError, type ClientSession, type RtcSlot } from './client-session.ts';
 import { H264Encoder, ffmpegHasH264, type EncodedUnit, type FrameEncoder } from './h264-encoder.ts';
-import { loadWeriftFactory, tailnetIPv4, type RtcFactory, type RtcPeerState } from './rtc-peer.ts';
+import { isTailnetIPv4, loadWeriftFactory, tailnetIPv4, type RtcFactory, type RtcPeerState } from './rtc-peer.ts';
 import { RtpClock, packetizeH264 } from './rtp-packetizer.ts';
 
 type Handlers = { [T in RequestType]: (s: ClientSession, p: RequestParams<T>) => Promise<RequestResult<T>> };
@@ -179,6 +179,7 @@ export class Hub {
       return this.log(`rtc: off, werift could not be loaded (${(e as Error).message.split('\n')[0]}); npm install without --omit=optional`);
     }
     if (this.closing) return;
+    if (!isTailnetIPv4(host)) this.log(`rtc: warning: ${host} is not a tailnet address; offers carry tailnet candidates only, so phones will not connect (H.264 over the WebSocket takes over)`);
     this.log(`rtc: available (experimental), UDP on ${host}${this.cfg.rtcPorts ? ` ports ${this.cfg.rtcPorts.join('-')}` : ''}`);
     this.broadcast(this.driverStateMessage());
   }
