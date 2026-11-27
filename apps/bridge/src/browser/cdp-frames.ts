@@ -17,6 +17,8 @@
  * is refused or lost, the REPL screenshots go on as before.
  */
 
+import { FrameThrottle } from './frame-throttle.ts';
+
 export interface CastSize {
   width: number;
   height: number;
@@ -61,6 +63,10 @@ export class CdpFrames {
   private want: { targetId: string; opts: CastOptions } | null = null;
   /** `visible`: Chromium's last Page.screencastVisibilityChanged for this cast (true until told otherwise). */
   private cast: { targetId: string; sessionId: string; opts: CastOptions; visible: boolean } | null = null;
+  /** maxFps is kept here, not with everyNthFrame (see FrameThrottle). */
+  private throttle = new FrameThrottle<CastFrame>((f) => {
+    for (const fn of this.listeners) fn(f);
+  }, () => 1000 / (this.cast?.opts.maxFps ?? 60));
   /** Serialises attach/start/stop so a quick tab switch cannot leave two screencasts running. */
   private chain: Promise<void> = Promise.resolve();
   private listeners = new Set<(f: CastFrame) => void>();
@@ -182,12 +188,13 @@ export class CdpFrames {
       );
     } else await link.send('Page.stopScreencast', {}, sessionId).catch(() => {});
     this.cast = { targetId: want.targetId, sessionId, opts: want.opts, visible: same?.visible ?? true };
+    this.throttle.reset();
     this.lastFrameAt = 0;
     await this.startCast(link, sessionId, want.opts);
   }
 
   private startCast(link: Link, sessionId: string, opts: CastOptions): Promise<unknown> {
-    const { width, height, dpr, quality, maxFps } = opts;
+    const { width, height, dpr, quality } = opts;
     return link.send(
       'Page.startScreencast',
       {
@@ -195,8 +202,8 @@ export class CdpFrames {
         quality,
         maxWidth: Math.round(width * dpr),
         maxHeight: Math.round(height * dpr),
-        // Chromium paints at up to 60 Hz; skip frames to stay at or above maxFps.
-        everyNthFrame: Math.max(1, Math.floor(60 / maxFps)),
+        // Every frame: maxFps is applied by the throttle, which never drops a still page's only frame.
+        everyNthFrame: 1,
       },
       sessionId,
     );
@@ -277,6 +284,8 @@ export class CdpFrames {
       viewport: { width: Math.round(m.deviceWidth), height: Math.round(m.deviceHeight) },
       ts: m.timestamp ? m.timestamp * 1000 : Date.now(),
     };
-    for (const fn of this.listeners) fn(frame);
+    // A frame from before a resize must not take the held slot from a frame of the current size.
+    if (frame.viewport.width !== c.opts.width || frame.viewport.height !== c.opts.height) return;
+    this.throttle.offer(frame);
   };
 }

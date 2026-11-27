@@ -43,7 +43,7 @@ After the council review (fixes in `cc01ed8`), an independent test run on the sa
 | Android 15 emulator, Chrome (on homemac) | Microphone path taken (`granted`), track live, taps land, rotation gives new markers and taps land, Home + return re-opens a live peer without a toast. Run on `7d32f06`, before the last council fixes |
 
 Open:
-- **CDP driver, still page, default `--max-fps=24`:** no picture with any codec, so WebRTC never starts. `everyNthFrame` = 3 at `cdp-driver.ts:234` (similar code at `cdp-frames.ts:199`) makes Chrome skip the single frame a still page produces. This bug was already there before this branch.
+- ~~CDP driver, still page, default `--max-fps=24`: no picture with any codec.~~ Fixed: both screencasts now ask Chromium for every frame (`everyNthFrame: 1`; above 1 it skipped a still page's single frame) and apply maxFps in a trailing throttle (`browser/frame-throttle.ts`). Checked on homemac at 24 fps: picture at cut-over and after a resize, tap lands.
 - The stats line of a re-encoded still frame shows its original capture time (1–2 s "latency").
 - Not run: a real Pixel with this build, cellular. The spike reached a Pixel on Wi-Fi over the `vpn` pair.
 
