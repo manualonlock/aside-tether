@@ -387,6 +387,27 @@ function Remote({ token, onUnauthorized }: { token: string; onUnauthorized: () =
         ? { tone: 'warn' as const, label: `browser ${driver.status}${driver.detail ? `: ${driver.detail}` : ''}` }
         : { tone: 'ok' as const, label: `${driver.kind} · ${statsLine(stats)} · rtt ${conn.rttMs} ms` };
 
+  /** Stream another tab (tab sheet, or a "switch to tab" suggestion in the address bar). */
+  const activateTab = (id: string) => {
+    setView(choose(view.current, id, profileRef.current));
+    const gen = view.current.gen;
+    setView(asking(view.current, gen));
+    if (id !== streamTab) setSwitching({ tabId: id, streamId: null });
+    // A sleeping tab comes back under a new id: keep that one, or a restart would reopen it again.
+    void conn.request('tabs.activate', { tabId: id }).then(
+      (r) => {
+        if (gen !== view.current.gen) return; // a late reply for a tab the user already left
+        // The bridge was not streaming (the view had ended): start it on the picked tab.
+        const start = afterActivate(r, id, document.visibilityState === 'visible');
+        if (start) return void startView(start, gen);
+        setView(applied(view.current, gen, r.tabId ?? id, profileRef.current));
+        setStreamTab(r.tabId ?? id);
+        if (r.streamId === null) setSwitching(null); // not streaming: nothing to wait for
+      },
+      (e) => startFailed(e, gen, id),
+    );
+  };
+
   const overlayStats = fpsOverlay(showFps, conState === 'open', streamTab, stats);
 
   return (
@@ -403,6 +424,9 @@ function Remote({ token, onUnauthorized }: { token: string; onUnauthorized: () =
           void conn.request('tabs.list', {}).then(setTabs, () => {});
         }}
         onNav={(action, url) => conn.request('nav', { action, url }).catch((e) => notify(e.message))}
+        tabs={tabs}
+        onSuggest={(q) => conn.request('nav.suggest', { q, limit: 8 }).then((r) => r.items, () => [])}
+        onSwitchTab={activateTab}
       />
       <div class="stage" ref={stageRef}>
         <FrameCanvas
@@ -461,23 +485,7 @@ function Remote({ token, onUnauthorized }: { token: string; onUnauthorized: () =
           onDismiss={() => setShowTabs(false)}
           onActivate={(id) => {
             setShowTabs(false);
-            setView(choose(view.current, id, profileRef.current));
-            const gen = view.current.gen;
-            setView(asking(view.current, gen));
-            if (id !== streamTab) setSwitching({ tabId: id, streamId: null });
-            // A sleeping tab comes back under a new id: keep that one, or a restart would reopen it again.
-            void conn.request('tabs.activate', { tabId: id }).then(
-              (r) => {
-                if (gen !== view.current.gen) return; // a late reply for a tab the user already left
-                // The bridge was not streaming (the view had ended): start it on the picked tab.
-                const start = afterActivate(r, id, document.visibilityState === 'visible');
-                if (start) return void startView(start, gen);
-                setView(applied(view.current, gen, r.tabId ?? id, profileRef.current));
-                setStreamTab(r.tabId ?? id);
-                if (r.streamId === null) setSwitching(null); // not streaming: nothing to wait for
-              },
-              (e) => startFailed(e, gen, id),
-            );
+            activateTab(id);
           }}
           onClose={(id) => void conn.request('tabs.close', { tabId: id }).catch((e) => notify(e.message))}
           onHint={notify}

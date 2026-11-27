@@ -88,3 +88,23 @@ export const IconSettings = (p: P) => (
     <circle cx="9" cy="17" r="2" />
   </Svg>
 );
+
+export const IconClock = (p: P) => (
+  <Svg {...p}>
+    <circle cx="12" cy="12" r="8.5" />
+    <path d="M12 7.5V12l3 2" />
+  </Svg>
+);
+
+export const IconStar = (p: P) => (
+  <Svg {...p}>
+    <path d="M12 4l2.4 4.9 5.4.8-3.9 3.8.9 5.4L12 16.4l-4.8 2.5.9-5.4-3.9-3.8 5.4-.8z" />
+  </Svg>
+);
+
+export const IconTab = (p: P) => (
+  <Svg {...p}>
+    <rect x="4" y="6" width="16" height="13" rx="2.5" />
+    <path d="M4 10h16M8 6v4" />
+  </Svg>
+);

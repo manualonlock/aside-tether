@@ -23,6 +23,8 @@ export interface Config {
   asideProfile: string | null;
   /** Aside account data dir (state.db, models cache, skills). Read-only. */
   asideHome: string;
+  /** Aside's Chromium user data dir (Local State, profile History/Bookmarks). Read-only. */
+  asideUserData: string;
   clientDist: string;
   jpegQuality: number;
   maxFps: number;
@@ -39,6 +41,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
   // repl by default: Aside serves no /json/version, and `auto` would drive any Chromium on TETHER_CDP_URL.
   const driver = (env.TETHER_DRIVER || 'repl') as DriverChoice;
   if (!['auto', 'cdp', 'repl'].includes(driver)) throw new Error(`TETHER_DRIVER must be auto|cdp|repl, got ${driver}`);
+  const asideUserData = env.TETHER_ASIDE_USER_DATA || join(homedir(), 'Library', 'Application Support', 'Aside');
   return {
     host: env.TETHER_HOST || '127.0.0.1',
     port: int(env.TETHER_PORT, 8787),
@@ -47,11 +50,12 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
     allowedTailscaleUsers: list(env.TETHER_TAILSCALE_USERS),
     driver,
     cdpUrl: env.TETHER_CDP_URL || 'http://127.0.0.1:9222',
-    cdpPortFile: env.TETHER_CDP_PORT_FILE || join(homedir(), 'Library', 'Application Support', 'Aside', 'DevToolsActivePort'),
+    cdpPortFile: env.TETHER_CDP_PORT_FILE || join(asideUserData, 'DevToolsActivePort'),
     frames: frameSource(env.TETHER_FRAMES),
     asideBin: env.TETHER_ASIDE_BIN || 'aside',
     asideProfile: env.TETHER_ASIDE_PROFILE || null,
     asideHome: env.TETHER_ASIDE_HOME || join(homedir(), '.aside', 'u', '0'),
+    asideUserData,
     clientDist: resolve(here, '../../client/dist'),
     jpegQuality: clamp(int(env.TETHER_JPEG_QUALITY, 60), 30, 90),
     maxFps: clamp(int(env.TETHER_MAX_FPS, 24), 1, 60),
