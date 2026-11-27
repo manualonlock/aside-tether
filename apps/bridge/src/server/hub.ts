@@ -950,7 +950,11 @@ export class Hub {
     if (!this.h264Held) {
       const last = this.lastJpeg;
       if (!last || last.meta.streamId !== this.streamId || this.streamTabId === null) return;
-      this.h264Held = last;
+      // Stamped now, not with its old capture time: a repeat of a still page's frame is sent now. A
+      // track's RTP clock follows capture time, and repeats that stood still in RTP time while
+      // seconds passed taught the phone's jitter buffer a slow clock, so it then held the next real
+      // frame for seconds. (It also keeps a bogus multi-second latency out of the stats.)
+      this.h264Held = { jpeg: last.jpeg, meta: { ...last.meta, captureTs: Math.max(Date.now(), last.meta.captureTs) } };
     }
     // A frame already held (a WebSocket viewer had no room) goes in now if it can: the cut-over
     // to a track must not wait for an ack or a capture that a still page never sends.

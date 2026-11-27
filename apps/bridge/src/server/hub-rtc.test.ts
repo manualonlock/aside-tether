@@ -430,6 +430,23 @@ test('a track waiting for a keyframe asks for one outside the encoder key gap', 
   assert.ok(enc.keyRequests.includes('now track waits for a keyframe'), enc.keyRequests.join(' | '));
 });
 
+test('a re-encoded still frame is stamped with the time it is sent, so RTP time keeps up with real time', async (t) => {
+  t.mock.timers.enable({ apis: ['Date'], now: 1_000_000 });
+  const { frame, livePhone, encoder } = testHub(t, { driver: 'cdp' });
+  const { peer } = await livePhone();
+  frame(); // capture time 1066 (bridge clock in this test)
+  const enc = encoder();
+  enc.unit(enc.pushes.at(-1)!, true);
+  t.mock.timers.tick(3000); // a still page; the phone asks for a keyframe 3 s later
+  peer.events.onKeyFrameRequest('pli');
+  const repeat = enc.pushes.at(-1)!;
+  assert.equal(repeat.seq, 1, 'the same frame');
+  assert.equal(repeat.captureTs, 1_003_000, 'stamped now');
+  enc.unit(repeat, true);
+  const [a, b] = peer.units.slice(-2);
+  assert.ok(((b!.rtpTs - a!.rtpTs) | 0) > 90 * 1000, 'RTP time moved on with real time, not by one tick');
+});
+
 test('a JPEG viewer next to a track viewer gets its frames byte for byte as before', async (t) => {
   const { hub, phone, frame, livePhone } = testHub(t);
   await livePhone();

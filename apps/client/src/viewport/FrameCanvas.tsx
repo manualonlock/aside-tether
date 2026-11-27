@@ -393,6 +393,11 @@ export function FrameCanvas({ conn, touch, codec, onStats, onFirstFrame, onVideo
     ];
     // A still page sends no frames, so nothing above reports: say 0 fps once instead of the last rate.
     const idleTimer = window.setInterval(() => {
+      // A still page after a codec change (say WebRTC fell back to H.264): name what is on screen.
+      if (reported.fps === 0 && shownCodec && reported.codec !== shownCodec) {
+        reported = { ...reported, codec: shownCodec };
+        statsRef.current?.(reported);
+      }
       const idle = idleStats(reported, performance.now() - paintedAt);
       if (!idle) return;
       reported = idle;
