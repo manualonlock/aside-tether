@@ -7,7 +7,7 @@ import { caughtUp, noSwitch, passingThrough, sessionProfilePlan, switchTo, type 
 import { agentTab } from './state/tab-sheet.ts';
 import { tokenFromHash } from './state/token.ts';
 import { fpsOverlay, loadSharpness, loadShowFps, saveSharpness, saveShowFps, streamDpr, streamStats, videoSetting, type Sharpness } from './state/settings.ts';
-import { deviceDecodesH264, deviceDoesRtc, effectiveCodec, loadVideoPref, noStats, rtcOffered, saveVideoPref, startCodec, statsLine, type VideoPref, type VideoStats } from './state/video.ts';
+import { deviceDecodesH264, deviceDoesRtc, effectiveCodec, h264Offered, loadVideoPref, noStats, rtcOffered, saveVideoPref, startCodec, statsLine, type VideoPref, type VideoStats } from './state/video.ts';
 import { afterActivate, applied, asking, autoStart, bump, choose, failed, initialView, profileSeen, reduceDialogs, retryAfterClose, sessionAnchor, startFor, started, stopped, switchRefused, unasked, type StartKind, type ViewIntent } from './state/view.ts';
 import { ChatSheet } from './ui/ChatSheet.tsx';
 import { DialogModal } from './ui/DialogModal.tsx';
@@ -106,8 +106,8 @@ function Remote({ token, onUnauthorized }: { token: string; onUnauthorized: () =
   const [deviceH264, setDeviceH264] = useState(false);
   const codec = effectiveCodec(videoPref, driver.codecs, deviceH264);
   // Experimental WebRTC: H.264 over a track, when the bridge runs with --rtc and this browser can.
-  const rtcOk = rtcOffered(driver.rtc, codec, deviceDoesRtc());
-  const rtcOn = rtcOk && videoPref === 'rtc';
+  const rtcOk = rtcOffered(driver.rtc, h264Offered(driver.codecs, deviceH264), deviceDoesRtc());
+  const rtcOn = rtcOk && videoPref === 'rtc' && codec === 'h264';
   const codecRef = useRef(codec);
   codecRef.current = codec;
   /** What the bridge sends this socket now (a new socket starts with JPEG). */

@@ -216,23 +216,26 @@ test('a new stream (tab switch) gets its own marker on the track', async (t) => 
   assert.equal(p.rtc!.live, true, 'the peer survives the tab switch');
 });
 
-test('a slow WebSocket viewer does not hold back the track viewer, and the track viewer does not hold back the encoder', async (t) => {
+test('a stalled WebSocket viewer does not hold back the track viewer: every new capture reaches the track', async (t) => {
   const { hub, phone, frame, livePhone, encoder } = testHub(t);
   const { peer } = await livePhone();
   const ws = phone();
   await hub.handlers['view.start'](ws, { viewport: vpA, join: true, codec: 'h264' });
-  frame();
-  const enc = encoder();
-  // The WS phone never acks: its window (3) fills, frames past it wait before the encoder.
-  for (let i = 0; i < 6; i++) {
-    enc.unit(enc.pushes.at(-1)!, i === 0);
+  // The WebSocket phone never acks, and the encoder emits each push as it comes.
+  for (let i = 0; i < 8; i++) {
     frame();
+    const enc = encoder();
+    const last = enc.pushes.at(-1)!;
+    enc.unit(last, i === 0);
   }
-  assert.ok(peer.units.length >= 3, 'the track got frames');
-  const before = enc.pushes.length;
+  const enc = encoder();
+  const seqs = enc.pushes.map((m) => m.seq);
+  assert.ok(seqs.includes(8), `the latest capture was encoded (pushed seqs ${seqs})`);
+  assert.deepEqual(peer.units.map((u) => u.seq).slice(-3), [6, 7, 8], 'the track shows the latest captures');
+  assert.ok(ws.frames.length <= 4, 'the stalled phone got no more than its window (and a keyframe)');
   hub.remove(ws);
   frame();
-  assert.equal(enc.pushes.length, before + 1, 'with only the track viewer left, every capture goes in');
+  assert.equal(enc.pushes.at(-1)!.seq, 9, 'with only the track viewer left, every capture goes in');
 });
 
 test('PLI/FIR from the phone: throttled keyframe and the latest frame re-encoded', async (t) => {

@@ -67,7 +67,7 @@ export function filterSdpCandidates(sdp: string): string {
  */
 export function withoutCandidates(sdp: string): string {
   return sdp
-    .split('\r\n')
+    .split(/\r?\n/)
     .filter((l) => !l.startsWith('a=candidate:') && l !== 'a=end-of-candidates')
     .join('\r\n');
 }

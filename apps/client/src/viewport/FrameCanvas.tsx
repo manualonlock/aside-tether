@@ -170,7 +170,14 @@ export function FrameCanvas({ conn, touch, codec, onStats, onFirstFrame, onVideo
       clearTimeout(watchdog);
       if (codecRef.current !== 'h264' || !gate.active || conn.state !== 'open') return;
       watchdog = window.setTimeout(() => {
-        if (codecRef.current === 'h264' && gate.active && document.visibilityState === 'visible') errorRef.current?.('no picture within 2 s');
+        if (codecRef.current !== 'h264' || !gate.active || document.visibilityState !== 'visible') return;
+        // The track missed the new stream's first picture: back to H.264 over the WebSocket, which
+        // gets its own deadline. Only H.264 itself failing gives up on H.264 (and the choice).
+        if (link) {
+          stopRtc('no picture on the track within 2 s');
+          return arm();
+        }
+        errorRef.current?.('no picture within 2 s');
       }, H264_FIRST_FRAME_MS);
     };
     codecChanged.current = (c) => {
@@ -216,7 +223,7 @@ export function FrameCanvas({ conn, touch, codec, onStats, onFirstFrame, onVideo
       reportStats();
     };
 
-    const stopRtc = (reason: string) => {
+    function stopRtc(reason: string): void {
       const l = link;
       link = null;
       rtcLive = false;
@@ -224,7 +231,7 @@ export function FrameCanvas({ conn, touch, codec, onStats, onFirstFrame, onVideo
       if (vfcHandle) video.cancelVideoFrameCallback(vfcHandle);
       vfcHandle = 0;
       l?.stop(reason);
-    };
+    }
 
     function maybeStartRtc(): void {
       if (!rtcRef.current || link || rtcTried || !gate.active || conn.state !== 'open' || codecRef.current !== 'h264') return;
@@ -237,6 +244,8 @@ export function FrameCanvas({ conn, touch, codec, onStats, onFirstFrame, onVideo
         },
         onMark: (m) => marks.add(m),
         onClosed: (reason) => {
+          // The bridge closed it because the view stopped (app in the background): the next view tries again.
+          if (reason === 'view stopped') rtcTried = false;
           if (link === l) {
             link = null;
             rtcLive = false;

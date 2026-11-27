@@ -58,10 +58,10 @@ test('WebRTC: stored, used as H.264 on the socket, offered only with the bridge 
   assert.equal(effectiveCodec('rtc', ['jpeg', 'h264'], true), 'h264');
   assert.equal(effectiveCodec('rtc', ['jpeg'], true), 'jpeg', 'no H.264 on the bridge: JPEG');
   assert.equal(effectiveCodec('rtc', ['jpeg', 'h264'], false), 'jpeg', 'no decoder: JPEG');
-  assert.equal(rtcOffered(true, 'h264', true), true);
-  assert.equal(rtcOffered(undefined, 'h264', true), false, 'bridge without --rtc');
-  assert.equal(rtcOffered(true, 'jpeg', true), false, 'H.264 is its fallback');
-  assert.equal(rtcOffered(true, 'h264', false), false);
+  assert.equal(rtcOffered(true, true, true), true);
+  assert.equal(rtcOffered(undefined, true, true), false, 'bridge without --rtc');
+  assert.equal(rtcOffered(true, false, true), false, 'H.264 is its fallback');
+  assert.equal(rtcOffered(true, true, false), false);
   class Video {}
   (Video.prototype as { requestVideoFrameCallback?: unknown }).requestVideoFrameCallback = () => 0;
   assert.equal(deviceDoesRtc({ RTCPeerConnection: class {}, HTMLVideoElement: Video }), true);

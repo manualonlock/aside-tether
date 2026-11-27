@@ -912,9 +912,12 @@ export class Hub {
     this.encoder ??= this.makeEncoder((unit) => this.onUnit(unit));
     const inside = this.encoder.inside;
     const now = Date.now();
+    // A track viewer has no acks and must not wait for a stalled WebSocket viewer: with one, every
+    // capture goes in (latest-wins and the rate cap pace it), and a WebSocket viewer without room
+    // drops deltas until a keyframe, as it would after any loss.
+    const onTrack = [...this.sessions].some((s) => s.viewing && s.rtc?.live);
     for (const s of this.sessions) {
-      // Track viewers have no acks: the encoder's own latest-wins and rate cap pace them.
-      if (s.viewing && s.codec === 'h264' && !s.rtc?.live && s.pump.slots(now) <= inside) return;
+      if (!onTrack && s.viewing && s.codec === 'h264' && s.pump.slots(now) <= inside) return;
     }
     this.h264Held = null;
     this.encoder.push(held.jpeg, held.meta);

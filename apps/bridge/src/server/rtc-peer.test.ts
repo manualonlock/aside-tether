@@ -27,6 +27,7 @@ test('filterSdpCandidates keeps every other line', () => {
 test('the answer loses all its candidates: the bridge never dials the phone', () => {
   const sdp = ['v=0', 'a=candidate:1 1 udp 1 100.100.1.1 5000 typ host', 'a=candidate:2 1 udp 1 192.168.0.5 5000 typ host', 'a=end-of-candidates', 'a=mid:0', ''].join('\r\n');
   assert.equal(withoutCandidates(sdp), ['v=0', 'a=mid:0', ''].join('\r\n'));
+  assert.equal(withoutCandidates(sdp.replaceAll('\r\n', '\n')), ['v=0', 'a=mid:0', ''].join('\r\n'), 'LF-only answers too');
 });
 
 const hasWerift = await import('werift').then(() => true, () => false);

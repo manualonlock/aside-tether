@@ -50,9 +50,13 @@ export function deviceDoesRtc(g: { RTCPeerConnection?: unknown; HTMLVideoElement
   return typeof g.RTCPeerConnection === 'function' && !!g.HTMLVideoElement && 'requestVideoFrameCallback' in g.HTMLVideoElement.prototype;
 }
 
-/** The WebRTC option is offered: the bridge has it (and H.264, its fallback) and this device can do both. */
-export function rtcOffered(bridgeRtc: boolean | undefined, codec: VideoCodec, deviceOk: boolean): boolean {
-  return !!bridgeRtc && codec === 'h264' && deviceOk;
+/**
+ * The WebRTC option is offered: the bridge has it, and this device can take a track (`deviceOk`)
+ * and decode H.264 over the WebSocket, its fallback (`h264Ok` = `h264Offered`). Shown whatever
+ * the current choice is.
+ */
+export function rtcOffered(bridgeRtc: boolean | undefined, h264Ok: boolean, deviceOk: boolean): boolean {
+  return !!bridgeRtc && h264Ok && deviceOk;
 }
 
 /**
