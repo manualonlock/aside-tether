@@ -107,6 +107,8 @@ export class Hub {
    * next ack, so a page that stops painting still shows its last picture.
    */
   private h264Held: { jpeg: Buffer; meta: FrameMeta } | null = null;
+  /** Latest JPEG of this stream, re-encoded when an H.264 viewer arrives at a page that no longer paints. */
+  private lastJpeg: { jpeg: Buffer; meta: FrameMeta } | null = null;
   private dropLoggedAt = 0;
   private statsTimer: NodeJS.Timeout | null = null;
 
@@ -264,7 +266,7 @@ export class Hub {
         this.setCodec(s, codec);
         s.pump.reset(this.streamId);
         s.send({ t: 'view.started', streamId: this.streamId, tabId: this.streamTabId, viewport: this.viewport });
-        if (codec === 'h264') this.encoder?.requestKeyframe(false, 'viewer joined');
+        if (codec === 'h264') this.kickEncoder('viewer joined');
         else if (this.lastFrame) s.pump.offer(this.streamId, this.seq, this.lastFrame);
         this.refreshDemand();
         this.syncEncoder();
@@ -308,7 +310,7 @@ export class Hub {
         // Only this socket changes: the shared stream, its id and the other viewers stay as they are.
         this.setCodec(s, p.codec);
         s.pump.reset(this.streamId);
-        if (s.viewing && p.codec === 'h264') this.encoder?.requestKeyframe(false, 'viewer switched to h264');
+        if (s.viewing && p.codec === 'h264') this.kickEncoder('viewer switched to h264');
         else if (s.viewing && this.lastFrame) s.pump.offer(this.streamId, this.seq, this.lastFrame);
         this.refreshDemand();
         this.syncEncoder();
@@ -719,6 +721,7 @@ export class Hub {
     this.streamId = (this.streamId + 1) & 0xffff;
     this.seq = 0;
     this.lastFrame = null;
+    this.lastJpeg = null;
     if (tabId !== this.streamTabId) {
       this.keyboardStreamId = this.streamId;
       this.keyboardReady = false;
@@ -765,6 +768,7 @@ export class Hub {
     }
     this.streamTabId = null;
     this.lastFrame = null;
+    this.lastJpeg = null;
     this.viewportOwner = null;
     this.refreshDemand();
     this.syncEncoder();
@@ -794,7 +798,10 @@ export class Hub {
     );
     this.freshStream = false;
     this.keyboardReady = true;
-    if (this.streamTabId !== null) this.lastFrame = bytes;
+    if (this.streamTabId !== null) {
+      this.lastFrame = bytes;
+      this.lastJpeg = f.codec === Codec.Jpeg ? { jpeg: f.data, meta: { streamId: this.streamId, seq: this.seq, viewport: f.viewport, captureTs: f.ts, flags } } : null;
+    }
     let h264 = false;
     for (const s of this.sessions) {
       if (!s.viewing) continue;
@@ -825,6 +832,20 @@ export class Hub {
     }
     this.h264Held = null;
     this.encoder.push(held.jpeg, held.meta);
+  }
+
+  /**
+   * A keyframe for a viewer that joins or switches to H.264 now, not at the next capture: a still
+   * page (CDP screencast) sends no further frame, and `requestKeyframe` acts only on the next push.
+   * So the latest JPEG goes in again under its own seq: a viewer that already has that seq paints
+   * an equal seq again (FrameCanvas drops only older ones), and its ack clears both copies.
+   */
+  private kickEncoder(reason: string): void {
+    this.encoder?.requestKeyframe(false, reason);
+    const last = this.lastJpeg;
+    if (!last || this.h264Held || last.meta.streamId !== this.streamId || this.streamTabId === null) return;
+    this.h264Held = last;
+    this.feedEncoder();
   }
 
   /** An access unit from the encoder: same stream, seq, viewport and capture time as its JPEG. */
