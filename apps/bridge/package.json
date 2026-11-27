@@ -8,7 +8,7 @@
     "start": "node --env-file-if-exists=../../.env src/main.ts",
     "pair": "node --env-file-if-exists=../../.env src/pair.ts",
     "typecheck": "tsc -p tsconfig.json",
-    "test": "node --test src/**/*.test.ts"
+    "test": "node --test 'src/**/*.test.ts'"
   },
   "dependencies": {
     "@aside-tether/protocol": "0.1.0",
