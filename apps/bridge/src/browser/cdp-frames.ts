@@ -1,9 +1,9 @@
 /**
  * CDP screencast as a frame source next to the REPL driver (TETHER_FRAMES=cdp).
  *
- * The REPL keeps tabs, profiles, attach, viewport, navigation, dialogs and input; this class only
- * turns the attached tab into pushed JPEG frames with `Page.startScreencast` on the same target
- * (REPL tab ids are CDP target ids). Chromium sends a frame whenever the page paints, up to 60 Hz,
+ * The REPL keeps tabs, profiles, attach, viewport, navigation and dialogs; this class turns the
+ * attached tab into pushed JPEG frames with `Page.startScreencast` on the same target (REPL tab
+ * ids are CDP target ids), and carries the phone's input to that tab (`sendTo`). Chromium sends a frame whenever the page paints, up to 60 Hz,
  * without a round trip per frame, which is what caps REPL screenshots at ~15 fps.
  *
  * One browser-wide connection serves every driver the bridge creates (a profile switch restarts
@@ -86,6 +86,17 @@ export class CdpFrames {
   /** The screencast of `targetId` is running (a static page may still send nothing). */
   casting(targetId: string): boolean {
     return this.cast?.targetId === targetId;
+  }
+
+  /**
+   * Send a command on the session of the cast tab, without the REPL's round trip (input).
+   * Null when `targetId` is not cast right now; the caller then uses the REPL.
+   */
+  sendTo<T = unknown>(targetId: string, method: string, params: object): Promise<T> | null {
+    const c = this.cast;
+    const link = this.link;
+    if (!c || !link || c.targetId !== targetId) return null;
+    return link.send<T>(method, params, c.sessionId);
   }
 
   /** Cast `targetId` at this size (start, tab switch or resize). Never throws; the REPL covers failures. */

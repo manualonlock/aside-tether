@@ -1,7 +1,7 @@
 import { EventEmitter } from 'node:events';
 import { Codec, type Capabilities, type DialogInfo, type NavAction, type PageState, type TabInfo, type Viewport } from '@aside-tether/protocol';
 import type { CastFrame, CdpFrames } from './cdp-frames.ts';
-import { normalizeUrl, type BrowserDriver, type DriverEvents, type DriverInput, type StreamOptions } from './driver.ts';
+import { KEY_CODES, normalizeUrl, type BrowserDriver, type DriverEvents, type DriverInput, type StreamOptions } from './driver.ts';
 import { McpStdioClient } from './mcp-stdio.ts';
 
 const MARK = '@@TETHER@@';
@@ -144,6 +144,8 @@ export class ReplDriver extends EventEmitter<DriverEvents> implements BrowserDri
   private lastTabsJson = '';
   private lastPageJson = '';
   private mouseAt: { x: number; y: number } | null = null;
+  /** Pointer of the CDP input path (`inputViaCdp`). */
+  private cdpMouse: { at: { x: number; y: number } | null; down: boolean } = { at: null, down: false };
   private announcedDialogs = new Set<string>();
   /** Screenshot timeouts in a row for the current stream; kept across frame-loop restarts. */
   private failed = { stream: null as object | null, count: 0, told: false, reloaded: false };
@@ -342,6 +344,7 @@ export class ReplDriver extends EventEmitter<DriverEvents> implements BrowserDri
 
   async input(ev: DriverInput): Promise<void> {
     if (!this.stream) return;
+    if (await this.inputViaCdp(this.stream.tabId, ev)) return;
     switch (ev.type) {
       case 'touch': {
         // No touch API in the REPL: emulate with the mouse (tap = click, drag = drag-select).
@@ -373,6 +376,69 @@ export class ReplDriver extends EventEmitter<DriverEvents> implements BrowserDri
         const mods = [ev.modifiers & 2 ? 'Control+' : '', ev.modifiers & 1 ? 'Alt+' : '', ev.modifiers & 4 ? 'Meta+' : '', ev.modifiers & 8 ? 'Shift+' : ''].join('');
         return this.act(`await __tether.pg.keyboard.press(${JSON.stringify(mods + ev.key)})`, 'Key');
       }
+    }
+  }
+
+  /**
+   * With CDP frames, input goes to the cast tab over the same CDP session: one local message per
+   * event instead of a REPL round trip (~70 ms), so a scroll repaints as fast as the finger moves.
+   * Same mouse semantics as the REPL path (tap = click, drag = drag-select). False = not cast
+   * (background tab, no Allow yet) or CDP failed: the REPL path handles the event.
+   */
+  private async inputViaCdp(tabId: string, ev: DriverInput): Promise<boolean> {
+    if (!this.frames || !this.streamInFront || !this.frames.casting(tabId)) return false;
+    const frames = this.frames;
+    const send = async (method: string, params: object) => {
+      const p = frames.sendTo(tabId, method, params);
+      if (!p) throw new Error('tab is not cast');
+      await p;
+    };
+    const mouse = (type: string, x: number, y: number, extra: object = {}) =>
+      send('Input.dispatchMouseEvent', { type, x, y, button: this.cdpMouse.down || type !== 'mouseMoved' ? 'left' : 'none', buttons: this.cdpMouse.down ? 1 : 0, pointerType: 'mouse', ...extra });
+    try {
+      switch (ev.type) {
+        case 'touch': {
+          const p = ev.points[0];
+          const at = p ?? this.cdpMouse.at;
+          if (ev.phase === 'start') {
+            if (!p) return true;
+            this.cdpMouse.at = { x: p.x, y: p.y };
+            await mouse('mouseMoved', p.x, p.y);
+            this.cdpMouse.down = true;
+            await mouse('mousePressed', p.x, p.y, { clickCount: 1 });
+          } else if (ev.phase === 'move') {
+            if (!p) return true;
+            this.cdpMouse.at = { x: p.x, y: p.y };
+            await mouse('mouseMoved', p.x, p.y);
+          } else {
+            if (!at || !this.cdpMouse.down) return true;
+            if (p) await mouse('mouseMoved', p.x, p.y);
+            this.cdpMouse.down = false;
+            this.cdpMouse.at = { x: at.x, y: at.y };
+            await mouse('mouseReleased', at.x, at.y, { clickCount: 1 });
+          }
+          break;
+        }
+        case 'scroll':
+          await send('Input.dispatchMouseEvent', { type: 'mouseWheel', x: ev.x, y: ev.y, deltaX: ev.dx, deltaY: ev.dy, pointerType: 'mouse' });
+          break;
+        case 'text':
+          // insertText bypasses key mapping: Cyrillic, emoji and IME output arrive intact.
+          await send('Input.insertText', { text: ev.text });
+          break;
+        case 'key': {
+          const k = KEY_CODES[ev.key];
+          const base = { key: ev.key, code: k.code, windowsVirtualKeyCode: k.keyCode, nativeVirtualKeyCode: k.keyCode, modifiers: ev.modifiers };
+          await send('Input.dispatchKeyEvent', { type: k.text ? 'keyDown' : 'rawKeyDown', text: k.text, ...base });
+          await send('Input.dispatchKeyEvent', { type: 'keyUp', ...base });
+          break;
+        }
+      }
+      // The REPL's mouse no longer knows where the pointer is.
+      this.mouseAt = null;
+      return true;
+    } catch {
+      return false;
     }
   }
 
