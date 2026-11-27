@@ -1,6 +1,6 @@
 import type { AgentOptions, TabInfo } from '@beside/protocol';
 import { profileLabel } from '../state/options.ts';
-import { CLOSE_HINT, closeAction } from '../state/tab-sheet.ts';
+import { CLOSE_HINT, closeAction, profileButton } from '../state/tab-sheet.ts';
 import { IconClose, IconPlus } from './icons.tsx';
 import { Favicon } from './tabs.tsx';
 
@@ -10,6 +10,8 @@ interface Props {
   opts: AgentOptions | null;
   /** Profile whose tabs are listed; null when the driver has no profile notion (CDP). */
   profileId: string | null;
+  /** Profile this phone's latest switch asked for while it is pending; null = none. */
+  pendingProfileId: string | null;
   busy: 'new-tab' | 'profile' | null;
   onProfile: (id: string) => void;
   onActivate: (id: string) => void;
@@ -20,7 +22,7 @@ interface Props {
   onDismiss: () => void;
 }
 
-export function TabSheet({ tabs, currentTabId, opts, profileId, busy, onProfile, onActivate, onClose, onHint, onNew, onDismiss }: Props) {
+export function TabSheet({ tabs, currentTabId, opts, profileId, pendingProfileId, busy, onProfile, onActivate, onClose, onHint, onNew, onDismiss }: Props) {
   return (
     <div class="scrim" onClick={onDismiss}>
       <section class="sheet tabsheet" role="dialog" aria-label="Tabs" onClick={(e) => e.stopPropagation()}>
@@ -38,18 +40,21 @@ export function TabSheet({ tabs, currentTabId, opts, profileId, busy, onProfile,
         </div>
         {profileId && opts && opts.profiles.length > 1 && (
           <div class="segmented" role="radiogroup" aria-label="Browser profile">
-            {opts.profiles.map((p) => (
-              <button
-                key={p.id}
-                role="radio"
-                aria-checked={p.id === profileId}
-                class={p.id === profileId ? 'on' : ''}
-                disabled={!p.connected || busy !== null}
-                onClick={() => p.id !== profileId && onProfile(p.id)}
-              >
-                {profileLabel(opts, p.id)}
-              </button>
-            ))}
+            {opts.profiles.map((p) => {
+              const b = profileButton(p, profileId, pendingProfileId, busy);
+              return (
+                <button
+                  key={p.id}
+                  role="radio"
+                  aria-checked={b.checked}
+                  class={b.checked ? 'on' : ''}
+                  disabled={b.disabled}
+                  onClick={() => b.sends && onProfile(p.id)}
+                >
+                  {profileLabel(opts, p.id)}
+                </button>
+              );
+            })}
           </div>
         )}
         {busy === 'profile' ? (

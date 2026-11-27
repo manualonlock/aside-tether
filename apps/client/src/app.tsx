@@ -361,6 +361,7 @@ function Remote({ token, onUnauthorized }: { token: string; onUnauthorized: () =
           currentTabId={streamTab}
           opts={agentOpts}
           profileId={driver.profileId}
+          pendingProfileId={switches.current.pending}
           busy={busy}
           onProfile={(id) => void switchProfile(id, null)}
           onDismiss={() => setShowTabs(false)}
