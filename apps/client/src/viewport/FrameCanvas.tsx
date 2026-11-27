@@ -280,6 +280,7 @@ export function FrameCanvas({ conn, touch, codec, onStats, onFirstFrame, onVideo
           if (link === l) {
             link = null;
             rtcLive = false;
+            dropUnmatched();
             marks.clear();
             if (vfcHandle) video.cancelVideoFrameCallback(vfcHandle);
             vfcHandle = 0;
@@ -372,8 +373,11 @@ export function FrameCanvas({ conn, touch, codec, onStats, onFirstFrame, onVideo
       conn.on('view.stopped', ({ streamId }) => {
         if (gate.forFrame(streamId)) {
           // Also a link still starting (waiting for the microphone, say): the next view tries again.
-          if (link) stopRtc('view stopped');
-          rtcTried = false;
+          // A link that already failed on this connection is not retried on every resume.
+          if (link) {
+            stopRtc('view stopped');
+            rtcTried = false;
+          }
           conn.keyboard.stopped();
           clear();
         }

@@ -31,7 +31,7 @@ export class FrameThrottle<F> {
       if (h === null) return;
       this.lastAt = Date.now();
       this.emit(h);
-    }, Math.max(0, gap - (now - this.lastAt)));
+    }, Math.min(gap, Math.max(0, gap - (now - this.lastAt)))); // capped: a clock step back must not stall frames
   }
 
   /** A new screencast (tab, size): forget the held frame and start at once. */
