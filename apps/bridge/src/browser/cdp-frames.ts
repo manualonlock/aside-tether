@@ -161,11 +161,6 @@ export class CdpFrames {
     if (!sessionId) ({ sessionId } = await link.send<{ sessionId: string }>('Target.attachToTarget', { targetId: want.targetId, flatten: true }));
     else await link.send('Page.stopScreencast', {}, sessionId).catch(() => {});
     this.cast = { targetId: want.targetId, sessionId, opts: want.opts };
-    // The phone picks the frame's sharpness (viewport dpr): the tab renders at that scale, not at
-    // the laptop's, so 2.6x is really sharper than the Retina 2x and 1.3x paints fewer pixels.
-    // Same CSS size as the REPL's setViewportSize; desktop layout (no mobile emulation).
-    const { width, height, dpr } = want.opts;
-    await link.send('Emulation.setDeviceMetricsOverride', { width, height, deviceScaleFactor: dpr, mobile: false }, sessionId).catch(() => {});
     // Chromium fully repaints only the tab shown in its window; the REPL's bringToFront does not
     // switch tabs in Aside. (Moves the laptop window to the streamed tab, like a tab pick there.)
     await link.send('Page.bringToFront', {}, sessionId).catch(() => {});
@@ -193,7 +188,6 @@ export class CdpFrames {
     const link = this.link;
     if (!link) return;
     await link.send('Page.stopScreencast', {}, c.sessionId).catch(() => {});
-    await link.send('Emulation.clearDeviceMetricsOverride', {}, c.sessionId).catch(() => {});
     await link.send('Target.detachFromTarget', { sessionId: c.sessionId }).catch(() => {});
   }
 

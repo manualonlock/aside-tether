@@ -31,9 +31,9 @@ export function saveShowFps(on: boolean): void {
 const SHARP_KEY = 'tether.sharpness.v1';
 
 /**
- * Picture sharpness: the dpr the laptop tab renders and casts at. "sharp" = this phone's own
- * pixel density (2.6x on a Pixel), so a frame is shown 1:1; "fast" = half of it (1.3x), 4x fewer
- * pixels to paint, encode and decode, a bit softer.
+ * Picture sharpness: the scale of the frames the screencast sends (viewport dpr). The laptop tab
+ * renders at its own 2x (Retina), so "sharp" is 2x (or less on a lower-density phone); "fast" is
+ * 1.3x: under half the pixels to encode, send and decode, a bit softer.
  */
 export type Sharpness = 'sharp' | 'fast';
 
@@ -57,10 +57,14 @@ export function saveSharpness(v: Sharpness): void {
   }
 }
 
-/** The viewport dpr for a sharpness on a screen of `deviceDpr` (the bridge accepts 1-3). */
+/** Sharp frames are capped here: the laptop tab renders at 2x, a larger frame would only be upscaled. */
+export const SHARP_MAX_DPR = 2;
+export const FAST_DPR = 1.3;
+
+/** The viewport dpr for a sharpness on a screen of `deviceDpr`. */
 export function streamDpr(v: Sharpness, deviceDpr: number): number {
-  const native = Math.min(3, Math.max(1, deviceDpr || 1));
-  return Math.round((v === 'sharp' ? native : Math.max(1, native / 2)) * 100) / 100;
+  const sharp = Math.min(SHARP_MAX_DPR, Math.max(1, deviceDpr || 1));
+  return v === 'sharp' ? sharp : Math.min(sharp, FAST_DPR);
 }
 
 /** The Video row: null when the bridge has no H.264; `supported: false` when this browser cannot decode it. */

@@ -146,6 +146,13 @@ export class ReplDriver extends EventEmitter<DriverEvents> implements BrowserDri
   private mouseAt: { x: number; y: number } | null = null;
   /** Pointer of the CDP input path (`inputViaCdp`). */
   private cdpMouse: { at: { x: number; y: number } | null; down: boolean } = { at: null, down: false };
+  /**
+   * CDP wheel/drag in flight, and what arrived meanwhile (deltas summed, latest move wins). A page
+   * with a slow main thread (Teams) acks each event late; sending every one would queue seconds of
+   * scrolling behind the finger, so at most one of each is in flight, like the REPL queue.
+   */
+  private cdpWheel: { busy: boolean; pending: { x: number; y: number; dx: number; dy: number } | null } = { busy: false, pending: null };
+  private cdpDrag: { busy: boolean; pending: { x: number; y: number } | null } = { busy: false, pending: null };
   private announcedDialogs = new Set<string>();
   /** Screenshot timeouts in a row for the current stream; kept across frame-loop restarts. */
   private failed = { stream: null as object | null, count: 0, told: false, reloaded: false };
@@ -409,7 +416,18 @@ export class ReplDriver extends EventEmitter<DriverEvents> implements BrowserDri
           } else if (ev.phase === 'move') {
             if (!p) return true;
             this.cdpMouse.at = { x: p.x, y: p.y };
-            await mouse('mouseMoved', p.x, p.y);
+            const d = this.cdpDrag;
+            d.pending = { x: p.x, y: p.y };
+            if (d.busy) return true;
+            d.busy = true;
+            try {
+              for (let m: { x: number; y: number } | null = d.pending; m; m = d.pending) {
+                d.pending = null;
+                await mouse('mouseMoved', m.x, m.y);
+              }
+            } finally {
+              d.busy = false;
+            }
           } else {
             if (!at || !this.cdpMouse.down) return true;
             if (p) await mouse('mouseMoved', p.x, p.y);
@@ -419,9 +437,22 @@ export class ReplDriver extends EventEmitter<DriverEvents> implements BrowserDri
           }
           break;
         }
-        case 'scroll':
-          await send('Input.dispatchMouseEvent', { type: 'mouseWheel', x: ev.x, y: ev.y, deltaX: ev.dx, deltaY: ev.dy, pointerType: 'mouse' });
+        case 'scroll': {
+          const w = this.cdpWheel;
+          const q = w.pending;
+          w.pending = { x: ev.x, y: ev.y, dx: (q?.dx ?? 0) + ev.dx, dy: (q?.dy ?? 0) + ev.dy };
+          if (w.busy) return true;
+          w.busy = true;
+          try {
+            for (let n: { x: number; y: number; dx: number; dy: number } | null = w.pending; n; n = w.pending) {
+              w.pending = null;
+              if (n.dx || n.dy) await send('Input.dispatchMouseEvent', { type: 'mouseWheel', x: n.x, y: n.y, deltaX: n.dx, deltaY: n.dy, pointerType: 'mouse' });
+            }
+          } finally {
+            w.busy = false;
+          }
           break;
+        }
         case 'text':
           // insertText bypasses key mapping: Cyrillic, emoji and IME output arrive intact.
           await send('Input.insertText', { text: ev.text });
@@ -717,12 +748,15 @@ type Job = { run: () => Promise<any>; resolve: (v: any) => void; reject: (e: unk
 
 /**
  * Serial executor with two lanes: input (high priority) and frame (low). Consecutive
- * move/scroll inputs coalesce so a fast finger cannot build up REPL latency.
+ * move/scroll inputs coalesce so a fast finger cannot build up REPL latency. After each
+ * move/scroll a waiting frame goes first: the phone sends one per display frame, so input
+ * alone would keep the lane busy and freeze the picture for the whole drag.
  */
-class ReplQueue {
+export class ReplQueue {
   private hi: Job[] = [];
   private lo: Job[] = [];
   private busy = false;
+  private frameTurn = false;
 
   input<T>(run: () => Promise<T>): Promise<T> {
     return this.push(this.hi, { run } as Job);
@@ -760,11 +794,21 @@ class ReplQueue {
     });
   }
 
+  private next(): Job | undefined {
+    if (this.frameTurn && this.lo.length) {
+      this.frameTurn = false;
+      return this.lo.shift();
+    }
+    const job = this.hi.shift() ?? this.lo.shift();
+    this.frameTurn = job?.key !== undefined;
+    return job;
+  }
+
   private async pump(): Promise<void> {
     if (this.busy) return;
     this.busy = true;
     try {
-      for (let job = this.hi.shift() ?? this.lo.shift(); job; job = this.hi.shift() ?? this.lo.shift()) {
+      for (let job = this.next(); job; job = this.next()) {
         try {
           job.resolve(await job.run());
         } catch (e) {
