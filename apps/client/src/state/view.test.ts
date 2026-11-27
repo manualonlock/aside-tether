@@ -4,6 +4,7 @@ import type { DialogInfo, Viewport } from '@beside/protocol';
 import {
   afterActivate,
   applied,
+  asking,
   autoStart,
   bump,
   choose,
@@ -18,6 +19,7 @@ import {
   started,
   stopped,
   switchRefused,
+  unasked,
   type Ask,
   type ViewIntent,
 } from './view.ts';
@@ -401,6 +403,7 @@ test('P11 M2 B-055: back to the running session while another session\'s attach 
     if (tab === null) return null;
     v = choose(v, tab, P, true);
     const gen = v.gen;
+    v = asking(v, gen);
     return startFor(ask, () => v.gen, gen, tab, () => viewport).then((r) => {
       if (r) v = applied(v, gen, r.tabId, P);
       return r;
@@ -428,7 +431,8 @@ test('P11 M2 B-055: a session anchor is attached unless it is already the wanted
   assert.equal(sessionAnchor(v, 'dashboard'), null, 'already wanted and streamed');
   assert.equal(sessionAnchor(v, 'mail'), 'mail');
   assert.equal(sessionAnchor(v, undefined), null, 'a session without a tab leaves the stream alone');
-  const pending = choose(v, 'mail', P, true); // Mail asked for, Dashboard still on screen
+  const chosen = choose(v, 'mail', P, true);
+  const pending = asking(chosen, chosen.gen); // Mail asked for, Dashboard still on screen
   assert.equal(sessionAnchor(pending, 'mail'), null, 'its attach is already under way');
   assert.equal(sessionAnchor(pending, 'dashboard'), 'dashboard');
   const gone = failed(stopped(pending), pending.gen, 'not_found', 'mail', P).view; // the wanted tab is gone
@@ -444,6 +448,7 @@ test('P11 M2 B-055 review a1: the view.started of an older attach does not repla
     if (tab === null) return null;
     v = choose(v, tab, P, true);
     const gen = v.gen;
+    v = asking(v, gen);
     return startFor(ask, () => v.gen, gen, tab, () => viewport).then((r) => {
       if (r) v = applied(v, gen, r.tabId, P);
       return r;
@@ -490,6 +495,7 @@ test('P11 M2 B-055 review a1: reopening a session retries its tab after a failed
     if (tab === null) return 'skipped';
     v = choose(v, tab, P, true);
     const gen = v.gen;
+    v = asking(v, gen);
     try {
       const r = await startFor(ask, () => v.gen, gen, tab, () => viewport);
       if (r) v = applied(v, gen, r.tabId, P);
@@ -514,7 +520,20 @@ test('P11 M2 B-055 review a1: reopening a session retries its tab after a failed
 });
 
 test('P11 M2 B-055 review a1: a session whose attach is still on its way is not asked for twice', () => {
-  const v = choose(streamingTab('dashboard'), 'mail', P, true);
+  const chosen = choose(streamingTab('dashboard'), 'mail', P, true);
+  const v = asking(chosen, chosen.gen); // app.tsx `startView`: the request is sent
   assert.equal(sessionAnchor(v, 'mail'), null);
   assert.equal(sessionAnchor(v, 'dashboard'), 'dashboard');
+});
+
+test('P11 review a2: a chosen tab that was never asked for is asked for when its session is opened again', () => {
+  // Chosen together with a profile switch: the request is left to the next start, none was sent yet.
+  const v = choose(streamingTab('dashboard'), 'mail', P, true);
+  assert.equal(sessionAnchor(v, 'mail'), 'mail', 'nothing is on its way: skipping it would leave Mail unreachable');
+  assert.equal(unasked(v, v.gen), true, 'its start is still owed');
+  const sent = asking(v, v.gen);
+  assert.equal(unasked(sent, sent.gen), false);
+  assert.equal(sessionAnchor(sent, 'mail'), null, 'on its way now: not asked for twice');
+  assert.equal(asking(sent, sent.gen - 1), sent, 'a request of an older choice marks nothing');
+  assert.equal(unasked(choose(sent, 'news', P, true), sent.gen), false, 'a newer choice owns the start');
 });

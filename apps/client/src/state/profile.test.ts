@@ -1,8 +1,8 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import type { ProfileInfo, TabInfo } from '@beside/protocol';
+import type { ProfileInfo, TabInfo, Viewport } from '@beside/protocol';
 import { caughtUp, noSwitch, passingThrough, requested, resolveProfile, sessionProfilePlan, settled, switchTo, type ProfileCatalog } from './profile.ts';
-import { autoStart, choose, initialView, started, stopped, type Ask } from './view.ts';
+import { applied, asking, autoStart, choose, initialView, sessionAnchor, startFor, started, stopped, unasked, type Ask, type StartKind } from './view.ts';
 
 const profile = (id: string, connected = true): ProfileInfo => ({ id, label: id, connected });
 const catalog = (profiles: ProfileInfo[], defaultProfileId: string | null = null, browserProfileId: string | null = null): ProfileCatalog => ({
@@ -145,4 +145,95 @@ test('B-011 a switch settled with the bridge on yet another profile: its reports
   assert.equal(caughtUp(v, null), v);
   const none = choose(v, null, 'personal');
   assert.equal(caughtUp(none, 'lab'), none);
+});
+
+/**
+ * The phone's side of opening sessions (app.tsx `openSession`, `switchProfile`, `restartView`,
+ * `startView`) against a bridge that accepts every switch and attaches every tab. The reply to
+ * `tabs.list` is held until the test releases it; `view.started` reaches the phone before the reply.
+ */
+function sessionPhone() {
+  const viewport: Viewport = { width: 390, height: 700, dpr: 2, mobile: true };
+  const starts: string[] = [];
+  const lists: ((tabs: TabInfo[]) => void)[] = [];
+  const box = { current: noSwitch };
+  const phone = { v: started(initialView(null), 'p1', 'p'), reported: 'p' as string };
+  const ask = ((t: string, params: { profileId?: string; tabId?: string }) => {
+    if (t === 'browser.profile') return Promise.resolve({ profileId: params.profileId });
+    if (t === 'tabs.list') return new Promise((resolve) => lists.push(resolve));
+    starts.push(params.tabId!);
+    phone.v = started(phone.v, params.tabId!, phone.reported);
+    return Promise.resolve({ streamId: starts.length, tabId: params.tabId });
+  }) as Ask;
+  const start = async (tabId: string | undefined, gen: number, kind: StartKind) => {
+    phone.v = asking(phone.v, gen);
+    const r = await startFor(ask, () => phone.v.gen, gen, tabId, () => viewport, kind);
+    if (r) phone.v = applied(phone.v, gen, r.tabId, phone.reported);
+  };
+  const restart = async () => {
+    const plan = autoStart(phone.v, phone.reported);
+    if (plan) await start(plan.tabId, phone.v.gen, 'auto');
+  };
+  const switchProfile = async (profileId: string, tabId: string) => {
+    phone.v = choose(phone.v, tabId, profileId, true);
+    const gen = phone.v.gen;
+    const r = await switchTo(ask, box, profileId);
+    if (!r) return;
+    const now = caughtUp(phone.v, phone.reported);
+    const moved = now !== phone.v;
+    phone.v = now;
+    if (moved && now.streaming === null) await restart();
+    else if (unasked(now, gen)) await restart(); // the `owedStart` effect
+  };
+  const open = async (profileId: string, anchor: string): Promise<'switch' | 'attach' | 'skipped'> => {
+    if (sessionProfilePlan(profileId, box.current, phone.reported) === 'switch') {
+      await switchProfile(profileId, anchor);
+      return 'switch';
+    }
+    const tab = sessionAnchor(phone.v, anchor);
+    if (tab === null) return 'skipped';
+    phone.v = choose(phone.v, tab, phone.reported, true);
+    await start(tab, phone.v.gen, 'explicit');
+    return 'attach';
+  };
+  /** `driver.state`: the bridge is ready on `profileId`; the old stream ended and the ready effect restarts the view. */
+  const arrive = async (profileId: string) => {
+    phone.v = stopped(phone.v);
+    phone.reported = profileId;
+    await restart();
+  };
+  return { phone, starts, lists, open, arrive, tick: () => new Promise((resolve) => setImmediate(resolve)) };
+}
+
+test('P11 review a2: a second session opened on the profile the bridge just arrived on gets its tab attached', async () => {
+  const { phone, starts, lists, open, arrive, tick } = sessionPhone();
+
+  const first = open('q', 'q1'); // session 1 lives on profile q
+  await tick();
+  await arrive('q');
+  assert.deepEqual([phone.v.want, phone.v.streaming, phone.v.pending], ['q1', 'q1', false]);
+  assert.equal(lists.length, 1, 'the first switch still waits for its tab list');
+
+  // Session 2 on the same profile: the bridge is there already, so it answers at once and reports nothing.
+  const second = open('q', 'q2');
+  await tick();
+  lists[1]!([]);
+  assert.equal(await second, 'switch');
+  lists[0]!([]);
+  await first;
+
+  assert.deepEqual(starts, ['q1', 'q2'], 'no driver report follows: the tab is asked for when the switch settles');
+  assert.deepEqual([phone.v.want, phone.v.streaming, phone.v.pending], ['q2', 'q2', false]);
+  assert.equal(await open('q', 'q2'), 'skipped', 'shown now: not asked for again');
+});
+
+test('P11 review a2: a switch whose tab the ready effect already asked for sends no second start', async () => {
+  const { phone, starts, lists, open, arrive, tick } = sessionPhone();
+  const first = open('q', 'q1');
+  await tick();
+  await arrive('q');
+  lists[0]!([]);
+  await first;
+  assert.deepEqual(starts, ['q1']);
+  assert.deepEqual([phone.v.want, phone.v.streaming, phone.v.pending], ['q1', 'q1', false]);
 });

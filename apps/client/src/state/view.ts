@@ -25,13 +25,29 @@ export interface ViewIntent {
   gen: number;
   /** The latest choice named a tab and has not been answered yet (`applied`, `failed`). */
   pending: boolean;
+  /** A request for the latest choice was sent (`view.start`, `tabs.activate`). A tab chosen with a profile switch waits for the start that follows it. */
+  asked: boolean;
 }
 
-export const initialView = (want: string | null): ViewIntent => ({ want, profile: null, soft: false, needsPick: false, streaming: null, gen: 0, pending: false });
+export const initialView = (want: string | null): ViewIntent => ({ want, profile: null, soft: false, needsPick: false, streaming: null, gen: 0, pending: false, asked: false });
 
 /** The user chose a tab (picker, session anchor) or, with null, a profile whose active tab is wanted. */
 export function choose(v: ViewIntent, tabId: string | null, profile: string | null, soft = false): ViewIntent {
-  return { ...v, want: tabId, profile, soft, needsPick: false, gen: v.gen + 1, pending: tabId !== null };
+  return { ...v, want: tabId, profile, soft, needsPick: false, gen: v.gen + 1, pending: tabId !== null, asked: false };
+}
+
+/** A request for the choice numbered `gen` is being sent. */
+export function asking(v: ViewIntent, gen: number): ViewIntent {
+  return gen !== v.gen || v.asked ? v : { ...v, asked: true };
+}
+
+/**
+ * The profile switch that came with the choice numbered `gen` is through, and the chosen tab has
+ * not been asked for: the bridge was on that profile already (a second session opened right after
+ * the first one's switch), so it reported nothing and no start followed. The caller starts it now.
+ */
+export function unasked(v: ViewIntent, gen: number): boolean {
+  return v.gen === gen && v.pending && !v.asked;
 }
 
 /**
@@ -40,17 +56,18 @@ export function choose(v: ViewIntent, tabId: string | null, profile: string | nu
  * another session's attach is still on its way, coming back asks for this session's tab again, and
  * that newer choice outnumbers the pending one (`gen`). A tab that is already wanted is not asked
  * for twice while its attach is on its way or it is the tab on screen. It is asked for again when
- * that attach failed and another tab is still shown, or it was found gone and the user has to pick.
+ * that attach failed and another tab is still shown, when no request was sent for it at all, or
+ * when it was found gone and the user has to pick.
  */
 export function sessionAnchor(v: ViewIntent, anchor: string | undefined): string | null {
   if (!anchor) return null;
   if (anchor !== v.want || v.needsPick) return anchor;
-  return v.pending || v.streaming === anchor ? null : anchor;
+  return (v.pending && v.asked) || v.streaming === anchor ? null : anchor;
 }
 
 /** The user started something whose tab id is not known yet (New tab): older replies no longer count. */
 export function bump(v: ViewIntent): ViewIntent {
-  return { ...v, gen: v.gen + 1, pending: false };
+  return { ...v, gen: v.gen + 1, pending: false, asked: false };
 }
 
 /** `want` belongs to the profile the bridge is on (unknown profiles, and CDP without profiles, count as the same). */

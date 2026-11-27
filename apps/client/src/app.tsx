@@ -5,7 +5,7 @@ import { appendAgentEvent, applyAgentState, type RunState } from './state/agent-
 import { useAgentOptions, useRunPrefs } from './state/options.ts';
 import { caughtUp, noSwitch, passingThrough, sessionProfilePlan, switchTo, type ProfileSwitches } from './state/profile.ts';
 import { tokenFromHash } from './state/token.ts';
-import { afterActivate, applied, autoStart, bump, choose, failed, initialView, profileSeen, reduceDialogs, retryAfterClose, sessionAnchor, startFor, started, stopped, switchRefused, type StartKind, type ViewIntent } from './state/view.ts';
+import { afterActivate, applied, asking, autoStart, bump, choose, failed, initialView, profileSeen, reduceDialogs, retryAfterClose, sessionAnchor, startFor, started, stopped, switchRefused, unasked, type StartKind, type ViewIntent } from './state/view.ts';
 import { ChatSheet } from './ui/ChatSheet.tsx';
 import { DialogModal } from './ui/DialogModal.tsx';
 import { PairScreen } from './ui/PairScreen.tsx';
@@ -80,6 +80,8 @@ function Remote({ token, onUnauthorized }: { token: string; onUnauthorized: () =
   /** What a refused switch goes back to: the intent and bridge profile from before the pending switches. */
   const switchBase = useRef<{ before: ViewIntent; from: string | null } | null>(null);
   const driverReady = useRef(false);
+  /** `gen` of a profile switch of ours that settled while its tab had not been asked for (`unasked`). */
+  const [owedStart, setOwedStart] = useState(-1);
   /** The next `driver.state` is the first one on this connection (the welcome snapshot). */
   const firstState = useRef(true);
   const closeTimer = useRef<number | undefined>(undefined);
@@ -135,6 +137,7 @@ function Remote({ token, onUnauthorized }: { token: string; onUnauthorized: () =
   const startView = useCallback(
     async (tabId?: string, gen = view.current.gen, kind: StartKind = 'explicit') => {
       try {
+        setView(asking(view.current, gen));
         // Not sent at all once the user chose something else (a New tab that opened too late).
         const result = await startFor((t, p) => conn.request(t, p), () => view.current.gen, gen, tabId, viewport, kind);
         if (result === null) return; // the user chose something else meanwhile
@@ -223,6 +226,13 @@ function Remote({ token, onUnauthorized }: { token: string; onUnauthorized: () =
     if (conState === 'open' && driver.status === 'ready') restartView();
   }, [conState, driver.status, driver.profileId]);
 
+  // A switch to the profile the bridge was already on reports nothing, so nothing above runs: the
+  // tab chosen with it is started here. This runs after the effect above: a start that one sent
+  // for the same choice is not sent twice.
+  useEffect(() => {
+    if (conState === 'open' && driver.status === 'ready' && unasked(view.current, owedStart)) restartView();
+  }, [owedStart]);
+
   // Pause streaming in the background: saves laptop CPU, phone battery and tailnet bandwidth.
   useEffect(() => {
     const onVis = () => {
@@ -253,7 +263,8 @@ function Remote({ token, onUnauthorized }: { token: string; onUnauthorized: () =
   /**
    * Move the bridge to another profile; `tabId` is the tab wanted there (null = its active tab:
    * a new profile has its own tabs).
-   * The driver-ready effect restarts the view. A refused switch puts the earlier choice back.
+   * The driver-ready effect restarts the view; when the bridge was on that profile already, the
+   * `owedStart` effect does. A refused switch puts the earlier choice back.
    * Only the latest request counts: the reply or error of an older one is dropped (`switchTo`).
    */
   const switchProfile = async (profileId: string, tabId: string | null, soft = false) => {
@@ -273,6 +284,7 @@ function Remote({ token, onUnauthorized }: { token: string; onUnauthorized: () =
     const now = caughtUp(v, profileRef.current);
     setView(now);
     if (now !== v && now.streaming === null && conn.state === 'open' && driverReady.current) restartView();
+    else if (unasked(now, gen)) setOwedStart(gen);
   };
 
   // Opening a session: follow its profile, then stream the tab the agent works in.
@@ -356,6 +368,7 @@ function Remote({ token, onUnauthorized }: { token: string; onUnauthorized: () =
             setShowTabs(false);
             setView(choose(view.current, id, profileRef.current));
             const gen = view.current.gen;
+            setView(asking(view.current, gen));
             if (id !== streamTab) setSwitching({ tabId: id, streamId: null });
             // A sleeping tab comes back under a new id: keep that one, or a restart would reopen it again.
             void conn.request('tabs.activate', { tabId: id }).then(
