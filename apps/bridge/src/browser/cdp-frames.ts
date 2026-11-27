@@ -156,6 +156,7 @@ export class CdpFrames {
   close(): void {
     this.want = null;
     this.cast = null;
+    this.throttle.reset();
     this.link?.close();
     this.link = null;
     this._status = 'idle';
@@ -172,6 +173,7 @@ export class CdpFrames {
     const cur = this.cast;
     if (cur && (!want || want.targetId !== cur.targetId)) {
       this.cast = null;
+      this.throttle.reset();
       await this.stopCast(cur);
     }
     if (!want) return;
@@ -245,6 +247,7 @@ export class CdpFrames {
           if (this.link !== link) return;
           this.link = null;
           this.cast = null;
+          this.throttle.reset();
           this._status = 'idle';
           this.log(`cdp frames: connection lost (${err.message}); REPL screenshots until it is back`);
           if (this.want) void this.enqueue(() => this.apply());
@@ -267,6 +270,7 @@ export class CdpFrames {
     const c = this.cast;
     if (method === 'Target.detachedFromTarget' && c && params.sessionId === c.sessionId) {
       this.cast = null;
+      this.throttle.reset();
       return;
     }
     if (method === 'Page.screencastVisibilityChanged' && c && sessionId === c.sessionId) {
@@ -277,7 +281,6 @@ export class CdpFrames {
     // Ack first, always: an unacked frame stops Chromium from producing the next one.
     void this.link?.send('Page.screencastFrameAck', { sessionId: params.sessionId }, sessionId).catch(() => {});
     const m = params.metadata as { deviceWidth: number; deviceHeight: number; timestamp?: number };
-    this.lastFrameAt = Date.now();
     const frame: CastFrame = {
       targetId: c.targetId,
       data: Buffer.from(params.data as string, 'base64'),
@@ -286,6 +289,7 @@ export class CdpFrames {
     };
     // A frame from before a resize must not take the held slot from a frame of the current size.
     if (frame.viewport.width !== c.opts.width || frame.viewport.height !== c.opts.height) return;
+    this.lastFrameAt = Date.now();
     this.throttle.offer(frame);
   };
 }

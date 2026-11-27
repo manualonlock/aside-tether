@@ -50,6 +50,7 @@ export class CdpDriver extends EventEmitter<DriverEvents> implements BrowserDriv
     cdp.on('close', (err) => {
       this.cdp = null;
       this.session = null;
+      this.throttle.reset();
       this.emit('down', err);
     });
     await cdp.send('Target.setDiscoverTargets', { discover: true });
@@ -140,7 +141,8 @@ export class CdpDriver extends EventEmitter<DriverEvents> implements BrowserDriv
     const pending = this.pendingCapture;
     if (!pending || pending.starting) return;
     this.pendingCapture = null;
-    if (pending.latest) this.emit('frame', pending.latest);
+    // Through the throttle (it was just reset, so this goes out at once): the next frame keeps maxFps.
+    if (pending.latest) this.throttle.offer(pending.latest);
   }
 
   async input(ev: DriverInput): Promise<void> {
@@ -280,6 +282,7 @@ export class CdpDriver extends EventEmitter<DriverEvents> implements BrowserDriv
         if (this.activeTargetId === id) this.activeTargetId = this.targets.keys().next().value ?? null;
         if (s?.targetId === id) {
           this.session = null;
+          this.throttle.reset();
           this.dropDialog(s.sessionId);
           this.emit('streamLost', id);
         }
@@ -290,6 +293,7 @@ export class CdpDriver extends EventEmitter<DriverEvents> implements BrowserDriv
         this.dropDialog(params.sessionId);
         if (s && params.sessionId === s.sessionId) {
           this.session = null;
+          this.throttle.reset();
           this.emit('streamLost', s.targetId);
         }
         return;

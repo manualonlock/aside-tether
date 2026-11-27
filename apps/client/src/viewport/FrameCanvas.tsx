@@ -215,11 +215,15 @@ export function FrameCanvas({ conn, touch, codec, onStats, onFirstFrame, onVideo
       paintTrack(rtpTs, md, pic);
     };
 
-    /** Frame that no marker matched yet: its marker may come after it (TCP vs UDP). */
-    let unmatched: { rtpTs: number; md: VideoFrameCallbackMetadata; pic: VideoFrame } | null = null;
-    const dropUnmatched = () => {
-      unmatched?.pic.close();
-      unmatched = null;
+    /**
+     * The latest track frame and the stream it was painted for (null: none yet). Its marker or
+     * view.started can come after it (TCP vs UDP); on a still page it is the only frame, so it is
+     * painted again for the right stream when they arrive.
+     */
+    let latest: { rtpTs: number; md: VideoFrameCallbackMetadata; pic: VideoFrame; paintedFor: FrameStream | null } | null = null;
+    const dropLatest = () => {
+      latest?.pic.close();
+      latest = null;
     };
 
     /** Paint track frame `pic` (rtpTimestamp `rtpTs`) if it belongs to the current stream; takes ownership. */
@@ -227,14 +231,9 @@ export function FrameCanvas({ conn, touch, codec, onStats, onFirstFrame, onVideo
       if (!link) return pic.close();
       const at = marks.find(rtpTs);
       const stream = at ? gate.forFrame(at.streamId) : null;
-      if (!at || !stream) {
-        // A stream that is over, or its marker is still on the way: on a still page this frame is
-        // the only one, so it is painted when the marker (or the view.started) arrives.
-        dropUnmatched();
-        unmatched = { rtpTs, md, pic };
-        return;
-      }
-      dropUnmatched();
+      dropLatest();
+      latest = { rtpTs, md, pic: pic.clone(), paintedFor: stream };
+      if (!at || !stream) return pic.close();
       const seq = newest?.stream === stream ? newest.seq : 0;
       const h: FrameHeader = { kind: BinKind.VideoFrame, codec: Codec.H264, streamId: at.streamId, seq, viewportWidth: md.width, viewportHeight: md.height, flags: 0, captureTs: Math.round(at.captureTs) };
       link.painted();
@@ -244,17 +243,18 @@ export function FrameCanvas({ conn, touch, codec, onStats, onFirstFrame, onVideo
       reportStats();
     }
     const retryUnmatched = () => {
-      const u = unmatched;
-      if (!u || !rtcLive) return;
-      unmatched = null;
-      paintTrack(u.rtpTs, u.md, u.pic);
+      const l = latest;
+      if (!l || !rtcLive) return;
+      const at = marks.find(l.rtpTs);
+      const stream = at ? gate.forFrame(at.streamId) : null;
+      if (stream && l.paintedFor !== stream) paintTrack(l.rtpTs, l.md, l.pic.clone());
     };
 
     function stopRtc(reason: string): void {
       const l = link;
       link = null;
       rtcLive = false;
-      dropUnmatched();
+      dropLatest();
       marks.clear();
       if (vfcHandle) video.cancelVideoFrameCallback(vfcHandle);
       vfcHandle = 0;
@@ -280,7 +280,7 @@ export function FrameCanvas({ conn, touch, codec, onStats, onFirstFrame, onVideo
           if (link === l) {
             link = null;
             rtcLive = false;
-            dropUnmatched();
+            dropLatest();
             marks.clear();
             if (vfcHandle) video.cancelVideoFrameCallback(vfcHandle);
             vfcHandle = 0;

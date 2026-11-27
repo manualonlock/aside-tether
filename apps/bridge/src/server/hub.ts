@@ -826,6 +826,8 @@ export class Hub {
     this.streamTabId = tabId;
     this.freshStream = true;
     this.h264Held = null;
+    // A new stream may need its own track keyframe at once, even right after the last one's.
+    this.trackKeyAt = 0;
     for (const s of this.sessions) {
       if (!s.viewing) continue;
       s.pump.reset(this.streamId);
@@ -866,6 +868,7 @@ export class Hub {
     this.streamTabId = null;
     this.lastFrame = null;
     this.lastJpeg = null;
+    this.h264Held = null;
     this.viewportOwner = null;
     this.refreshDemand();
     this.syncEncoder();
@@ -920,7 +923,8 @@ export class Hub {
   private feedEncoder(): void {
     const held = this.h264Held;
     if (!held || !this.makeEncoder) return;
-    if (held.meta.streamId !== this.streamId) return void (this.h264Held = null);
+    // Nothing to encode for: the stream ended, or no H.264 viewer is left (a late ack must not start ffmpeg).
+    if (held.meta.streamId !== this.streamId || this.streamTabId === null || ![...this.sessions].some((s) => s.viewing && s.codec === 'h264')) return void (this.h264Held = null);
     this.encoder ??= this.makeEncoder((unit) => this.onUnit(unit));
     const inside = this.encoder.inside;
     const now = Date.now();
