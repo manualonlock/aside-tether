@@ -53,7 +53,8 @@ export function attachGestures(el: HTMLElement, conn: BridgeConnection, rect: ()
   };
   const queueScroll = (x: number, y: number, dx: number, dy: number) => {
     pendingScroll = { x, y, dx: pendingScroll.dx + dx, dy: pendingScroll.dy + dy };
-    scrollTimer ??= window.setTimeout(flushScroll, 50);
+    // One scroll per display frame: the page repaints (and the screencast sends) at that rate.
+    scrollTimer ??= requestAnimationFrame(flushScroll);
   };
 
   const onDown = (e: PointerEvent) => {
@@ -94,7 +95,7 @@ export function attachGestures(el: HTMLElement, conn: BridgeConnection, rect: ()
       sendTouch('end', [{ id: e.pointerId, ...p }]);
     }
     if (scrollTimer !== undefined) {
-      clearTimeout(scrollTimer);
+      cancelAnimationFrame(scrollTimer);
       flushScroll();
     }
     downAt = null;
@@ -122,7 +123,7 @@ export function attachGestures(el: HTMLElement, conn: BridgeConnection, rect: ()
     lastMoveSent = 0;
     clearTimeout(moveTimer);
     moveTimer = undefined;
-    clearTimeout(scrollTimer);
+    if (scrollTimer !== undefined) cancelAnimationFrame(scrollTimer);
     scrollTimer = undefined;
     pendingScroll = { dx: 0, dy: 0, x: 0, y: 0 };
   };
