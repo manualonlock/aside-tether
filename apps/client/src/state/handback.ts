@@ -20,10 +20,21 @@ export function isPageInput(msg: ClientEvent): boolean {
 
 /**
  * "Hand back" is offered for the session on screen once the user sent input to the page after it
- * last started a run or was opened, and nothing runs now.
+ * last started a run or was opened, also while a run is live (the agent waits on a CAPTCHA/2FA the
+ * user is solving: the bridge steers a live run, resumes a finished one). After a hand back
+ * (`handedBackAt`) it waits for new page input.
  */
-export function handBackOffered(s: { sessionId: string | null | undefined; running: boolean; lastInputAt: number; lastActivity: number }): boolean {
-  return !!s.sessionId && !s.running && s.lastActivity > 0 && s.lastInputAt > s.lastActivity;
+export function handBackOffered(s: { sessionId: string | null | undefined; running: boolean; lastInputAt: number; lastActivity: number; handedBackAt?: number }): boolean {
+  return !!s.sessionId && s.lastActivity > 0 && s.lastInputAt > Math.max(s.lastActivity, s.handedBackAt ?? 0);
+}
+
+/** Longest note sent with Hand back (a short one-line hint for the agent). */
+export const HANDBACK_NOTE_MAX = 200;
+
+/** `agent.handback` params: the note on one line, trimmed and capped; no `note` when empty. */
+export function handBackParams(sessionId: string, note: string): { sessionId: string; note?: string } {
+  const n = note.replace(/\s+/g, ' ').trim().slice(0, HANDBACK_NOTE_MAX).trim();
+  return n ? { sessionId, note: n } : { sessionId };
 }
 
 /** Wraps a request so a second call while one is in flight joins it instead of sending again. */

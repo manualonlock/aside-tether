@@ -4,7 +4,7 @@ import type { BridgeConnection } from '../net/connection.ts';
 import type { RunState } from '../state/agent-events.ts';
 import { LATEST, LATEST_SETTLE_MS, canStop, compose, createSender, groupRuns, openChat, pinFor, recordUntrackedStop, resolveChat, runOutcome, settleSend, showUntrackedStopped, syncUntrackedStop, type ChatSel, type Composer, type SendMode, type UntrackedStop } from '../state/chat.ts';
 import { applyPage, beginLoad, failLoad, reconcile, type HistoryState } from '../state/history.ts';
-import { handBackOffered, singleFlight } from '../state/handback.ts';
+import { HANDBACK_NOTE_MAX, handBackOffered, handBackParams, singleFlight } from '../state/handback.ts';
 import { findModel, profileLabel, type RunPrefs } from '../state/options.ts';
 import { HistoryTurns, ImageViewer, Markdown, UserMessage } from './History.tsx';
 import { RunOptions, RunOptionsSummary } from './RunOptions.tsx';
@@ -34,7 +34,8 @@ interface Props {
 
 /**
  * Agent chat bottom sheet. Collapsing it to `peek` is the "take control" gesture: the canvas
- * underneath is fully interactive. "Hand back" appears once the user actually took control.
+ * underneath is fully interactive. "Hand back" appears once the user actually took control, also
+ * while a run is live, with an optional one-line note for the agent above the composer.
  *
  * What the chat talks to is `composer.sel` (see `ChatSel` in state/chat.ts).
  */
@@ -64,6 +65,10 @@ export function ChatSheet({ conn, events, runState, online, opts, prefs, onPrefs
   const [userStopped, setUserStopped] = useState<ReadonlySet<string>>(new Set());
   /** Untracked sessions this phone stopped (no live local run): show "Stopped." until superseded. */
   const [stoppedSessions, setStoppedSessions] = useState<ReadonlyMap<string, UntrackedStop>>(() => new Map());
+  /** Optional note sent with Hand back. */
+  const [handBackNote, setHandBackNote] = useState('');
+  /** When this phone last handed each session back: Hand back then waits for new page input. */
+  const [handedBack, setHandedBack] = useState<ReadonlyMap<string, number>>(() => new Map());
   const logRef = useRef<HTMLDivElement>(null);
   /** Scroll anchoring: keep the view still when older turns are prepended, else stick to the bottom. */
   const scrollFix = useRef<{ mode: 'bottom' } | { mode: 'keep'; fromBottom: number } | null>(null);
@@ -89,7 +94,7 @@ export function ChatSheet({ conn, events, runState, online, opts, prefs, onPrefs
   const showStopped = showUntrackedStopped(untrackedStop, { lastRunId, lastTurn, running, sessionRuns, userStopped });
   const runningIds = useMemo(() => new Set(runs.filter((r) => !r.done && r.sessionId).map((r) => r.sessionId!)), [runs]);
   const lastActivity = Math.max(opened?.id === sessionId ? opened.at : 0, ...sessionRuns.map((r) => r.startedAt));
-  const showHandBack = handBackOffered({ sessionId, running, lastInputAt, lastActivity });
+  const showHandBack = handBackOffered({ sessionId, running, lastInputAt, lastActivity, handedBackAt: sessionId ? handedBack.get(sessionId) : undefined });
   const refTabs = refs.flatMap((id) => tabs.filter((t) => t.id === id));
 
   // The chat narrows to its own target and then stays there: runs started elsewhere never retarget it.
@@ -185,16 +190,25 @@ export function ChatSheet({ conn, events, runState, online, opts, prefs, onPrefs
   };
 
   // A double tap on Hand back sends one request: the second tap joins the one in flight.
-  const handBackSid = useRef<string | null>(null);
-  const handBackOnce = useMemo(() => singleFlight(() => conn.request('agent.handback', { sessionId: handBackSid.current! })), [conn]);
+  const handBackReq = useRef<{ sessionId: string; note?: string } | null>(null);
+  const handBackOnce = useMemo(() => singleFlight(() => conn.request('agent.handback', handBackReq.current!)), [conn]);
   const handBackSent = useRef<Promise<unknown> | null>(null);
   const handBack = (sid: string) => {
-    handBackSid.current = sid;
+    const note = handBackNote;
+    const at = Date.now();
+    handBackReq.current = handBackParams(sid, note);
     const p = handBackOnce();
     if (p === handBackSent.current) return; // joined the request in flight: its outcome is reported once
     handBackSent.current = p;
-    void call(p);
+    // A failed hand back keeps the note; a sent one clears it (unless edited meanwhile).
+    void call(p).then((ok) => {
+      if (ok === undefined) return;
+      setHandedBack((m) => new Map(m).set(sid, at));
+      setHandBackNote((n) => (n === note ? '' : n));
+    });
   };
+  // The note is for the session it was typed for.
+  useEffect(() => setHandBackNote(''), [sessionId]);
 
   const send = async (mode: SendMode) => {
     const sent = composer;
@@ -367,6 +381,24 @@ export function ChatSheet({ conn, events, runState, online, opts, prefs, onPrefs
           }}
         >
           {isNew && optsOpen && <RunOptions opts={opts} prefs={prefs} onChange={onPrefs} />}
+          {showHandBack && (
+            <input
+              class="handback-note"
+              type="text"
+              value={handBackNote}
+              maxLength={HANDBACK_NOTE_MAX}
+              enterKeyHint="send"
+              aria-label="Note for Hand back"
+              placeholder="Note for Hand back (optional)"
+              onInput={(e) => setHandBackNote((e.target as HTMLInputElement).value)}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter' && !e.isComposing) {
+                  e.preventDefault();
+                  handBack(sessionId!);
+                }
+              }}
+            />
+          )}
           {composer.error && (
             <p class="send-error small" role="alert">
               {composer.error}

@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import type { ClientEvent } from '@beside/protocol';
-import { handBackOffered, isPageInput, singleFlight } from './handback.ts';
+import { HANDBACK_NOTE_MAX, handBackOffered, handBackParams, isPageInput, singleFlight } from './handback.ts';
 
 test('B-014: only input sent to the page counts as interaction', () => {
   assert.equal(isPageInput({ t: 'input.touch', streamId: 1, phase: 'start', points: [] }), true);
@@ -18,7 +18,7 @@ test('B-014: Hand back needs page input after the session last started or was op
   assert.equal(handBackOffered({ ...base, lastInputAt: 0 }), false, 'plain answer, no input');
   assert.equal(handBackOffered({ ...base, lastInputAt: 50 }), false, 'input before the run');
   assert.equal(handBackOffered({ ...base, lastInputAt: 150 }), true, 'input during/after the run');
-  assert.equal(handBackOffered({ ...base, running: true, lastInputAt: 150 }), false);
+  assert.equal(handBackOffered({ ...base, running: true, lastInputAt: 150 }), true, 'G-006: offered during a live run too');
   assert.equal(handBackOffered({ ...base, sessionId: null, lastInputAt: 150 }), false);
   assert.equal(handBackOffered({ ...base, lastActivity: 0, lastInputAt: 150 }), false);
 });
@@ -50,4 +50,28 @@ test('B-014: a failed request frees the single-flight guard', async () => {
   await assert.rejects(once());
   await assert.rejects(once());
   assert.equal(calls, 2);
+});
+
+test('G-006: Hand back is offered while a run is live once the user took over the page', () => {
+  const live = { sessionId: 's', running: true, lastActivity: 100 };
+  assert.equal(handBackOffered({ ...live, lastInputAt: 0 }), false, 'agent running, user only watching');
+  assert.equal(handBackOffered({ ...live, lastInputAt: 50 }), false, 'input before the run started');
+  assert.equal(handBackOffered({ ...live, lastInputAt: 150 }), true, 'user solved a CAPTCHA mid-run');
+  assert.equal(handBackOffered({ ...live, sessionId: null, lastInputAt: 150 }), false, 'run still starting: nothing to hand back to');
+});
+
+test('G-006: after a hand back the control waits for new page input', () => {
+  const s = { sessionId: 's', running: true, lastActivity: 100, lastInputAt: 150 };
+  assert.equal(handBackOffered({ ...s, handedBackAt: 160 }), false, 'handed back after the last input');
+  assert.equal(handBackOffered({ ...s, handedBackAt: 140 }), true, 'more input after the hand back');
+  assert.equal(handBackOffered({ ...s, handedBackAt: 0 }), true);
+});
+
+test('G-006: agent.handback carries the note only when one was typed', () => {
+  assert.deepEqual(handBackParams('s', ''), { sessionId: 's' });
+  assert.deepEqual(handBackParams('s', '   '), { sessionId: 's' });
+  assert.deepEqual(handBackParams('s', '  solved the captcha \n'), { sessionId: 's', note: 'solved the captcha' });
+  assert.deepEqual(handBackParams('s', 'a\nb'), { sessionId: 's', note: 'a b' }, 'one line');
+  assert.equal(handBackParams('s', 'x'.repeat(HANDBACK_NOTE_MAX + 50)).note?.length, HANDBACK_NOTE_MAX);
+  assert.ok(!('note' in handBackParams('s', '')), 'no note key when empty');
 });

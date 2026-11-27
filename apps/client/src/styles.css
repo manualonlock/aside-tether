@@ -277,3 +277,4 @@ a.pill { text-decoration: none; }
 .inline-img { display: block; width: 100%; margin: 6px 0; padding: 0; border-radius: 12px; overflow: hidden; background: var(--panel-2); min-height: 48px; }
 .inline-img img { display: block; width: 100%; height: auto; max-height: 50dvh; object-fit: contain; }
 .composer .send-error { margin: 0 12px; color: var(--bad); }
+.composer .handback-note { height: 36px; padding: 0 14px; border-radius: 18px; border: 1px solid var(--line); background: var(--panel-2); color: var(--text); font: inherit; font-size: 16px; outline: none; } /* 16px: no iOS zoom on focus */
