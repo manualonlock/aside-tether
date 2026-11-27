@@ -13,6 +13,7 @@ import {
   reduceDialogs,
   requestProfile,
   retryAfterClose,
+  sessionAnchor,
   startFor,
   started,
   stopped,
@@ -378,4 +379,58 @@ test('B-031 joining another tab shows a notice when the bridge confirms the join
     release('view.start', { streamId: 1, tabId, joined: true });
     assert.deepEqual(await start, { tabId, showJoinedTabNotice: tabId !== 'A' });
   }
+});
+
+/** Like `heldRequests`, for several `view.start` in flight: replies are released in the order sent. */
+function heldStarts() {
+  const sent: string[] = [];
+  const held: ((data: unknown) => void)[] = [];
+  const ask = ((_t: string, params: { tabId?: string }) => {
+    sent.push(params.tabId!);
+    return new Promise((resolve) => held.push(resolve));
+  }) as Ask;
+  return { ask, sent, release: (i: number) => held[i]!({ streamId: i + 2, tabId: sent[i] }) };
+}
+
+test('P11 M2 B-055: back to the running session while another session\'s attach is pending re-attaches its own tab', async () => {
+  const { ask, sent, release } = heldStarts();
+  let v = streamingTab('dashboard'); // session A runs on Dashboard
+  /** app.tsx `openSession`, same-profile branch. */
+  const open = (anchor: string) => {
+    const tab = sessionAnchor(v, anchor);
+    if (tab === null) return null;
+    v = choose(v, tab, P, true);
+    const gen = v.gen;
+    return startFor(ask, () => v.gen, gen, tab, () => viewport).then((r) => {
+      if (r) v = applied(v, gen, r.tabId, P);
+      return r;
+    });
+  };
+
+  const mail = open('mail'); // session B: its Mail attach is held by the bridge
+  const back = open('dashboard'); // back to A while the stream still shows Dashboard
+  assert.notEqual(back, null, 'the returning session asks for its own tab again');
+  assert.deepEqual(sent, ['mail', 'dashboard']);
+  assert.equal(v.want, 'dashboard');
+
+  // The bridge attaches in the order asked: Mail first, then Dashboard.
+  release(0);
+  assert.equal(await mail, null, 'the older attach no longer counts');
+  v = started(v, 'mail', P);
+  release(1);
+  assert.equal((await back)?.tabId, 'dashboard');
+  v = started(v, 'dashboard', P);
+  assert.deepEqual([v.want, v.streaming], ['dashboard', 'dashboard']);
+});
+
+test('P11 M2 B-055: a session anchor is attached unless it is already the wanted tab', () => {
+  const v = streamingTab('dashboard');
+  assert.equal(sessionAnchor(v, 'dashboard'), null, 'already wanted and streamed');
+  assert.equal(sessionAnchor(v, 'mail'), 'mail');
+  assert.equal(sessionAnchor(v, undefined), null, 'a session without a tab leaves the stream alone');
+  const pending = choose(v, 'mail', P, true); // Mail asked for, Dashboard still on screen
+  assert.equal(sessionAnchor(pending, 'mail'), null, 'its attach is already under way');
+  assert.equal(sessionAnchor(pending, 'dashboard'), 'dashboard');
+  const gone = failed(stopped(pending), pending.gen, 'not_found', 'mail', P).view; // the wanted tab is gone
+  assert.equal(sessionAnchor(gone, 'mail'), 'mail', 'a tab the user has to pick is tried again');
 });

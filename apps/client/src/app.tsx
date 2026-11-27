@@ -5,7 +5,7 @@ import { appendAgentEvent, applyAgentState, type RunState } from './state/agent-
 import { useAgentOptions, useRunPrefs } from './state/options.ts';
 import { caughtUp, noSwitch, passingThrough, sessionProfilePlan, switchTo, type ProfileSwitches } from './state/profile.ts';
 import { tokenFromHash } from './state/token.ts';
-import { afterActivate, applied, autoStart, bump, choose, failed, initialView, profileSeen, reduceDialogs, retryAfterClose, startFor, started, stopped, switchRefused, type StartKind, type ViewIntent } from './state/view.ts';
+import { afterActivate, applied, autoStart, bump, choose, failed, initialView, profileSeen, reduceDialogs, retryAfterClose, sessionAnchor, startFor, started, stopped, switchRefused, type StartKind, type ViewIntent } from './state/view.ts';
 import { ChatSheet } from './ui/ChatSheet.tsx';
 import { DialogModal } from './ui/DialogModal.tsx';
 import { PairScreen } from './ui/PairScreen.tsx';
@@ -282,9 +282,12 @@ function Remote({ token, onUnauthorized }: { token: string; onUnauthorized: () =
     if (s.profileId && sessionProfilePlan(s.profileId, switches.current, profileRef.current) === 'switch') {
       setPrefs({ profileId: s.profileId });
       await switchProfile(s.profileId, s.anchorTargetId ?? null, true);
-    } else if (s.anchorTargetId && s.anchorTargetId !== streamTab) {
-      setView(choose(view.current, s.anchorTargetId, profileRef.current, true));
-      await startView(s.anchorTargetId);
+    } else {
+      // Judged against the tab asked for last, not the one on screen: another session's pending attach must not win.
+      const tab = sessionAnchor(view.current, s.anchorTargetId);
+      if (tab === null) return;
+      setView(choose(view.current, tab, profileRef.current, true));
+      await startView(tab);
     }
   };
 

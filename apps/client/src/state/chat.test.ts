@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import type { AgentEvent } from '@beside/protocol';
-import { LATEST, compose, createSender, groupRuns, pinFor, resolveChat, settleSend, type ChatSel, type Composer, type SendMode, type Sendable } from './chat.ts';
+import { LATEST, compose, createSender, groupRuns, openChat, pinFor, resolveChat, settleSend, type ChatSel, type Composer, type SendMode, type Sendable } from './chat.ts';
 
 let clock = 0;
 const ev = (runId: string, kind: AgentEvent['kind'], sessionId?: string): AgentEvent => ({
@@ -39,6 +39,10 @@ function phone(sel: ChatSel = LATEST) {
     },
     openPicker() {
       p.c = compose(p.c, p.runs);
+    },
+    /** Opening a session from the list, or "New session" (ChatSheet `setSel`). */
+    open(to: ChatSel) {
+      p.c = openChat(p.c, to, p.runs);
     },
     /** The pin effect, once it fires. */
     pin() {
@@ -336,4 +340,90 @@ test('M6 B-003 (review a1): a bound run that ended without a session id is still
   p.type('try again');
   await p.submit();
   assert.deepEqual(p.requests.map((r) => r.kind), ['new']);
+});
+
+const A: ChatSel = { kind: 'session', id: 'A' };
+const B: ChatSel = { kind: 'session', id: 'B' };
+
+test('P11 M1 B-054: a draft and its @tab refs stay with the session they were typed for', async () => {
+  const p = phone(A);
+  p.events = [ev('a', 'started', 'A')]; // A is running
+  p.type('Only for A', ['tab-mail']);
+
+  p.open(B);
+  assert.equal(p.c.draft, '', 'B opens with an empty composer');
+  assert.deepEqual(p.c.refs, []);
+  assert.equal(p.view.sessionId, 'B');
+
+  // Enter in B with the empty composer sends nothing.
+  assert.deepEqual(await p.submit(), { status: 'none' });
+  assert.equal(p.requests.length, 0);
+
+  p.open(A);
+  assert.equal(p.c.draft, 'Only for A', 'back in A its draft is restored');
+  assert.deepEqual(p.c.refs, ['tab-mail']);
+  await p.submit();
+  assert.deepEqual(p.requests, [{ kind: 'steer', sessionId: 'A', prompt: 'Only for A', tabRefs: ['tab-mail'] }]);
+});
+
+test('P11 M1 B-054: each session and the New-session composer keep their own draft', async () => {
+  const p = phone(A);
+  p.type('for A', ['tab-1']);
+  p.open(B);
+  p.type('for B');
+  p.open({ kind: 'new' });
+  assert.equal(p.c.draft, '');
+  p.type('a new task', ['tab-2']);
+  p.open(A);
+  assert.deepEqual([p.c.draft, p.c.refs], ['for A', ['tab-1']]);
+  p.open(B);
+  assert.deepEqual([p.c.draft, p.c.refs], ['for B', []]);
+  await p.submit();
+  assert.deepEqual(p.requests, [{ kind: 'resume', sessionId: 'B', prompt: 'for B', tabRefs: undefined }]);
+  p.open({ kind: 'new' });
+  assert.deepEqual([p.c.draft, p.c.refs], ['a new task', ['tab-2']]);
+  p.open(B);
+  assert.equal(p.c.draft, '', 'the draft B already sent does not come back');
+});
+
+test('P11 M1 B-054: opening the session that is already open keeps its draft; a send error stays with its chat', async () => {
+  const p = phone(A);
+  p.type('still typing');
+  p.reply = async () => {
+    throw new Error('connection lost');
+  };
+  await p.submit();
+  assert.equal(p.c.error, 'connection lost');
+  p.open({ kind: 'session', id: 'A' });
+  assert.equal(p.c.draft, 'still typing');
+  p.open(B);
+  assert.equal(p.c.error, undefined);
+  assert.equal(p.c.draft, '');
+});
+
+test('P11 M1 B-054: a draft typed while the run had no session id yet is found under its session', () => {
+  const p = phone({ kind: 'run', runId: 'own' });
+  p.events = [ev('own', 'started')];
+  p.type('next step for my run');
+  p.open(B);
+  assert.equal(p.c.draft, '');
+  p.events = [...p.events, ev('own', 'log', 'SO')]; // the id arrived while B was open
+  p.open({ kind: 'session', id: 'SO' });
+  assert.equal(p.c.draft, 'next step for my run');
+});
+
+test('P11 M1 B-054: a draft sent from A and left before the reply is not restored (and re-sent) when A is reopened', async () => {
+  const p = phone(A);
+  p.type('send once', ['tab-1']);
+  let reply!: (r: { runId?: string }) => void;
+  p.reply = () => new Promise((resolve) => (reply = resolve));
+  const sending = p.submit();
+  p.open(B); // the user leaves A while its request is in flight
+  p.type('for B');
+  reply({ runId: 'r1' });
+  await sending;
+  assert.equal(p.c.draft, 'for B', "B's draft is not cleared by A's send");
+  p.open(A);
+  assert.equal(p.c.draft, '');
+  assert.deepEqual(p.c.refs, []);
 });

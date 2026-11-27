@@ -32,6 +32,18 @@ export function choose(v: ViewIntent, tabId: string | null, profile: string | nu
   return { ...v, want: tabId, profile, soft, needsPick: false, gen: v.gen + 1 };
 }
 
+/**
+ * Opening a session on the profile the bridge is on: the anchor tab to attach, or null when there
+ * is nothing to do. Judged against the tab this phone asked for last, not the one on screen: while
+ * another session's attach is still on its way, coming back asks for this session's tab again, and
+ * that newer choice outnumbers the pending one (`gen`). A tab that is already wanted is not asked
+ * for twice, unless it was found gone and the user has to pick.
+ */
+export function sessionAnchor(v: ViewIntent, anchor: string | undefined): string | null {
+  if (!anchor) return null;
+  return anchor === v.want && !v.needsPick ? null : anchor;
+}
+
 /** The user started something whose tab id is not known yet (New tab): older replies no longer count. */
 export function bump(v: ViewIntent): ViewIntent {
   return { ...v, gen: v.gen + 1 };

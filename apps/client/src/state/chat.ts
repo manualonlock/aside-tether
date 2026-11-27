@@ -135,6 +135,41 @@ export interface Composer {
   refs: string[];
   /** The bridge rejected the last send (shown inline; the draft stays). */
   error?: string;
+  /** Unsent drafts of the chats that were left (see `openChat`). In memory only. */
+  stash?: readonly Stashed[];
+}
+
+/** An unsent draft and its @tab refs, with the selection they were typed for. */
+export interface Stashed {
+  sel: ChatSel;
+  draft: string;
+  refs: string[];
+}
+
+/** Which chat a draft belongs to: its session, a run still waiting for its session id, or the new-session composer. */
+function draftKey(sel: ChatSel, runs: RunLike[]): string {
+  if (sel.kind === 'latest') return draftKey(latestTarget(runs), runs);
+  if (sel.kind === 'new') return 'new';
+  if (sel.kind === 'session') return `s:${sel.id}`;
+  const own = runs.find((r) => r.runId === sel.runId);
+  if (own?.sessionId) return `s:${own.sessionId}`;
+  return sel.ended || own?.done ? 'new' : `r:${sel.runId}`;
+}
+
+/**
+ * The user explicitly opened another chat (a session from the list, New session). The draft and
+ * @tab refs belong to the chat they were typed for: they are put aside for it, and the opened chat
+ * shows its own (or an empty composer). Opening the chat that is already open keeps them.
+ */
+export function openChat(c: Composer, to: ChatSel, runs: RunLike[]): Composer {
+  const from = draftKey(c.sel, runs);
+  const key = draftKey(to, runs);
+  if (from === key) return { ...c, sel: to, error: undefined };
+  // Keys are read now: a draft typed for a run is found under the session it has become since.
+  const kept = (c.stash ?? []).filter((e) => draftKey(e.sel, runs) !== from);
+  if (c.draft || c.refs.length) kept.push({ sel: c.sel, draft: c.draft, refs: c.refs });
+  const own = kept.findLast((e) => draftKey(e.sel, runs) === key);
+  return { sel: to, draft: own?.draft ?? '', refs: own?.refs ?? [], stash: kept.filter((e) => draftKey(e.sel, runs) !== key) };
 }
 
 /**
@@ -161,7 +196,7 @@ export function pinFor(c: Composer, runs: RunLike[]): { to: ChatSel; settle: boo
  * that arrives afterwards, even inside the settle window, cannot take the draft.
  */
 export function compose(c: Composer, seen: RunLike[], patch: { draft?: string; refs?: string[] } = {}): Composer {
-  return { sel: c.sel.kind === 'latest' ? latestTarget(seen) : c.sel, draft: patch.draft ?? c.draft, refs: patch.refs ?? c.refs, error: c.error };
+  return { sel: c.sel.kind === 'latest' ? latestTarget(seen) : c.sel, draft: patch.draft ?? c.draft, refs: patch.refs ?? c.refs, error: c.error, stash: c.stash };
 }
 
 /** Bind to the run this chat started, unless the user moved to another conversation meanwhile. */
@@ -224,14 +259,21 @@ export function createSender() {
 /**
  * Composer state after a submit. A request that succeeded clears the draft and refs that were sent
  * (unless edited meanwhile) and binds a new-session chat to its run; one the bridge rejected keeps
- * them and records its error for the chat it was sent from.
+ * them and records its error for the chat it was sent from. When the user opened another chat
+ * before the reply, the sent draft is the one put aside for the chat it was sent from: that one is
+ * cleared, and the draft on screen is left alone.
  */
 export function settleSend(cur: Composer, sent: Composer, res: SendResult): Composer {
   if (res.status === 'failed') return cur.sel === sent.sel ? { ...cur, error: res.error.message } : cur;
   if (res.status !== 'sent') return cur;
+  const here = cur.sel === sent.sel;
+  const stash = cur.stash
+    ?.map((e) => (e.sel === sent.sel ? { sel: e.sel, draft: e.draft === sent.draft ? '' : e.draft, refs: e.refs === sent.refs ? [] : e.refs } : e))
+    .filter((e) => e.draft || e.refs.length);
   return {
     sel: res.kind === 'new' && res.runId ? afterRunStarted(cur.sel, sent.sel, res.runId) : cur.sel,
-    draft: cur.draft === sent.draft ? '' : cur.draft,
-    refs: cur.refs === sent.refs ? [] : cur.refs,
+    draft: here && cur.draft === sent.draft ? '' : cur.draft,
+    refs: here && cur.refs === sent.refs ? [] : cur.refs,
+    stash,
   };
 }

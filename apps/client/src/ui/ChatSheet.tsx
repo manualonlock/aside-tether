@@ -2,7 +2,7 @@ import type { AgentEvent, AgentOptions, AgentSessionSummary, HistoryImage, RunMe
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'preact/hooks';
 import type { BridgeConnection } from '../net/connection.ts';
 import type { RunState } from '../state/agent-events.ts';
-import { LATEST, LATEST_SETTLE_MS, canStop, compose, createSender, groupRuns, pinFor, resolveChat, runOutcome, settleSend, type ChatSel, type Composer, type SendMode } from '../state/chat.ts';
+import { LATEST, LATEST_SETTLE_MS, canStop, compose, createSender, groupRuns, openChat, pinFor, resolveChat, runOutcome, settleSend, type ChatSel, type Composer, type SendMode } from '../state/chat.ts';
 import { applyPage, beginLoad, failLoad, reconcile, type HistoryState } from '../state/history.ts';
 import { handBackOffered, singleFlight } from '../state/handback.ts';
 import { findModel, profileLabel, type RunPrefs } from '../state/options.ts';
@@ -50,7 +50,8 @@ export function ChatSheet({ conn, events, runState, online, opts, prefs, onPrefs
     setComposer((c) => compose(c, runs));
     setPicking(true);
   };
-  const setSel = (sel: ChatSel) => setComposer((c) => ({ ...c, sel, error: undefined }));
+  // Opening another chat puts the unsent draft and refs aside for the chat they were typed for (see `openChat`).
+  const setSel = (sel: ChatSel) => setComposer((c) => openChat(c, sel, runs));
   const sender = useMemo(createSender, []);
   /** A send is in flight (mirrors `sender.busy` for rendering). */
   const [busy, setBusy] = useState(false);
