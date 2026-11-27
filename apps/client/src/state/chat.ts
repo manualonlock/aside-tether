@@ -75,6 +75,74 @@ export function runOutcome(r: Pick<Run, 'runId' | 'done' | 'failed' | 'stopped' 
 }
 
 /**
+ * Snapshot recorded when `agent.stop` succeeds on a session with no live local run on this phone
+ * (e.g. a run started outside this bridge). Drives the neutral "Stopped." bubble until a new run
+ * starts or the transcript brings an answer for the stopped turn.
+ */
+export interface UntrackedStop {
+  lastRunId: string | null;
+  lastTurnIndex: number | null;
+  lastTurnAnswered: boolean;
+  /** True once the session was seen not running, so a later `running: true` means a new run. */
+  seenIdle: boolean;
+}
+
+export interface UntrackedStopSnap {
+  lastRunId: string | null;
+  lastTurn: { index: number; answer: string | null; startedAt: number } | null;
+  running: boolean;
+}
+
+export function recordUntrackedStop(
+  stops: ReadonlyMap<string, UntrackedStop>,
+  sessionId: string,
+  snap: UntrackedStopSnap,
+): ReadonlyMap<string, UntrackedStop> {
+  const next = new Map(stops);
+  next.set(sessionId, {
+    lastRunId: snap.lastRunId,
+    lastTurnIndex: snap.lastTurn?.index ?? null,
+    lastTurnAnswered: snap.lastTurn !== null && snap.lastTurn.answer !== null,
+    seenIdle: !snap.running,
+  });
+  return next;
+}
+
+/** Reconcile an untracked-stop record against new session state; returns `null` once superseded. */
+export function syncUntrackedStop(entry: UntrackedStop, snap: UntrackedStopSnap): UntrackedStop | null {
+  if (snap.lastRunId !== entry.lastRunId) return null;
+  if (snap.running) return entry.seenIdle ? null : entry;
+  if (snap.lastTurn && snap.lastTurn.answer !== null) {
+    const newerTurn = entry.lastTurnIndex === null || snap.lastTurn.index > entry.lastTurnIndex;
+    const newlyAnswered = snap.lastTurn.index === entry.lastTurnIndex && !entry.lastTurnAnswered;
+    if (newerTurn || newlyAnswered) return null;
+  }
+  return entry.seenIdle ? entry : { ...entry, seenIdle: true };
+}
+
+/** Whether to render the standalone "Stopped." bubble for an untracked session stopped by this phone. */
+export function showUntrackedStopped(
+  entry: UntrackedStop | undefined,
+  ctx: UntrackedStopSnap & {
+    sessionRuns: readonly Pick<Run, 'runId' | 'done' | 'failed' | 'stopped' | 'answer' | 'startedAt' | 'doneAt'>[];
+    userStopped?: ReadonlySet<string>;
+  },
+): boolean {
+  if (!entry || ctx.running) return false;
+  if (syncUntrackedStop(entry, ctx) === null) return false;
+  const lastRun = ctx.sessionRuns[ctx.sessionRuns.length - 1];
+  if (
+    lastRun &&
+    runOutcome(lastRun, ctx.userStopped) === 'stopped' &&
+    !lastRun.answer &&
+    (!ctx.lastTurn || ctx.lastTurn.startedAt <= (lastRun.doneAt ?? lastRun.startedAt))
+  ) {
+    return false;
+  }
+  return true;
+}
+
+/**
  * What the open chat talks to.
  * `latest`: nothing chosen yet; adopts the newest run once, then stays on it (see `pinFor`, `compose`).
  * `new`: composing a new session. `session`: a session id.

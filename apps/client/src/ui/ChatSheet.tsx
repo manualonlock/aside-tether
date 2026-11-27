@@ -2,7 +2,7 @@ import type { AgentEvent, AgentOptions, AgentSessionSummary, HistoryImage, RunMe
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'preact/hooks';
 import type { BridgeConnection } from '../net/connection.ts';
 import type { RunState } from '../state/agent-events.ts';
-import { LATEST, LATEST_SETTLE_MS, canStop, compose, createSender, groupRuns, openChat, pinFor, resolveChat, runOutcome, settleSend, type ChatSel, type Composer, type SendMode } from '../state/chat.ts';
+import { LATEST, LATEST_SETTLE_MS, canStop, compose, createSender, groupRuns, openChat, pinFor, recordUntrackedStop, resolveChat, runOutcome, settleSend, showUntrackedStopped, syncUntrackedStop, type ChatSel, type Composer, type SendMode, type UntrackedStop } from '../state/chat.ts';
 import { applyPage, beginLoad, failLoad, reconcile, type HistoryState } from '../state/history.ts';
 import { handBackOffered, singleFlight } from '../state/handback.ts';
 import { findModel, profileLabel, type RunPrefs } from '../state/options.ts';
@@ -62,6 +62,8 @@ export function ChatSheet({ conn, events, runState, online, opts, prefs, onPrefs
   const [viewing, setViewing] = useState<HistoryImage | null>(null);
   /** Runs this phone pressed Stop on: they end as "Stopped.", not as a failure. */
   const [userStopped, setUserStopped] = useState<ReadonlySet<string>>(new Set());
+  /** Untracked sessions this phone stopped (no live local run): show "Stopped." until superseded. */
+  const [stoppedSessions, setStoppedSessions] = useState<ReadonlyMap<string, UntrackedStop>>(() => new Map());
   const logRef = useRef<HTMLDivElement>(null);
   /** Scroll anchoring: keep the view still when older turns are prepended, else stick to the bottom. */
   const scrollFix = useRef<{ mode: 'bottom' } | { mode: 'keep'; fromBottom: number } | null>(null);
@@ -77,8 +79,14 @@ export function ChatSheet({ conn, events, runState, online, opts, prefs, onPrefs
   /** The session on screen now, read after an `await` (late replies for another session are dropped). */
   const shownSession = useRef(sessionId);
   shownSession.current = sessionId;
+  const stopSnap = useRef({ runs, live, history });
+  stopSnap.current = { runs, live, history };
   // Each transcript turn or live run once: a finished run gives way to its transcript turn (see `reconcile`).
   const items = reconcile(hist, sessionRuns);
+  const lastRunId = sessionRuns[sessionRuns.length - 1]?.runId ?? null;
+  const lastTurn = hist?.turns[hist.turns.length - 1] ?? null;
+  const untrackedStop = sessionId ? stoppedSessions.get(sessionId) : undefined;
+  const showStopped = showUntrackedStopped(untrackedStop, { lastRunId, lastTurn, running, sessionRuns, userStopped });
   const runningIds = useMemo(() => new Set(runs.filter((r) => !r.done && r.sessionId).map((r) => r.sessionId!)), [runs]);
   const lastActivity = Math.max(opened?.id === sessionId ? opened.at : 0, ...sessionRuns.map((r) => r.startedAt));
   const showHandBack = handBackOffered({ sessionId, running, lastInputAt, lastActivity });
@@ -146,6 +154,18 @@ export function ChatSheet({ conn, events, runState, online, opts, prefs, onPrefs
     const t = setTimeout(() => void loadHistory(prev, false), 800); // let Aside flush messages.jsonl
     return () => clearTimeout(t);
   }, [untracked, sessionId]);
+
+  useEffect(() => {
+    if (!sessionId || !untrackedStop) return;
+    const next = syncUntrackedStop(untrackedStop, { lastRunId, lastTurn, running });
+    if (next === untrackedStop) return;
+    setStoppedSessions((m) => {
+      const copy = new Map(m);
+      if (next) copy.set(sessionId, next);
+      else copy.delete(sessionId);
+      return copy;
+    });
+  }, [sessionId, untrackedStop, lastRunId, lastTurn, running]);
 
   useLayoutEffect(() => {
     const el = logRef.current;
@@ -253,8 +273,27 @@ export function ChatSheet({ conn, events, runState, online, opts, prefs, onPrefs
               class="pill small danger"
               onPointerDown={stop}
               onClick={() => {
-                setUserStopped((s) => new Set([...s, ...sessionRuns.filter((r) => !r.done).map((r) => r.runId)]));
-                void call(conn.request('agent.stop', { sessionId: sessionId! }));
+                const sid = sessionId!;
+                const liveLocal = sessionRuns.filter((r) => !r.done).map((r) => r.runId);
+                if (liveLocal.length) {
+                  setUserStopped((s) => new Set([...s, ...liveLocal]));
+                  void call(conn.request('agent.stop', { sessionId: sid }));
+                  return;
+                }
+                void call(conn.request('agent.stop', { sessionId: sid })).then((ok) => {
+                  if (ok === undefined) return;
+                  const snap = stopSnap.current;
+                  const sidRuns = snap.runs.filter((r) => r.sessionId === sid);
+                  const sidRunning = sidRuns.some((r) => !r.done) || !!snap.live?.has(sid);
+                  const sidHist = snap.history?.sessionId === sid ? snap.history : null;
+                  setStoppedSessions((m) =>
+                    recordUntrackedStop(m, sid, {
+                      lastRunId: sidRuns[sidRuns.length - 1]?.runId ?? null,
+                      lastTurn: sidHist?.turns[sidHist.turns.length - 1] ?? null,
+                      running: sidRunning,
+                    }),
+                  );
+                });
               }}
             >
               Stop
@@ -308,6 +347,7 @@ export function ChatSheet({ conn, events, runState, online, opts, prefs, onPrefs
               </article>
             );
           })}
+          {showStopped && <p class="bubble agent muted">Stopped.</p>}
           {isNew && !optsOpen && <p class="muted small center">New session in {profileLabel(opts, prefs.profileId) || 'the default profile'}.</p>}
         </div>
       )}
