@@ -1,6 +1,6 @@
 import type { PageState } from '@aside-tether/protocol';
-import { useEffect, useState } from 'preact/hooks';
-import { navButtons, navLoading, navSettled, navStarted, settleNav, shownUrl, submitNav, type PendingNav } from '../state/url-bar.ts';
+import { useEffect, useRef, useState } from 'preact/hooks';
+import { barLabel, navButtons, navLoading, navSettled, navStarted, settleNav, shownUrl, submitNav, type PendingNav } from '../state/url-bar.ts';
 import { preserveKeyboardFocus } from '../viewport/keyboard-toggle.ts';
 import { IconBack, IconForward, IconKeyboard, IconReload, IconSettings } from './icons.tsx';
 
@@ -19,6 +19,7 @@ interface Props {
 export function TopBar({ page, tabCount, status, keyboardOpen, onNav, onTabs, onSettings, onKeyboard }: Props) {
   const [url, setUrl] = useState(page?.url ?? '');
   const [editing, setEditing] = useState(false);
+  const inputRef = useRef<HTMLInputElement>(null);
   // A submitted address stays in the bar until its navigation completes or fails.
   const [pending, setPending] = useState<PendingNav | null>(null);
   useEffect(() => {
@@ -33,7 +34,7 @@ export function TopBar({ page, tabCount, status, keyboardOpen, onNav, onTabs, on
   };
 
   return (
-    <header class="topbar">
+    <header class={`topbar${editing ? ' editing' : ''}`}>
       <button class="icon" aria-label="Back" disabled={!can.back} onClick={() => void nav('back')}>
         <IconBack />
       </button>
@@ -56,13 +57,14 @@ export function TopBar({ page, tabCount, status, keyboardOpen, onNav, onTabs, on
         <span class={`dot ${status.tone}`} title={status.label} />
         <input
           name="u"
-          value={editing ? url : prettyUrl(url)}
+          ref={inputRef}
+          value={editing ? url : barLabel(url)}
           inputMode="url"
           enterKeyHint="go"
           autocapitalize="off"
           autocomplete="off"
           spellcheck={false}
-          placeholder="Search or enter URL"
+          placeholder={editing ? 'Search or enter URL' : 'Search'}
           onFocus={(e) => {
             setEditing(true);
             requestAnimationFrame(() => (e.target as HTMLInputElement).select());
@@ -71,6 +73,12 @@ export function TopBar({ page, tabCount, status, keyboardOpen, onNav, onTabs, on
           onInput={(e) => setUrl((e.target as HTMLInputElement).value)}
         />
       </form>
+      {editing && (
+        // Keeps focus until the click (iOS does not move focus to a tapped button), then blurs on purpose.
+        <button type="button" class="url-cancel" onPointerDown={(e) => e.preventDefault()} onMouseDown={(e) => e.preventDefault()} onClick={() => inputRef.current?.blur()}>
+          Cancel
+        </button>
+      )}
       <button class="icon" aria-label="Reload" onClick={() => void nav('reload')}>
         <IconReload size={19} />
       </button>
@@ -93,8 +101,4 @@ export function TopBar({ page, tabCount, status, keyboardOpen, onNav, onTabs, on
       {navLoading(inFlight, page) && <div class="nav-progress" role="progressbar" aria-label="Loading page" />}
     </header>
   );
-}
-
-function prettyUrl(u: string): string {
-  return u.replace(/^https?:\/\/(www\.)?/, '').replace(/\/$/, '');
 }

@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { settleNav, shownUrl, submitNav } from './url-bar.ts';
+import { barLabel, settleNav, shownUrl, submitNav } from './url-bar.ts';
 
 test('B-027: after Enter the URL bar keeps the submitted URL while navigation is pending', () => {
   const p = submitNav('https://example.org/?t5=1');
@@ -37,4 +37,13 @@ test('G-010: the top bar shows loading while any navigation request is pending o
   assert.equal(navSettled(0), 0, 'never below zero');
   assert.equal(navLoading(0, { loading: true }), true, 'the page itself is loading (CDP frame events)');
   assert.equal(navLoading(0, null), false);
+});
+
+test('the address bar at rest shows just the site', () => {
+  assert.equal(barLabel('https://www.github.com/nshift/aside/pull/12?tab=files'), 'github.com');
+  assert.equal(barLabel('https://teams.cloud.microsoft/v2/'), 'teams.cloud.microsoft');
+  assert.equal(barLabel('http://127.0.0.1:8793/x'), '127.0.0.1');
+  assert.equal(barLabel('about:blank'), 'about:blank');
+  assert.equal(barLabel('cats with hats'), 'cats with hats', 'a search on its way');
+  assert.equal(barLabel(''), '');
 });

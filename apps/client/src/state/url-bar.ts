@@ -33,3 +33,17 @@ export const navSettled = (inFlight: number): number => Math.max(0, inFlight - 1
 export function navLoading(inFlight: number, page: { loading: boolean } | null): boolean {
   return inFlight > 0 || !!page?.loading;
 }
+
+/**
+ * The address bar at rest is narrow: it shows just the site ("github.com"), like Safari. Anything
+ * that is not an http(s) address (about:blank, a search still on its way) is shown as typed.
+ */
+export function barLabel(url: string): string {
+  const u = url.trim();
+  if (!/^https?:\/\//i.test(u)) return u;
+  try {
+    return new URL(u).hostname.replace(/^www\./, '');
+  } catch {
+    return u.replace(/^https?:\/\/(www\.)?/i, '');
+  }
+}

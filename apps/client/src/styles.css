@@ -104,6 +104,18 @@ svg { display: block; flex: none; }
 .url { flex: 1; display: flex; align-items: center; gap: 8px; height: 40px; padding: 0 12px; margin: 0 2px; background: var(--raised); border: 1px solid var(--line); border-radius: 13px; min-width: 0; box-shadow: var(--shadow); }
 .url:focus-within { border-color: color-mix(in srgb, var(--accent) 45%, var(--line)); }
 .url input { flex: 1; min-width: 0; border: 0; outline: 0; background: none; font-size: 16px; font-weight: 400; letter-spacing: -0.005em; }
+/* At rest the field is narrow: a long site name fades out at the edge instead of being cut mid-letter. */
+.topbar:not(.editing) .url input { -webkit-mask-image: linear-gradient(to right, #000 calc(100% - 18px), transparent); mask-image: linear-gradient(to right, #000 calc(100% - 18px), transparent); }
+/* Typing an address: the field takes the whole bar; Cancel (or a tap anywhere else) puts the buttons back. */
+.topbar.editing > .icon { display: none; }
+/* Room for the site name on a narrow phone: slimmer buttons, slightly smaller text at rest (16px while typing: no iOS zoom). */
+@media (max-width: 420px) {
+  .topbar > .icon { min-width: 36px; }
+  .topbar:not(.editing) .url { padding: 0 10px; gap: 7px; }
+  .topbar:not(.editing) .url input { font-size: 15px; }
+}
+.topbar.editing .url { margin-left: 4px; }
+.url-cancel { height: 40px; padding: 0 8px 0 6px; color: var(--accent); font-weight: 400; flex: none; animation: overlay-in 120ms ease both; }
 .dot { width: 7px; height: 7px; border-radius: 50%; flex: none; }
 .dot.ok { background: var(--ok); }
 .dot.warn { background: var(--warn); }
