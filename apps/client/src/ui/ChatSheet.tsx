@@ -5,6 +5,7 @@ import type { RunState } from '../state/agent-events.ts';
 import { LATEST, LATEST_SETTLE_MS, canStop, compose, createSender, groupRuns, openChat, pinFor, recordUntrackedStop, resolveChat, runOutcome, settleSend, showUntrackedStopped, syncUntrackedStop, type ChatSel, type Composer, type SendMode, type Sendable, type UntrackedStop } from '../state/chat.ts';
 import { applyPage, beginLoad, failLoad, reconcile, type HistoryState } from '../state/history.ts';
 import { HANDBACK_NOTE_MAX, handBackOffered, handBackParams, singleFlight } from '../state/handback.ts';
+import { beginStop, isStopping, nextStopExpiry, pruneStops, settleStop, type PendingStops } from '../state/stopping.ts';
 import { findModel, profileLabel, type RunPrefs } from '../state/options.ts';
 import { addReceipt, liveReceipts, liveRunOf, receiptsFor, type Receipt } from '../state/receipts.ts';
 import { HistoryTurns, ImageViewer, Markdown, UserMessage } from './History.tsx';
@@ -72,6 +73,10 @@ export function ChatSheet({ conn, events, runState, online, opts, prefs, onPrefs
   const [handedBack, setHandedBack] = useState<ReadonlyMap<string, number>>(() => new Map());
   /** Sent steers and queued messages, echoed in their live run card until it ends. */
   const [receipts, setReceipts] = useState<readonly Receipt[]>([]);
+  /** Stop presses waiting for the bridge to confirm: their button shows "Stopping…" (see state/stopping.ts). */
+  const [stops, setStops] = useState<PendingStops>(() => new Map());
+  /** Bumped when an acknowledged stop times out, to re-render its button. */
+  const [stopTick, setStopTick] = useState(0);
   const logRef = useRef<HTMLDivElement>(null);
   /** Scroll anchoring: keep the view still when older turns are prepended, else stick to the bottom. */
   const scrollFix = useRef<{ mode: 'bottom' } | { mode: 'keep'; fromBottom: number } | null>(null);
@@ -97,6 +102,7 @@ export function ChatSheet({ conn, events, runState, online, opts, prefs, onPrefs
   const showStopped = showUntrackedStopped(untrackedStop, { lastRunId, lastTurn, running, sessionRuns, userStopped });
   const runningIds = useMemo(() => new Set(runs.filter((r) => !r.done && r.sessionId).map((r) => r.sessionId!)), [runs]);
   const lastActivity = Math.max(opened?.id === sessionId ? opened.at : 0, ...sessionRuns.map((r) => r.startedAt));
+  const stopping = isStopping(stops, sessionId, running, Date.now());
   const showHandBack = handBackOffered({ sessionId, running, lastInputAt, lastActivity, handedBackAt: sessionId ? handedBack.get(sessionId) : undefined });
   const refTabs = refs.flatMap((id) => tabs.filter((t) => t.id === id));
   const shownReceipts = liveReceipts(receipts, runs, live);
@@ -177,6 +183,16 @@ export function ChatSheet({ conn, events, runState, online, opts, prefs, onPrefs
     });
   }, [sessionId, untrackedStop, lastRunId, lastTurn, running]);
 
+  // A pending stop ends once its session no longer runs (or it timed out after the bridge's ok).
+  useEffect(() => {
+    const now = Date.now();
+    setStops((m) => pruneStops(m, (sid) => !!live?.has(sid) || runningIds.has(sid), now));
+    const wait = nextStopExpiry(stops, now);
+    if (wait === null) return;
+    const t = setTimeout(() => setStopTick((n) => n + 1), wait + 1);
+    return () => clearTimeout(t);
+  }, [live, runningIds, stops, stopTick]);
+
   useLayoutEffect(() => {
     const el = logRef.current;
     const fix = scrollFix.current;
@@ -192,6 +208,15 @@ export function ChatSheet({ conn, events, runState, online, opts, prefs, onPrefs
       onError((e as Error).message);
       return undefined;
     }
+  };
+
+  /** Sends `agent.stop` and tracks it as pending until the bridge confirms or rejects it. */
+  const requestStop = (sid: string) => {
+    setStops((m) => beginStop(m, sid, Date.now()));
+    return call(conn.request('agent.stop', { sessionId: sid })).then((ok) => {
+      setStops((m) => settleStop(m, sid, ok !== undefined, Date.now()));
+      return ok;
+    });
   };
 
   // A double tap on Hand back sends one request: the second tap joins the one in flight.
@@ -293,20 +318,22 @@ export function ChatSheet({ conn, events, runState, online, opts, prefs, onPrefs
           )}
           {view === 'chat' && canStop(chat) && (
             <button
-              class="pill small danger"
+              class={`pill small ${stopping ? 'ghost' : 'danger'}`}
+              disabled={stopping}
+              aria-busy={stopping}
               onPointerDown={stop}
               onClick={() => {
                 const sid = sessionId!;
                 const liveLocal = sessionRuns.filter((r) => !r.done).map((r) => r.runId);
                 if (liveLocal.length) {
                   setUserStopped((s) => new Set([...s, ...liveLocal]));
-                  void call(conn.request('agent.stop', { sessionId: sid }));
+                  void requestStop(sid);
                   return;
                 }
                 const beforeRun = sessionRuns[sessionRuns.length - 1] ?? null;
                 const beforeLastRunId = beforeRun?.runId ?? null;
                 const detachedRunId = beforeRun && beforeRun.detached && runOutcome(beforeRun, userStopped) !== 'stopped' ? beforeRun.runId : null;
-                void call(conn.request('agent.stop', { sessionId: sid })).then((ok) => {
+                void requestStop(sid).then((ok) => {
                   if (ok === undefined) return;
                   const snap = stopSnap.current;
                   const sidRuns = snap.runs.filter((r) => r.sessionId === sid);
@@ -325,7 +352,7 @@ export function ChatSheet({ conn, events, runState, online, opts, prefs, onPrefs
                 });
               }}
             >
-              Stop
+              {stopping ? 'Stopping…' : 'Stop'}
             </button>
           )}
           <button
