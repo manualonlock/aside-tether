@@ -2,25 +2,19 @@
 
 # Aside Tether
 
-A pocket remote for the **Aside** browser running on your laptop. Chat with the Aside agent, watch the live tab, and take over for CAPTCHAs, 2FA or payment steps. Everything (cookies, VPN, memory, agents) stays on the laptop. The phone connects over Tailscale.
+A pocket remote giving a full control over the  **[Aside](https://aside.com/)** browser running on your laptop
 
-- [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md): the stack decision, the two drivers (CDP and the `aside mcp` REPL), the latency budget and security
-- [docs/PROTOCOL.md](docs/PROTOCOL.md): the WebSocket protocol (binary frames plus JSON control and chat)
-- [docs/ROADMAP.md](docs/ROADMAP.md): milestones; next up is M5, the session window with profile and model selection
-- [docs/IDEAS.md](docs/IDEAS.md): parked ideas (profile switching options and more)
+Words aren't worth your time, but maybe a short GIF is:
 
-## Layout
+<p align="center">
+  <img src="assets/demo.gif" width="320" alt="Aside Tether demo: streaming a laptop tab to the phone, switching browser profiles and their tabs, and an Aside agent run from the sidebar">
+</p>
 
-```
-packages/protocol/   shared TS types + 24-byte binary frame codec (+ tests)
-apps/bridge/         Node bridge: HTTP/WS server, Hub, FramePump, CdpDriver, ReplDriver, AsideAgent
-apps/client/         Preact PWA: canvas viewport, gestures, IME keyboard proxy, tab sheet, chat sheet
-```
+## Installation & Run
 
-## Run
-
-You need Node 24 or later, the `aside` CLI signed in, and Tailscale.
-
+- Node 24 or later
+- The `aside` CLI signed in
+- Optionally Tailscale
 ```bash
 npm install
 cp .env.example .env          # set TETHER_ASIDE_PROFILE (see `aside host profiles`)
