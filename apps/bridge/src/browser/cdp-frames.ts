@@ -94,6 +94,22 @@ export class CdpFrames {
     return this.enqueue(() => this.apply());
   }
 
+  /**
+   * Restart the running screencast of `targetId` on its session; a no-op when it is not cast.
+   * Chromium can stop sending frames after a cross-document navigation (the page gets a new
+   * renderer, and a frame still waiting for its ack goes away with the old one) and only a new
+   * startScreencast brings them back. It also sends one frame of a still page.
+   */
+  rearm(targetId: string): Promise<void> {
+    return this.enqueue(async () => {
+      const c = this.cast;
+      const link = this.link;
+      if (!c || !link || c.targetId !== targetId || this.want?.targetId !== targetId) return;
+      await link.send('Page.stopScreencast', {}, c.sessionId).catch(() => {});
+      if (this.cast === c) await this.startCast(link, c.sessionId, c.opts);
+    });
+  }
+
   /** Open the connection now (bridge start), so the user allows it at the laptop, not mid-stream. */
   warmUp(): Promise<void> {
     return this.enqueue(async () => {
@@ -133,13 +149,17 @@ export class CdpFrames {
     let sessionId = this.cast?.targetId === want.targetId ? this.cast.sessionId : null;
     if (!sessionId) ({ sessionId } = await link.send<{ sessionId: string }>('Target.attachToTarget', { targetId: want.targetId, flatten: true }));
     else await link.send('Page.stopScreencast', {}, sessionId).catch(() => {});
-    const { width, height, dpr, quality, maxFps } = want.opts;
     this.cast = { targetId: want.targetId, sessionId, opts: want.opts };
     // Chromium fully repaints only the tab shown in its window; the REPL's bringToFront does not
     // switch tabs in Aside. (Moves the laptop window to the streamed tab, like a tab pick there.)
     await link.send('Page.bringToFront', {}, sessionId).catch(() => {});
     this.lastFrameAt = 0;
-    await link.send(
+    await this.startCast(link, sessionId, want.opts);
+  }
+
+  private startCast(link: Link, sessionId: string, opts: CastOptions): Promise<unknown> {
+    const { width, height, dpr, quality, maxFps } = opts;
+    return link.send(
       'Page.startScreencast',
       {
         format: 'jpeg',
