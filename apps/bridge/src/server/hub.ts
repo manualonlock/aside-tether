@@ -320,6 +320,12 @@ export class Hub {
       return {};
     },
     'agent.stop': async (_s, p) => {
+      if (p.runId !== undefined) {
+        validateRunId(p.runId);
+        await this.agent.stopRun(p.runId);
+        this.triggerAgentStateRefresh();
+        return {};
+      }
       validateSessionId(p.sessionId);
       await this.agent.stop(p.sessionId);
       this.triggerAgentStateRefresh();
@@ -776,6 +782,10 @@ function validateSessionId(value: unknown): void {
   if (typeof value !== 'string' || !/^[A-Za-z0-9_][A-Za-z0-9_-]*$/.test(value)) {
     throw new RequestError('bad_request', 'invalid sessionId');
   }
+}
+
+function validateRunId(value: unknown): void {
+  if (typeof value !== 'string' || !/^[A-Za-z0-9][A-Za-z0-9-]{0,63}$/.test(value)) throw new RequestError('bad_request', 'invalid runId');
 }
 
 function validatePrompt(value: unknown): void {

@@ -16,11 +16,16 @@ interface Run {
   /** `session stop` requests in flight for this run, and whether one of them succeeded. */
   stopsPending: number;
   stopConfirmed: boolean;
+  /** Stopped before Aside announced its session id: the CLI child was killed; a late id is stopped at once. */
+  cancelRequested: boolean;
 }
 
 /** Upper bound for a running-set `session list --json` fallback; a stubborn child is SIGKILLed after a grace. */
 const FALLBACK_TIMEOUT_MS = 5_000;
 const KILL_GRACE_MS = 1_000;
+/** After a successful Stop, how long a still-alive run is watched for a turn that started late (Aside drops a Stop before it). */
+const STOP_WATCH_MS = 10_000;
+const STOP_WATCH_POLL_MS = 500;
 
 /** Replay budget across runs. Every active run keeps its started event. */
 const REPLAY_LIMIT = 500;
@@ -91,7 +96,7 @@ export class AsideAgent extends EventEmitter<{ event: [AgentEvent]; state: [] }>
 
     const id = randomUUID();
     const child = spawn(this.bin, args, { stdio: ['ignore', 'pipe', 'pipe'], env: { ...process.env, NO_COLOR: '1', NO_UPDATE_NOTIFIER: '1', CI: '1' } });
-    const run: Run = { id, child, sessionId: opts.sessionId, seq: 0, stdout: '', alive: child.pid !== undefined, stopsPending: 0, stopConfirmed: false };
+    const run: Run = { id, child, sessionId: opts.sessionId, seq: 0, stdout: '', alive: child.pid !== undefined, stopsPending: 0, stopConfirmed: false, cancelRequested: false };
     this.runs.set(id, run);
     this.push(run, 'started', { text: opts.display ?? opts.prompt, meta: opts.meta });
 
@@ -104,6 +109,8 @@ export class AsideAgent extends EventEmitter<{ event: [AgentEvent]; state: [] }>
         if (sid) {
           run.sessionId = sid;
           this.push(run, 'session');
+          // Stop was pressed before the id: the session may still be going in Aside.
+          if (run.cancelRequested) void this.stop(sid).catch(() => {});
         }
       }
       this.push(run, 'log', { text: line });
@@ -124,7 +131,7 @@ export class AsideAgent extends EventEmitter<{ event: [AgentEvent]; state: [] }>
       if (answer) this.push(run, 'answer', { text: answer });
       this.runs.delete(id);
       const dbStatus = run.sessionId ? this.readStoreStatus(run.sessionId) : null;
-      const stopped = run.stopConfirmed || run.stopsPending > 0 || dbStatus === 'interrupted';
+      const stopped = run.cancelRequested || run.stopConfirmed || run.stopsPending > 0 || dbStatus === 'interrupted';
       this.push(run, 'done', { exitCode: code ?? -1, ...(stopped ? { stopped: true } : {}) });
     });
     return id;
@@ -239,11 +246,51 @@ export class AsideAgent extends EventEmitter<{ event: [AgentEvent]; state: [] }>
     try {
       const out = await this.cli(['session', 'stop', sessionId]);
       for (const r of affected) r.stopConfirmed = true;
+      void this.enforceStop(sessionId, affected);
       return out;
     } finally {
       for (const r of affected) r.stopsPending--;
       this.stopEpoch++;
       this.sessionStopEpoch.set(sessionId, this.stopEpoch);
+    }
+  }
+
+  /**
+   * Stop one of this bridge's runs. With a session id it is a session Stop. Before Aside announced
+   * the id the run's CLI child is killed (SIGTERM, SIGKILL after a grace) and an id that still
+   * arrives is stopped at once. An unknown or finished run has nothing left to stop.
+   */
+  async stopRun(runId: string): Promise<void> {
+    const run = this.runs.get(runId);
+    if (!run) return;
+    if (run.sessionId) {
+      await this.stop(run.sessionId);
+      return;
+    }
+    // Already exited on its own: its outcome stands.
+    if (!run.alive) return;
+    run.cancelRequested = true;
+    const child = run.child;
+    child.kill('SIGTERM');
+    const killTimer = setTimeout(() => child.kill('SIGKILL'), KILL_GRACE_MS);
+    killTimer.unref();
+    child.once('exit', () => clearTimeout(killTimer));
+  }
+
+  /**
+   * Aside ignores a Stop that lands before the session's turn has started (B-056), so the run
+   * would later complete. While a stopped run is still alive (at most STOP_WATCH_MS), a session
+   * seen running again is stopped again.
+   */
+  private async enforceStop(sessionId: string, runs: Run[]): Promise<void> {
+    const until = Date.now() + STOP_WATCH_MS;
+    const alive = () => !this.closed && runs.some((r) => r.alive);
+    while (alive() && Date.now() < until) {
+      await new Promise((r) => setTimeout(r, STOP_WATCH_POLL_MS).unref());
+      if (!alive()) return;
+      const running = await this.refreshExternalRunningIds().catch(() => [] as string[]);
+      if (!alive() || !running.includes(sessionId)) continue;
+      await this.cli(['session', 'stop', sessionId]).catch(() => {});
     }
   }
 

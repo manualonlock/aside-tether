@@ -63,7 +63,7 @@ Every request has a string `id` and gets exactly one `{t:'result', id, ok:true, 
 | `tabs.close` | `{tabId}` | `{}` |
 | `agent.run` | `{prompt, sessionId?, profileId?, model?, effort?, speed?, skills?, tabRefs?}` | `{runId}`. Output streams as `agent.event`. `profileId`, `model` (`provider/modelId`), `effort` and `speed` apply only to new sessions. `skills` and `tabRefs` are added to the prompt as a delimited context block. A new session in another profile also switches the browser stream to that profile. |
 | `agent.steer` / `agent.queue` | `{sessionId, prompt, tabRefs?}` | `{}` |
-| `agent.stop` | `{sessionId}` | `{}` |
+| `agent.stop` | `{sessionId}` or `{runId}` | `{}`. `runId` stops a run of this bridge, also before its session id is known (the "Starting…" state): the bridge kills that run's CLI process and stops a session id that still arrives; the run ends with `done.stopped: true`. A run that already has a session id is stopped as with `sessionId`; an unknown or finished run is a no-op. A session Stop that lands before Aside starts the turn is re-issued while the run is still alive (up to 10 s). |
 | `agent.handback` | `{sessionId, note?}` | `{runId \| null}` (`null` when a running session was steered) |
 | `agent.sessions` | `{profileId?, limit?, offset?}` | `{items: AgentSessionSummary[], hasMore}`. Each item includes `profileId`, `model`, `anchorTargetId` and `source`. Newest first, 30 per page by default. |
 | `agent.history` | `{sessionId, before?, limit?}` | `{turns: HistoryTurn[], hasMore}`, newest last, 8 per page. Each turn has the user message, tab attachments, the agent's notes, the step count, the answer (Markdown) and `images` (paths for `/media`). Page backwards with `before` set to the first turn's `index`. |

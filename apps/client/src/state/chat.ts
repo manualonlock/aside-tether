@@ -189,9 +189,22 @@ export function resolveChat<R extends RunLike>(sel: ChatSel, runs: R[], live?: R
   return { sessionId: sel.id, shown, running: shown.some((r) => !r.done) || !!live?.has(sel.id), starting: false, isNew: false };
 }
 
-/** The chat header offers Stop: its session is running (a local run, or Aside per agent.state). */
-export function canStop(v: Pick<ChatView<unknown>, 'sessionId' | 'running'>): boolean {
-  return v.running && v.sessionId !== null;
+/**
+ * What the chat header's Stop stops: its running session (a local run, or Aside per agent.state),
+ * or, while the run is Starting (no session id yet), that run. `sel` names a run whose started
+ * event has not arrived yet.
+ */
+export function stopTarget(v: Pick<ChatView<RunLike>, 'sessionId' | 'running' | 'starting' | 'shown'>, sel?: ChatSel): { sessionId: string } | { runId: string } | null {
+  if (!v.running) return null;
+  if (v.sessionId !== null) return { sessionId: v.sessionId };
+  if (!v.starting) return null;
+  const runId = v.shown.find((r) => !r.done)?.runId ?? (sel?.kind === 'run' ? sel.runId : undefined);
+  return runId ? { runId } : null;
+}
+
+/** The chat header offers Stop: see `stopTarget`. */
+export function canStop(v: Pick<ChatView<RunLike>, 'sessionId' | 'running' | 'starting' | 'shown'>, sel?: ChatSel): boolean {
+  return stopTarget(v, sel) !== null;
 }
 
 /** What follow-latest shows: the newest run (its session once known), or a new session when there is none. */

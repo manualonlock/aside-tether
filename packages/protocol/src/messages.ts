@@ -267,7 +267,8 @@ export interface RequestMap {
   ];
   'agent.steer': [{ sessionId: string; prompt: string; tabRefs?: string[] }, {}];
   'agent.queue': [{ sessionId: string; prompt: string; tabRefs?: string[] }, {}];
-  'agent.stop': [{ sessionId: string }, {}];
+  /** `runId` instead of `sessionId`: stop a run of this bridge, also before its session id is known. */
+  'agent.stop': [{ sessionId: string; runId?: undefined } | { runId: string; sessionId?: undefined }, {}];
   /** Human finished the manual step (2FA, CAPTCHA...): continue the session. */
   'agent.handback': [{ sessionId: string; note?: string }, { runId: string | null }];
   'agent.sessions': [{ profileId?: string; limit?: number; offset?: number }, { items: AgentSessionSummary[]; hasMore: boolean }];
