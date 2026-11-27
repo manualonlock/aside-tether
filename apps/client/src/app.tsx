@@ -1,7 +1,7 @@
 import type { AgentEvent, AgentSessionSummary, DialogInfo, DriverKind, PageState, TabInfo, Viewport } from '@aside-tether/protocol';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'preact/hooks';
 import { BridgeConnection, connMessage, type ConnState } from './net/connection.ts';
-import { appendAgentEvent, applyAgentState, type RunState } from './state/agent-events.ts';
+import { appendAgentEvent, applyAgentState, approvalBanner, approvalKey, type RunState } from './state/agent-events.ts';
 import { useAgentOptions, useRunPrefs } from './state/options.ts';
 import { caughtUp, noSwitch, passingThrough, sessionProfilePlan, switchTo, type ProfileSwitches } from './state/profile.ts';
 import { agentTab } from './state/tab-sheet.ts';
@@ -94,6 +94,8 @@ function Remote({ token, onUnauthorized }: { token: string; onUnauthorized: () =
   // agent.state is judged against the events received before it, so both are tracked eagerly.
   const eventsRef = useRef<AgentEvent[]>([]);
   const [runState, setRunState] = useState<RunState | null>(null);
+  /** Prompt set (approvalKey) the user hid; a new prompt shows the banner again. */
+  const [dismissedApproval, setDismissedApproval] = useState<string | null>(null);
   const runStateRef = useRef<RunState | null>(null);
   const [stats, setStats] = useState({ fps: 0, latencyMs: 0 });
   const [showTabs, setShowTabs] = useState(false);
@@ -320,6 +322,9 @@ function Remote({ token, onUnauthorized }: { token: string; onUnauthorized: () =
     }
   };
 
+  const approval = approvalBanner(runState?.pendingApprovals);
+  const approvalId = approvalKey(runState?.pendingApprovals);
+
   const status =
     conState !== 'open'
       ? { tone: 'bad' as const, label: conState }
@@ -353,6 +358,12 @@ function Remote({ token, onUnauthorized }: { token: string; onUnauthorized: () =
         {conState !== 'open' && <div class="overlay">{connMessage(conState)}</div>}
         {conState === 'open' && driver.status !== 'ready' && <div class="overlay">{status.label}</div>}
       </div>
+      {conState === 'open' && approval && approvalId !== dismissedApproval && (
+        <button type="button" class="approval-banner" role="status" aria-label={`${approval} Tap to hide.`} onClick={() => setDismissedApproval(approvalId)}>
+          <span>{approval}</span>
+          <span class="approval-hide" aria-hidden="true">✕</span>
+        </button>
+      )}
       <div class="chat-spacer" />
       <ChatSheet
         conn={conn}

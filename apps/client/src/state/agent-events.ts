@@ -1,4 +1,4 @@
-import type { AgentEvent } from '@aside-tether/protocol';
+import type { AgentEvent, PendingApproval } from '@aside-tether/protocol';
 
 const EVENT_LIMIT = 1000;
 
@@ -62,13 +62,20 @@ export interface RunState {
    * ended while this phone was offline), with the client time that was first seen.
    */
   detached: ReadonlyMap<string, number>;
+  /** Sessions paused on an Aside prompt that only the Mac can answer. */
+  pendingApprovals: readonly PendingApproval[];
 }
 
 /**
  * Apply an `agent.state` to the events received so far. Only runs already in `events` are judged: a
  * run that starts after this state was sampled is not in it yet and stays live until the next one.
  */
-export function applyAgentState(prev: RunState | null, events: AgentEvent[], msg: { runningSessionIds: string[]; activeRunIds: string[] }, now: number): RunState {
+export function applyAgentState(
+  prev: RunState | null,
+  events: AgentEvent[],
+  msg: { runningSessionIds: string[]; activeRunIds: string[]; pendingApprovals?: PendingApproval[] },
+  now: number,
+): RunState {
   const active = new Set(msg.activeRunIds);
   const finished = new Set(events.filter((e) => e.kind === 'done').map((e) => e.runId));
   const detached = new Map<string, number>();
@@ -76,7 +83,7 @@ export function applyAgentState(prev: RunState | null, events: AgentEvent[], msg
     if (finished.has(e.runId) || active.has(e.runId) || detached.has(e.runId)) continue;
     detached.set(e.runId, prev?.detached.get(e.runId) ?? now);
   }
-  return { runningSessionIds: new Set(msg.runningSessionIds), activeRunIds: active, detached };
+  return { runningSessionIds: new Set(msg.runningSessionIds), activeRunIds: active, detached, pendingApprovals: msg.pendingApprovals ?? [] };
 }
 
 /**
@@ -84,7 +91,27 @@ export function applyAgentState(prev: RunState | null, events: AgentEvent[], msg
  * is the truth (the list snapshot goes stale); before that, the snapshot and this phone's own runs.
  */
 export function sessionBadge(s: { id: string; status: string }, state: RunState | null, localRunning: ReadonlySet<string>): { live: boolean; chip: string | null } {
-  const live = state ? state.runningSessionIds.has(s.id) : localRunning.has(s.id) || s.status === 'running';
-  const chip = live || s.status === 'idle' || (state && s.status === 'running') ? null : s.status;
+  const liveStatus = s.status === 'running' || s.status === 'suspended';
+  const live = state ? state.runningSessionIds.has(s.id) : localRunning.has(s.id) || liveStatus;
+  const chip = live || s.status === 'idle' || (state && liveStatus) ? null : s.status;
   return { live, chip };
 }
+
+/** Banner text for prompts waiting on the Mac, or null when none. */
+export function approvalBanner(pending: readonly PendingApproval[] | undefined): string | null {
+  if (!pending?.length) return null;
+  const p = pending[0]!;
+  const what =
+    p.kind === 'approval'
+      ? p.app
+        ? `Aside wants to use ${p.app}`
+        : 'Aside is waiting for approval'
+      : p.kind === 'ask-user-question'
+        ? 'Aside asked a question'
+        : 'Aside is waiting for confirmation';
+  const more = pending.length > 1 ? ` (+${pending.length - 1} more)` : '';
+  return `${what}${more}. Answer it on the Mac.`;
+}
+
+/** Stable key of the prompts shown: a dismissed banner comes back when a new prompt arrives. */
+export const approvalKey = (pending: readonly PendingApproval[] | undefined): string => (pending ?? []).map((p) => p.id).join(',');

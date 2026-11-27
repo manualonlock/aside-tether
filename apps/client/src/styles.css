@@ -115,6 +115,17 @@ svg { display: block; flex: none; }
 .overlay.delayed { animation: overlay-in 0.2s ease 0.3s both; }
 @keyframes overlay-in { from { opacity: 0; } to { opacity: 1; } }
 .overlay { position: absolute; inset: 0; display: grid; place-items: center; color: var(--muted); background: color-mix(in srgb, var(--bg) 75%, transparent); pointer-events: none; padding: 24px; text-align: center; }
+/* Aside paused on a prompt only the Mac can answer. Above the chat sheet (10), below sheets/scrims (20). */
+.approval-banner {
+  position: fixed; top: calc(env(safe-area-inset-top) + 58px); left: 16px; right: 16px; z-index: 15;
+  display: flex; align-items: flex-start; gap: 10px; text-align: left;
+  padding: 10px 12px 10px 14px; border-radius: 12px;
+  background: var(--raised); color: var(--text); font: inherit; font-size: 14px; line-height: 1.35;
+  border: 1px solid var(--warn); border-left-width: 4px;
+  box-shadow: 0 8px 24px rgb(0 0 0 / 0.12); overflow-wrap: anywhere; cursor: pointer;
+}
+.approval-banner > span:first-child { flex: 1; min-width: 0; }
+.approval-hide { color: var(--muted); padding: 0 2px; }
 
 /* Chat bottom sheet */
 .chat {
