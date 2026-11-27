@@ -137,6 +137,8 @@ svg { display: block; flex: none; }
 .bubble.user { background: var(--raised); border: 1px solid var(--line); box-shadow: var(--shadow); margin-left: 15%; font-weight: 400; }
 .bubble.agent { padding: 2px 2px; margin-right: 4%; }
 .bubble.err { color: var(--bad); }
+.bubble.receipt { margin: 6px 0 6px 25%; padding: 6px 12px; font-size: 14px; }
+.receipt-tag { display: block; font-size: 11px; color: var(--muted); letter-spacing: 0.03em; }
 .steps { margin: 6px 0; }
 .steps summary { color: var(--faint); font-size: 13px; cursor: pointer; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; list-style-position: inside; }
 .steps pre { font: 12px/1.5 ui-monospace, 'SF Mono', Menlo, monospace; color: var(--muted); white-space: pre-wrap; overflow-wrap: anywhere; max-height: 30dvh; overflow-y: auto; margin: 6px 0; padding: 10px 12px; border-radius: 12px; background: var(--panel-2); }

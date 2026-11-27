@@ -2,10 +2,11 @@ import type { AgentEvent, AgentOptions, AgentSessionSummary, HistoryImage, RunMe
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'preact/hooks';
 import type { BridgeConnection } from '../net/connection.ts';
 import type { RunState } from '../state/agent-events.ts';
-import { LATEST, LATEST_SETTLE_MS, canStop, compose, createSender, groupRuns, openChat, pinFor, recordUntrackedStop, resolveChat, runOutcome, settleSend, showUntrackedStopped, syncUntrackedStop, type ChatSel, type Composer, type SendMode, type UntrackedStop } from '../state/chat.ts';
+import { LATEST, LATEST_SETTLE_MS, canStop, compose, createSender, groupRuns, openChat, pinFor, recordUntrackedStop, resolveChat, runOutcome, settleSend, showUntrackedStopped, syncUntrackedStop, type ChatSel, type Composer, type SendMode, type Sendable, type UntrackedStop } from '../state/chat.ts';
 import { applyPage, beginLoad, failLoad, reconcile, type HistoryState } from '../state/history.ts';
 import { HANDBACK_NOTE_MAX, handBackOffered, handBackParams, singleFlight } from '../state/handback.ts';
 import { findModel, profileLabel, type RunPrefs } from '../state/options.ts';
+import { addReceipt, liveReceipts, liveRunOf, receiptsFor, type Receipt } from '../state/receipts.ts';
 import { HistoryTurns, ImageViewer, Markdown, UserMessage } from './History.tsx';
 import { RunOptions, RunOptionsSummary } from './RunOptions.tsx';
 import { SessionsList } from './SessionsList.tsx';
@@ -69,6 +70,8 @@ export function ChatSheet({ conn, events, runState, online, opts, prefs, onPrefs
   const [handBackNote, setHandBackNote] = useState('');
   /** When this phone last handed each session back: Hand back then waits for new page input. */
   const [handedBack, setHandedBack] = useState<ReadonlyMap<string, number>>(() => new Map());
+  /** Sent steers and queued messages, echoed in their live run card until it ends. */
+  const [receipts, setReceipts] = useState<readonly Receipt[]>([]);
   const logRef = useRef<HTMLDivElement>(null);
   /** Scroll anchoring: keep the view still when older turns are prepended, else stick to the bottom. */
   const scrollFix = useRef<{ mode: 'bottom' } | { mode: 'keep'; fromBottom: number } | null>(null);
@@ -96,6 +99,8 @@ export function ChatSheet({ conn, events, runState, online, opts, prefs, onPrefs
   const lastActivity = Math.max(opened?.id === sessionId ? opened.at : 0, ...sessionRuns.map((r) => r.startedAt));
   const showHandBack = handBackOffered({ sessionId, running, lastInputAt, lastActivity, handedBackAt: sessionId ? handedBack.get(sessionId) : undefined });
   const refTabs = refs.flatMap((id) => tabs.filter((t) => t.id === id));
+  const shownReceipts = liveReceipts(receipts, runs, live);
+  useEffect(() => setReceipts((l) => liveReceipts(l, runs, live)), [runs, live]);
 
   // The chat narrows to its own target and then stays there: runs started elsewhere never retarget it.
   const pin = pinFor(composer, runs);
@@ -212,7 +217,10 @@ export function ChatSheet({ conn, events, runState, online, opts, prefs, onPrefs
 
   const send = async (mode: SendMode) => {
     const sent = composer;
+    const out: { plan: Sendable | null; runId: string | null } = { plan: null, runId: null };
     const pending = sender.submit(sent, runs, online, mode, (plan) => {
+      out.plan = plan;
+      if (plan.kind === 'steer' || plan.kind === 'queue') out.runId = liveRunOf(runs, plan.sessionId);
       if (plan.kind === 'new') {
         const model = findModel(opts?.models ?? [], prefs.model);
         return conn.request('agent.run', {
@@ -235,6 +243,7 @@ export function ChatSheet({ conn, events, runState, online, opts, prefs, onPrefs
     // A rejection keeps draft, refs and selection, and shows the bridge's error in the composer.
     setComposer((cur) => settleSend(cur, sent, res, runs));
     if (res.status === 'sent') setOptsOpen(false);
+    if (res.status === 'sent' && out.plan) setReceipts((l) => addReceipt(l, out.plan!, out.runId, Date.now()));
     if (snap === 'peek') setSnap('half');
   };
 
@@ -361,12 +370,15 @@ export function ChatSheet({ conn, events, runState, online, opts, prefs, onPrefs
                     <pre>{r.logs.slice(-80).join('\n')}</pre>
                   </details>
                 )}
+                <Receipts items={receiptsFor(shownReceipts, { runId: r.runId }, 'steered')} />
                 {r.answer && <Markdown conn={conn} text={r.answer} class="bubble agent md" onImage={setViewing} />}
                 {runOutcome(r, userStopped) === 'stopped' && !r.answer && <p class="bubble agent muted">Stopped.</p>}
                 {runOutcome(r, userStopped) === 'failed' && <p class="bubble agent err">Run failed. Check the steps above.</p>}
+                <Receipts items={receiptsFor(shownReceipts, { runId: r.runId }, 'queued')} />
               </article>
             );
           })}
+          {sessionId && <Receipts items={receiptsFor(shownReceipts, { sessionId })} />}
           {showStopped && <p class="bubble agent muted">Stopped.</p>}
           {isNew && !optsOpen && <p class="muted small center">New session in {profileLabel(opts, prefs.profileId) || 'the default profile'}.</p>}
         </div>
@@ -450,6 +462,20 @@ export function ChatSheet({ conn, events, runState, online, opts, prefs, onPrefs
         <TabPicker tabs={tabs} selected={refs} onToggle={(id) => setRefs((r) => (r.includes(id) ? r.filter((x) => x !== id) : [...r, id]))} onDone={() => setPicking(false)} />
       )}
     </section>
+  );
+}
+
+/** Sent steers and queued messages: small user bubbles marked "steered" / "queued". */
+function Receipts({ items }: { items: Receipt[] }) {
+  return (
+    <>
+      {items.map((x) => (
+        <p key={x.id} class="bubble user receipt">
+          <small class="receipt-tag">{x.kind}</small>
+          {x.text}
+        </p>
+      ))}
+    </>
   );
 }
 
