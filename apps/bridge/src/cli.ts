@@ -16,6 +16,10 @@ Flags override the TETHER_* variables in .env:
                                aside://inspect/#remote-debugging and an Allow in Aside on every
                                bridge start (REPL screenshots until then)
   --h264, --no-h264    offer H.264 next to JPEG (needs ffmpeg with libx264)  TETHER_H264
+  --rtc, --no-rtc      experimental: H.264 over a WebRTC track (needs --h264; UDP on the
+                       tailnet IP must reach this Mac)                 TETHER_RTC
+  --rtc-host=IPv4      address the WebRTC peers bind to                TETHER_RTC_HOST (default: tailnet IP)
+  --rtc-ports=MIN-MAX  UDP port range for WebRTC                       TETHER_RTC_PORTS (default: any)
   --max-fps=N          frame rate cap, 1-60                            TETHER_MAX_FPS (default 24)
   --driver=repl|cdp|auto
                        browser driver                                  TETHER_DRIVER (default repl)
@@ -49,6 +53,9 @@ export function parseCli(argv: string[]): Cli {
         frames: { type: 'string' },
         driver: { type: 'string' },
         h264: { type: 'boolean' },
+        rtc: { type: 'boolean' },
+        'rtc-host': { type: 'string' },
+        'rtc-ports': { type: 'string' },
         'max-fps': { type: 'string' },
         ts: { type: 'boolean' },
         help: { type: 'boolean', short: 'h' },
@@ -61,6 +68,9 @@ export function parseCli(argv: string[]): Cli {
   if (values.frames !== undefined) env.TETHER_FRAMES = oneOf('--frames', values.frames, FRAMES);
   if (values.driver !== undefined) env.TETHER_DRIVER = oneOf('--driver', values.driver, DRIVERS);
   if (values.h264 !== undefined) env.TETHER_H264 = values.h264 ? '1' : '0';
+  if (values.rtc !== undefined) env.TETHER_RTC = values.rtc ? '1' : '0';
+  if (values['rtc-host'] !== undefined) env.TETHER_RTC_HOST = values['rtc-host'];
+  if (values['rtc-ports'] !== undefined) env.TETHER_RTC_PORTS = values['rtc-ports'];
   if (values['max-fps'] !== undefined) {
     const v = values['max-fps'];
     const n = Number(v);
@@ -103,6 +113,10 @@ export function describeVideo(cfg: Config, cli: Cli, env: NodeJS.ProcessEnv): st
     lines.push(`video: frames=repl (${src('TETHER_FRAMES')}): screenshots through \`${cfg.asideBin} mcp\`, ${driver}`);
   }
   lines.push(`video: max ${cfg.maxFps} fps (${src('TETHER_MAX_FPS')}), h264 ${cfg.h264 ? 'on' : 'off'} (${src('TETHER_H264')})`);
+  if (cfg.rtc) {
+    const ports = cfg.rtcPorts ? `UDP ${cfg.rtcPorts[0]}-${cfg.rtcPorts[1]}` : 'any UDP port';
+    lines.push(`video: rtc on (${src('TETHER_RTC')}), experimental: WebRTC on ${cfg.rtcHost ?? 'the tailnet IP'}, ${ports}`);
+  }
   if (cfg.driver === 'auto') {
     lines.push(
       `warning: driver=auto is deprecated: it probes raw CDP at ${cfg.cdpUrl} on every connect and would drive ` +

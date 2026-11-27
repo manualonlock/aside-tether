@@ -54,6 +54,26 @@ test('bad env values still fail in loadConfig', () => {
   assert.throws(() => loadConfig({ ...base, TETHER_FRAMES: 'x' }), /TETHER_FRAMES must be repl\|cdp/);
 });
 
+test('--rtc: off by default, needs --h264, validates host and ports', () => {
+  const off = configFor([]);
+  assert.equal(off.cfg.rtc, false);
+  assert.equal(off.cfg.rtcHost, null);
+  assert.equal(off.cfg.rtcPorts, null);
+  assert.ok(!describeVideo(off.cfg, off.cli, {}).some((l) => l.includes('rtc')), 'no rtc line when off');
+
+  const on = configFor(['--h264', '--rtc', '--rtc-host=100.101.102.103', '--rtc-ports', '41000-41015']);
+  assert.equal(on.cfg.rtc, true);
+  assert.equal(on.cfg.rtcHost, '100.101.102.103');
+  assert.deepEqual(on.cfg.rtcPorts, [41000, 41015]);
+  assert.ok(describeVideo(on.cfg, on.cli, {}).some((l) => l.startsWith('video: rtc on (flag)')));
+  assert.equal(configFor([], { TETHER_H264: '1', TETHER_RTC: '1' }).cfg.rtc, true);
+  assert.equal(configFor(['--no-rtc'], { TETHER_H264: '1', TETHER_RTC: '1' }).cfg.rtc, false);
+
+  assert.throws(() => configFor(['--rtc']), /TETHER_RTC=1 needs TETHER_H264=1/);
+  for (const host of ['0.0.0.0', '100.1.2', '300.1.2.3', 'tailnet']) assert.throws(() => configFor(['--h264', '--rtc', `--rtc-host=${host}`]), /TETHER_RTC_HOST/);
+  for (const ports of ['41000-41000', '80-90', '41000', 'a-b', '60000-70000']) assert.throws(() => configFor(['--h264', '--rtc', `--rtc-ports=${ports}`]), /TETHER_RTC_PORTS/);
+});
+
 test('the startup lines name the frame source and where each choice came from', () => {
   const env = { TETHER_FRAMES: 'cdp', TETHER_H264: '1' };
   const { cfg, cli } = configFor(['--max-fps=45'], env);

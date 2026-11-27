@@ -85,6 +85,18 @@ export interface Capabilities {
   agent: boolean;
   /** Codecs `view.start` / `view.codec` accept. Missing (older bridges) means `['jpeg']`. */
   codecs?: VideoCodec[];
+  /**
+   * Experimental (bridge started with --rtc): an H.264 socket can take its video over a WebRTC
+   * track instead (`rtc.start`). Missing means no.
+   */
+  rtc?: boolean;
+}
+
+/** An ICE candidate as RTCIceCandidate.toJSON() gives it. */
+export interface RtcCandidate {
+  candidate: string;
+  sdpMid?: string | null;
+  sdpMLineIndex?: number | null;
 }
 
 export interface DialogInfo {
@@ -274,6 +286,15 @@ export interface RequestMap {
    * `h264` without bridge support fails with `unsupported`.
    */
   'view.codec': [{ codec: VideoCodec }, { streamId: number; codec: VideoCodec }];
+  /**
+   * WebRTC for this socket (needs `capabilities.rtc`, a viewing socket and codec `h264`): the bridge
+   * offers a send-only video track. H.264 over the WebSocket goes on until the peer connects
+   * (`rtc.state` live), and comes back when it closes. One peer per socket; a new start replaces it.
+   */
+  'rtc.start': [{}, { pcId: string; sdp: string }];
+  'rtc.answer': [{ pcId: string; sdp: string }, {}];
+  /** Close the peer (missing pcId: whichever this socket has); H.264 over the WebSocket resumes. */
+  'rtc.stop': [{ pcId?: string }, {}];
   'nav': [{ action: NavAction; url?: string }, PageState | null];
   /**
    * Address-bar autocomplete: pages of the streamed profile's history and bookmarks that match what
@@ -346,7 +367,9 @@ export type ClientEvent =
   /** UTF-8 text committed by the phone keyboard/IME; inserted as-is (Cyrillic, emoji ok). */
   | { t: 'input.text'; streamId?: number; text: string }
   | { t: 'input.key'; streamId?: number; key: KeyName; modifiers?: Modifiers }
-  | { t: 'dialog.respond'; dialogId: string; accept: boolean; promptText?: string };
+  | { t: 'dialog.respond'; dialogId: string; accept: boolean; promptText?: string }
+  /** Trickled ICE candidate of the phone's peer. */
+  | { t: 'rtc.ice'; pcId: string; candidate: RtcCandidate };
 
 export type ClientMessage = RequestMessage | ClientEvent;
 
@@ -396,7 +419,16 @@ export type ServerMessage =
       profileId: string | null;
     }
   /** Aside's skill folders changed. */
-  | { t: 'agent.skills'; skills: SkillInfo[] };
+  | { t: 'agent.skills'; skills: SkillInfo[] }
+  /** Trickled ICE candidate of the bridge's peer. */
+  | { t: 'rtc.ice'; pcId: string; candidate: RtcCandidate }
+  /** `live`: video goes over the track, not the WebSocket. `closed`: back on the WebSocket (`reason` says why). */
+  | { t: 'rtc.state'; pcId: string; state: 'live' | 'closed'; reason?: string }
+  /**
+   * Sent before the first track frame of each stream: frames whose rtpTimestamp is at or after
+   * `rtpTs` (32-bit wrap) belong to `streamId`, earlier ones to the stream before.
+   */
+  | { t: 'rtc.stream'; pcId: string; streamId: number; rtpTs: number };
 
 export type ServerMessageType = ServerMessage['t'];
 export type ServerMessageOf<T extends ServerMessageType> = Extract<ServerMessage, { t: T }>;
@@ -404,6 +436,9 @@ export type ServerMessageOf<T extends ServerMessageType> = Extract<ServerMessage
 const REQUEST_TYPES: ReadonlySet<string> = new Set<RequestType>([
   'view.start',
   'view.codec',
+  'rtc.start',
+  'rtc.answer',
+  'rtc.stop',
   'nav',
   'nav.suggest',
   'tabs.list',

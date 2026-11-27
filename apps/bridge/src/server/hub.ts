@@ -23,8 +23,10 @@ import { OptionError, buildPrompt, validateRunOptions } from '../agent/prompt.ts
 import type { Config } from '../config.ts';
 import type { BrowserDriver, RawFrame } from '../browser/driver.ts';
 import { connectDriver } from '../browser/select.ts';
-import { RequestError, type ClientSession } from './client-session.ts';
+import { RequestError, type ClientSession, type RtcSlot } from './client-session.ts';
 import { H264Encoder, ffmpegHasH264, type EncodedUnit, type FrameEncoder } from './h264-encoder.ts';
+import { loadWeriftFactory, tailnetIPv4, type RtcFactory, type RtcPeerState } from './rtc-peer.ts';
+import { RtpClock, packetizeH264 } from './rtp-packetizer.ts';
 
 type Handlers = { [T in RequestType]: (s: ClientSession, p: RequestParams<T>) => Promise<RequestResult<T>> };
 type ValidatedProfile = { profileId: string; order: number };
@@ -35,7 +37,14 @@ type EncoderFactory = (onUnit: (unit: EncodedUnit<FrameMeta>) => void) => FrameE
 export interface HubDeps {
   /** H.264 encoder to use instead of looking for ffmpeg (tests). */
   h264Encoder?: EncoderFactory;
+  /** WebRTC peers to use instead of werift (tests). Only used with cfg.rtc. */
+  rtc?: RtcFactory;
 }
+
+/** WebRTC (--rtc): peers per bridge, time to connect after the answer, and grace for a `disconnected` peer. */
+const MAX_RTC_PEERS = 4;
+const RTC_CONNECT_MS = 6_000;
+const RTC_DISCONNECTED_MS = 2_000;
 
 const AGENT_STATE_POLL_MS = 2_000;
 /** A cached running set younger than this may go into a snapshot; older ones wait for a fresh read. */
@@ -111,6 +120,9 @@ export class Hub {
   private lastJpeg: { jpeg: Buffer; meta: FrameMeta } | null = null;
   private dropLoggedAt = 0;
   private statsTimer: NodeJS.Timeout | null = null;
+  /** Set when --rtc is on and werift loaded (or a test factory). */
+  private rtcFactory: RtcFactory | null = null;
+  private rtpClock = new RtpClock();
 
   private tabs: TabInfo[] = [];
   private page: PageState | null = null;
@@ -124,6 +136,7 @@ export class Hub {
     this.cfg = cfg;
     this.log = log;
     this.makeEncoder = deps.h264Encoder ?? null;
+    if (cfg.rtc) this.rtcFactory = deps.rtc ?? null;
     this.agent = new AsideAgent({ asideBin: cfg.asideBin, profile: cfg.asideProfile, asideHome: cfg.asideHome });
     this.agent.on('event', (event) => {
       this.broadcast({ t: 'agent.event', event });
@@ -147,6 +160,7 @@ export class Hub {
         this.log('h264: available (ffmpeg with libx264)');
       } else this.log(`h264: TETHER_H264=1 but ${this.cfg.ffmpegBin} with libx264 was not found; JPEG only`);
     }
+    if (this.cfg.rtc && !this.rtcFactory) void this.initRtc();
     this.skills.start();
     void this.connectLoop();
     // What each phone actually got: the numbers for comparing codecs and networks (M4a phase 3).
@@ -154,10 +168,31 @@ export class Hub {
     this.statsTimer.unref();
   }
 
+  /** --rtc: load werift and bind to the tailnet address. Anything missing leaves WebRTC off, never the bridge. */
+  private async initRtc(): Promise<void> {
+    if (!this.makeEncoder) return this.log('rtc: off, it needs H.264 (ffmpeg with libx264)');
+    const host = this.cfg.rtcHost ?? tailnetIPv4();
+    if (!host) return this.log('rtc: off, no tailnet IPv4 address (100.64.0.0/10) on this Mac; set TETHER_RTC_HOST');
+    try {
+      this.rtcFactory = await loadWeriftFactory({ host, ports: this.cfg.rtcPorts, log: this.log });
+    } catch (e) {
+      return this.log(`rtc: off, werift could not be loaded (${(e as Error).message.split('\n')[0]}); npm install without --omit=optional`);
+    }
+    if (this.closing) return;
+    this.log(`rtc: available (experimental), UDP on ${host}${this.cfg.rtcPorts ? ` ports ${this.cfg.rtcPorts.join('-')}` : ''}`);
+    this.broadcast(this.driverStateMessage());
+  }
+
   private logVideoStats(periodMs: number): void {
     let n = 0;
     for (const s of this.sessions) {
       n++;
+      const rtc = s.rtc;
+      if (rtc?.live && s.viewing) {
+        const sec = periodMs / 1000;
+        this.log(`video phone ${n}: h264 over rtc · ${(rtc.sent.frames / sec).toFixed(1)} fps sent · ${Math.round((rtc.sent.bytes * 8) / sec / 1000)} kbit/s`);
+        rtc.sent = { frames: 0, bytes: 0 };
+      }
       const st = s.pump.takeStats();
       if (!s.viewing || st.frames === 0) continue;
       const sec = periodMs / 1000;
@@ -172,7 +207,10 @@ export class Hub {
     this.refreshDemand();
     this.syncAgentPoll();
     this.skills.stop();
-    for (const s of this.sessions) s.close('shutdown');
+    for (const s of this.sessions) {
+      this.closeRtc(s, 'shutdown');
+      s.close('shutdown');
+    }
     await this.encoder?.stop();
     await this.agent.shutdown();
     await this.driver?.close().catch(() => {});
@@ -180,7 +218,7 @@ export class Hub {
 
   get capabilities(): Capabilities {
     const caps = this.driver?.capabilities ?? { driver: 'repl', touch: false, dialogs: false, mobileEmulation: false, maxFps: 0, agent: true };
-    return { ...caps, codecs: this.makeEncoder ? ['jpeg', 'h264'] : ['jpeg'] };
+    return { ...caps, codecs: this.makeEncoder ? ['jpeg', 'h264'] : ['jpeg'], ...(this.rtcFactory && this.makeEncoder ? { rtc: true } : {}) };
   }
 
   get agentPollActive(): boolean {
@@ -203,6 +241,7 @@ export class Hub {
   remove(s: ClientSession): void {
     if (s.authed) this.log(`phone disconnected${s.viewing ? ' while viewing' : ''}`);
     this.sessions.delete(s);
+    this.closeRtc(s, 'socket closed');
     this.awaitingAgentState.delete(s);
     this.syncAgentPoll();
     this.wantsView.delete(s);
@@ -316,6 +355,49 @@ export class Hub {
         this.syncEncoder();
       }
       return { streamId: this.streamId, codec: p.codec };
+    },
+    'rtc.start': async (s) => {
+      const make = this.rtcFactory;
+      if (!make || !this.makeEncoder) throw new RequestError('unsupported', 'This bridge has no WebRTC (start it with --h264 --rtc).');
+      if (!s.viewing || s.codec !== 'h264') throw new RequestError('bad_request', 'rtc.start needs a socket that views with codec h264');
+      this.closeRtc(s, 'replaced');
+      const peers = [...this.sessions].filter((x) => x.rtc).length;
+      if (peers >= MAX_RTC_PEERS) throw new RequestError('unsupported', `At most ${MAX_RTC_PEERS} WebRTC peers per bridge.`);
+      const slot: RtcSlot = { peer: null, live: false, needKey: true, streamMarked: null, sent: { frames: 0, bytes: 0 } };
+      s.rtc = slot;
+      const { peer, sdp } = await make({
+        // Candidates gathered before the offer is ready are in its SDP already.
+        onCandidate: (candidate) => {
+          if (s.rtc === slot && slot.peer) s.send({ t: 'rtc.ice', pcId: slot.peer.pcId, candidate });
+        },
+        onState: (state) => this.onRtcState(s, slot, state),
+        onKeyFrameRequest: (kind) => {
+          if (s.rtc === slot && slot.live) this.kickEncoder(`rtc ${kind}`, true);
+        },
+      });
+      if (s.rtc !== slot) {
+        // Stopped, replaced or the socket went away while the offer was made.
+        void peer.close();
+        throw new RequestError('bad_request', 'WebRTC was stopped while it started');
+      }
+      slot.peer = peer;
+      this.log(`rtc ${peer.pcId}: offer sent`);
+      return { pcId: peer.pcId, sdp };
+    },
+    'rtc.answer': async (s, p) => {
+      const slot = s.rtc;
+      if (!slot?.peer || slot.peer.pcId !== p.pcId) throw new RequestError('not_found', 'No such WebRTC peer on this socket');
+      if (typeof p.sdp !== 'string') throw new RequestError('bad_request', 'sdp must be a string');
+      await slot.peer.setAnswer(p.sdp);
+      clearTimeout(slot.timer);
+      slot.timer = setTimeout(() => {
+        if (s.rtc === slot && !slot.live) this.closeRtc(s, 'not connected within 6 s');
+      }, RTC_CONNECT_MS);
+      return {};
+    },
+    'rtc.stop': async (s, p) => {
+      if (s.rtc && (!p.pcId || p.pcId === s.rtc.peer?.pcId)) this.closeRtc(s, 'phone stopped it');
+      return {};
     },
     nav: async (_s, p) => this.mustDriver().navigate(p.action, p.url),
     'nav.suggest': async (_s, p) => {
@@ -540,9 +622,13 @@ export class Hub {
         });
         return;
       }
+      case 'rtc.ice':
+        if (s.rtc?.peer && s.rtc.peer.pcId === msg.pcId) await s.rtc.peer.addCandidate(msg.candidate);
+        return;
       case 'view.stop':
         if (s.viewing) this.log('a phone stopped viewing (app in the background)');
         s.viewing = false;
+        this.closeRtc(s, 'view stopped');
         this.lostView.delete(s);
         this.wantsView.delete(s);
         s.send({ t: 'view.stopped', streamId: this.streamId, reason: 'client' });
@@ -763,6 +849,7 @@ export class Hub {
     for (const s of this.sessions) {
       if (!s.viewing) continue;
       s.viewing = false;
+      this.closeRtc(s, reason);
       this.lostView.add(s);
       s.send({ t: 'view.stopped', streamId: this.streamId, reason });
     }
@@ -828,7 +915,8 @@ export class Hub {
     const inside = this.encoder.inside;
     const now = Date.now();
     for (const s of this.sessions) {
-      if (s.viewing && s.codec === 'h264' && s.pump.slots(now) <= inside) return;
+      // Track viewers have no acks: the encoder's own latest-wins and rate cap pace them.
+      if (s.viewing && s.codec === 'h264' && !s.rtc?.live && s.pump.slots(now) <= inside) return;
     }
     this.h264Held = null;
     this.encoder.push(held.jpeg, held.meta);
@@ -840,8 +928,8 @@ export class Hub {
    * So the latest JPEG goes in again under its own seq: a viewer that already has that seq paints
    * an equal seq again (FrameCanvas drops only older ones), and its ack clears both copies.
    */
-  private kickEncoder(reason: string): void {
-    this.encoder?.requestKeyframe(false, reason);
+  private kickEncoder(reason: string, throttled = false): void {
+    this.encoder?.requestKeyframe(throttled, reason);
     const last = this.lastJpeg;
     if (!last || this.h264Held || last.meta.streamId !== this.streamId || this.streamTabId === null) return;
     this.h264Held = last;
@@ -853,7 +941,10 @@ export class Hub {
     const m = u.meta;
     // Encoded from a stream that has ended since (tab switch, resize): its viewers moved on.
     if (this.closing || m.streamId !== this.streamId || this.streamTabId === null) return;
-    const viewers = [...this.sessions].filter((s) => s.viewing && s.codec === 'h264');
+    const all = [...this.sessions].filter((s) => s.viewing && s.codec === 'h264');
+    const onTrack = all.filter((s) => s.rtc?.live);
+    if (onTrack.length) this.sendOnTrack(onTrack, u);
+    const viewers = all.filter((s) => !s.rtc?.live);
     if (!viewers.length) return;
     // A new encoder process: what follows refers only to its own IDR, not to what viewers have.
     if (u.epochStart) for (const s of viewers) s.pump.requireKey();
@@ -889,6 +980,69 @@ export class Hub {
     this.refreshDemand();
   }
 
+  /** One access unit to the phones that take H.264 over their WebRTC track. */
+  private sendOnTrack(sessions: ClientSession[], u: EncodedUnit<FrameMeta>): void {
+    const rtpTs = this.rtpClock.stamp(u.meta.captureTs);
+    let payloads: Buffer[] | null = null;
+    for (const s of sessions) {
+      const slot = s.rtc!;
+      if (!slot.peer) continue;
+      if (slot.needKey && !u.key) continue;
+      slot.needKey = false;
+      if (slot.streamMarked !== u.meta.streamId) {
+        // Before the stream's first track frame: the phone maps rtpTimestamp to the stream for input.
+        s.send({ t: 'rtc.stream', pcId: slot.peer.pcId, streamId: u.meta.streamId, rtpTs });
+        slot.streamMarked = u.meta.streamId;
+      }
+      payloads ??= packetizeH264(u.data);
+      slot.peer.send(payloads, rtpTs);
+      slot.sent.frames++;
+      slot.sent.bytes += u.data.length;
+    }
+  }
+
+  private onRtcState(s: ClientSession, slot: RtcSlot, state: RtcPeerState): void {
+    if (s.rtc !== slot || !slot.peer) return;
+    if (state === 'connected') {
+      clearTimeout(slot.timer);
+      slot.timer = undefined;
+      if (slot.live) return;
+      slot.live = true;
+      slot.needKey = true;
+      slot.streamMarked = null;
+      // The WebSocket stops carrying video for this phone; the track starts at a keyframe.
+      s.pump.reset(this.streamId);
+      s.send({ t: 'rtc.state', pcId: slot.peer.pcId, state: 'live' });
+      this.log(`rtc ${slot.peer.pcId}: live`);
+      this.kickEncoder('rtc connected');
+      this.refreshDemand();
+    } else if (state === 'disconnected') {
+      if (slot.timer) return;
+      slot.timer = setTimeout(() => {
+        if (s.rtc === slot) this.closeRtc(s, 'disconnected');
+      }, RTC_DISCONNECTED_MS);
+    } else {
+      this.closeRtc(s, state);
+    }
+  }
+
+  /** Close this socket's peer; a phone that took video over it gets H.264 over the WebSocket again, from a keyframe. */
+  private closeRtc(s: ClientSession, reason: string): void {
+    const slot = s.rtc;
+    if (!slot) return;
+    s.rtc = null;
+    clearTimeout(slot.timer);
+    if (!slot.peer) return; // still making the offer: rtc.start closes it
+    void slot.peer.close();
+    s.send({ t: 'rtc.state', pcId: slot.peer.pcId, state: 'closed', reason });
+    this.log(`rtc ${slot.peer.pcId}: closed (${reason})`);
+    if (slot.live && s.viewing && s.codec === 'h264' && this.sessions.has(s) && !this.closing) {
+      s.pump.reset(this.streamId);
+      this.kickEncoder('back from rtc');
+      this.refreshDemand();
+    }
+  }
+
   /** For view.start: H.264 only when this bridge can encode it, JPEG otherwise. */
   private pickCodec(requested: unknown): VideoCodec {
     if (requested === undefined || requested === 'jpeg') return 'jpeg';
@@ -897,6 +1051,7 @@ export class Hub {
   }
 
   private setCodec(s: ClientSession, codec: VideoCodec): void {
+    if (codec !== 'h264') this.closeRtc(s, 'codec changed');
     s.codec = codec;
     s.pump.setKeyed(codec === 'h264');
   }

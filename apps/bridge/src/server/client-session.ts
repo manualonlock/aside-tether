@@ -3,6 +3,20 @@ import WebSocket from 'ws';
 import { tokenMatches } from './auth.ts';
 import { FramePump } from './frame-pump.ts';
 import type { Hub } from './hub.ts';
+import type { RtcPeer } from './rtc-peer.ts';
+
+/** This socket's WebRTC peer (--rtc). `peer` is null while the offer is being made. */
+export interface RtcSlot {
+  peer: RtcPeer | null;
+  /** Connected: H.264 goes over the track instead of the WebSocket. */
+  live: boolean;
+  /** Live, but no keyframe sent on the track yet: deltas would not decode. */
+  needKey: boolean;
+  /** Stream whose `rtc.stream` marker this phone got. */
+  streamMarked: number | null;
+  timer?: NodeJS.Timeout;
+  sent: { frames: number; bytes: number };
+}
 
 export class RequestError extends Error {
   code: ErrorCode;
@@ -41,6 +55,7 @@ export class ClientSession {
   viewport: Viewport | null = null;
   /** What this socket receives: JPEG frames, or H.264 access units (its pump then drops until a keyframe). */
   codec: VideoCodec = 'jpeg';
+  rtc: RtcSlot | null = null;
   private ws: WebSocket;
   private hub: Hub;
   private helloTimer: NodeJS.Timeout;
