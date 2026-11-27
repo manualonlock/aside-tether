@@ -1,5 +1,3 @@
-<img src="assets/icon.jpg" width="64" height="64" alt="">
-
 # Aside Tether
 
 A pocket remote giving a full control over the  **[Aside](https://aside.com/)** browser running on your laptop
