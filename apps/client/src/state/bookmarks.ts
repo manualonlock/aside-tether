@@ -24,6 +24,27 @@ export function openFolder(roots: readonly BookmarkNode[], path: readonly string
   return { nodes, trail };
 }
 
+/**
+ * What the bookmark list showed per profile: the open folder and the last tree loaded. It outlives
+ * the list (switching to Tabs, closing the sheet), so coming back reopens the same folder at once
+ * while a fresh read replaces the tree.
+ */
+export class BookmarkMemory {
+  private byProfile = new Map<string, { path: string[]; roots: BookmarkNode[] | null }>();
+
+  get(profileId: string | null): { path: string[]; roots: BookmarkNode[] | null } {
+    return this.byProfile.get(profileId ?? '') ?? { path: [], roots: null };
+  }
+
+  setPath(profileId: string | null, path: string[]): void {
+    this.byProfile.set(profileId ?? '', { ...this.get(profileId), path });
+  }
+
+  setRoots(profileId: string | null, roots: BookmarkNode[]): void {
+    this.byProfile.set(profileId ?? '', { ...this.get(profileId), roots });
+  }
+}
+
 /** Links inside a folder, at any depth (shown next to the folder's name). */
 export function linkCount(node: BookmarkNode): number {
   if (node.url) return 1;

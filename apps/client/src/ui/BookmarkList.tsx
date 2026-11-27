@@ -1,32 +1,44 @@
 import type { BookmarkNode } from '@aside-tether/protocol';
 import { useEffect, useRef, useState } from 'preact/hooks';
-import { linkCount, openFolder } from '../state/bookmarks.ts';
+import { linkCount, openFolder, type BookmarkMemory } from '../state/bookmarks.ts';
 import { IconBack, IconFolder } from './icons.tsx';
 import { Favicon, withFavicon } from './tabs.tsx';
 
 interface Props {
   /** Whose bookmarks to list; null = the bridge's choice (CDP: the last used profile). */
   profileId: string | null;
+  /** Open folder and last tree per profile, kept while the list is not shown. */
+  memory: BookmarkMemory;
   load: (profileId: string | null) => Promise<BookmarkNode[]>;
   onOpen: (url: string) => void;
   onError: (msg: string) => void;
 }
 
 /** A profile's bookmarks, read-only: folders open in place, a link opens in a new tab. */
-export function BookmarkList({ profileId, load, onOpen, onError }: Props) {
-  const [roots, setRoots] = useState<BookmarkNode[] | null>(null);
-  const [path, setPath] = useState<string[]>([]);
+export function BookmarkList({ profileId, memory, load, onOpen, onError }: Props) {
+  const [roots, setRoots] = useState<BookmarkNode[] | null>(() => memory.get(profileId).roots);
+  const [path, setPathState] = useState<string[]>(() => memory.get(profileId).path);
   const asked = useRef(0);
+  const setPath = (p: string[]) => {
+    memory.setPath(profileId, p);
+    setPathState(p);
+  };
 
   useEffect(() => {
     const n = ++asked.current;
-    setRoots(null);
-    setPath([]);
+    // The remembered folder shows at once; the fresh read replaces the tree underneath it.
+    const seen = memory.get(profileId);
+    setRoots(seen.roots);
+    setPathState(seen.path);
     load(profileId).then(
-      (r) => n === asked.current && setRoots(r),
-      (e: Error) => {
+      (r) => {
         if (n !== asked.current) return; // answers a profile that is no longer shown
-        setRoots([]);
+        memory.setRoots(profileId, r);
+        setRoots(r);
+      },
+      (e: Error) => {
+        if (n !== asked.current) return;
+        if (!seen.roots) setRoots([]);
         onError(e.message);
       },
     );

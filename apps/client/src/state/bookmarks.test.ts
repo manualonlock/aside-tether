@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import type { BookmarkNode } from '@aside-tether/protocol';
-import { bookmarksProfile, linkCount, openFolder } from './bookmarks.ts';
+import { BookmarkMemory, bookmarksProfile, linkCount, openFolder } from './bookmarks.ts';
 
 const jira = { id: '5', title: 'Jira', url: 'https://jira.example.com/' };
 const docs = { id: '7', title: 'Docs', url: 'https://docs.example.com/' };
@@ -35,6 +35,18 @@ test('a folder counts its links at any depth', () => {
   assert.equal(linkCount(bar), 3);
   assert.equal(linkCount(jira), 1);
   assert.equal(linkCount({ id: 'x', title: '', children: [] }), 0);
+});
+
+test('the open folder and the last tree are remembered per profile', () => {
+  const m = new BookmarkMemory();
+  assert.deepEqual(m.get('home'), { path: [], roots: null });
+  m.setRoots('home', [bar]);
+  m.setPath('home', ['6']);
+  m.setPath('work', ['3']);
+  m.setRoots(null, [mobile]);
+  assert.deepEqual(m.get('home'), { path: ['6'], roots: [bar] });
+  assert.deepEqual(m.get('work'), { path: ['3'], roots: null });
+  assert.deepEqual(m.get(null), { path: [], roots: [mobile] });
 });
 
 test('bookmarks follow the profile being switched to, else the streamed one', () => {

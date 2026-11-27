@@ -1,5 +1,5 @@
 import type { AgentOptions, BookmarkNode, TabInfo } from '@aside-tether/protocol';
-import { bookmarksProfile, type TabSheetMode } from '../state/bookmarks.ts';
+import { bookmarksProfile, type BookmarkMemory, type TabSheetMode } from '../state/bookmarks.ts';
 import { profileLabel } from '../state/options.ts';
 import { CLOSE_HINT, closeAction, profileButton } from '../state/tab-sheet.ts';
 import { BookmarkList } from './BookmarkList.tsx';
@@ -21,6 +21,8 @@ interface Props {
   mode: TabSheetMode;
   onMode: (mode: TabSheetMode) => void;
   loadBookmarks: (profileId: string | null) => Promise<BookmarkNode[]>;
+  /** Open folder per profile, kept across Tabs/Bookmarks and closing the sheet. */
+  bookmarkMemory: BookmarkMemory;
   /** Open a bookmark in a new tab of the streamed profile. */
   onOpenUrl: (url: string) => void;
   onProfile: (id: string) => void;
@@ -32,7 +34,7 @@ interface Props {
   onDismiss: () => void;
 }
 
-export function TabSheet({ tabs, currentTabId, opts, profileId, pendingProfileId, agentTabId, busy, mode, onMode, loadBookmarks, onOpenUrl, onProfile, onActivate, onClose, onHint, onNew, onDismiss }: Props) {
+export function TabSheet({ tabs, currentTabId, opts, profileId, pendingProfileId, agentTabId, busy, mode, onMode, loadBookmarks, bookmarkMemory, onOpenUrl, onProfile, onActivate, onClose, onHint, onNew, onDismiss }: Props) {
   return (
     <div class="scrim" onClick={onDismiss}>
       <section class="sheet tabsheet" role="dialog" aria-label={mode === 'tabs' ? 'Tabs' : 'Bookmarks'} onClick={(e) => e.stopPropagation()}>
@@ -81,7 +83,7 @@ export function TabSheet({ tabs, currentTabId, opts, profileId, pendingProfileId
         {busy === 'profile' ? (
           <p class="muted center">Switching profile…</p>
         ) : mode === 'bookmarks' ? (
-          <BookmarkList profileId={bookmarksProfile(profileId, pendingProfileId)} load={loadBookmarks} onOpen={onOpenUrl} onError={onHint} />
+          <BookmarkList profileId={bookmarksProfile(profileId, pendingProfileId)} memory={bookmarkMemory} load={loadBookmarks} onOpen={onOpenUrl} onError={onHint} />
         ) : (
           <ul>
             {tabs.map((t) => (

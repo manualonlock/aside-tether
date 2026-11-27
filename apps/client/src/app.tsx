@@ -4,7 +4,7 @@ import { BridgeConnection, connMessage, type ConnState } from './net/connection.
 import { appendAgentEvent, applyAgentState, approvalBanner, approvalKey, type RunState } from './state/agent-events.ts';
 import { useAgentOptions, useRunPrefs } from './state/options.ts';
 import { caughtUp, noSwitch, passingThrough, sessionProfilePlan, switchTo, type ProfileSwitches } from './state/profile.ts';
-import type { TabSheetMode } from './state/bookmarks.ts';
+import { BookmarkMemory, type TabSheetMode } from './state/bookmarks.ts';
 import { agentTab } from './state/tab-sheet.ts';
 import { tokenFromHash } from './state/token.ts';
 import { fpsOverlay, loadSharpness, loadShowFps, saveSharpness, saveShowFps, streamDpr, streamStats, videoSetting, type Sharpness } from './state/settings.ts';
@@ -112,6 +112,7 @@ function Remote({ token, onUnauthorized }: { token: string; onUnauthorized: () =
   const bridgeCodec = useRef<VideoCodec>('jpeg');
   const [showTabs, setShowTabs] = useState(false);
   const [tabSheetMode, setTabSheetMode] = useState<TabSheetMode>('tabs');
+  const [bookmarkMemory] = useState(() => new BookmarkMemory());
   const [showSettings, setShowSettings] = useState(false);
   const [showFps, setShowFps] = useState(loadShowFps);
   const [sharpness, setSharpness] = useState(loadSharpness);
@@ -519,6 +520,7 @@ function Remote({ token, onUnauthorized }: { token: string; onUnauthorized: () =
           onHint={notify}
           mode={tabSheetMode}
           onMode={setTabSheetMode}
+          bookmarkMemory={bookmarkMemory}
           loadBookmarks={(profileId) => conn.request('bookmarks.list', profileId ? { profileId } : {}).then((r) => r.roots)}
           onOpenUrl={(url) => openNewTab(url)}
           onNew={() => openNewTab()}
