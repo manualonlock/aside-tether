@@ -65,6 +65,17 @@ Android 15 emulator, Chrome, final build `4c2f81d` (CDP driver): the microphone 
 
 Council round 3 on the last fixes: no blockers (Sol, Fable, Gemini); its two findings are fixed in `da7fc1f` and `e8e9c82`. Final regression on `e8e9c82` by the independent tester: still page + resize 11/12 with the picture 94–159 ms after `view.started`, tap to visible 91–163 ms (H.264/WS 66–125 ms), tab switches, REPL, lifecycle and fallback all pass; unit tests 3 + 246 + 203. The one failed start (no track frame and a late WebSocket for ~3.6 s, then a clean fallback to H.264) did not repeat in ~25 more starts and looks like a network stall. A dedicated run of 60 fresh starts on `e8e9c82` (30 with the CDP driver, 30 with REPL) had no failure: live 479–624 ms after load, picture on every start.
 
+**Lossy, mobile-like link** (dummynet on homemac on the WebRTC UDP ports: 80 ms each way, 2 Mbit/s, queue 100; `9a8d1c1`):
+
+| Client | Loss | Result |
+|---|---|---|
+| Desktop Chrome (laptop over the tailnet) | 2 % | 20/20 starts, live 1.0–1.6 s, picture 1.5–2.9 s |
+| Desktop Chrome | 5 % | 20/20 starts, live 1.0–3.4 s, picture 1.3–3.7 s |
+| Desktop / emulator | 0 % (delay and rate only) | 12/12 |
+| Android emulator Chrome | 2 % | ~70 % of starts show the track, the rest fall back to H.264/WS cleanly. In the failed ones the browser got every packet (NACKs recovered all losses, PLIs answered with new keyframes) but assembled no frame at all: the emulator's software decoder pipeline, not the stream. Live sessions on the emulator kept 10–14 fps with ~100 NACKs per session. |
+
+Phone-side NACKs and the bridge's retransmissions work (werift keeps sent packets). These runs set the track's first-picture deadline to 6 s and a new stream's to 5 s: with loss, ICE+DTLS took up to 3.4 s. The emulator's network-speed profiles (`adb emu network speed gsm`, …) had no effect on this emulator build (263 kbit/s got through at "GSM"), so dummynet was used instead.
+
 Still not covered: a real phone with this build on cellular.
 
 ## Flags
