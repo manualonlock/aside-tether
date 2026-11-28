@@ -61,7 +61,9 @@ Open:
 
 The last fix came from this run: a repeated still frame kept its old capture time, so the RTP clock stood still while seconds passed and Chrome's jitter buffer then held the next real frame for ~2 s. Repeats are now stamped with the send time.
 
-Still not covered: a real phone with this build on cellular, and the Android emulator re-run on the final client.
+Android 15 emulator, Chrome, final build `4c2f81d` (CDP driver): the microphone path after a fresh Chrome profile (`granted`), track live, taps land, a still page rotated both ways keeps the track (new markers, taps land, no toast), Home + return closes the peer quietly and opens a new live one, taps land.
+
+Still not covered: a real phone with this build on cellular.
 
 ## Flags
 
