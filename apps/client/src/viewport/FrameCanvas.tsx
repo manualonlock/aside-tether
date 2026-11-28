@@ -220,7 +220,9 @@ export function FrameCanvas({ conn, touch, codec, onStats, onFirstFrame, onVideo
      * view.started can come after it (TCP vs UDP); on a still page it is the only frame, so it is
      * painted again for the right stream when they arrive.
      */
-    let latest: { rtpTs: number; md: VideoFrameCallbackMetadata; pic: VideoFrame; paintedFor: FrameStream | null } | null = null;
+    let latest: { rtpTs: number; md: VideoFrameCallbackMetadata; pic: VideoFrame; paintedFor: FrameStream | null; at: number } | null = null;
+    /** Only a recent frame is painted again: after a long still spell 32-bit RTP times can wrap past a new marker. */
+    const REPAINT_WITHIN_MS = 5000;
     const dropLatest = () => {
       latest?.pic.close();
       latest = null;
@@ -232,7 +234,7 @@ export function FrameCanvas({ conn, touch, codec, onStats, onFirstFrame, onVideo
       const at = marks.find(rtpTs);
       const stream = at ? gate.forFrame(at.streamId) : null;
       dropLatest();
-      latest = { rtpTs, md, pic: pic.clone(), paintedFor: stream };
+      latest = { rtpTs, md, pic: pic.clone(), paintedFor: stream, at: performance.now() };
       if (!at || !stream) return pic.close();
       const seq = newest?.stream === stream ? newest.seq : 0;
       const h: FrameHeader = { kind: BinKind.VideoFrame, codec: Codec.H264, streamId: at.streamId, seq, viewportWidth: md.width, viewportHeight: md.height, flags: 0, captureTs: Math.round(at.captureTs) };
@@ -244,7 +246,7 @@ export function FrameCanvas({ conn, touch, codec, onStats, onFirstFrame, onVideo
     }
     const retryUnmatched = () => {
       const l = latest;
-      if (!l || !rtcLive) return;
+      if (!l || !rtcLive || performance.now() - l.at > REPAINT_WITHIN_MS) return;
       const at = marks.find(l.rtpTs);
       const stream = at ? gate.forFrame(at.streamId) : null;
       if (stream && l.paintedFor !== stream) paintTrack(l.rtpTs, l.md, l.pic.clone());
