@@ -1,16 +1,18 @@
+import type { VideoCodec } from '@aside-tether/protocol';
 import { useEffect, useRef, useState } from 'preact/hooks';
 import { closesOnRelease, pullOffset, shadeLeft } from '../state/dismiss-sheet.ts';
 import type { Sharpness, VideoSetting } from '../state/settings.ts';
-import type { VideoPref } from '../state/video.ts';
+import type { Transport } from '../state/video.ts';
 import { IconClose } from './icons.tsx';
 
 interface Props {
-  /** The Video row; null when the bridge has no H.264. */
+  /** The Transport and Codec rows; null when the bridge has no H.264. */
   video: VideoSetting | null;
   /** Live numbers of the stream ("H.264 · 15 fps · 55 ms · 714 kbit/s"); null when nothing streams. */
   stats: string | null;
   showFps: boolean;
-  onVideo: (c: VideoPref) => void;
+  onVideoCodec: (c: VideoCodec) => void;
+  onVideoTransport: (t: Transport) => void;
   onShowFps: (on: boolean) => void;
   sharpness: Sharpness;
   /** The dpr each choice casts at on this phone (labels). */
@@ -24,7 +26,7 @@ interface Props {
 const CLOSE_MS = 220;
 const reducedMotion = () => typeof matchMedia === 'function' && matchMedia('(prefers-reduced-motion: reduce)').matches;
 
-export function SettingsSheet({ video, stats, showFps, onVideo, onShowFps, sharpness, dpr, onSharpness, onDismiss }: Props) {
+export function SettingsSheet({ video, stats, showFps, onVideoCodec, onVideoTransport, onShowFps, sharpness, dpr, onSharpness, onDismiss }: Props) {
   const sheetRef = useRef<HTMLElement>(null);
   const [closing, setClosing] = useState(false);
   /** Pulled down by this many px while the finger is on the handle; null = not dragging. */
@@ -94,20 +96,43 @@ export function SettingsSheet({ video, stats, showFps, onVideo, onShowFps, sharp
         </div>
         {video && (
           <div class="setting">
+            {video.transport && (
+              <>
+                <span class="setting-label" id="set-transport">
+                  Transport
+                </span>
+                <div class="segmented" role="radiogroup" aria-labelledby="set-transport">
+                  {(['ws', 'rtc'] as const).map((t) => (
+                    <button key={t} role="radio" aria-checked={video.transport === t} class={video.transport === t ? 'on' : ''} onClick={() => onVideoTransport(t)}>
+                      {t === 'ws' ? 'WebSocket' : 'WebRTC'}
+                    </button>
+                  ))}
+                </div>
+              </>
+            )}
             <span class="setting-label" id="set-video">
-              Video
+              {video.transport ? 'Codec' : 'Video'}
             </span>
             {video.supported ? (
               <div class="segmented" role="radiogroup" aria-labelledby="set-video">
-                {(video.rtc ? (['jpeg', 'h264', 'rtc'] as const) : (['jpeg', 'h264'] as const)).map((c) => (
-                  <button key={c} role="radio" aria-checked={video.value === c} class={video.value === c ? 'on' : ''} onClick={() => onVideo(c)}>
-                    {c === 'jpeg' ? 'JPEG' : c === 'h264' ? 'H.264' : 'WebRTC'}
+                {(['jpeg', 'h264'] as const).map((c) => (
+                  <button
+                    key={c}
+                    role="radio"
+                    aria-checked={video.codec === c}
+                    class={video.codec === c ? 'on' : ''}
+                    // A WebRTC track cannot carry JPEG (browsers take H.264/VP8/VP9/AV1 only).
+                    disabled={video.transport === 'rtc' && c !== 'h264'}
+                    onClick={() => onVideoCodec(c)}
+                  >
+                    {c === 'jpeg' ? 'JPEG' : 'H.264'}
                   </button>
                 ))}
               </div>
             ) : (
               <p class="muted setting-note">H.264 isn't available in this browser (no WebCodecs H.264 decoder).</p>
             )}
+            {video.transport === 'rtc' && <p class="muted setting-note">WebRTC carries H.264 only. If the track doesn't connect, H.264 goes over the WebSocket.</p>}
             {stats && <p class="muted video-stats">{stats}</p>}
           </div>
         )}
