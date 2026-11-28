@@ -7,7 +7,7 @@ import { caughtUp, noSwitch, passingThrough, sessionProfilePlan, switchTo, type 
 import { agentTab } from './state/tab-sheet.ts';
 import { tokenFromHash } from './state/token.ts';
 import { fpsOverlay, loadSharpness, loadShowFps, saveSharpness, saveShowFps, streamDpr, streamStats, videoSetting, type Sharpness } from './state/settings.ts';
-import { deviceDecodesH264, deviceDoesRtc, effectiveCodec, h264Offered, loadVideoPref, noStats, rtcOffered, saveVideoPref, startCodec, statsLine, type VideoPref, type VideoStats } from './state/video.ts';
+import { chooseCodec, chooseTransport, deviceDecodesH264, deviceDoesRtc, effectiveCodec, h264Offered, loadVideoPref, noStats, rtcOffered, saveVideoPref, startCodec, statsLine, type Transport, type VideoPref, type VideoStats } from './state/video.ts';
 import { afterActivate, applied, asking, autoStart, bump, choose, failed, initialView, profileSeen, reduceDialogs, retryAfterClose, sessionAnchor, startFor, started, stopped, switchRefused, unasked, type StartKind, type ViewIntent } from './state/view.ts';
 import { ChatSheet } from './ui/ChatSheet.tsx';
 import { DialogModal } from './ui/DialogModal.tsx';
@@ -101,13 +101,13 @@ function Remote({ token, onUnauthorized }: { token: string; onUnauthorized: () =
   const [dismissedApproval, setDismissedApproval] = useState<string | null>(null);
   const runStateRef = useRef<RunState | null>(null);
   const [stats, setStats] = useState<VideoStats>(noStats);
-  // Video codec: the user's choice, used only when the bridge offers H.264 and this device decodes it.
+  // Video transport and codec: the user's choice; H.264 is used only when the bridge offers it and this device decodes it.
   const [videoPref, setVideoPref] = useState<VideoPref>(loadVideoPref);
   const [deviceH264, setDeviceH264] = useState(false);
   const codec = effectiveCodec(videoPref, driver.codecs, deviceH264);
   // Experimental WebRTC: H.264 over a track, when the bridge runs with --rtc and this browser can.
   const rtcOk = rtcOffered(driver.rtc, h264Offered(driver.codecs, deviceH264), deviceDoesRtc());
-  const rtcOn = rtcOk && videoPref === 'rtc' && codec === 'h264';
+  const rtcOn = rtcOk && videoPref.transport === 'rtc' && codec === 'h264';
   const codecRef = useRef(codec);
   codecRef.current = codec;
   /** What the bridge sends this socket now (a new socket starts with JPEG). */
@@ -129,10 +129,14 @@ function Remote({ token, onUnauthorized }: { token: string; onUnauthorized: () =
     setTimeout(() => setToast((t) => (t === msg ? null : t)), 5000);
   }, []);
 
-  const chooseVideo = (c: VideoPref) => {
-    saveVideoPref(c);
-    setVideoPref(c);
-    if (c === 'rtc' && /Android/i.test(navigator.userAgent)) notify('WebRTC needs microphone access once on Android to reach the tailnet. No audio is recorded.');
+  const setVideo = (p: VideoPref) => {
+    saveVideoPref(p);
+    setVideoPref(p);
+  };
+  const chooseVideoCodec = (c: VideoCodec) => setVideo(chooseCodec(videoPref, c, rtcOk));
+  const chooseVideoTransport = (t: Transport) => {
+    setVideo(chooseTransport(videoPref, t));
+    if (t === 'rtc' && /Android/i.test(navigator.userAgent)) notify('WebRTC needs microphone access once on Android to reach the tailnet. No audio is recorded.');
   };
 
   // The track did not work (this time): H.264 over the WebSocket goes on; the choice stays.
@@ -155,7 +159,7 @@ function Remote({ token, onUnauthorized }: { token: string; onUnauthorized: () =
   // H.264 did not work on this phone: back to JPEG (the picture on screen stays until JPEG paints).
   const videoFailed = (reason: string) => {
     if (codecRef.current !== 'h264') return;
-    chooseVideo('jpeg');
+    setVideo({ transport: 'ws', codec: 'jpeg' });
     notify(`H.264 didn't work here (${reason}). Switched back to JPEG.`);
   };
 
@@ -526,10 +530,11 @@ function Remote({ token, onUnauthorized }: { token: string; onUnauthorized: () =
       )}
       {showSettings && (
         <SettingsSheet
-          video={videoSetting(driver.codecs, deviceH264, rtcOn ? 'rtc' : codec, rtcOk)}
+          video={videoSetting(driver.codecs, deviceH264, codec, rtcOk ? videoPref.transport : null)}
           stats={streamStats(conState === 'open', streamTab, stats)}
           showFps={showFps}
-          onVideo={chooseVideo}
+          onVideoCodec={chooseVideoCodec}
+          onVideoTransport={chooseVideoTransport}
           onShowFps={chooseShowFps}
           sharpness={sharpness}
           dpr={{ sharp: streamDpr('sharp', window.devicePixelRatio || 1), fast: streamDpr('fast', window.devicePixelRatio || 1) }}

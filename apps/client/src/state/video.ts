@@ -1,38 +1,76 @@
 import type { VideoCodec } from '@aside-tether/protocol';
 
 /**
- * The "Video: JPEG / H.264 / WebRTC" setting (pure logic plus its storage; no preact, no DOM imports).
- * H.264 is used only when the user chose it, the bridge offers it and this device can decode it.
- * WebRTC is H.264 over a track instead of the WebSocket: the socket's codec is still `h264`, which
- * is also the fallback when the track does not connect.
+ * The video settings: a transport (WebSocket or WebRTC) and a codec (pure logic plus its storage;
+ * no preact, no DOM imports). H.264 is used only when the user chose it, the bridge offers it and
+ * this device can decode it. WebRTC carries H.264 over a track instead of the WebSocket: the
+ * socket's codec is still `h264`, which is also the fallback when the track does not connect.
  */
 
-/** The user's choice; `rtc` is experimental (bridge started with --rtc). */
-export type VideoPref = VideoCodec | 'rtc';
+/** How frames travel; `rtc` is experimental (bridge started with --rtc). */
+export type Transport = 'ws' | 'rtc';
 
-const KEY = 'tether.video.v1';
+/**
+ * The user's choice. `codec` is the WebSocket codec and is kept while WebRTC is on, so switching
+ * back restores it; WebRTC itself always carries H.264.
+ */
+export interface VideoPref {
+  transport: Transport;
+  codec: VideoCodec;
+}
+
+const TRANSPORT_KEY = 'tether.transport.v1';
+const CODEC_KEY = 'tether.codec.v1';
+/** The single setting before transport and codec were split: jpeg | h264 | rtc. Read, never written. */
+const LEGACY_KEY = 'tether.video.v1';
+
+const defaultPref: VideoPref = { transport: 'ws', codec: 'jpeg' };
 
 /** What our bridge's encoder produces (libx264 baseline, level 4.0). */
 export const BRIDGE_AVC = 'avc1.42C028';
 
-export function parseVideoPref(raw: string | null): VideoPref {
-  return raw === 'h264' || raw === 'rtc' ? raw : 'jpeg';
+/**
+ * The stored choice. Without the new keys the legacy value migrates: jpeg → WebSocket + JPEG,
+ * h264 → WebSocket + H.264, rtc → WebRTC (+ H.264 for the WebSocket).
+ */
+export function parseVideoPref(transport: string | null, codec: string | null, legacy: string | null = null): VideoPref {
+  if (transport === null && codec === null) {
+    if (legacy === 'rtc') return { transport: 'rtc', codec: 'h264' };
+    return { transport: 'ws', codec: legacy === 'h264' ? 'h264' : 'jpeg' };
+  }
+  return { transport: transport === 'rtc' ? 'rtc' : 'ws', codec: codec === 'h264' ? 'h264' : 'jpeg' };
 }
 
 export function loadVideoPref(): VideoPref {
   try {
-    return parseVideoPref(localStorage.getItem(KEY));
+    return parseVideoPref(localStorage.getItem(TRANSPORT_KEY), localStorage.getItem(CODEC_KEY), localStorage.getItem(LEGACY_KEY));
   } catch {
-    return 'jpeg';
+    return defaultPref;
   }
 }
 
-export function saveVideoPref(c: VideoPref): void {
+export function saveVideoPref(p: VideoPref): void {
   try {
-    localStorage.setItem(KEY, c);
+    localStorage.setItem(TRANSPORT_KEY, p.transport);
+    localStorage.setItem(CODEC_KEY, p.codec);
   } catch {
     /* private mode: the choice lasts for this page only */
   }
+}
+
+/** A Transport tap: the WebSocket codec is kept for later. */
+export function chooseTransport(p: VideoPref, transport: Transport): VideoPref {
+  return { ...p, transport };
+}
+
+/**
+ * A Codec tap. With WebRTC shown and on, the codec is fixed (H.264) and the tap changes nothing.
+ * With WebRTC not offered here, picking a codec also leaves a stored WebRTC choice (as picking
+ * JPEG or H.264 did when WebRTC sat in the same row).
+ */
+export function chooseCodec(p: VideoPref, codec: VideoCodec, rtcOk: boolean): VideoPref {
+  if (rtcOk && p.transport === 'rtc') return p;
+  return { transport: 'ws', codec };
 }
 
 /** The setting is shown only when both ends can do H.264. */
@@ -42,7 +80,8 @@ export function h264Offered(bridgeCodecs: readonly VideoCodec[] | undefined, dev
 
 /** The codec this socket should receive now. */
 export function effectiveCodec(pref: VideoPref, bridgeCodecs: readonly VideoCodec[] | undefined, deviceOk: boolean): VideoCodec {
-  return (pref === 'h264' || pref === 'rtc') && h264Offered(bridgeCodecs, deviceOk) ? 'h264' : 'jpeg';
+  const want = pref.transport === 'rtc' ? 'h264' : pref.codec;
+  return want === 'h264' && h264Offered(bridgeCodecs, deviceOk) ? 'h264' : 'jpeg';
 }
 
 /** This browser can take a WebRTC track and read each frame's rtpTimestamp (which stream it shows). */
@@ -51,7 +90,7 @@ export function deviceDoesRtc(g: { RTCPeerConnection?: unknown; HTMLVideoElement
 }
 
 /**
- * The WebRTC option is offered: the bridge has it, and this device can take a track (`deviceOk`)
+ * The Transport row (WebSocket | WebRTC) is offered: the bridge has it, and this device can take a track (`deviceOk`)
  * and decode H.264 over the WebSocket, its fallback (`h264Ok` = `h264Offered`). Shown whatever
  * the current choice is.
  */

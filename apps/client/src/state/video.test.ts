@@ -1,20 +1,40 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { deviceDecodesH264, deviceDoesRtc, effectiveCodec, h264Offered, idleStats, parseVideoPref, rtcOffered, startCodec, statsLine } from './video.ts';
+import { chooseCodec, chooseTransport, deviceDecodesH264, deviceDoesRtc, effectiveCodec, h264Offered, idleStats, parseVideoPref, rtcOffered, startCodec, statsLine } from './video.ts';
 
-test('a stored preference is h264 only when it says so', () => {
-  assert.equal(parseVideoPref('h264'), 'h264');
-  assert.equal(parseVideoPref('jpeg'), 'jpeg');
-  assert.equal(parseVideoPref(null), 'jpeg');
-  assert.equal(parseVideoPref('vp9'), 'jpeg');
+const ws = (codec: 'jpeg' | 'h264') => ({ transport: 'ws' as const, codec });
+const rtc = (codec: 'jpeg' | 'h264' = 'h264') => ({ transport: 'rtc' as const, codec });
+
+test('stored transport and codec: WebSocket and JPEG unless they say otherwise', () => {
+  assert.deepEqual(parseVideoPref('ws', 'h264'), ws('h264'));
+  assert.deepEqual(parseVideoPref('rtc', 'jpeg'), rtc('jpeg'), 'the WebSocket codec is kept under WebRTC');
+  assert.deepEqual(parseVideoPref(null, null), ws('jpeg'));
+  assert.deepEqual(parseVideoPref('carrier-pigeon', 'vp9'), ws('jpeg'));
+  assert.deepEqual(parseVideoPref(null, 'h264'), ws('h264'), 'one key missing: no migration');
+});
+
+test('the old single setting (tether.video.v1) migrates once', () => {
+  assert.deepEqual(parseVideoPref(null, null, 'jpeg'), ws('jpeg'));
+  assert.deepEqual(parseVideoPref(null, null, 'h264'), ws('h264'));
+  assert.deepEqual(parseVideoPref(null, null, 'rtc'), rtc('h264'));
+  assert.deepEqual(parseVideoPref(null, null, 'vp9'), ws('jpeg'));
+  assert.deepEqual(parseVideoPref('ws', 'jpeg', 'rtc'), ws('jpeg'), 'the new keys win once written');
+});
+
+test('taps: Transport keeps the WebSocket codec; Codec is fixed under WebRTC', () => {
+  assert.deepEqual(chooseTransport(ws('jpeg'), 'rtc'), rtc('jpeg'));
+  assert.deepEqual(chooseTransport(rtc('jpeg'), 'ws'), ws('jpeg'), 'back to WebSocket restores JPEG');
+  assert.deepEqual(chooseCodec(ws('jpeg'), 'h264', true), ws('h264'));
+  assert.deepEqual(chooseCodec(rtc('jpeg'), 'h264', true), rtc('jpeg'), 'WebRTC on: the row is informational');
+  assert.deepEqual(chooseCodec(rtc('h264'), 'jpeg', false), ws('jpeg'), 'WebRTC stored but not offered here: a codec tap leaves it');
 });
 
 test('H.264 needs the choice, the bridge and the device', () => {
-  assert.equal(effectiveCodec('h264', ['jpeg', 'h264'], true), 'h264');
-  assert.equal(effectiveCodec('h264', ['jpeg'], true), 'jpeg', 'bridge without ffmpeg / TETHER_H264');
-  assert.equal(effectiveCodec('h264', undefined, true), 'jpeg', 'older bridge');
-  assert.equal(effectiveCodec('h264', ['jpeg', 'h264'], false), 'jpeg', 'device cannot decode');
-  assert.equal(effectiveCodec('jpeg', ['jpeg', 'h264'], true), 'jpeg');
+  assert.equal(effectiveCodec(ws('h264'), ['jpeg', 'h264'], true), 'h264');
+  assert.equal(effectiveCodec(ws('h264'), ['jpeg'], true), 'jpeg', 'bridge without ffmpeg / TETHER_H264');
+  assert.equal(effectiveCodec(ws('h264'), undefined, true), 'jpeg', 'older bridge');
+  assert.equal(effectiveCodec(ws('h264'), ['jpeg', 'h264'], false), 'jpeg', 'device cannot decode');
+  assert.equal(effectiveCodec(ws('jpeg'), ['jpeg', 'h264'], true), 'jpeg');
   assert.equal(h264Offered(['jpeg', 'h264'], true), true);
   assert.equal(h264Offered(['jpeg', 'h264'], false), false);
 });
@@ -54,10 +74,9 @@ test('no frames for a while: one 0 fps report, then nothing until frames come ba
 });
 
 test('WebRTC: stored, used as H.264 on the socket, offered only with the bridge flag and a capable browser', () => {
-  assert.equal(parseVideoPref('rtc'), 'rtc');
-  assert.equal(effectiveCodec('rtc', ['jpeg', 'h264'], true), 'h264');
-  assert.equal(effectiveCodec('rtc', ['jpeg'], true), 'jpeg', 'no H.264 on the bridge: JPEG');
-  assert.equal(effectiveCodec('rtc', ['jpeg', 'h264'], false), 'jpeg', 'no decoder: JPEG');
+  assert.equal(effectiveCodec(rtc('jpeg'), ['jpeg', 'h264'], true), 'h264');
+  assert.equal(effectiveCodec(rtc('jpeg'), ['jpeg'], true), 'jpeg', 'no H.264 on the bridge: JPEG');
+  assert.equal(effectiveCodec(rtc('jpeg'), ['jpeg', 'h264'], false), 'jpeg', 'no decoder: JPEG');
   assert.equal(rtcOffered(true, true, true), true);
   assert.equal(rtcOffered(undefined, true, true), false, 'bridge without --rtc');
   assert.equal(rtcOffered(true, false, true), false, 'H.264 is its fallback');

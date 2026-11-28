@@ -36,7 +36,7 @@ npm start -- --frames=cdp --max-fps=60 --h264   # or: npm run start:cdp
 npm start -- --frames=repl                       # or: npm run start:repl
 ```
 
-With `cdp`, the phone gets REPL screenshots until you click Allow (or if you refuse). The log says which one is in use: `video: frames=cdp (flag) …`, then `cdp frames: connected; frames now come from the CDP screencast`, or why it is not connected. `--h264` adds H.264 next to JPEG (needs ffmpeg with libx264). `--h264 --rtc` also offers it over a WebRTC track (experimental; Settings → Video → WebRTC; needs UDP from the phone to this Mac's tailnet IP, see [docs/RTC-PLAN.md](docs/RTC-PLAN.md)). Tabs, input and navigation always go through `aside mcp`; `--driver=cdp` (raw CDP for everything) is only for a Chromium started with `--remote-debugging-port`.
+With `cdp`, the phone gets REPL screenshots until you click Allow (or if you refuse). The log says which one is in use: `video: frames=cdp (flag) …`, then `cdp frames: connected; frames now come from the CDP screencast`, or why it is not connected. `--h264` adds H.264 next to JPEG (needs ffmpeg with libx264). `--h264 --rtc` also offers it over a WebRTC track (experimental; Settings → Transport → WebRTC; needs UDP from the phone to this Mac's tailnet IP, see [docs/RTC-PLAN.md](docs/RTC-PLAN.md)). Tabs, input and navigation always go through `aside mcp`; `--driver=cdp` (raw CDP for everything) is only for a Chromium started with `--remote-debugging-port`.
 
 ## Phone Pairing
 run `npm run pair` to print the QR code. Run `npm run pair -- --copy` to copy into buffer. Then use "Add to Home Screen" to add as PWA.

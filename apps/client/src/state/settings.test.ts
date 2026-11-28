@@ -11,13 +11,14 @@ test('"Show FPS" is off unless stored as on', () => {
   assert.equal(parseShowFps('true'), false);
 });
 
-test('the Video row shows only when the bridge lists H.264', () => {
+test('the video rows show only when the bridge lists H.264', () => {
   assert.equal(videoSetting(undefined, true, 'jpeg'), null, 'older bridge');
   assert.equal(videoSetting(['jpeg'], true, 'jpeg'), null, 'bridge without H.264');
-  assert.deepEqual(videoSetting(['jpeg', 'h264'], true, 'h264'), { value: 'h264', supported: true });
-  assert.deepEqual(videoSetting(['jpeg', 'h264'], false, 'jpeg'), { value: 'jpeg', supported: false }, 'browser without a decoder: the note');
-  assert.deepEqual(videoSetting(['jpeg', 'h264'], true, 'rtc', true), { value: 'rtc', supported: true, rtc: true }, 'WebRTC offered');
-  assert.deepEqual(videoSetting(['jpeg', 'h264'], true, 'rtc'), { value: 'h264', supported: true }, 'WebRTC chosen but not offered here: H.264 is what runs');
+  assert.deepEqual(videoSetting(['jpeg', 'h264'], true, 'h264'), { codec: 'h264', supported: true });
+  assert.deepEqual(videoSetting(['jpeg', 'h264'], false, 'jpeg'), { codec: 'jpeg', supported: false }, 'browser without a decoder: the note');
+  assert.deepEqual(videoSetting(['jpeg', 'h264'], true, 'h264', 'rtc'), { codec: 'h264', supported: true, transport: 'rtc' }, 'WebRTC offered and on');
+  assert.deepEqual(videoSetting(['jpeg', 'h264'], true, 'jpeg', 'ws'), { codec: 'jpeg', supported: true, transport: 'ws' }, 'WebRTC offered, WebSocket chosen');
+  assert.deepEqual(videoSetting(['jpeg', 'h264'], true, 'h264', null), { codec: 'h264', supported: true }, 'WebRTC not offered here: no Transport row');
 });
 
 test('stats show only while a tab streams', () => {
