@@ -117,7 +117,7 @@ export class Hub {
    */
   private h264Held: { jpeg: Buffer; meta: FrameMeta } | null = null;
   /** Latest JPEG of this stream, re-encoded when an H.264 viewer arrives at a page that no longer paints. */
-  private lastJpeg: { jpeg: Buffer; meta: FrameMeta } | null = null;
+  private lastJpeg: { jpeg: Buffer; meta: FrameMeta; receivedAt: number } | null = null;
   private dropLoggedAt = 0;
   private statsTimer: NodeJS.Timeout | null = null;
   /** Set when --rtc is on and werift loaded (or a test factory). */
@@ -900,7 +900,7 @@ export class Hub {
     this.keyboardReady = true;
     if (this.streamTabId !== null) {
       this.lastFrame = bytes;
-      this.lastJpeg = f.codec === Codec.Jpeg ? { jpeg: f.data, meta: { streamId: this.streamId, seq: this.seq, viewport: f.viewport, captureTs: f.ts, flags } } : null;
+      this.lastJpeg = f.codec === Codec.Jpeg ? { jpeg: f.data, meta: { streamId: this.streamId, seq: this.seq, viewport: f.viewport, captureTs: f.ts, flags }, receivedAt: Date.now() } : null;
     }
     let h264 = false;
     for (const s of this.sessions) {
@@ -954,7 +954,9 @@ export class Hub {
       // track's RTP clock follows capture time, and repeats that stood still in RTP time while
       // seconds passed taught the phone's jitter buffer a slow clock, so it then held the next real
       // frame for seconds. (It also keeps a bogus multi-second latency out of the stats.)
-      this.h264Held = { jpeg: last.jpeg, meta: { ...last.meta, captureTs: Math.max(Date.now(), last.meta.captureTs) } };
+      // Advanced by the time passed on this machine's clock, so a browser clock (CDP metadata) that
+      // differs from it does not matter.
+      this.h264Held = { jpeg: last.jpeg, meta: { ...last.meta, captureTs: last.meta.captureTs + (Date.now() - last.receivedAt) } };
     }
     // A frame already held (a WebSocket viewer had no room) goes in now if it can: the cut-over
     // to a track must not wait for an ack or a capture that a still page never sends.

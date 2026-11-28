@@ -441,7 +441,7 @@ test('a re-encoded still frame is stamped with the time it is sent, so RTP time 
   peer.events.onKeyFrameRequest('pli');
   const repeat = enc.pushes.at(-1)!;
   assert.equal(repeat.seq, 1, 'the same frame');
-  assert.equal(repeat.captureTs, 1_003_000, 'stamped now');
+  assert.equal(repeat.captureTs, enc.pushes[0]!.captureTs + 3000, 'its capture time plus the time passed since (bridge clock)');
   enc.unit(repeat, true);
   const [a, b] = peer.units.slice(-2);
   assert.ok(((b!.rtpTs - a!.rtpTs) | 0) > 90 * 1000, 'RTP time moved on with real time, not by one tick');
