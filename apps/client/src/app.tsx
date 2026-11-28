@@ -7,7 +7,7 @@ import { caughtUp, noSwitch, passingThrough, sessionProfilePlan, switchTo, type 
 import { agentTab } from './state/tab-sheet.ts';
 import { tokenFromHash } from './state/token.ts';
 import { fpsOverlay, loadSharpness, loadShowFps, saveSharpness, saveShowFps, streamDpr, streamStats, videoSetting, type Sharpness } from './state/settings.ts';
-import { deviceDecodesH264, effectiveCodec, loadVideoPref, noStats, saveVideoPref, startCodec, statsLine, type VideoStats } from './state/video.ts';
+import { deviceDecodesH264, deviceDoesRtc, effectiveCodec, h264Offered, loadVideoPref, noStats, rtcOffered, saveVideoPref, startCodec, statsLine, type VideoPref, type VideoStats } from './state/video.ts';
 import { afterActivate, applied, asking, autoStart, bump, choose, failed, initialView, profileSeen, reduceDialogs, retryAfterClose, sessionAnchor, startFor, started, stopped, switchRefused, unasked, type StartKind, type ViewIntent } from './state/view.ts';
 import { ChatSheet } from './ui/ChatSheet.tsx';
 import { DialogModal } from './ui/DialogModal.tsx';
@@ -60,7 +60,7 @@ export function App() {
 function Remote({ token, onUnauthorized }: { token: string; onUnauthorized: () => void }) {
   const conn = useMemo(() => new BridgeConnection(token), [token]);
   const [conState, setConState] = useState<ConnState>('connecting');
-  const [driver, setDriver] = useState<{ kind: DriverKind | null; status: string; detail?: string; touch: boolean; profileId: string | null; codecs?: VideoCodec[] }>({
+  const [driver, setDriver] = useState<{ kind: DriverKind | null; status: string; detail?: string; touch: boolean; profileId: string | null; codecs?: VideoCodec[]; rtc?: boolean }>({
     kind: null,
     status: 'connecting',
     touch: false,
@@ -102,9 +102,12 @@ function Remote({ token, onUnauthorized }: { token: string; onUnauthorized: () =
   const runStateRef = useRef<RunState | null>(null);
   const [stats, setStats] = useState<VideoStats>(noStats);
   // Video codec: the user's choice, used only when the bridge offers H.264 and this device decodes it.
-  const [videoPref, setVideoPref] = useState<VideoCodec>(loadVideoPref);
+  const [videoPref, setVideoPref] = useState<VideoPref>(loadVideoPref);
   const [deviceH264, setDeviceH264] = useState(false);
   const codec = effectiveCodec(videoPref, driver.codecs, deviceH264);
+  // Experimental WebRTC: H.264 over a track, when the bridge runs with --rtc and this browser can.
+  const rtcOk = rtcOffered(driver.rtc, h264Offered(driver.codecs, deviceH264), deviceDoesRtc());
+  const rtcOn = rtcOk && videoPref === 'rtc' && codec === 'h264';
   const codecRef = useRef(codec);
   codecRef.current = codec;
   /** What the bridge sends this socket now (a new socket starts with JPEG). */
@@ -126,10 +129,14 @@ function Remote({ token, onUnauthorized }: { token: string; onUnauthorized: () =
     setTimeout(() => setToast((t) => (t === msg ? null : t)), 5000);
   }, []);
 
-  const chooseVideo = (c: VideoCodec) => {
+  const chooseVideo = (c: VideoPref) => {
     saveVideoPref(c);
     setVideoPref(c);
+    if (c === 'rtc' && /Android/i.test(navigator.userAgent)) notify('WebRTC needs microphone access once on Android to reach the tailnet. No audio is recorded.');
   };
+
+  // The track did not work (this time): H.264 over the WebSocket goes on; the choice stays.
+  const rtcClosed = (reason: string) => notify(`WebRTC stopped (${reason}). Using H.264 over the WebSocket.`);
 
   const chooseShowFps = (on: boolean) => {
     saveShowFps(on);
@@ -239,7 +246,7 @@ function Remote({ token, onUnauthorized }: { token: string; onUnauthorized: () =
         driverReady.current = m.status === 'ready';
         setView(seen.view);
         if (seen.effect !== 'none') askPick(seen.effect);
-        setDriver({ kind: m.driver, status: m.status, detail: m.detail, touch: m.capabilities.touch, profileId: m.profileId, codecs: m.capabilities.codecs });
+        setDriver({ kind: m.driver, status: m.status, detail: m.detail, touch: m.capabilities.touch, profileId: m.profileId, codecs: m.capabilities.codecs, rtc: m.capabilities.rtc });
       }),
       conn.on('tabs.state', (m) => setTabs(m.tabs)),
       conn.on('page.state', (m) => setPage(m.page)),
@@ -446,6 +453,8 @@ function Remote({ token, onUnauthorized }: { token: string; onUnauthorized: () =
           touch={driver.touch}
           codec={codec}
           onVideoError={videoFailed}
+          rtc={rtcOn}
+          onRtcClosed={rtcClosed}
           onStats={setStats}
           onFirstFrame={(id) => setSwitching((w) => (w && (w.streamId === null || id === w.streamId) ? null : w))}
         />
@@ -517,7 +526,7 @@ function Remote({ token, onUnauthorized }: { token: string; onUnauthorized: () =
       )}
       {showSettings && (
         <SettingsSheet
-          video={videoSetting(driver.codecs, deviceH264, codec)}
+          video={videoSetting(driver.codecs, deviceH264, rtcOn ? 'rtc' : codec, rtcOk)}
           stats={streamStats(conState === 'open', streamTab, stats)}
           showFps={showFps}
           onVideo={chooseVideo}

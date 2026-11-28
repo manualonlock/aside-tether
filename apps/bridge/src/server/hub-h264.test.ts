@@ -52,6 +52,7 @@ class FakeEncoder implements FrameEncoder<Meta> {
   async stop(): Promise<void> {
     this.running = false;
     this.stops++;
+    this.emitted = this.pushes.length; // like ffmpeg exiting: nothing stays inside
   }
   get inside(): number {
     return Math.max(0, this.pushes.length - this.emitted);
@@ -242,13 +243,15 @@ test('view.codec switches one socket mid-stream; the stream and the other viewer
   const startedBefore = [a.sent.length, b.sent.length];
 
   assert.deepEqual(await hub.handlers['view.codec'](b, { codec: 'h264' }), { streamId: 1, codec: 'h264' });
-  frame();
   const enc = encoder()!;
-  assert.equal(enc.pushes.length, 1, 'only the frame after the switch is encoded');
+  assert.deepEqual(enc.pushes.map((m) => m.seq), [1], 'the latest frame is encoded at once, without waiting for a capture');
+  frame();
+  assert.deepEqual(enc.pushes.map((m) => m.seq), [1, 2]);
   enc.unit(enc.pushes[0]!, true);
+  enc.unit(enc.pushes[1]!, false, false);
   assert.deepEqual([a.sent.length, b.sent.length], startedBefore, 'no view.started for anyone');
   assert.deepEqual(decoded(a).map((f) => [f.header.streamId, f.header.seq, f.header.codec]), [[1, 1, 1], [1, 2, 1]]);
-  assert.deepEqual(decoded(b).map((f) => [f.header.streamId, f.header.seq, f.header.codec]), [[1, 1, 1], [1, 2, 4]]);
+  assert.deepEqual(decoded(b).map((f) => [f.header.streamId, f.header.seq, f.header.codec]), [[1, 1, 1], [1, 1, 4], [1, 2, 4]]);
 
   // Back to JPEG: the latest frame comes at once, so the picture never waits for a capture.
   assert.deepEqual(await hub.handlers['view.codec'](b, { codec: 'jpeg' }), { streamId: 1, codec: 'jpeg' });
@@ -256,6 +259,38 @@ test('view.codec switches one socket mid-stream; the stream and the other viewer
   assert.equal(decoded(b).at(-1)!.header.seq, 2);
   assert.equal(enc.running, false);
   await assert.rejects(hub.handlers['view.codec'](b, { codec: 'vp9' as 'h264' }), { code: 'bad_request' });
+});
+
+test('a still page: an H.264 viewer that joins gets a keyframe of the latest frame without a new capture', async (t) => {
+  const { hub, phone, frame, encoder } = testHub(t, { window: 10 });
+  const a = phone();
+  const b = phone();
+  await hub.handlers['view.start'](a, { tabId: '1', viewport: vpA, codec: 'h264' });
+  frame();
+  frame();
+  const enc = encoder()!;
+  enc.unit(enc.pushes[0]!, true);
+  enc.unit(enc.pushes[1]!, false);
+  // The page stops painting (CDP screencast sends nothing more). A second phone joins.
+  const keysBefore = enc.keyRequests.length;
+  await hub.handlers['view.start'](b, { viewport: vpA, join: true, codec: 'h264' });
+  assert.deepEqual(enc.keyRequests.slice(keysBefore), ['now']);
+  assert.deepEqual(enc.pushes.map((m) => m.seq), [1, 2, 2], 'seq 2 goes in again, under its own seq');
+  enc.unit(enc.pushes[2]!, true, true);
+  assert.deepEqual(decoded(b).map((f) => [f.header.seq, f.header.codec, !!(f.header.flags & FrameFlags.KeyFrame)]), [[2, 4, true]]);
+  assert.deepEqual(decoded(a).map((f) => [f.header.seq, !!(f.header.flags & FrameFlags.KeyFrame)]), [[1, true], [2, false], [2, true]], 'the first phone takes the new IDR as well');
+});
+
+test('a new stream has no latest frame to re-encode until its first capture', async (t) => {
+  const { hub, phone, frame, encoder } = testHub(t, { window: 10 });
+  const a = phone();
+  const b = phone();
+  await hub.handlers['view.start'](a, { tabId: '1', viewport: vpA, codec: 'h264' });
+  frame();
+  const enc = encoder()!;
+  await hub.handlers['view.start'](a, { tabId: '2', viewport: vpA, codec: 'h264' });
+  await hub.handlers['view.start'](b, { viewport: vpA, join: true, codec: 'h264' });
+  assert.deepEqual(enc.pushes.map((m) => [m.streamId, m.seq]), [[1, 1]], 'nothing of stream 1 is pushed into stream 2');
 });
 
 test('without H.264 support: view.start falls back to JPEG, view.codec is refused', async (t) => {

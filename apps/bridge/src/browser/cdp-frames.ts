@@ -17,6 +17,8 @@
  * is refused or lost, the REPL screenshots go on as before.
  */
 
+import { FrameThrottle } from './frame-throttle.ts';
+
 export interface CastSize {
   width: number;
   height: number;
@@ -61,6 +63,10 @@ export class CdpFrames {
   private want: { targetId: string; opts: CastOptions } | null = null;
   /** `visible`: Chromium's last Page.screencastVisibilityChanged for this cast (true until told otherwise). */
   private cast: { targetId: string; sessionId: string; opts: CastOptions; visible: boolean } | null = null;
+  /** maxFps is kept here, not with everyNthFrame (see FrameThrottle). */
+  private throttle = new FrameThrottle<CastFrame>((f) => {
+    for (const fn of this.listeners) fn(f);
+  }, () => 1000 / (this.cast?.opts.maxFps ?? 60));
   /** Serialises attach/start/stop so a quick tab switch cannot leave two screencasts running. */
   private chain: Promise<void> = Promise.resolve();
   private listeners = new Set<(f: CastFrame) => void>();
@@ -150,6 +156,7 @@ export class CdpFrames {
   close(): void {
     this.want = null;
     this.cast = null;
+    this.throttle.reset();
     this.link?.close();
     this.link = null;
     this._status = 'idle';
@@ -166,6 +173,7 @@ export class CdpFrames {
     const cur = this.cast;
     if (cur && (!want || want.targetId !== cur.targetId)) {
       this.cast = null;
+      this.throttle.reset();
       await this.stopCast(cur);
     }
     if (!want) return;
@@ -182,12 +190,13 @@ export class CdpFrames {
       );
     } else await link.send('Page.stopScreencast', {}, sessionId).catch(() => {});
     this.cast = { targetId: want.targetId, sessionId, opts: want.opts, visible: same?.visible ?? true };
+    this.throttle.reset();
     this.lastFrameAt = 0;
     await this.startCast(link, sessionId, want.opts);
   }
 
   private startCast(link: Link, sessionId: string, opts: CastOptions): Promise<unknown> {
-    const { width, height, dpr, quality, maxFps } = opts;
+    const { width, height, dpr, quality } = opts;
     return link.send(
       'Page.startScreencast',
       {
@@ -195,8 +204,8 @@ export class CdpFrames {
         quality,
         maxWidth: Math.round(width * dpr),
         maxHeight: Math.round(height * dpr),
-        // Chromium paints at up to 60 Hz; skip frames to stay at or above maxFps.
-        everyNthFrame: Math.max(1, Math.floor(60 / maxFps)),
+        // Every frame: maxFps is applied by the throttle, which never drops a still page's only frame.
+        everyNthFrame: 1,
       },
       sessionId,
     );
@@ -238,6 +247,7 @@ export class CdpFrames {
           if (this.link !== link) return;
           this.link = null;
           this.cast = null;
+          this.throttle.reset();
           this._status = 'idle';
           this.log(`cdp frames: connection lost (${err.message}); REPL screenshots until it is back`);
           if (this.want) void this.enqueue(() => this.apply());
@@ -260,6 +270,7 @@ export class CdpFrames {
     const c = this.cast;
     if (method === 'Target.detachedFromTarget' && c && params.sessionId === c.sessionId) {
       this.cast = null;
+      this.throttle.reset();
       return;
     }
     if (method === 'Page.screencastVisibilityChanged' && c && sessionId === c.sessionId) {
@@ -270,13 +281,15 @@ export class CdpFrames {
     // Ack first, always: an unacked frame stops Chromium from producing the next one.
     void this.link?.send('Page.screencastFrameAck', { sessionId: params.sessionId }, sessionId).catch(() => {});
     const m = params.metadata as { deviceWidth: number; deviceHeight: number; timestamp?: number };
-    this.lastFrameAt = Date.now();
     const frame: CastFrame = {
       targetId: c.targetId,
       data: Buffer.from(params.data as string, 'base64'),
       viewport: { width: Math.round(m.deviceWidth), height: Math.round(m.deviceHeight) },
       ts: m.timestamp ? m.timestamp * 1000 : Date.now(),
     };
-    for (const fn of this.listeners) fn(frame);
+    // A frame from before a resize must not take the held slot from a frame of the current size.
+    if (frame.viewport.width !== c.opts.width || frame.viewport.height !== c.opts.height) return;
+    this.lastFrameAt = Date.now();
+    this.throttle.offer(frame);
   };
 }

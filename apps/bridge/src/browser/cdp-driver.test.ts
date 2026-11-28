@@ -131,6 +131,8 @@ test('releases the held CDP frame once the stream is open even without frame dem
   // The hub opened the stream while every viewer's socket was still backed up.
   driver.setFrameDemand(false);
   screencastFrame('second');
+  assert.deepEqual(frames, ['first'], 'the next frame keeps maxFps (24: about 42 ms apart)');
+  await new Promise((r) => setTimeout(r, 60));
   assert.deepEqual(frames, ['first', 'second'], 'frames must keep reaching the hub, which drops per viewer');
 });
 

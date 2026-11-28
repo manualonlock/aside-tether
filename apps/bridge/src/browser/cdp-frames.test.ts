@@ -79,7 +79,7 @@ test('casts the followed tab at viewport x dpr and passes its frames on', async 
   const { f, links, got } = frames(t);
   await f.follow('A', opts);
   const [l] = links;
-  assert.deepEqual(l!.calls, ['Target.attachToTarget A', 'Emulation.setFocusEmulationEnabled on @S1', 'Page.startScreencast 780x1400/2 @S1']);
+  assert.deepEqual(l!.calls, ['Target.attachToTarget A', 'Emulation.setFocusEmulationEnabled on @S1', 'Page.startScreencast 780x1400/1 @S1']);
   l!.frame('S1', 390, 700);
   l!.frame('S9', 390, 700); // another session: not ours
   assert.deepEqual(got.map((x) => [x.targetId, x.viewport.width, x.data.toString(), x.ts]), [['A', 390, 'jpeg', 1_700_000_000_000]]);
@@ -96,15 +96,15 @@ test('a resize restarts the screencast on the same session; a tab switch moves i
   assert.deepEqual(links[0]!.calls, [
     'Target.attachToTarget A',
     'Emulation.setFocusEmulationEnabled on @S1',
-    'Page.startScreencast 780x1400/2 @S1',
+    'Page.startScreencast 780x1400/1 @S1',
     'Page.stopScreencast @S1',
-    'Page.startScreencast 720x1280/2 @S1',
+    'Page.startScreencast 720x1280/1 @S1',
     'Page.stopScreencast @S1',
     'Emulation.setFocusEmulationEnabled off @S1',
     'Target.detachFromTarget',
     'Target.attachToTarget B',
     'Emulation.setFocusEmulationEnabled on @S2',
-    'Page.startScreencast 780x1400/2 @S2',
+    'Page.startScreencast 780x1400/1 @S2',
     'Page.stopScreencast @S2',
     'Emulation.setFocusEmulationEnabled off @S2',
     'Target.detachFromTarget',
@@ -117,7 +117,7 @@ test('rearm restarts the screencast of the cast tab on its session, and only tha
   await f.follow('A', opts);
   await f.rearm('B');
   await f.rearm('A');
-  assert.deepEqual(links[0]!.calls.slice(3), ['Page.stopScreencast @S1', 'Page.startScreencast 780x1400/2 @S1']);
+  assert.deepEqual(links[0]!.calls.slice(3), ['Page.stopScreencast @S1', 'Page.startScreencast 780x1400/1 @S1']);
   await f.stop();
   const n = links[0]!.calls.length;
   await f.rearm('A');
@@ -142,7 +142,7 @@ test('a lost connection is reopened and the tab cast again', async (t) => {
   await f.follow('A', opts);
   links[0]!.lose();
   await waitFor(t, () => links.length === 2 && f.casting('A'), 'reconnects and casts A again');
-  assert.deepEqual(links[1]!.calls, ['Target.attachToTarget A', 'Emulation.setFocusEmulationEnabled on @S1', 'Page.startScreencast 780x1400/2 @S1']);
+  assert.deepEqual(links[1]!.calls, ['Target.attachToTarget A', 'Emulation.setFocusEmulationEnabled on @S1', 'Page.startScreencast 780x1400/1 @S1']);
 });
 
 // ---------------------------------------------------------------- with the REPL driver
@@ -164,7 +164,9 @@ test('REPL driver with CDP frames: pushed frames replace screenshots, stale size
   await waitFor(t, () => f.casting('a'), 'the screencast follows the attached tab', 2000);
   for (let i = 0; i < 5; i++) links[0]!.frame('S1', 390, 700, `cast${i}`);
   links[0]!.frame('S1', 360, 640, 'old-size'); // not the stream's size: a frame from a resize in flight
-  assert.deepEqual(got.filter((g) => g.includes('cast') || g.includes('old')), ['390x700 cast0', '390x700 cast1', '390x700 cast2', '390x700 cast3', '390x700 cast4']);
+  // maxFps applies here (not with everyNthFrame): the first frame at once, then the latest of the burst.
+  await waitFor(t, () => got.some((g) => g.includes('cast4')), 'the last frame of the burst goes out after the gap', 1000);
+  assert.deepEqual(got.filter((g) => g.includes('cast') || g.includes('old')), ['390x700 cast0', '390x700 cast4']);
 
   // While the screencast is fresh the REPL only polls page state: no screenshots.
   const shots = fake.count('picture a');

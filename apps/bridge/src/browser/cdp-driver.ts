@@ -2,6 +2,7 @@ import { EventEmitter } from 'node:events';
 import { Codec, type Capabilities, type DialogInfo, type NavAction, type PageState, type TabInfo, type Viewport } from '@aside-tether/protocol';
 import { CdpConnection } from './cdp-client.ts';
 import { KEY_CODES, normalizeUrl, type BrowserDriver, type DriverEvents, type DriverInput, type RawFrame, type StreamOptions } from './driver.ts';
+import { FrameThrottle } from './frame-throttle.ts';
 
 interface TargetInfo {
   targetId: string;
@@ -28,6 +29,8 @@ export class CdpDriver extends EventEmitter<DriverEvents> implements BrowserDriv
   private activeTargetId: string | null = null;
   private session: { targetId: string; sessionId: string; viewport: Viewport; quality: number; maxFps: number } | null = null;
   private pendingCapture: { starting: boolean; latest: RawFrame | null } | null = null;
+  /** maxFps is kept here, not with everyNthFrame (see FrameThrottle). */
+  private throttle = new FrameThrottle<RawFrame>((f) => this.emit('frame', f), () => 1000 / (this.session?.maxFps ?? 60));
   private activeTouches = new Map<number, { x: number; y: number }>();
   private dialogSeq = 0;
   private openDialog: { id: string; sessionId: string } | null = null;
@@ -47,6 +50,7 @@ export class CdpDriver extends EventEmitter<DriverEvents> implements BrowserDriv
     cdp.on('close', (err) => {
       this.cdp = null;
       this.session = null;
+      this.throttle.reset();
       this.emit('down', err);
     });
     await cdp.send('Target.setDiscoverTargets', { discover: true });
@@ -118,6 +122,7 @@ export class CdpDriver extends EventEmitter<DriverEvents> implements BrowserDriv
 
   async stopStream(): Promise<void> {
     this.pendingCapture = null;
+    this.throttle.reset();
     const s = this.session;
     if (!s || !this.cdp) return;
     this.session = null;
@@ -136,7 +141,8 @@ export class CdpDriver extends EventEmitter<DriverEvents> implements BrowserDriv
     const pending = this.pendingCapture;
     if (!pending || pending.starting) return;
     this.pendingCapture = null;
-    if (pending.latest) this.emit('frame', pending.latest);
+    // Through the throttle (it was just reset, so this goes out at once): the next frame keeps maxFps.
+    if (pending.latest) this.throttle.offer(pending.latest);
   }
 
   async input(ev: DriverInput): Promise<void> {
@@ -222,6 +228,7 @@ export class CdpDriver extends EventEmitter<DriverEvents> implements BrowserDriv
     // A static tab can send its first frame before the hub announces the new stream.
     const pending = { starting: true, latest: null };
     this.pendingCapture = pending;
+    this.throttle.reset();
     try {
       await this.cdp!.send(
         'Page.startScreencast',
@@ -230,8 +237,8 @@ export class CdpDriver extends EventEmitter<DriverEvents> implements BrowserDriv
           quality: s.quality,
           maxWidth: Math.round(width * scale),
           maxHeight: Math.round(height * scale),
-          // Chromium paints at up to 60 Hz; skip frames to honour maxFps.
-          everyNthFrame: Math.max(1, Math.round(60 / s.maxFps)),
+          // Every frame: maxFps is applied by the throttle, which never drops a still page's only frame.
+          everyNthFrame: 1,
         },
         s.sessionId,
       );
@@ -257,7 +264,7 @@ export class CdpDriver extends EventEmitter<DriverEvents> implements BrowserDriv
           ts: m.timestamp ? m.timestamp * 1000 : Date.now(),
         };
         if (this.pendingCapture) this.pendingCapture.latest = frame;
-        else this.emit('frame', frame);
+        else this.throttle.offer(frame);
         return;
       }
       case 'Target.targetCreated':
@@ -275,6 +282,7 @@ export class CdpDriver extends EventEmitter<DriverEvents> implements BrowserDriv
         if (this.activeTargetId === id) this.activeTargetId = this.targets.keys().next().value ?? null;
         if (s?.targetId === id) {
           this.session = null;
+          this.throttle.reset();
           this.dropDialog(s.sessionId);
           this.emit('streamLost', id);
         }
@@ -285,6 +293,7 @@ export class CdpDriver extends EventEmitter<DriverEvents> implements BrowserDriv
         this.dropDialog(params.sessionId);
         if (s && params.sessionId === s.sessionId) {
           this.session = null;
+          this.throttle.reset();
           this.emit('streamLost', s.targetId);
         }
         return;

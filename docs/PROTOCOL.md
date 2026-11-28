@@ -58,6 +58,9 @@ Every request has a string `id` and gets exactly one `{t:'result', id, ok:true, 
 | `t` | Params | `data` |
 |---|---|---|
 | `view.start` | `{tabId?, viewport:{width,height,dpr,mobile}, quality?, maxFps?, join?, codec?}` | `{streamId, tabId, joined?, codec?}`. `codec` (`'jpeg'`\|`'h264'`) is what this socket receives; missing keeps the socket's current codec (`jpeg` on a new socket). `h264` on a bridge without it falls back to `jpeg`; the reply has `codec` when the request did. With `tabId` exactly that tab is streamed; if it is gone the request fails with `not_found` and no other tab is attached. Without `tabId` the laptop's active tab is streamed: the client does that only while it has no remembered tab (first pairing without `?tab=`, right after a profile switch). `join: true` marks an automatic start (reconnect, wake, driver ready, retry): while another device views a stream, this one joins it unchanged (same tab and viewport, nothing re-attached) and the reply is `joined: true` with that stream's `tabId`. Without `join` (a tab the user chose) the shared stream moves for every viewer. The viewport belongs to the device that last started the stream without `join`; when it stops viewing or disconnects, a remaining viewer's last reported size takes over. |
+| `rtc.start` | `{}` | `{pcId, sdp}` (experimental, `capabilities.rtc`). Needs a viewing socket with codec `h264`. The bridge offers a send-only H.264 video track on its tailnet IPv4 only, with no STUN. H.264 over the WebSocket continues until `rtc.state live`. A second `rtc.start` replaces the peer; at most 4 per bridge. |
+| `rtc.answer` | `{pcId, sdp}` | `{}`. The answer's candidates are ignored: the bridge never dials the phone, it answers the phone's own checks (peer-reflexive). Not connected 6 s later: `rtc.state closed`. |
+| `rtc.stop` | `{pcId?}` | `{}`. Closes the peer; H.264 over the WebSocket resumes from a keyframe. |
 | `view.codec` | `{codec:'jpeg'\|'h264'}` | `{streamId, codec}`. Switches this socket only: the shared stream keeps its `streamId`, tab and viewport, no `view.started` is sent, and the other viewers are unaffected. The next frames carry the new codec byte (H.264 starts with a `KeyFrame`; back to JPEG, the latest frame is sent at once). `h264` without bridge support fails with `unsupported`. |
 | `nav` | `{action:'back'\|'forward'\|'reload'\|'stop'\|'goto', url?}` | `PageState \| null` |
 | `tabs.list` | `{}` | `TabInfo[]` |
@@ -110,6 +113,9 @@ When `capabilities.touch` is `false` (REPL driver), the client sends a tap as `s
 | `agent.event` | `event: {runId, sessionId?, seq, ts, kind:'started'\|'session'\|'log'\|'answer'\|'done'\|'error', text?, exitCode?, stopped?, meta?}`. On `started`, `text` is the prompt as the user typed it and `meta` holds the run options. On `done`, `stopped: true` marks a user-stopped or interrupted run. |
 | `agent.state` | `runningSessionIds: string[], activeRunIds: string[]`. `runningSessionIds` is the union of Aside sessions with `status = 'running'` and live runs in this bridge that already have a `sessionId`; `activeRunIds` are run ids whose CLI child is alive in this bridge. Sent in the connect snapshot (after replayed `agent.event`s) and whenever either set changes. |
 | `error` | `error: {code, message}` (not fatal) |
+| `rtc.ice` | `pcId, candidate: {candidate, sdpMid?, sdpMLineIndex?}`: a bridge candidate found after the offer. There is no message the other way. |
+| `rtc.state` | `pcId, state:'live'\|'closed', reason?`. `live`: video goes over the track only (no binary frames for this socket). `closed`: back on the WebSocket, from a keyframe; sent for failures, timeouts, `view.stop`, a codec change and socket close. |
+| `rtc.stream` | `pcId, streamId, rtpTs, captureTs`: sent before the first track frame of each stream. Frames whose `rtpTimestamp` (from `requestVideoFrameCallback`, 32-bit wrap) is at or after `rtpTs` belong to `streamId`; the client gates input on it like the frame header's `streamId`. `captureTs` is the capture time of the frame at `rtpTs`; the clock runs at 90 kHz. |
 
 The REPL driver reports `capabilities.dialogs: false` because Aside handles page dialogs before they reach the phone, dismissing alerts and accepting confirms.
 
@@ -119,4 +125,4 @@ The REPL driver reports `capabilities.dialogs: false` because Aside handles page
 
 ## 7. Versioning
 
-`PROTOCOL_VERSION` is increased for any breaking change. New optional fields and new message types are allowed within the same version. Unknown `t` values must be ignored. Planned for v1 without a version bump: `rtc.offer` / `rtc.answer` / `rtc.ice` for the WebRTC upgrade.
+`PROTOCOL_VERSION` is increased for any breaking change. New optional fields and new message types are allowed within the same version. Unknown `t` values must be ignored. The `rtc.*` messages (bridge started with `--rtc`) were added within v1.
