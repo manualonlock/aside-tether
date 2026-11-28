@@ -72,7 +72,7 @@ Council round 3 on the last fixes: no blockers (Sol, Fable, Gemini); its two fin
 | Desktop Chrome (laptop over the tailnet) | 2 % | 20/20 starts, live 1.0–1.6 s, picture 1.5–2.9 s |
 | Desktop Chrome | 5 % | 20/20 starts, live 1.0–3.4 s, picture 1.3–3.7 s |
 | Desktop / emulator | 0 % (delay and rate only) | 12/12 |
-| Android emulator Chrome | 2 % | ~70 % of starts show the track, the rest fall back to H.264/WS cleanly. In the failed ones the browser got every packet (NACKs recovered all losses, PLIs answered with new keyframes) but assembled no frame at all: the emulator's software decoder pipeline, not the stream. Live sessions on the emulator kept 10–14 fps with ~100 NACKs per session. |
+| Android emulator Chrome | 2 % | ~70 % of starts show the track, the rest fall back to H.264/WS cleanly. In the failed ones the browser got every packet (NACKs recovered all losses, PLIs answered with new keyframes) but assembled no frame at all. Desktop Chrome on the same link never failed, so this points to the emulator's decoder pipeline rather than the stream, though it is not proven. Live sessions on the emulator kept 10–14 fps with ~100 NACKs per session. |
 
 Phone-side NACKs and the bridge's retransmissions work (werift keeps sent packets). These runs set the track's first-picture deadline to 6 s and a new stream's to 5 s: with loss, ICE+DTLS took up to 3.4 s. The emulator's network-speed profiles (`adb emu network speed gsm`, …) had no effect on this emulator build (263 kbit/s got through at "GSM"), so dummynet was used instead.
 
