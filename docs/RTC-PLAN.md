@@ -76,7 +76,9 @@ Council round 3 on the last fixes: no blockers (Sol, Fable, Gemini); its two fin
 
 Phone-side NACKs and the bridge's retransmissions work (werift keeps sent packets). These runs set the track's first-picture deadline to 6 s and a new stream's to 5 s: with loss, ICE+DTLS took up to 3.4 s. The emulator's network-speed profiles (`adb emu network speed gsm`, …) had no effect on this emulator build (263 kbit/s got through at "GSM"), so dummynet was used instead.
 
-Still not covered: a real phone with this build on cellular.
+**Real Pixel on cellular, final build (`121b140` on homemac, CDP driver, 2026-11-28):** the owner used it and reported it looks good. Bridge log: the track connected in the same second as the offer (ICE checking → connected → live), ran ~22–24 fps (up to 2.5 Mbit/s while the page changed), survived a resize, a navigation to another site and a switch back from H.264; the phone asked for only 2 NACK and 0–1 PLI per session; a background closed it quietly (`view stopped`).
+
+Not covered: long-term use (phase 3).
 
 ## Flags
 
