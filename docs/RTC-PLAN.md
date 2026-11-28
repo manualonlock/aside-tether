@@ -63,7 +63,7 @@ The last fix came from this run: a repeated still frame kept its old capture tim
 
 Android 15 emulator, Chrome, final build `4c2f81d` (CDP driver): the microphone path after a fresh Chrome profile (`granted`), track live, taps land, a still page rotated both ways keeps the track (new markers, taps land, no toast), Home + return closes the peer quietly and opens a new live one, taps land.
 
-Council round 3 on the last fixes: no blockers (Sol, Fable, Gemini); its two findings are fixed in `da7fc1f` and `e8e9c82`. Final regression on `e8e9c82` by the independent tester: still page + resize 11/12 with the picture 94–159 ms after `view.started`, tap to visible 91–163 ms (H.264/WS 66–125 ms), tab switches, REPL, lifecycle and fallback all pass; unit tests 3 + 246 + 203. The one failed start (no track frame and a late WebSocket for ~3.6 s, then a clean fallback to H.264) did not repeat in ~25 more starts and looks like a network stall.
+Council round 3 on the last fixes: no blockers (Sol, Fable, Gemini); its two findings are fixed in `da7fc1f` and `e8e9c82`. Final regression on `e8e9c82` by the independent tester: still page + resize 11/12 with the picture 94–159 ms after `view.started`, tap to visible 91–163 ms (H.264/WS 66–125 ms), tab switches, REPL, lifecycle and fallback all pass; unit tests 3 + 246 + 203. The one failed start (no track frame and a late WebSocket for ~3.6 s, then a clean fallback to H.264) did not repeat in ~25 more starts and looks like a network stall. A dedicated run of 60 fresh starts on `e8e9c82` (30 with the CDP driver, 30 with REPL) had no failure: live 479–624 ms after load, picture on every start.
 
 Still not covered: a real phone with this build on cellular.
 
