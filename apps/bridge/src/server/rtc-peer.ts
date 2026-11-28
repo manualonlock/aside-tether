@@ -145,6 +145,9 @@ export async function loadWeriftFactory(opts: { host: string; ports: [number, nu
       async close() {
         if (closed) return;
         closed = true;
+        // Loss recovery at a glance (werift keeps these on the sender; not a public API).
+        const st = (tr.sender as unknown as { stats?: { nackCount?: number; pliCount?: number; firCount?: number } }).stats;
+        if (st) opts.log(`rtc ${pcId}: phone asked for ${st.nackCount ?? 0} NACK, ${st.pliCount ?? 0} PLI, ${st.firCount ?? 0} FIR`);
         await pc.close().catch(() => {});
       },
     };

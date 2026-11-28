@@ -3,8 +3,11 @@ import type { BridgeConnection } from './connection.ts';
 
 /** The bridge closes a peer 6 s after the answer; this side gives up a little later. */
 const CONNECT_MS = 8_000;
-/** Live, but no picture on the track this long: give up on it. */
-const FIRST_PICTURE_MS = 3_000;
+/**
+ * Live, but no picture on the track this long: give up on it. With packet loss the first keyframe
+ * may not complete (NACKs lost too) until the encoder's next one, up to a GOP (~3 s) later.
+ */
+const FIRST_PICTURE_MS = 6_000;
 
 export interface RtcLinkEvents {
   /** The bridge sends video over the track now, not the WebSocket. */

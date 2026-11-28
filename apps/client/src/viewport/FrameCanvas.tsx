@@ -30,6 +30,8 @@ interface Props {
 
 /** No H.264 picture this long after a stream started (or the switch to H.264): give up on it. */
 const H264_FIRST_FRAME_MS = 2000;
+/** The same over a WebRTC track, which on a lossy link may wait for the next keyframe (~3 s GOP). */
+const TRACK_FIRST_FRAME_MS = 5000;
 
 type Picture = ImageBitmap | VideoFrame;
 type Meta = { h: FrameHeader; stream: FrameStream };
@@ -178,7 +180,7 @@ export function FrameCanvas({ conn, touch, codec, onStats, onFirstFrame, onVideo
           return arm();
         }
         errorRef.current?.('no picture within 2 s');
-      }, H264_FIRST_FRAME_MS);
+      }, link ? TRACK_FIRST_FRAME_MS : H264_FIRST_FRAME_MS);
     };
     codecChanged.current = (c) => {
       const was = codecRef.current;
