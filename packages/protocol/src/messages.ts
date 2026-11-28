@@ -59,6 +59,17 @@ export interface UrlSuggestion {
   source: 'history' | 'bookmark';
 }
 
+/**
+ * A bookmark (`url` set) or folder (`children` set) of a browser profile. Top-level nodes are
+ * Chromium's root folders that have content ("Bookmarks bar", "Other bookmarks", "Mobile bookmarks").
+ */
+export interface BookmarkNode {
+  id: string;
+  title: string;
+  url?: string;
+  children?: BookmarkNode[];
+}
+
 export interface PageState {
   tabId: string;
   url: string;
@@ -301,6 +312,12 @@ export interface RequestMap {
    * was typed, best first. Empty when the profile's data cannot be read.
    */
   'nav.suggest': [{ q: string; limit?: number }, { items: UrlSuggestion[] }];
+  /**
+   * A profile's bookmarks, read-only (the bridge never adds, edits or removes one). Without
+   * `profileId`: the streamed profile (CDP: the browser's last used one). `roots` is empty when the
+   * profile or its bookmarks cannot be read. `profileId` in the reply: the profile read, null = last used.
+   */
+  'bookmarks.list': [{ profileId?: string }, { profileId: string | null; roots: BookmarkNode[] }];
   'tabs.list': [{}, TabInfo[]];
   /**
    * `tabId` is the tab now streamed: a sleeping tab is reopened under a new id. `streamId: null`:
@@ -443,6 +460,7 @@ const REQUEST_TYPES: ReadonlySet<string> = new Set<RequestType>([
   'rtc.stop',
   'nav',
   'nav.suggest',
+  'bookmarks.list',
   'tabs.list',
   'tabs.activate',
   'tabs.create',

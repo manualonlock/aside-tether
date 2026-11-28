@@ -102,6 +102,12 @@ export const IconStar = (p: P) => (
   </Svg>
 );
 
+export const IconFolder = (p: P) => (
+  <Svg {...p}>
+    <path d="M3.75 7.5a2 2 0 0 1 2-2h3.6l2 2.25h6.9a2 2 0 0 1 2 2v7.5a2 2 0 0 1-2 2H5.75a2 2 0 0 1-2-2z" />
+  </Svg>
+);
+
 export const IconTab = (p: P) => (
   <Svg {...p}>
     <rect x="4" y="6" width="16" height="13" rx="2.5" />

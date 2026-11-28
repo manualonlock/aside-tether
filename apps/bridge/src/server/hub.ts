@@ -421,6 +421,18 @@ export class Hub {
       const profileId = this.driver?.kind === 'cdp' ? null : this.browserProfileId;
       return { items: this.suggester.suggest(profileId, p.q, p.limit ?? 8) };
     },
+    'bookmarks.list': async (_s, p) => {
+      if (p.profileId !== undefined) {
+        try {
+          validateRunOptions({ profileId: p.profileId });
+        } catch (e) {
+          throw new RequestError('bad_request', (e as OptionError).message);
+        }
+      }
+      // Like nav.suggest: the CDP driver does not know its profile, the last used one is the best guess.
+      const profileId = p.profileId ?? (this.driver?.kind === 'cdp' ? null : this.browserProfileId);
+      return { profileId, roots: this.suggester.bookmarkTree(profileId) };
+    },
     'tabs.list': async () => (this.tabs = await this.mustDriver().listTabs()),
     'tabs.activate': async (s, p) => {
       const d = this.mustDriver();

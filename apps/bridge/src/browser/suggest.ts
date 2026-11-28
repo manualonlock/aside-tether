@@ -2,7 +2,8 @@ import { existsSync, readFileSync, statSync } from 'node:fs';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { pathToFileURL } from 'node:url';
-import type { UrlSuggestion } from '@aside-tether/protocol';
+import type { BookmarkNode, UrlSuggestion } from '@aside-tether/protocol';
+import { flattenBookmarks, parseBookmarkTree } from './bookmarks.ts';
 
 /** One page the address bar could suggest, before ranking. */
 export interface Candidate {
@@ -22,7 +23,8 @@ const SQL_CANDIDATES = 300;
 /** Chromium stores times as microseconds since 1601-01-01 (the query turns them into ms). */
 const CHROMIUM_EPOCH_OFFSET_MS = 11_644_473_600_000;
 const DAY_MS = 86_400_000;
-const PROFILE_DIR = /^[A-Za-z0-9 _.-]{1,64}$/;
+/** A Chromium profile directory name ("Default", "Profile 2"); never `.` or `..`. */
+const PROFILE_DIR = /^(?!\.\.?$)[A-Za-z0-9 _.-]{1,64}$/;
 
 /** Address without scheme and leading `www.`, lowercased: what people type. */
 export function bareUrl(url: string): string {
@@ -179,19 +181,6 @@ function parseLocalState(raw: unknown): ProfileMap {
   return { dirs, lastUsed };
 }
 
-type BookmarkNode = { type?: string; url?: string; name?: string; children?: BookmarkNode[] };
-
-function parseBookmarks(raw: unknown): { url: string; title: string }[] {
-  const out: { url: string; title: string }[] = [];
-  const walk = (n: BookmarkNode | undefined, depth: number) => {
-    if (!n || depth > 32) return;
-    if (n.type === 'url' && typeof n.url === 'string') out.push({ url: n.url, title: typeof n.name === 'string' ? n.name : '' });
-    for (const child of n.children ?? []) walk(child, depth + 1);
-  };
-  for (const root of Object.values((raw as { roots?: Record<string, BookmarkNode> }).roots ?? {})) walk(root, 0);
-  return out;
-}
-
 const escapeLike = (s: string) => s.replace(/[\\%_]/g, (ch) => `\\${ch}`);
 
 /**
@@ -202,7 +191,7 @@ const escapeLike = (s: string) => s.replace(/[\\%_]/g, (ch) => `\\${ch}`);
  */
 export class UrlSuggester {
   private localState: JsonFile<ProfileMap> | null = null;
-  private bookmarks = new Map<string, JsonFile<{ url: string; title: string }[]>>();
+  private bookmarks = new Map<string, JsonFile<BookmarkNode[]>>();
   private userDataDir: string;
 
   constructor(userDataDir: string) {
@@ -264,9 +253,22 @@ export class UrlSuggester {
     }
   }
 
-  private bookmarkRows(dir: string): { url: string; title: string }[] {
+  /**
+   * The profile's bookmark tree (see `parseBookmarkTree`); null id = the last used profile. Empty
+   * when the profile or its `Bookmarks` file is unknown or unreadable. Re-read when the file changes.
+   */
+  bookmarkTree(profileId: string | null): BookmarkNode[] {
+    const dir = this.profileDir(profileId);
+    return dir ? this.bookmarkFile(dir) : [];
+  }
+
+  private bookmarkFile(dir: string): BookmarkNode[] {
     let f = this.bookmarks.get(dir);
-    if (!f) this.bookmarks.set(dir, (f = new JsonFile(join(dir, 'Bookmarks'), parseBookmarks)));
+    if (!f) this.bookmarks.set(dir, (f = new JsonFile(join(dir, 'Bookmarks'), parseBookmarkTree)));
     return f.get() ?? [];
+  }
+
+  private bookmarkRows(dir: string): { url: string; title: string }[] {
+    return flattenBookmarks(this.bookmarkFile(dir));
   }
 }
