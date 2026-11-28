@@ -3,6 +3,7 @@ import { Codec, type Capabilities, type DialogInfo, type NavAction, type PageSta
 import { CdpConnection } from './cdp-client.ts';
 import { KEY_CODES, normalizeUrl, type BrowserDriver, type DriverEvents, type DriverInput, type RawFrame, type StreamOptions } from './driver.ts';
 import { FrameThrottle } from './frame-throttle.ts';
+import { DESKTOP_UA_RESET, mobileUaParams, needsMobileUa } from './mobile-ua.ts';
 
 interface TargetInfo {
   targetId: string;
@@ -27,7 +28,7 @@ export class CdpDriver extends EventEmitter<DriverEvents> implements BrowserDriv
   private cdp: CdpConnection | null = null;
   private targets = new Map<string, TargetInfo>();
   private activeTargetId: string | null = null;
-  private session: { targetId: string; sessionId: string; viewport: Viewport; quality: number; maxFps: number } | null = null;
+  private session: { targetId: string; sessionId: string; viewport: Viewport; quality: number; maxFps: number; mobileUa: boolean } | null = null;
   private pendingCapture: { starting: boolean; latest: RawFrame | null } | null = null;
   /** maxFps is kept here, not with everyNthFrame (see FrameThrottle). */
   private throttle = new FrameThrottle<RawFrame>((f) => this.emit('frame', f), () => 1000 / (this.session?.maxFps ?? 60));
@@ -98,7 +99,7 @@ export class CdpDriver extends EventEmitter<DriverEvents> implements BrowserDriv
       // Attach first: a target that is gone must not cost the stream that is running.
       const { sessionId } = await cdp.send<{ sessionId: string }>('Target.attachToTarget', { targetId, flatten: true });
       await this.stopStream();
-      this.session = { targetId, sessionId, viewport: opts.viewport, quality: opts.quality, maxFps: opts.maxFps };
+      this.session = { targetId, sessionId, viewport: opts.viewport, quality: opts.quality, maxFps: opts.maxFps, mobileUa: false };
       await Promise.all([cdp.send('Page.enable', {}, sessionId), cdp.send('Runtime.enable', {}, sessionId)]);
     }
     const s = this.session!;
@@ -132,6 +133,7 @@ export class CdpDriver extends EventEmitter<DriverEvents> implements BrowserDriv
       this.cdp.send('Page.stopScreencast', {}, s.sessionId),
       this.cdp.send('Emulation.clearDeviceMetricsOverride', {}, s.sessionId),
       this.cdp.send('Emulation.setTouchEmulationEnabled', { enabled: false }, s.sessionId),
+      ...(s.mobileUa ? [this.cdp.send('Emulation.setUserAgentOverride', DESKTOP_UA_RESET, s.sessionId)] : []),
     ]);
     await this.cdp.send('Target.detachFromTarget', { sessionId: s.sessionId }).catch(() => {});
   }
@@ -180,10 +182,13 @@ export class CdpDriver extends EventEmitter<DriverEvents> implements BrowserDriv
     if (!s || !this.cdp) return null;
     const send = <T = any>(method: string, params: object = {}) => this.cdp!.send<T>(method, params, s.sessionId);
     switch (action) {
-      case 'goto':
+      case 'goto': {
         if (!url) throw new Error('goto needs url');
-        await send('Page.navigate', { url: normalizeUrl(url) });
+        const targetUrl = normalizeUrl(url);
+        await this.syncMobileUa(targetUrl);
+        await send('Page.navigate', { url: targetUrl });
         break;
+      }
       case 'reload':
         await send('Page.reload');
         break;
@@ -218,6 +223,16 @@ export class CdpDriver extends EventEmitter<DriverEvents> implements BrowserDriv
     }
     await this.cdp!.send('Emulation.setDeviceMetricsOverride', { width, height, deviceScaleFactor: dpr, mobile }, s.sessionId);
     await this.cdp!.send('Emulation.setTouchEmulationEnabled', { enabled: true, maxTouchPoints: 5 }, s.sessionId);
+    await this.syncMobileUa(this.targets.get(s.targetId)?.url);
+  }
+
+  private async syncMobileUa(url?: string): Promise<void> {
+    const s = this.session;
+    if (!s || !this.cdp) return;
+    const want = s.viewport.mobile && needsMobileUa(url);
+    if (want === s.mobileUa) return;
+    await this.cdp.send('Emulation.setUserAgentOverride', want ? mobileUaParams() : DESKTOP_UA_RESET, s.sessionId).catch(() => {});
+    s.mobileUa = want;
   }
 
   private async restartScreencast(): Promise<void> {
@@ -272,7 +287,10 @@ export class CdpDriver extends EventEmitter<DriverEvents> implements BrowserDriv
         const t = params.targetInfo as TargetInfo;
         if (!isTab(t)) return;
         this.targets.set(t.targetId, t);
-        if (s?.targetId === t.targetId && method === 'Target.targetInfoChanged') void this.emitPageState();
+        if (s?.targetId === t.targetId && method === 'Target.targetInfoChanged') {
+          void this.syncMobileUa(t.url);
+          void this.emitPageState();
+        }
         void this.listTabs().then((tabs) => this.emit('tabs', tabs));
         return;
       }

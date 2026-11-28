@@ -16,10 +16,11 @@ class FakeLink extends EventEmitter {
   private sessions = 0;
   /** Set: Input.* commands wait here until released (a page whose main thread is busy). */
   held: (() => void)[] | null = null;
-  async send(method: string, params: { targetId?: string; maxWidth?: number; maxHeight?: number; everyNthFrame?: number; type?: string; deltaY?: number; enabled?: boolean } = {}, sessionId?: string): Promise<any> {
+  async send(method: string, params: { targetId?: string; maxWidth?: number; maxHeight?: number; everyNthFrame?: number; type?: string; deltaY?: number; enabled?: boolean; userAgent?: string } = {}, sessionId?: string): Promise<any> {
     const detail =
       method === 'Page.startScreencast' ? ` ${params.maxWidth}x${params.maxHeight}/${params.everyNthFrame}`
       : method === 'Emulation.setFocusEmulationEnabled' ? ` ${params.enabled ? 'on' : 'off'}`
+      : method === 'Emulation.setUserAgentOverride' ? ` ${params.userAgent ? 'mobile' : 'reset'}`
       : method === 'Target.attachToTarget' ? ` ${params.targetId}`
       : params.type === 'mouseWheel' ? ` wheel ${params.deltaY}`
       : '';
@@ -332,4 +333,25 @@ test('a refused connection is retrying and logs no reminder', async (t) => {
   await new Promise((r) => setTimeout(r, 60));
   assert.ok(!log.some((m) => /still waiting/.test(m)), log.join('\n'));
   assert.match(log.join('\n'), /not accepted within 300 s; REPL screenshots, next try in 10 s/);
+});
+
+test('mobileUa applies on attach with one reload, toggles via setMobileUa, and resets on stop', async (t) => {
+  const { f, links } = frames(t);
+  await f.follow('A', { ...opts, mobileUa: true });
+  await f.setMobileUa('A', false);
+  await f.setMobileUa('A', true);
+  await f.stop();
+  assert.deepEqual(links[0]!.calls, [
+    'Target.attachToTarget A',
+    'Emulation.setFocusEmulationEnabled on @S1',
+    'Emulation.setUserAgentOverride mobile @S1',
+    'Page.startScreencast 780x1400/1 @S1',
+    'Page.reload @S1',
+    'Emulation.setUserAgentOverride reset @S1',
+    'Emulation.setUserAgentOverride mobile @S1',
+    'Page.stopScreencast @S1',
+    'Emulation.setFocusEmulationEnabled off @S1',
+    'Emulation.setUserAgentOverride reset @S1',
+    'Target.detachFromTarget',
+  ]);
 });

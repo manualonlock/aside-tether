@@ -18,6 +18,7 @@
  */
 
 import { FrameThrottle } from './frame-throttle.ts';
+import { DESKTOP_UA_RESET, mobileUaParams } from './mobile-ua.ts';
 
 export interface CastSize {
   width: number;
@@ -28,6 +29,8 @@ export interface CastSize {
 export interface CastOptions extends CastSize {
   quality: number;
   maxFps: number;
+  /** Emulate a mobile User-Agent on this tab (e.g. for Google Search). */
+  mobileUa?: boolean;
 }
 
 export interface CastFrame {
@@ -62,7 +65,7 @@ export class CdpFrames {
   /** What should be cast: the REPL's stream, applied once the link is up. */
   private want: { targetId: string; opts: CastOptions } | null = null;
   /** `visible`: Chromium's last Page.screencastVisibilityChanged for this cast (true until told otherwise). */
-  private cast: { targetId: string; sessionId: string; opts: CastOptions; visible: boolean } | null = null;
+  private cast: { targetId: string; sessionId: string; opts: CastOptions; visible: boolean; mobileUa: boolean } | null = null;
   /** maxFps is kept here, not with everyNthFrame (see FrameThrottle). */
   private throttle = new FrameThrottle<CastFrame>((f) => {
     for (const fn of this.listeners) fn(f);
@@ -126,6 +129,21 @@ export class CdpFrames {
   }
 
   /**
+   * Toggle mobile User-Agent emulation on `targetId` without restarting the screencast.
+   * Call before navigating to a host that needs mobile UA so the first request carries it.
+   */
+  setMobileUa(targetId: string, enabled: boolean): Promise<void> {
+    if (this.want?.targetId === targetId) this.want = { targetId, opts: { ...this.want.opts, mobileUa: enabled } };
+    return this.enqueue(async () => {
+      const c = this.cast;
+      const link = this.link;
+      if (!c || !link || c.targetId !== targetId || c.mobileUa === enabled) return;
+      await link.send('Emulation.setUserAgentOverride', enabled ? mobileUaParams() : DESKTOP_UA_RESET, c.sessionId).catch(() => {});
+      c.mobileUa = enabled;
+    });
+  }
+
+  /**
    * Restart the running screencast of `targetId` on its session; a no-op when it is not cast.
    * Chromium can stop sending frames after a cross-document navigation (the page gets a new
    * renderer, and a frame still waiting for its ack goes away with the old one) and only a new
@@ -180,7 +198,9 @@ export class CdpFrames {
     const link = await this.ensureLink();
     if (!link || this.want !== want) return;
     const same = this.cast?.targetId === want.targetId ? this.cast : null;
+    const wantMobileUa = !!want.opts.mobileUa;
     let sessionId = same?.sessionId ?? null;
+    let reloadForUa = false;
     if (!sessionId) {
       ({ sessionId } = await link.send<{ sessionId: string }>('Target.attachToTarget', { targetId: want.targetId, flatten: true }));
       // Keeps the tab painting when it is not the one shown in its window (see the top of the file).
@@ -188,11 +208,22 @@ export class CdpFrames {
       await link.send('Emulation.setFocusEmulationEnabled', { enabled: true }, sessionId).catch((e: Error) =>
         this.log(`cdp frames: focus emulation failed (${e.message}); a background tab falls back to REPL screenshots`),
       );
-    } else await link.send('Page.stopScreencast', {}, sessionId).catch(() => {});
-    this.cast = { targetId: want.targetId, sessionId, opts: want.opts, visible: same?.visible ?? true };
+      if (wantMobileUa) {
+        await link.send('Emulation.setUserAgentOverride', mobileUaParams(), sessionId).catch(() => {});
+        // The tab was already loaded under the desktop UA before we attached; reload once so it re-renders mobile.
+        reloadForUa = true;
+      }
+    } else {
+      await link.send('Page.stopScreencast', {}, sessionId).catch(() => {});
+      if (same!.mobileUa !== wantMobileUa) {
+        await link.send('Emulation.setUserAgentOverride', wantMobileUa ? mobileUaParams() : DESKTOP_UA_RESET, sessionId).catch(() => {});
+      }
+    }
+    this.cast = { targetId: want.targetId, sessionId, opts: want.opts, visible: same?.visible ?? true, mobileUa: wantMobileUa };
     this.throttle.reset();
     this.lastFrameAt = 0;
     await this.startCast(link, sessionId, want.opts);
+    if (reloadForUa) await link.send('Page.reload', {}, sessionId).catch(() => {});
   }
 
   private startCast(link: Link, sessionId: string, opts: CastOptions): Promise<unknown> {
@@ -211,11 +242,12 @@ export class CdpFrames {
     );
   }
 
-  private async stopCast(c: { sessionId: string }): Promise<void> {
+  private async stopCast(c: { sessionId: string; mobileUa: boolean }): Promise<void> {
     const link = this.link;
     if (!link) return;
     await link.send('Page.stopScreencast', {}, c.sessionId).catch(() => {});
     await link.send('Emulation.setFocusEmulationEnabled', { enabled: false }, c.sessionId).catch(() => {});
+    if (c.mobileUa) await link.send('Emulation.setUserAgentOverride', DESKTOP_UA_RESET, c.sessionId).catch(() => {});
     await link.send('Target.detachFromTarget', { sessionId: c.sessionId }).catch(() => {});
   }
 

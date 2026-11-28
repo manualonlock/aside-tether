@@ -3,6 +3,7 @@ import { Codec, type Capabilities, type DialogInfo, type NavAction, type PageSta
 import type { CastFrame, CdpFrames } from './cdp-frames.ts';
 import { KEY_CODES, normalizeUrl, type BrowserDriver, type DriverEvents, type DriverInput, type StreamOptions } from './driver.ts';
 import { McpStdioClient } from './mcp-stdio.ts';
+import { needsMobileUa } from './mobile-ua.ts';
 import { loadSitePatches, matchSitePatch } from './site-patches.ts';
 
 const MARK = '@@TETHER@@';
@@ -192,7 +193,7 @@ export class ReplDriver extends EventEmitter<DriverEvents> implements BrowserDri
   private sitePatchesDir: string | null;
   private mcp: McpStdioClient | null = null;
   private queue = new ReplQueue();
-  private stream: { tabId: string; viewport: Viewport; quality: number; maxFps: number } | null = null;
+  private stream: { tabId: string; url: string; viewport: Viewport; quality: number; maxFps: number } | null = null;
   private demand = false;
   private loopRunning = false;
   private tabTimer: NodeJS.Timeout | null = null;
@@ -317,7 +318,7 @@ export class ReplDriver extends EventEmitter<DriverEvents> implements BrowserDri
       this.attachCode(opts),
       'Attach tab for Aside Tether',
     ));
-    this.stream = { tabId: id, viewport: opts.viewport, quality: opts.quality, maxFps: Math.min(opts.maxFps, this.capabilities.maxFps) };
+    this.stream = { tabId: id, url: page.url, viewport: opts.viewport, quality: opts.quality, maxFps: Math.min(opts.maxFps, this.capabilities.maxFps) };
     this.mouseAt = null;
     this.followCast();
     // Show the new tab's address right away, before its first frame arrives.
@@ -525,8 +526,13 @@ export class ReplDriver extends EventEmitter<DriverEvents> implements BrowserDri
 
   async navigate(action: NavAction, url?: string): Promise<PageState | null> {
     if (!this.stream) return null;
+    const targetUrl = action === 'goto' ? (url ? normalizeUrl(url) : 'about:blank') : undefined;
+    if (targetUrl !== undefined) {
+      this.stream.url = targetUrl;
+      await this.frames?.setMobileUa(this.stream.tabId, needsMobileUa(targetUrl));
+    }
     const code = {
-      goto: `await __tether.pg.goto(${JSON.stringify(url ? normalizeUrl(url) : 'about:blank')})`,
+      goto: `await __tether.pg.goto(${JSON.stringify(targetUrl)})`,
       reload: `await __tether.pg.reload()`,
       // goBack()/goForward() wait for a load event and time out on bfcache/same-document
       // navigations; fire-and-forget history calls are enough, the frame loop reports the new URL.
@@ -669,7 +675,14 @@ export class ReplDriver extends EventEmitter<DriverEvents> implements BrowserDri
     this.lastCastAt = 0;
     this.castUrl = null;
     this.lastRearmAt = Date.now();
-    void this.frames.follow(s.tabId, { width: s.viewport.width, height: s.viewport.height, dpr: s.viewport.dpr, quality: s.quality, maxFps: s.maxFps });
+    void this.frames.follow(s.tabId, {
+      width: s.viewport.width,
+      height: s.viewport.height,
+      dpr: s.viewport.dpr,
+      quality: s.quality,
+      maxFps: s.maxFps,
+      mobileUa: needsMobileUa(s.url),
+    });
   }
 
   /** Restart a screencast that went silent, or whose tab navigated (it may have stopped for good). */
@@ -677,6 +690,10 @@ export class ReplDriver extends EventEmitter<DriverEvents> implements BrowserDri
     const now = Date.now();
     const navigated = this.castUrl !== null && url !== this.castUrl;
     if (this.castUrl === null) this.castUrl = url;
+    if (navigated) {
+      if (this.stream?.tabId === tabId) this.stream.url = url;
+      void this.frames!.setMobileUa(tabId, needsMobileUa(url));
+    }
     if (!navigated && (now - this.lastCastAt <= REARM_CAST_MS || now - this.lastRearmAt < REARM_CAST_MS)) return;
     this.castUrl = url;
     this.lastRearmAt = now;
