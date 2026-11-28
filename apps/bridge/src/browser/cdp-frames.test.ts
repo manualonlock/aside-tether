@@ -147,7 +147,7 @@ test('a lost connection is reopened and the tab cast again', async (t) => {
 
 // ---------------------------------------------------------------- with the REPL driver
 
-test('REPL driver with CDP frames: pushed frames replace screenshots, stale sizes are dropped', { timeout: 5000 }, async (t) => {
+test('REPL driver with CDP frames: pushed frames replace screenshots, stale sizes are dropped', { timeout: 8000 }, async (t) => {
   const fake = fakeRepl();
   const { f, links } = frames(t);
   const driver = new ReplDriver({ asideBin: fake.asideBin, profile: null, maxFps: 60, frames: f });
@@ -178,8 +178,9 @@ test('REPL driver with CDP frames: pushed frames replace screenshots, stale size
   assert.equal(fake.count('picture a'), shots, 'no screenshot while frames are pushed');
   assert.ok(fake.count('call Frame') > polls, 'page state is still read');
 
-  // A silent screencast (static or hidden page) gets one keep-alive screenshot a second.
-  await waitFor(t, () => fake.count('picture a') > shots, 'keep-alive screenshot', 2500);
+  // A silent screencast is restarted (a still page sends a frame then); when the restart brings
+  // nothing either (this fake link sends none), keep-alive screenshots take over.
+  await waitFor(t, () => fake.count('picture a') > shots, 'keep-alive screenshot', 4500);
 
   await driver.updateViewport({ ...viewport, width: 360, height: 640 });
   await waitFor(t, () => links[0]!.calls.includes('Page.startScreencast 720x1280/1 @S1'), 'the screencast follows the resize: ' + links[0]!.calls.join(' / '));

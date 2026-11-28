@@ -22,8 +22,11 @@ const NEW_TAB_URL = 'https://www.google.com/';
 /** With CDP frames: how often the REPL still reads page state and dialogs. */
 const META_POLL_MS = 300;
 /**
- * With CDP frames: no screencast frame for this long (a static page, or a tab Chromium stopped
- * painting because it is hidden) and the REPL takes one screenshot, at most this often.
+ * With CDP frames: the screencast stays silent for this long after a restart (a tab Chromium
+ * stopped painting), or it never sent a frame, and the REPL takes one screenshot, at most this
+ * often. A still page is not shot: each restart sends one frame of it. A screenshot has another
+ * pixel size than the cast frames (the window's scale, not the phone's dpr), and each change of
+ * size restarts the H.264 encoder with a keyframe.
  */
 const KEEPALIVE_SHOT_MS = 1000;
 /**
@@ -568,10 +571,11 @@ export class ReplDriver extends EventEmitter<DriverEvents> implements BrowserDri
       // `s.viewport` at once but resizes the page only in its own (later) queue job.
       let vp = s.viewport;
       // With a screencast running, the REPL only reads page state and dialogs, plus a keep-alive
-      // screenshot while the screencast is silent (static page). A tab Chromium reports hidden
-      // (focus emulation did not take) is shot at the full rate instead.
+      // screenshot when a restart of the cast brought no frame (see KEEPALIVE_SHOT_MS). A tab
+      // Chromium reports hidden (focus emulation did not take) is shot at the full rate instead.
       const cast = this.frames?.showing(s.tabId) ?? false;
-      const shoot = !cast || (started - this.lastCastAt > KEEPALIVE_SHOT_MS && started - this.lastShotAt >= KEEPALIVE_SHOT_MS);
+      const castStuck = this.lastCastAt === 0 || (this.lastRearmAt > this.lastCastAt && started - this.lastRearmAt > KEEPALIVE_SHOT_MS);
+      const shoot = !cast || (castStuck && started - this.lastShotAt >= KEEPALIVE_SHOT_MS);
       if (shoot) this.lastShotAt = started;
       try {
         // One round trip returns the frame plus page state and pending dialogs.
