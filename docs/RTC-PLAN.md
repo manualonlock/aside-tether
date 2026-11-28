@@ -47,6 +47,22 @@ Open:
 - The stats line of a re-encoded still frame shows its original capture time (1–2 s "latency").
 - Not run: a real Pixel with this build, cellular. The spike reached a Pixel on Wi-Fi over the `vpn` pair.
 
+## Final run (`4c2f81d`, after two council rounds, independent tester)
+
+| Scenario | Result |
+|---|---|
+| REPL driver: live, no WebSocket video while live, taps before and after a resize | PASS (live 0.52 s) |
+| CDP driver, 24 fps, still page 7 s / 20 s, then resize | PASS 12/12: track picture 65–114 ms after `view.started`, no fallback |
+| Tap to visible after 2–8 s idle | WebRTC 75–133 ms, H.264/WS 64–104 ms |
+| CDP tab switch while live (incl. a still tab) | PASS: picture 36–83 ms, taps land on every tab |
+| Animated page, CDP, 24 fps cap | 23.4–23.6 fps sent |
+| Settings switch, fallback, flag off, two phones, background/resume | PASS |
+| Unit tests | protocol 3, bridge 246, client 205; typecheck clean |
+
+The last fix came from this run: a repeated still frame kept its old capture time, so the RTP clock stood still while seconds passed and Chrome's jitter buffer then held the next real frame for ~2 s. Repeats are now stamped with the send time.
+
+Still not covered: a real phone with this build on cellular, and the Android emulator re-run on the final client.
+
 ## Flags
 
 | Flag | Env | Default | Rules |
