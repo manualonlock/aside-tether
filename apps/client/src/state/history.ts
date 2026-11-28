@@ -1,4 +1,4 @@
-import type { HistoryTurn } from '@aside-tether/protocol';
+import type { HistoryTurn, SessionMeta } from '@aside-tether/protocol';
 import type { Run } from './chat.ts';
 
 /**
@@ -14,6 +14,8 @@ export interface HistoryState {
   turns: HistoryTurn[];
   hasMore: boolean;
   loading: boolean;
+  /** Session profile and model from the bridge (used to caption turn 0). */
+  session?: SessionMeta;
   /** Seq of the latest request for this session; replies to earlier requests are dropped. */
   seq: number;
   /** Run id → seq of the first request sent after that run was seen done. */
@@ -30,7 +32,7 @@ export interface HistoryRequest {
   older: boolean;
 }
 
-type Page = { turns: HistoryTurn[]; hasMore: boolean };
+type Page = { turns: HistoryTurn[]; hasMore: boolean; session?: SessionMeta };
 
 /** A transcript turn may start this long before the run that produced it (laptop clock, ms). */
 export const RUN_SLACK_MS = 2000;
@@ -64,18 +66,19 @@ function mark(fetched: Record<number, number>, turns: HistoryTurn[], seq: number
  */
 export function applyPage(h: HistoryState | null, req: HistoryRequest, reply: Page): HistoryState | null {
   if (!current(h, req)) return h;
+  const session = reply.session ?? h.session;
   if (req.older) {
     const first = h.turns[0]?.index ?? Infinity;
     const add = reply.turns.filter((t) => t.index < first);
-    if (!add.length) return { ...h, hasMore: false, loading: false };
-    return { ...h, turns: [...add, ...h.turns], hasMore: reply.hasMore, loading: false, fetched: mark(h.fetched, add, req.seq) };
+    if (!add.length) return { ...h, hasMore: false, loading: false, session };
+    return { ...h, turns: [...add, ...h.turns], hasMore: reply.hasMore, loading: false, session, fetched: mark(h.fetched, add, req.seq) };
   }
   const first = reply.turns[0]?.index ?? Infinity;
   const keep = h.turns.filter((t) => t.index < first);
   // The page does not join the loaded turns (more than a page arrived meanwhile): start over from it.
   if (keep.length && reply.turns.length && keep[keep.length - 1]!.index < first - 1)
-    return { ...h, turns: reply.turns, hasMore: reply.hasMore, loading: false, fetched: mark({}, reply.turns, req.seq) };
-  return { ...h, turns: [...keep, ...reply.turns], hasMore: keep.length ? h.hasMore : reply.hasMore, loading: false, fetched: mark(h.fetched, reply.turns, req.seq) };
+    return { ...h, turns: reply.turns, hasMore: reply.hasMore, loading: false, session, fetched: mark({}, reply.turns, req.seq) };
+  return { ...h, turns: [...keep, ...reply.turns], hasMore: keep.length ? h.hasMore : reply.hasMore, loading: false, session, fetched: mark(h.fetched, reply.turns, req.seq) };
 }
 
 /** A request failed: clear `loading` if it is still the latest one for that session. */

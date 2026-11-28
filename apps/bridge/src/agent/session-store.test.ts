@@ -80,3 +80,27 @@ test('runningIds counts a suspended (prompt-waiting) session as running', () => 
     rmSync(home, { recursive: true, force: true });
   }
 });
+
+test('M7: get returns one session summary with profile and model, or null when missing', () => {
+  const home = mkdtempSync(join(tmpdir(), 'tether-store-'));
+  try {
+    seed(home);
+    const db = new DatabaseSync(join(home, 'state.db'));
+    db.prepare('INSERT INTO sessions (id, title, status, model, browser_binding) VALUES (?, ?, ?, ?, ?)').run(
+      'sessWithMeta1',
+      'Check Jira',
+      'idle',
+      JSON.stringify({ provider: 'openai-codex', modelId: 'gpt-5.6-sol', thinkingLevel: 'high', fastMode: true }),
+      JSON.stringify({ profileId: 'prof-nshift', anchorTargetId: 'tab-1' }),
+    );
+    db.close();
+    const store = new SessionStore(home);
+    const s = store.get('sessWithMeta1');
+    assert.equal(s?.profileId, 'prof-nshift');
+    assert.deepEqual(s?.model, { provider: 'openai-codex', modelId: 'gpt-5.6-sol', thinkingLevel: 'high', fastMode: true });
+    assert.equal(store.get('doesNotExist1'), null);
+    store.close();
+  } finally {
+    rmSync(home, { recursive: true, force: true });
+  }
+});

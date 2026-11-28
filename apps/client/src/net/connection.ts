@@ -25,6 +25,17 @@ export function connMessage(s: ConnState): string {
   return s === 'reconnecting' ? 'Reconnecting…' : 'Connecting…';
 }
 
+/** Pairing error when the bridge rejects the token (names the source file so it isn't confused with an older path). */
+export function unauthorizedMessage(reason?: string): string {
+  if (reason?.includes('TETHER_TOKEN')) {
+    return 'The bridge rejected this token. It is reading TETHER_TOKEN from .env (not ~/.aside-tether/token). Run "npm run pair" on the laptop.';
+  }
+  if (reason?.includes('~/.aside-tether/token')) {
+    return 'The bridge rejected this token. Check ~/.aside-tether/token on the laptop, or run "npm run pair".';
+  }
+  return 'The bridge rejected this token. Check ~/.aside-tether/token (or TETHER_TOKEN in .env, if set), or run "npm run pair" on the laptop.';
+}
+
 export class RequestFailed extends Error {
   code: ErrorBody['code'];
   constructor(err: ErrorBody) {
@@ -47,6 +58,8 @@ const REQUEST_TIMEOUT_MS = 60_000;
  */
 export class BridgeConnection {
   state: ConnState = 'closed';
+  /** Close reason from the last WebSocket close (e.g. token source on CloseCode.Unauthorized). */
+  closeReason = '';
   capabilities: Capabilities | null = null;
   rttMs = 0;
   /** Set by the canvas only after a frame has been painted. */
@@ -147,6 +160,7 @@ export class BridgeConnection {
 
   private open(): void {
     clearTimeout(this.retryTimer);
+    this.closeReason = '';
     this.setState(this.retry === 0 ? 'connecting' : 'reconnecting');
     const ws = new WebSocket(this.url);
     ws.binaryType = 'arraybuffer';
@@ -166,6 +180,7 @@ export class BridgeConnection {
     };
     ws.onclose = (ev) => {
       if (this.ws !== ws) return;
+      this.closeReason = ev.reason || '';
       this.detach();
       if (ev.code === CloseCode.Unauthorized) return this.setState('unauthorized');
       if (ev.code === CloseCode.ProtocolMismatch) return this.setState('outdated');

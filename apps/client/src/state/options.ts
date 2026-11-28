@@ -1,4 +1,4 @@
-import type { AgentOptions, ModelInfo } from '@aside-tether/protocol';
+import type { AgentOptions, ModelInfo, RunMeta, SessionMeta } from '@aside-tether/protocol';
 import { useEffect, useState } from 'preact/hooks';
 import type { BridgeConnection, ConnState } from '../net/connection.ts';
 import { resolveProfile } from './profile.ts';
@@ -130,4 +130,27 @@ export function profileLabel(opts: AgentOptions | null, id: string | undefined |
   const p = opts?.profiles.find((x) => x.id === id);
   // "Egor Ena (nShift)" -> "nShift": the part in parentheses is what distinguishes profiles.
   return p ? (/\(([^)]+)\)\s*$/.exec(p.label)?.[1] ?? p.label) : id.slice(0, 6);
+}
+
+/** Convert a session's stored profile/model into the RunMeta shape used for the first-turn caption. */
+export function sessionToRunMeta(s: SessionMeta | null | undefined): RunMeta | undefined {
+  if (!s || (!s.profileId && !s.model)) return undefined;
+  return {
+    ...(s.profileId ? { profileId: s.profileId } : {}),
+    ...(s.model ? { model: `${s.model.provider}/${s.model.modelId}`, effort: s.model.thinkingLevel, speed: s.model.fastMode ? 'fast' : undefined } : {}),
+  };
+}
+
+/** One-line caption under the first prompt: profile, model, effort, fast, and any skills. */
+export function formatRunCaption(meta: RunMeta | null | undefined, opts: AgentOptions | null, extraSkills: string[] = []): string | null {
+  const model = meta?.model ? (findModel(opts?.models ?? [], meta.model)?.name ?? meta.model.split('/')[1] ?? meta.model) : null;
+  const skills = meta?.skills?.length ? meta.skills : extraSkills;
+  const parts = [
+    profileLabel(opts, meta?.profileId),
+    model,
+    meta?.effort,
+    meta?.speed === 'fast' ? 'fast' : null,
+    skills.length ? `skills: ${skills.join(', ')}` : null,
+  ].filter(Boolean);
+  return parts.length ? parts.join(' · ') : null;
 }

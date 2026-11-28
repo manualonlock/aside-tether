@@ -479,12 +479,24 @@ export class Hub {
         throw new RequestError('agent_failed', 'session is already running');
       }
       const tabs = this.resolveTabRefs(p.tabRefs);
+      const defModel = isNew && !p.model ? readDefaultModel(this.cfg.asideHome) : null;
+      const metaProfile = isNew ? (p.profileId ?? this.cfg.asideProfile ?? undefined) : undefined;
+      const metaModel = isNew ? (p.model ?? (defModel ? `${defModel.provider}/${defModel.modelId}` : undefined)) : undefined;
+      const metaEffort = isNew ? (p.effort ?? defModel?.thinkingLevel) : undefined;
+      const metaSpeed = isNew ? (p.speed ?? (defModel?.fastMode ? 'fast' : undefined)) : undefined;
       const runId = this.agent.run({
         ...opts,
         sessionId: p.sessionId,
         prompt: buildPrompt(p.prompt, { skills: p.skills, tabs }),
         display: p.prompt,
-        meta: { ...opts, skills: p.skills, tabRefs: tabs.length ? tabs.map(({ id, title, url }) => ({ id, title, url })) : undefined },
+        meta: {
+          ...(metaProfile ? { profileId: metaProfile } : {}),
+          ...(metaModel ? { model: metaModel } : {}),
+          ...(metaEffort ? { effort: metaEffort } : {}),
+          ...(metaSpeed ? { speed: metaSpeed } : {}),
+          skills: p.skills,
+          tabRefs: tabs.length ? tabs.map(({ id, title, url }) => ({ id, title, url })) : undefined,
+        },
       });
       this.triggerAgentStateRefresh();
       // Tabs follow the profile the agent works in, so the user can watch and take over.
@@ -547,7 +559,9 @@ export class Hub {
       validateSessionId(p.sessionId);
       validatePageNumber('before', p.before);
       validatePageNumber('limit', p.limit);
-      return this.history.page(p.sessionId, { before: p.before, limit: p.limit });
+      const page = this.history.page(p.sessionId, { before: p.before, limit: p.limit });
+      const session = this.agent.sessionMeta(p.sessionId);
+      return session ? { ...page, session } : page;
     },
     'agent.options': async () => {
       const profiles = await this.profiles.list().catch(() => []);
@@ -1202,7 +1216,7 @@ const agentStateKey = (s: { runningSessionIds: string[]; activeRunIds: string[];
 /** A driver error that means "this tab id does not exist (any more)" becomes `not_found`; others pass through. */
 function tabGone(e: unknown): unknown {
   // "has been closed": the REPL still held the page object of a tab that was closed on the laptop.
-  return /No open browser tab found|No target with given id|No tab with (given )?id|Target page, context or browser has been closed/i.test((e as Error)?.message ?? '')
+  return /No open browser tab found|No target with given id|No tab with (given )?id|(Tab|Target) not found|not found for targetId|Target page, context or browser has been closed/i.test((e as Error)?.message ?? '')
     ? new RequestError('not_found', 'That tab is no longer open.')
     : e;
 }

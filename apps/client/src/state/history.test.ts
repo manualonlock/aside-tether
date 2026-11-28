@@ -328,3 +328,12 @@ test('M4: while a run is live its prompt is not rendered a second time from the 
   atPhoneClock(T + 50 * MIN, () => c.load(false, { turns: [turn(0, T - 10 * MIN), turn(1, T + 100, { user: 'p', answer: null })], hasMore: false }));
   assert.deepEqual(kinds(reconcile(c.state, runs)), ['turn:0', 'run:r1']);
 });
+
+test('M7: applyPage stores session profile/model metadata and keeps it across Load earlier pages', () => {
+  const c = chat('S');
+  const session = { profileId: 'p-home', model: { provider: 'openai-codex', modelId: 'gpt-5.6-sol', thinkingLevel: 'high' } };
+  c.reply(c.start(false), { turns: turns(4, 7), hasMore: true, session } as unknown as { turns: HistoryTurn[]; hasMore: boolean });
+  assert.deepEqual(c.state!.session, session);
+  c.reply(c.start(true), { turns: turns(0, 3), hasMore: false });
+  assert.deepEqual(c.state!.session, session);
+});

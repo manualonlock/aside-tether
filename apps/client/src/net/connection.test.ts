@@ -15,7 +15,7 @@ class FakeSocket {
   sent: string[] = [];
   onopen: (() => void) | null = null;
   onmessage: ((ev: { data: unknown }) => void) | null = null;
-  onclose: ((ev: { code: number }) => void) | null = null;
+  onclose: ((ev: { code: number; reason?: string }) => void) | null = null;
   url: string;
   constructor(url: string) {
     this.url = url;
@@ -36,9 +36,9 @@ class FakeSocket {
   receive(msg: ServerMessage): void {
     this.onmessage?.({ data: JSON.stringify(msg) });
   }
-  drop(code: number): void {
+  drop(code: number, reason = ''): void {
     this.readyState = FakeSocket.CLOSED;
-    this.onclose?.({ code });
+    this.onclose?.({ code, reason });
   }
 }
 const win = Object.assign(new EventTarget(), {
@@ -49,7 +49,7 @@ const doc = Object.assign(new EventTarget(), { visibilityState: 'visible' });
 Object.assign(globalThis, { window: win, document: doc, WebSocket: FakeSocket });
 Object.defineProperty(globalThis, 'performance', { value: { now: () => clock }, configurable: true });
 
-const { BridgeConnection } = await import('./connection.ts');
+const { BridgeConnection, unauthorizedMessage } = await import('./connection.ts');
 
 function connected(t: TestContext) {
   t.mock.timers.enable({ apis: ['setTimeout', 'setInterval'] });
@@ -163,4 +163,15 @@ test('a socket still waiting for welcome is not taken for a silent one', (t) => 
   foreground();
   assert.equal(sockets.length, 2);
   assert.notEqual(conn.state, 'outdated');
+});
+
+test('M7: unauthorized close records the reason and names the token source file', (t) => {
+  const { conn } = connected(t);
+  sockets[0]!.drop(CloseCode.Unauthorized, 'bad token; source: TETHER_TOKEN in .env');
+  assert.equal(conn.state, 'unauthorized');
+  assert.equal(conn.closeReason, 'bad token; source: TETHER_TOKEN in .env');
+  assert.match(unauthorizedMessage(conn.closeReason), /TETHER_TOKEN.*\.env/);
+  assert.match(unauthorizedMessage('bad token; source: ~/.aside-tether/token'), /~\/\.aside-tether\/token/);
+  assert.match(unauthorizedMessage('bad token'), /~\/\.aside-tether\/token.*TETHER_TOKEN/);
+  assert.match(unauthorizedMessage(), /~\/\.aside-tether\/token/);
 });

@@ -145,6 +145,9 @@ svg { display: block; flex: none; }
 .overlay.delayed { animation: overlay-in 0.2s ease 0.3s both; }
 @keyframes overlay-in { from { opacity: 0; } to { opacity: 1; } }
 .overlay { position: absolute; inset: 0; display: grid; place-items: center; color: var(--muted); background: color-mix(in srgb, var(--bg) 75%, transparent); pointer-events: none; padding: 24px; text-align: center; }
+.overlay-row { display: inline-flex; align-items: center; gap: 8px; }
+.spinner { width: 14px; height: 14px; border-radius: 50%; border: 2px solid currentColor; border-right-color: transparent; display: inline-block; flex: none; animation: spin 0.7s linear infinite; }
+@keyframes spin { to { transform: rotate(360deg); } }
 /* Aside paused on a prompt only the Mac can answer. Above the chat sheet (10), below sheets/scrims (20). */
 .approval-banner {
   position: fixed; top: calc(env(safe-area-inset-top) + 58px); left: 16px; right: 16px; z-index: 15;
@@ -206,7 +209,7 @@ svg { display: block; flex: none; }
 .session-card small { color: var(--faint); font-size: 12px; }
 .live { width: 7px; height: 7px; border-radius: 50%; background: var(--ok); flex: none; animation: pulse 1.4s ease-in-out infinite; }
 @keyframes pulse { 50% { opacity: 0.3; } }
-@media (prefers-reduced-motion: reduce) { .live { animation: none; } .chat { transition: none; } }
+@media (prefers-reduced-motion: reduce) { .live, .spinner { animation: none; } .chat { transition: none; } }
 .more { display: block; margin: 12px auto 0; }
 /* Composer: one Aside-style card (attachments, text, tool row with a round send button). */
 .composer { display: flex; flex-direction: column; gap: 8px; padding: 8px 10px 10px; max-height: 70dvh; overflow-y: auto; }

@@ -224,3 +224,18 @@ test('G-011 REPL: tabs Aside Tether did not open are listed as not closeable, an
   await driver.closeTab(own.id); // own tabs still close quietly
   assert.equal(pages.get(own.id)!.closed, true);
 });
+
+test('M7 REPL: createTab does not stall when the new page title() hangs', { timeout: 3000 }, async (t) => {
+  const { driver, pages } = await replDriver(t);
+  const origTitle = FakePage.prototype.title;
+  FakePage.prototype.title = () => new Promise(() => {});
+  t.after(() => {
+    FakePage.prototype.title = origTitle;
+  });
+  const started = performance.now();
+  const tab = await driver.createTab('https://slow.example/');
+  assert.ok(performance.now() - started < 1500, 'bounded by the 500 ms title cap');
+  assert.equal(tab.id, 'new-1');
+  assert.equal(tab.title, '');
+  assert.ok(pages.has(tab.id));
+});

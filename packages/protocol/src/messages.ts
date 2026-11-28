@@ -214,6 +214,12 @@ export interface HistoryTurn {
   images: HistoryImage[];
 }
 
+/** Profile and model of a session, for captioning its first turn in the transcript. */
+export interface SessionMeta {
+  profileId?: string;
+  model?: ModelRef;
+}
+
 /** Options chosen for a run; echoed on the `started` event so the chat can caption it. */
 export interface RunMeta {
   profileId?: string;
@@ -352,7 +358,7 @@ export interface RequestMap {
   'agent.sessions': [{ profileId?: string; limit?: number; offset?: number }, { items: AgentSessionSummary[]; hasMore: boolean }];
   'agent.options': [{}, AgentOptions];
   /** Transcript turns, newest last. Page backwards with `before` = the first turn's index. */
-  'agent.history': [{ sessionId: string; before?: number; limit?: number }, { turns: HistoryTurn[]; hasMore: boolean }];
+  'agent.history': [{ sessionId: string; before?: number; limit?: number }, { turns: HistoryTurn[]; hasMore: boolean; session?: SessionMeta }];
   /** Point the browser stream and tab list at another profile (REPL driver restarts). */
   'browser.profile': [{ profileId: string }, { profileId: string }];
   'agent.inspect': [{ sessionId: string }, { session: AgentSessionSummary; answer: string | null }];

@@ -548,3 +548,22 @@ test('M4a view.start names the codec when given one and returns what the bridge 
   assert.deepEqual(params, [{ tabId: 'A', viewport, join: true, codec: 'h264' }]);
   assert.deepEqual(r, { tabId: 'A', showJoinedTabNotice: false, codec: 'jpeg' }, 'a bridge without H.264 answers jpeg');
 });
+
+test('M7: missing ?tab= deep link falls back to the active tab, while a once-opened deep link still asks to pick if closed later', () => {
+  const deep = initialView('gone-id');
+  assert.deepEqual(autoStart(deep, P), { tabId: 'gone-id' });
+  const r = failed(deep, deep.gen, 'not_found', 'gone-id', P);
+  assert.equal(r.effect, 'fallback');
+  assert.equal(r.view.want, null);
+  assert.equal(r.view.needsPick, false);
+  assert.equal(r.view.deepLink, false);
+  assert.deepEqual(autoStart(r.view, P), {}, 'fallback asks for the active tab');
+
+  // If the deep link did exist and streamed, closing it later obeys B-033 (pick, no silent switch).
+  let live = started(applied(initialView('ok-id'), 0, 'ok-id', P), 'ok-id', P);
+  assert.equal(live.deepLink, false);
+  live = stopped(live);
+  const later = failed(live, live.gen, 'not_found', 'ok-id', P);
+  assert.equal(later.effect, 'pick');
+  assert.equal(later.view.needsPick, true);
+});

@@ -46,9 +46,11 @@ export function TabSheet({ tabs, currentTabId, opts, profileId, pendingProfileId
               </button>
             ))}
           </div>
-          <button class="pill" onClick={onNew} disabled={busy !== null}>
+          <button class="pill" onClick={onNew} disabled={busy !== null} aria-busy={busy === 'new-tab'}>
             {busy === 'new-tab' ? (
-              'Opening…'
+              <>
+                <span class="spinner" aria-hidden="true" /> Opening…
+              </>
             ) : (
               <>
                 <IconPlus size={16} /> New

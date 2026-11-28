@@ -2,7 +2,7 @@ import { spawn, type ChildProcess } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { EventEmitter } from 'node:events';
 import { createInterface } from 'node:readline';
-import type { AgentEvent, AgentSessionSummary, PendingApproval, RunMeta } from '@aside-tether/protocol';
+import type { AgentEvent, AgentSessionSummary, PendingApproval, RunMeta, SessionMeta } from '@aside-tether/protocol';
 import { SessionStore } from './session-store.ts';
 
 interface Run {
@@ -345,6 +345,18 @@ export class AsideAgent extends EventEmitter<{ event: [AgentEvent]; state: [] }>
       session: { id: s.id, title: s.title ?? '', status: s.status ?? 'idle', createdAt: s.createdAt ?? '', updatedAt: s.updatedAt ?? '' },
       answer: out.answer ?? null,
     };
+  }
+
+  /** Profile and model of a session from state.db, or null if unavailable. */
+  sessionMeta(sessionId: string): SessionMeta | null {
+    if (this.closed || !this.store.available) return null;
+    try {
+      const s = this.store.get(sessionId);
+      if (!s || (!s.profileId && !s.model)) return null;
+      return { ...(s.profileId ? { profileId: s.profileId } : {}), ...(s.model ? { model: s.model } : {}) };
+    } catch {
+      return null;
+    }
   }
 
   /** Recent events, for a client that just (re)connected. */

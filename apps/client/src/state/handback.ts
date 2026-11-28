@@ -19,13 +19,43 @@ export function isPageInput(msg: ClientEvent): boolean {
 }
 
 /**
- * "Hand back" is offered for the session on screen once the user sent input to the page after it
- * last started a run or was opened, also while a run is live (the agent waits on a CAPTCHA/2FA the
- * user is solving: the bridge steers a live run, resumes a finished one). After a hand back
- * (`handedBackAt`) it waits for new page input.
+ * A finished run's answer that asks the user to do something in the browser: a CAPTCHA, a login,
+ * 2FA or a code, or "do X and let me know". Aside has no "waiting for the user" status (its
+ * suspensions are Mac-only prompts), so the answer text is the only signal. English and Russian.
  */
-export function handBackOffered(s: { sessionId: string | null | undefined; running: boolean; lastInputAt: number; lastActivity: number; handedBackAt?: number }): boolean {
-  return !!s.sessionId && s.lastActivity > 0 && s.lastInputAt > Math.max(s.lastActivity, s.handedBackAt ?? 0);
+const MANUAL_STEP = new RegExp(
+  [
+    'captcha', 'recaptcha', 'hcaptcha', "i['’]?m not a robot",
+    '\\b2fa\\b', '\\bmfa\\b', '\\botp\\b', 'two[- ]factor', 'one[- ]time (?:code|password)', 'verification code', 'security code', 'sms code',
+    '\\b(?:log|sign) ?in\\b', '\\blogin\\b', 'authenticat',
+    'manual(?:ly)? step', 'do it manually', 'complete (?:it|this|the \\w+) (?:yourself|manually|on your)', 'take over',
+    'let me know when', 'tell me when', 'once you(?:[\'’]ve| have)? (?:done|finished|completed|solved|logged|signed|entered)', 'hand (?:it )?back',
+    'капч', 'войди', 'войдите', 'залогин', 'авторизу', 'логин', 'код (?:подтвержд|из смс|из sms)', 'двухфактор', 'вручную', 'дай(?:те)? знать', 'скажи(?:те)?,? когда', 'напиши(?:те)?,? когда',
+  ].join('|'),
+  'i',
+);
+
+export function asksForManualStep(answer: string | null | undefined): boolean {
+  return !!answer && MANUAL_STEP.test(answer);
+}
+
+/**
+ * "Hand back" is offered for the session on screen only when the agent needs the user: while a run
+ * is live (it waits on a CAPTCHA/2FA the user is solving: the bridge steers it) or when the last
+ * finished answer asks for a manual step (the bridge resumes it), and only once the user sent input
+ * to the page after the session last started a run or was opened. Plain browsing after a normal
+ * answer does not offer it. After a hand back (`handedBackAt`) it waits for new page input.
+ */
+export function handBackOffered(s: {
+  sessionId: string | null | undefined;
+  running: boolean;
+  lastInputAt: number;
+  lastActivity: number;
+  handedBackAt?: number;
+  lastAnswer?: string | null;
+}): boolean {
+  if (!s.sessionId || s.lastActivity <= 0 || s.lastInputAt <= Math.max(s.lastActivity, s.handedBackAt ?? 0)) return false;
+  return s.running || asksForManualStep(s.lastAnswer);
 }
 
 /** Longest note sent with Hand back (a short one-line hint for the agent). */

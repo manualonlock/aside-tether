@@ -6,9 +6,9 @@ import { Socket } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
-import { PROTOCOL_VERSION } from '@aside-tether/protocol';
+import { CloseCode, PROTOCOL_VERSION } from '@aside-tether/protocol';
 import WebSocket from 'ws';
-import type { ClientSession } from './client-session.ts';
+import { unauthorizedCloseReason, type ClientSession } from './client-session.ts';
 import { createBridgeServer } from './http.ts';
 import type { Hub } from './hub.ts';
 
@@ -126,3 +126,31 @@ test('SPA fallback serves index.html for navigation paths only; missing assets a
     assert.equal(get(path), 404, path);
   }
 });
+
+for (const tokenSource of ['env', 'file', 'generated'] as const) {
+  test(`M7: bad token closes with Unauthorized and names the token source (${tokenSource})`, { timeout: 3000 }, async (t) => {
+    const bridge = createBridgeServer({
+      cfg: { token: 'right-token', tokenSource, allowedTailscaleUsers: [] },
+      add: () => {},
+      remove: () => {},
+      snapshot: () => [],
+      onClientAuthed: () => {},
+    } as unknown as Hub, () => {});
+    t.after(() => { bridge.close(); });
+    const listening = once(bridge, 'listening');
+    bridge.listen(0, '127.0.0.1');
+    await listening;
+    const address = bridge.address();
+    assert.ok(address && typeof address !== 'string');
+    const ws = new WebSocket(`ws://127.0.0.1:${address.port}/ws`);
+    t.after(() => { ws.terminate(); });
+    await once(ws, 'open');
+    const closed = once(ws, 'close');
+    ws.send(JSON.stringify({ t: 'hello', protocol: PROTOCOL_VERSION, token: 'wrong-token' }));
+    const [code, reason] = await closed;
+    assert.equal(code, CloseCode.Unauthorized);
+    assert.equal(reason.toString(), unauthorizedCloseReason(tokenSource));
+    if (tokenSource === 'env') assert.match(reason.toString(), /TETHER_TOKEN/);
+    else assert.match(reason.toString(), /~\/\.aside-tether\/token/);
+  });
+}

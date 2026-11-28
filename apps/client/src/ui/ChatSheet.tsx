@@ -1,4 +1,4 @@
-import type { AgentEvent, AgentOptions, AgentSessionSummary, HistoryImage, RunMeta, TabInfo } from '@aside-tether/protocol';
+import type { AgentEvent, AgentOptions, AgentSessionSummary, HistoryImage, SessionMeta, TabInfo } from '@aside-tether/protocol';
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'preact/hooks';
 import type { BridgeConnection } from '../net/connection.ts';
 import type { RunState } from '../state/agent-events.ts';
@@ -6,7 +6,7 @@ import { LATEST, LATEST_SETTLE_MS, compose, createSender, groupRuns, openChat, p
 import { applyPage, beginLoad, failLoad, reconcile, type HistoryState } from '../state/history.ts';
 import { HANDBACK_NOTE_MAX, handBackOffered, handBackParams, singleFlight } from '../state/handback.ts';
 import { beginStop, isStopping, nextStopExpiry, pruneStops, settleStop, type PendingStops } from '../state/stopping.ts';
-import { findModel, profileLabel, type RunPrefs } from '../state/options.ts';
+import { findModel, profileLabel, sessionToRunMeta, type RunPrefs } from '../state/options.ts';
 import { addReceipt, liveReceipts, liveRunOf, receiptsFor, type Receipt } from '../state/receipts.ts';
 import { HistoryTurns, ImageViewer, Markdown, UserMessage } from './History.tsx';
 import { RunOptions, RunOptionsSummary } from './RunOptions.tsx';
@@ -78,7 +78,7 @@ export function ChatSheet({ conn, events, runState, online, opts, prefs, onPrefs
   const sender = useMemo(createSender, []);
   /** A send is in flight (mirrors `sender.busy` for rendering). */
   const [busy, setBusy] = useState(false);
-  const [opened, setOpened] = useState<{ id: string; title: string; at: number } | null>(null);
+  const [opened, setOpened] = useState<{ id: string; title: string; at: number; session?: SessionMeta } | null>(null);
   const [history, setHistory] = useState<HistoryState | null>(null);
   /** Sequence of `agent.history` requests: a reply is applied only if it answers the latest one. */
   const historySeq = useRef(0);
@@ -133,7 +133,11 @@ export function ChatSheet({ conn, events, runState, online, opts, prefs, onPrefs
   const stopping =
     (!!stopFor && isStopping(stops, 'runId' in stopFor ? stopFor.runId : stopFor.sessionId, running, stopNow)) ||
     sessionRuns.some((r) => !r.done && isStopping(stops, r.runId, true, stopNow));
-  const showHandBack = handBackOffered({ sessionId, running, lastInputAt, lastActivity, handedBackAt: sessionId ? handedBack.get(sessionId) : undefined });
+  const firstRunMeta = sessionRuns.find((r) => r.meta?.profileId || r.meta?.model)?.meta;
+  const sessionMeta = sessionToRunMeta(hist?.session ?? (opened?.id === sessionId ? opened.session : undefined)) ?? firstRunMeta;
+  const lastItem = items[items.length - 1];
+  const lastAnswer = lastItem ? (lastItem.kind === 'turn' ? lastItem.turn.answer : lastItem.run.answer) : null;
+  const showHandBack = handBackOffered({ sessionId, running, lastInputAt, lastActivity, lastAnswer, handedBackAt: sessionId ? handedBack.get(sessionId) : undefined });
   const refTabs = refs.flatMap((id) => tabs.filter((t) => t.id === id));
   const shownReceipts = liveReceipts(receipts, runs, live);
   useEffect(() => setReceipts((l) => liveReceipts(l, runs, live)), [runs, live]);
@@ -356,7 +360,8 @@ export function ChatSheet({ conn, events, runState, online, opts, prefs, onPrefs
   const openSession = async (s: AgentSessionSummary) => {
     setSel({ kind: 'session', id: s.id });
     setView('chat');
-    setOpened({ id: s.id, title: s.title, at: Date.now() });
+    const session = s.profileId || s.model ? { ...(s.profileId ? { profileId: s.profileId } : {}), ...(s.model ? { model: s.model } : {}) } : undefined;
+    setOpened({ id: s.id, title: s.title, at: Date.now(), session });
     onOpenSession(s);
   };
 
@@ -478,12 +483,11 @@ export function ChatSheet({ conn, events, runState, online, opts, prefs, onPrefs
           )}
           {hist?.loading && !hist.turns.length && <p class="muted small center">Loading conversation…</p>}
           {items.map((item) => {
-            if (item.kind === 'turn') return <HistoryTurns key={`turn-${item.turn.index}`} conn={conn} turns={[item.turn]} tabs={tabs} onImage={setViewing} />;
+            if (item.kind === 'turn') return <HistoryTurns key={`turn-${item.turn.index}`} conn={conn} turns={[item.turn]} tabs={tabs} opts={opts} sessionMeta={sessionMeta} onImage={setViewing} />;
             const r = item.run;
             return (
               <article key={`run-${r.runId}`}>
-                <UserMessage text={r.prompt} refs={r.meta?.tabRefs ?? []} open={tabs} />
-                <RunCaption meta={r.meta} opts={opts} />
+                <UserMessage text={r.prompt} refs={r.meta?.tabRefs ?? []} open={tabs} captionMeta={r.meta} opts={opts} />
                 {r.logs.length > 0 && (
                   <details class="steps" open={!r.done}>
                     <summary>{r.done ? `${r.logs.length} step${r.logs.length === 1 ? '' : 's'}` : r.logs[r.logs.length - 1]}</summary>
@@ -596,17 +600,5 @@ function Receipts({ items }: { items: Receipt[] }) {
         </p>
       ))}
     </>
-  );
-}
-
-function RunCaption({ meta, opts }: { meta?: RunMeta; opts: AgentOptions | null }) {
-  if (!meta) return null;
-  const model = meta.model ? (findModel(opts?.models ?? [], meta.model)?.name ?? meta.model.split('/')[1]) : null;
-  const parts = [profileLabel(opts, meta.profileId), model, meta.effort, meta.speed === 'fast' ? 'fast' : null, meta.skills?.length ? `skills: ${meta.skills.join(', ')}` : null].filter(Boolean);
-  if (!parts.length) return null;
-  return (
-    <div class="caption">
-      <small>{parts.join(' · ')}</small>
-    </div>
   );
 }

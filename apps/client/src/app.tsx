@@ -1,6 +1,6 @@
 import type { AgentEvent, AgentSessionSummary, DialogInfo, DriverKind, PageState, TabInfo, VideoCodec, Viewport } from '@aside-tether/protocol';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'preact/hooks';
-import { BridgeConnection, connMessage, type ConnState } from './net/connection.ts';
+import { BridgeConnection, connMessage, unauthorizedMessage, type ConnState } from './net/connection.ts';
 import { appendAgentEvent, applyAgentState, approvalBanner, approvalKey, type RunState } from './state/agent-events.ts';
 import { useAgentOptions, useRunPrefs } from './state/options.ts';
 import { caughtUp, noSwitch, passingThrough, sessionProfilePlan, switchTo, type ProfileSwitches } from './state/profile.ts';
@@ -49,16 +49,16 @@ export function App() {
   return (
     <Remote
       token={token}
-      onUnauthorized={() => {
+      onUnauthorized={(reason) => {
         safe(() => localStorage.removeItem(TOKEN_KEY));
-        setPairError('The bridge rejected this token.');
+        setPairError(unauthorizedMessage(reason));
         setToken(null);
       }}
     />
   );
 }
 
-function Remote({ token, onUnauthorized }: { token: string; onUnauthorized: () => void }) {
+function Remote({ token, onUnauthorized }: { token: string; onUnauthorized: (reason: string) => void }) {
   const conn = useMemo(() => new BridgeConnection(token), [token]);
   const [conState, setConState] = useState<ConnState>('connecting');
   const [driver, setDriver] = useState<{ kind: DriverKind | null; status: string; detail?: string; touch: boolean; profileId: string | null; codecs?: VideoCodec[]; rtc?: boolean }>({
@@ -193,7 +193,8 @@ function Remote({ token, onUnauthorized }: { token: string; onUnauthorized: () =
     void conn.request('tabs.list', {}).then(setTabs, () => {});
   };
 
-  // A start or tab switch failed. A tab that is gone leaves an empty stage and the tab sheet to pick from.
+  // A start or tab switch failed. A tab that is gone leaves an empty stage and the tab sheet to pick from;
+  // a missing `?tab=` deep link falls back to the active tab with a friendly notice.
   const startFailed = useCallback(
     (e: unknown, gen: number, tabId: string | undefined) => {
       const f = failed(view.current, gen, (e as { code?: string }).code, tabId, profileRef.current);
@@ -201,6 +202,16 @@ function Remote({ token, onUnauthorized }: { token: string; onUnauthorized: () =
       setSwitching((w) => (w && w.tabId === tabId ? null : w));
       if (f.effect === 'toast') notify((e as Error).message);
       if (f.effect === 'pick' || f.effect === 'wait') askPick(f.effect);
+      if (f.effect === 'fallback') {
+        safe(() => {
+          const u = new URL(location.href);
+          u.searchParams.delete('tab');
+          history.replaceState(null, '', u.pathname + u.search + u.hash);
+        });
+        setStreamTab(null);
+        notify('That linked tab is no longer open. Showing the active tab.');
+        void startView(undefined, f.view.gen, 'auto');
+      }
     },
     [conn],
   );
@@ -240,7 +251,7 @@ function Remote({ token, onUnauthorized }: { token: string; onUnauthorized: () =
           bridgeCodec.current = 'jpeg';
           setDialogs((d) => reduceDialogs(d, { type: 'connected' }));
         } else setView(stopped(view.current));
-        if (s === 'unauthorized') onUnauthorized();
+        if (s === 'unauthorized') onUnauthorized(conn.closeReason);
       }),
       conn.on('driver.state', (m) => {
         // A bridge that came back on another profile does not get that profile's active tab: the user picks.
@@ -403,17 +414,24 @@ function Remote({ token, onUnauthorized }: { token: string; onUnauthorized: () =
     }
   };
 
-  // "+ New" in the tab sheet, or a bookmark: a new tab in the streamed profile, then stream it.
+  // "+ New" in the tab sheet, or a bookmark: a new tab in the streamed profile, then stream it as soon as it exists.
   const openNewTab = (url?: string) => {
     setBusy('new-tab');
     setView(bump(view.current));
     const gen = view.current.gen;
     void conn
       .request('tabs.create', url ? { url } : {})
-      .then((t) => startView(t.id, gen), (e) => notify(e.message))
+      .then(
+        (t) => {
+          setShowTabs(false);
+          if (gen !== view.current.gen) return;
+          setSwitching({ tabId: t.id, streamId: null });
+          return startView(t.id, gen);
+        },
+        (e) => notify((e as Error).message),
+      )
       .finally(() => {
         setBusy(null);
-        setShowTabs(false);
       });
   };
 
@@ -484,7 +502,13 @@ function Remote({ token, onUnauthorized }: { token: string; onUnauthorized: () =
             {overlayStats}
           </div>
         )}
-        {switching && conState === 'open' && driver.status === 'ready' && <div class="overlay delayed">Opening tab…</div>}
+        {switching && conState === 'open' && driver.status === 'ready' && (
+          <div class="overlay delayed">
+            <span class="overlay-row">
+              <span class="spinner" aria-hidden="true" /> Opening tab…
+            </span>
+          </div>
+        )}
         {needPick && !switching && conState === 'open' && driver.status === 'ready' && <div class="overlay">That tab was closed. Pick a tab.</div>}
         {conState !== 'open' && <div class="overlay">{connMessage(conState)}</div>}
         {conState === 'open' && driver.status !== 'ready' && <div class="overlay">{status.label}</div>}

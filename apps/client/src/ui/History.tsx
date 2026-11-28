@@ -1,16 +1,31 @@
-import type { HistoryImage, HistoryTurn, TabInfo } from '@aside-tether/protocol';
+import type { AgentOptions, HistoryImage, HistoryTurn, RunMeta, TabInfo } from '@aside-tether/protocol';
 import { useEffect, useRef, useState } from 'preact/hooks';
 import type { BridgeConnection } from '../net/connection.ts';
+import { formatRunCaption } from '../state/options.ts';
 import { inlineImageNames, renderMarkdown } from './markdown.ts';
 import { parseTetherContext, TabCards, type TabRef } from './tabs.tsx';
 
 /** Past turns of a session from Aside's transcript: prompt, steps, images, answer. */
-export function HistoryTurns({ conn, turns, tabs, onImage }: { conn: BridgeConnection; turns: HistoryTurn[]; tabs: TabInfo[]; onImage: (img: HistoryImage) => void }) {
+export function HistoryTurns({
+  conn,
+  turns,
+  tabs,
+  opts,
+  sessionMeta,
+  onImage,
+}: {
+  conn: BridgeConnection;
+  turns: HistoryTurn[];
+  tabs: TabInfo[];
+  opts?: AgentOptions | null;
+  sessionMeta?: RunMeta;
+  onImage: (img: HistoryImage) => void;
+}) {
   return (
     <>
       {turns.map((t) => (
         <article key={t.index} class="turn">
-          <UserMessage text={t.user ?? ''} refs={t.attachments} open={tabs} />
+          <UserMessage text={t.user ?? ''} refs={t.attachments} open={tabs} captionMeta={t.index === 0 ? sessionMeta : undefined} opts={opts} />
           {(t.steps > 0 || t.notes.length > 0) && (
             <details class="steps">
               <summary>
@@ -40,7 +55,19 @@ export function HistoryTurns({ conn, turns, tabs, onImage }: { conn: BridgeConne
  * A user turn the way Aside shows it: attached tabs as icon cards above the bubble, and the
  * `[Context from Aside Tether]` preamble folded into those cards (and a skills caption) instead of raw text.
  */
-export function UserMessage({ text, refs, open }: { text: string; refs: TabRef[]; open: TabInfo[] }) {
+export function UserMessage({
+  text,
+  refs,
+  open,
+  captionMeta,
+  opts,
+}: {
+  text: string;
+  refs: TabRef[];
+  open: TabInfo[];
+  captionMeta?: RunMeta;
+  opts?: AgentOptions | null;
+}) {
   const ctx = parseTetherContext(text);
   const seen = new Set<string>();
   const cards = [...refs, ...ctx.tabs].filter((t) => {
@@ -50,13 +77,14 @@ export function UserMessage({ text, refs, open }: { text: string; refs: TabRef[]
     return true;
   });
   const body = ctx.text.trim();
+  const caption = formatRunCaption(captionMeta, opts ?? null, ctx.skills);
   return (
     <>
       <TabCards tabs={cards} open={open} align="end" />
       {body ? <p class="bubble user">{body}</p> : !cards.length && <p class="muted small right">(message without text)</p>}
-      {ctx.skills.length > 0 && (
+      {caption && (
         <div class="caption">
-          <small>skills: {ctx.skills.join(', ')}</small>
+          <small>{caption}</small>
         </div>
       )}
     </>

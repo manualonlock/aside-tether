@@ -287,7 +287,9 @@ export class ReplDriver extends EventEmitter<DriverEvents> implements BrowserDri
     const target = JSON.stringify(url ? normalizeUrl(url) : NEW_TAB_URL);
     const t = await this.queue.input(() =>
       this.json<{ id: string; url: string; title: string }>(
-        `{ const p = await openTab(${target}); __tether.open.set(p.targetId ?? p.url(), p); console.log('${MARK}' + JSON.stringify({ id: p.targetId ?? p.url(), url: p.url(), title: await p.title() })) }`,
+        `{ const p = await openTab(${target}); const id = p.targetId ?? p.url(); __tether.open.set(id, p);
+           let tm; const title = await Promise.race([p.title().catch(() => ''), new Promise((r) => { tm = setTimeout(() => r(''), 500); })]).finally(() => clearTimeout(tm));
+           console.log('${MARK}' + JSON.stringify({ id, url: p.url(), title })) }`,
         'Open tab',
         45_000,
       ),

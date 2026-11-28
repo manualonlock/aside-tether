@@ -119,6 +119,18 @@ export class SessionStore {
     return row?.status ?? null;
   }
 
+  get(sessionId: string): AgentSessionSummary | null {
+    const db = this.open();
+    const row = db
+      .prepare(
+        `SELECT id, title, status, model, browser_binding, active_tab_target_id,
+                json_extract(trigger, '$.source') AS source, created_at, updated_at
+           FROM sessions WHERE id = ?`,
+      )
+      .get(sessionId) as unknown as Row | undefined;
+    return row ? toSummary(row) : null;
+  }
+
   close(): void {
     this.closed = true;
     this.db?.close();

@@ -1,5 +1,6 @@
 import { CloseCode, PROTOCOL_VERSION, isRequestType, type ClientEvent, type ErrorCode, type RequestMessage, type ServerMessage, type VideoCodec, type Viewport } from '@aside-tether/protocol';
 import WebSocket from 'ws';
+import type { Config } from '../config.ts';
 import { tokenMatches } from './auth.ts';
 import { FramePump } from './frame-pump.ts';
 import type { Hub } from './hub.ts';
@@ -32,6 +33,13 @@ const HELLO_TIMEOUT_MS = 5000;
 /** Unacked frames per socket: ~2 per round trip is ~30 fps at 60 ms; H.264 frames are small enough for 3. */
 const JPEG_WINDOW = 2;
 const H264_WINDOW = 3;
+
+/** Close reason for a rejected token, naming where the bridge read its token from. */
+export function unauthorizedCloseReason(source: Config['tokenSource'] | undefined): string {
+  if (source === 'env') return 'bad token; source: TETHER_TOKEN in .env';
+  if (source === 'file' || source === 'generated') return 'bad token; source: ~/.aside-tether/token';
+  return 'bad token';
+}
 
 /** Turn driver/CLI failures into messages a phone user can act on. */
 export function toRequestError(e: unknown): RequestError {
@@ -133,7 +141,9 @@ export class ClientSession {
 
   private onHello(hello: Extract<ClientEvent, { t: 'hello' }>): void {
     if (hello.protocol !== PROTOCOL_VERSION) return void this.ws.close(CloseCode.ProtocolMismatch, `server speaks protocol ${PROTOCOL_VERSION}`);
-    if (!tokenMatches(hello.token, this.hub.cfg.token)) return void this.ws.close(CloseCode.Unauthorized, 'bad token');
+    if (!tokenMatches(hello.token, this.hub.cfg.token)) {
+      return void this.ws.close(CloseCode.Unauthorized, unauthorizedCloseReason(this.hub.cfg.tokenSource));
+    }
     clearTimeout(this.helloTimer);
     this.authed = true;
     this.send({ t: 'welcome', protocol: PROTOCOL_VERSION, serverVersion: SERVER_VERSION, capabilities: this.hub.capabilities, user: this.user });

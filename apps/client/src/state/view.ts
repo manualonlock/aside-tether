@@ -17,6 +17,8 @@ export interface ViewIntent {
   profile: string | null;
   /** `want` came from opening a session, not from the picker: if it is gone, do not pop the picker. */
   soft: boolean;
+  /** `want` came from a `?tab=` deep link on page load: if it is gone, fall back to the active tab once. */
+  deepLink: boolean;
   /** The wanted tab is gone: nothing is streamed until the user picks a tab. */
   needsPick: boolean;
   /** Tab the bridge streams to this phone right now. */
@@ -29,11 +31,11 @@ export interface ViewIntent {
   asked: boolean;
 }
 
-export const initialView = (want: string | null): ViewIntent => ({ want, profile: null, soft: false, needsPick: false, streaming: null, gen: 0, pending: false, asked: false });
+export const initialView = (want: string | null): ViewIntent => ({ want, profile: null, soft: false, deepLink: want !== null, needsPick: false, streaming: null, gen: 0, pending: false, asked: false });
 
 /** The user chose a tab (picker, session anchor) or, with null, a profile whose active tab is wanted. */
 export function choose(v: ViewIntent, tabId: string | null, profile: string | null, soft = false): ViewIntent {
-  return { ...v, want: tabId, profile, soft, needsPick: false, gen: v.gen + 1, pending: tabId !== null, asked: false };
+  return { ...v, want: tabId, profile, soft, deepLink: false, needsPick: false, gen: v.gen + 1, pending: tabId !== null, asked: false };
 }
 
 /** A request for the choice numbered `gen` is being sent. */
@@ -67,7 +69,7 @@ export function sessionAnchor(v: ViewIntent, anchor: string | undefined): string
 
 /** The user started something whose tab id is not known yet (New tab): older replies no longer count. */
 export function bump(v: ViewIntent): ViewIntent {
-  return { ...v, gen: v.gen + 1, pending: false, asked: false };
+  return { ...v, deepLink: false, gen: v.gen + 1, pending: false, asked: false };
 }
 
 /** `want` belongs to the profile the bridge is on (unknown profiles, and CDP without profiles, count as the same). */
@@ -174,12 +176,13 @@ export async function requestProfile(ask: Ask, profileId: string): Promise<{ swi
 
 /** A `view.start` / `tabs.activate` reply named the streamed tab; a reply to an older choice changes nothing. */
 export function applied(v: ViewIntent, gen: number, tabId: string, profile: string | null): ViewIntent {
-  return gen !== v.gen ? v : { ...v, want: tabId, profile, soft: false, needsPick: false, pending: false };
+  return gen !== v.gen ? v : { ...v, want: tabId, profile, soft: false, deepLink: false, needsPick: false, pending: false };
 }
 
 /**
  * A start failed. `pick`: the wanted tab is gone, open the picker. `wait`: the same, without
- * opening it. `toast`: show the error. `ignore`: nothing to show (stale reply, or a session's
+ * opening it. `fallback`: a `?tab=` deep link no longer exists, fall back to the active tab and
+ * tell the user. `toast`: show the error. `ignore`: nothing to show (stale reply, or a session's
  * closed tab while another tab is still streamed).
  */
 export function failed(
@@ -188,11 +191,17 @@ export function failed(
   code: string | undefined,
   tabId: string | undefined,
   profile: string | null,
-): { view: ViewIntent; effect: 'pick' | 'wait' | 'toast' | 'ignore' } {
+): { view: ViewIntent; effect: 'pick' | 'wait' | 'fallback' | 'toast' | 'ignore' } {
   if (gen !== v.gen) return { view: v, effect: 'ignore' };
   if (code !== 'not_found' || tabId === undefined) return { view: v.pending ? { ...v, pending: false } : v, effect: 'toast' };
   // The bridge left the running stream alone: keep watching it and keep it as the wanted tab.
-  if (v.streaming !== null) return { view: { ...v, want: v.streaming, profile, soft: false, pending: false }, effect: v.soft ? 'ignore' : 'toast' };
+  if (v.streaming !== null) return { view: { ...v, want: v.streaming, profile, soft: false, deepLink: false, pending: false }, effect: v.soft ? 'ignore' : 'toast' };
+  if (v.deepLink) {
+    return {
+      view: { ...v, want: null, profile, soft: false, deepLink: false, needsPick: false, pending: false, asked: false, gen: v.gen + 1 },
+      effect: 'fallback',
+    };
+  }
   return { view: { ...v, want: tabId, profile, needsPick: true, pending: false }, effect: v.soft ? 'wait' : 'pick' };
 }
 
@@ -204,7 +213,7 @@ export function failed(
  */
 export function started(v: ViewIntent, tabId: string, profile: string | null): ViewIntent {
   if (v.pending && tabId !== v.want) return { ...v, streaming: tabId };
-  return { ...v, want: tabId, profile, soft: false, needsPick: false, streaming: tabId };
+  return { ...v, want: tabId, profile, soft: false, deepLink: false, needsPick: false, streaming: tabId };
 }
 
 /** `view.stopped` push or a lost connection: nothing is streamed to this phone. */
