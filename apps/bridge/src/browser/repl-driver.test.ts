@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { test, type TestContext } from 'node:test';
 import type { DialogInfo } from '@aside-tether/protocol';
 import { fakeRepl, viewport, waitFor } from './fake-repl-testkit.ts';
+import type { CastFrame, CdpFrames } from './cdp-frames.ts';
 import { ReplDriver } from './repl-driver.ts';
 
 const stream = { tabId: 'a', viewport, quality: 60, maxFps: 15 };
@@ -239,4 +240,55 @@ test('ReplQueue: other input still goes before frames', async () => {
   const c = q.input(job('type'));
   await Promise.all([a, b, c]);
   assert.deepEqual(ran, ['frame', 'tap', 'type']);
+});
+
+/** A screencast stand-in: every (re)start sends one frame of the still page, unless `silent`. */
+function fakeCast(opts: { silent?: boolean } = {}) {
+  let listener: ((f: CastFrame) => void) | null = null;
+  let target: string | null = null;
+  const sendOne = () => {
+    if (opts.silent || !target) return;
+    const t = target;
+    setTimeout(() => listener?.({ targetId: t, data: Buffer.from('cast'), viewport: { width: viewport.width, height: viewport.height }, ts: Date.now() }), 5);
+  };
+  const cast = {
+    rearms: 0,
+    showing: (id: string) => id === target,
+    onFrame: (fn: (f: CastFrame) => void) => ((listener = fn), () => (listener = null)),
+    follow: async (id: string) => ((target = id), sendOne()),
+    rearm: async (id: string) => (id === target ? (cast.rearms++, sendOne()) : undefined),
+    stop: async () => {
+      target = null;
+    },
+  };
+  return cast;
+}
+
+function setupCast(t: TestContext, cast: ReturnType<typeof fakeCast>) {
+  const fake = fakeRepl();
+  const driver = new ReplDriver({ asideBin: fake.asideBin, profile: null, maxFps: 60, frames: cast as unknown as CdpFrames });
+  t.after(async () => {
+    await driver.close();
+    fake.cleanup();
+  });
+  return { fake, driver };
+}
+
+test('a still cast page gets its frames from cast restarts, not from screenshots of another size', { timeout: 8000 }, async (t) => {
+  const cast = fakeCast();
+  const { fake, driver } = setupCast(t, cast);
+  await driver.connect();
+  await driver.startStream({ ...stream, maxFps: 60 });
+  driver.setFrameDemand(true);
+  await waitFor(t, () => cast.rearms >= 2, 'the silent cast should be restarted twice', 6000);
+  assert.ok(fake.count('picture a') <= 1, `a still cast page was shot ${fake.count('picture a')} times`);
+});
+
+test('a cast that a restart does not bring back falls back to keep-alive screenshots', { timeout: 8000 }, async (t) => {
+  const cast = fakeCast({ silent: true });
+  const { fake, driver } = setupCast(t, cast);
+  await driver.connect();
+  await driver.startStream({ ...stream, maxFps: 60 });
+  driver.setFrameDemand(true);
+  await waitFor(t, () => fake.count('picture a') >= 3, 'screenshots while the cast sends nothing', 6000);
 });
