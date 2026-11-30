@@ -27,6 +27,12 @@ export interface Viewport {
   /** Device scale factor to emulate; frames are captured at width*dpr (capped by the bridge). */
   dpr: number;
   mobile: boolean;
+  /**
+   * Desktop mode: the tab keeps the laptop window's size (no phone resize, no phone CSS or mobile
+   * User-Agent); width/height are the phone's stage and only tell the bridge it changed. Frames
+   * carry the real (desktop) CSS size; the phone scales them down to fit.
+   */
+  desktop?: boolean;
 }
 
 /** Point normalised to the frame: (0,0) top-left, (1,1) bottom-right. */

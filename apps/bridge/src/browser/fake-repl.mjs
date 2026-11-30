@@ -41,6 +41,7 @@ function newIsolate() {
       return tab.title;
     },
     size: null,
+    viewportSize() { return this.size; },
     async setViewportSize(size) {
       if (this.pending) throw new Error('page.setViewportSize timed out');
       this.size = size;
@@ -79,7 +80,8 @@ function newIsolate() {
       const { length, index } = tab.history;
       // A page may define its own global `navigation` (a classic-script `var navigation = ...`).
       const navigation = tab.foreignNavigation ? { mine: true } : { canGoBack: index > 0, canGoForward: index < length - 1, entries: () => Array.from({ length }) };
-      return runInNewContext(`(${fn})()`, { history: { length }, navigation });
+      // Unemulated, the page is the laptop window's content area (1520x1008).
+      return runInNewContext(`(${fn})()`, { history: { length }, navigation, window: {}, innerWidth: this.size?.width ?? 1520, innerHeight: this.size?.height ?? 1008 });
     },
     async reload() {
       trace('reload ' + this.targetId);

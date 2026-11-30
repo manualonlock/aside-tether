@@ -28,6 +28,35 @@ export function saveShowFps(on: boolean): void {
   }
 }
 
+const DISPLAY_KEY = 'tether.display.v1';
+
+/**
+ * How the laptop tab is shown. `phone`: the tab is resized to this phone's screen (mobile layout,
+ * phone CSS). `desktop`: the tab keeps its laptop size and layout; the picture is scaled down to
+ * fit (best in landscape).
+ */
+export type Display = 'phone' | 'desktop';
+
+export function parseDisplay(raw: string | null): Display {
+  return raw === 'desktop' ? 'desktop' : 'phone';
+}
+
+export function loadDisplay(): Display {
+  try {
+    return parseDisplay(localStorage.getItem(DISPLAY_KEY));
+  } catch {
+    return 'phone';
+  }
+}
+
+export function saveDisplay(v: Display): void {
+  try {
+    localStorage.setItem(DISPLAY_KEY, v);
+  } catch {
+    /* private mode: the choice lasts for this page only */
+  }
+}
+
 const SHARP_KEY = 'tether.sharpness.v1';
 
 /**

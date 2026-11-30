@@ -22,6 +22,8 @@ const SHOT_TIMEOUT_MS = 3000;
 const NEW_TAB_URL = 'https://www.google.com/';
 /** With CDP frames: how often the REPL still reads page state and dialogs. */
 const META_POLL_MS = 300;
+/** Aside's tab strip + toolbar above the page (measured: 1050 px window, 1008 px page). */
+const DESKTOP_CHROME_PX = 42;
 /**
  * With CDP frames: the screencast stays silent for this long after a restart (a tab Chromium
  * stopped painting), or it never sent a frame, and the REPL takes one screenshot, at most this
@@ -98,6 +100,32 @@ __tether.prepareViewport = async (pg, viewport) => {
   if (!__tether.hasDialog(pg)) {
     try { await pg.bringToFront?.(); } catch {}
   }
+};
+// Desktop mode: the size the tab has in its laptop window. A tab nothing emulates yet
+// (viewportSize() is null) tells exactly, so attach notes it; one that already carries a size
+// (a phone session before, or a tab the REPL opened at its default) is sized from its window.
+// Never touches a page that shows a dialog (it would hang).
+__tether.natural ??= new WeakMap();
+__tether.noteNatural = async (pg) => {
+  if (__tether.natural.has(pg) || __tether.hasDialog(pg)) return;
+  try {
+    if (pg.viewportSize?.()) return;
+    const m = await pg.evaluate(() => typeof window !== 'undefined' ? { width: Math.round(innerWidth), height: Math.round(innerHeight) } : null);
+    if (m && m.width >= 480 && m.height >= 320) __tether.natural.set(pg, m);
+  } catch {}
+};
+__tether.desktopSize = async (pg, tid) => {
+  const known = __tether.natural.get(pg);
+  if (known) return known;
+  const fit = (w, h) => ({ width: Math.min(2560, Math.round(w)), height: Math.max(480, Math.min(1600, Math.round(h))) });
+  let w = null;
+  try {
+    const t = tid ? (await listBrowserTabs()).find((t) => t.targetId === tid) : null;
+    if (t?.windowId != null && chrome.windows?.get) w = await chrome.windows.get(t.windowId);
+  } catch {}
+  if (!w) { try { w = await chrome.windows?.getCurrent?.(); } catch {} }
+  if (w && w.width >= 640 && w.height >= 480) return fit(w.width, w.height - ${DESKTOP_CHROME_PX});
+  return { width: 1440, height: 900 };
 };
 // Tabs Chrome unloaded to save memory ("discarded") hang attachBrowserTab() on Page.enable for
 // 30 s+ and can stall the whole REPL. chrome.tabs.query() (allowed) tells which ones are asleep;
@@ -316,11 +344,11 @@ export class ReplDriver extends EventEmitter<DriverEvents> implements BrowserDri
   }
 
   async startStream(opts: StreamOptions): Promise<{ tabId: string }> {
-    const { id, ...page } = await this.queue.input(() => this.json<{ id: string } & ReplPageState>(
+    const { id, vp, ...page } = await this.queue.input(() => this.json<{ id: string; vp: { width: number; height: number } } & ReplPageState>(
       this.attachCode(opts),
       'Attach tab for Aside Tether',
     ));
-    this.stream = { tabId: id, url: page.url, viewport: opts.viewport, quality: opts.quality, maxFps: Math.min(opts.maxFps, this.capabilities.maxFps) };
+    this.stream = { tabId: id, url: page.url, viewport: resolvedViewport(opts.viewport, vp), quality: opts.quality, maxFps: Math.min(opts.maxFps, this.capabilities.maxFps) };
     this.mouseAt = null;
     this.followCast();
     // Show the new tab's address right away, before its first frame arrives.
@@ -332,6 +360,7 @@ export class ReplDriver extends EventEmitter<DriverEvents> implements BrowserDri
 
   private attachCode(opts: Pick<StreamOptions, 'tabId' | 'viewport'>, restoring = false): string {
     const target = opts.tabId ? JSON.stringify(opts.tabId) : 'null';
+    const desktop = !!opts.viewport.desktop;
     return `{
         const id = ${target};
         let tid = id;
@@ -367,23 +396,35 @@ export class ReplDriver extends EventEmitter<DriverEvents> implements BrowserDri
           __tetherPatchHooked.add(pg);
           pg.on('domcontentloaded', () => { globalThis.__tether?.patchStale?.add(pg); });
         }
+        await __tether.noteNatural(pg);
+        // Desktop mode: the laptop window's size (a REPL restart keeps the size it had).
+        const vp = ${desktop && !restoring} ? await __tether.desktopSize(pg, tid ?? pg.targetId) : { width: ${opts.viewport.width}, height: ${opts.viewport.height} };
         __tether.viewportPending = true;
-        await __tether.prepareViewport(pg, { width: ${opts.viewport.width}, height: ${opts.viewport.height} });
+        await __tether.prepareViewport(pg, vp);
         __tether.sitePatches = ${JSON.stringify(loadSitePatches(this.sitePatchesDir))};
-        await __tether.setPatchTarget(pg);
-        console.log('${MARK}' + JSON.stringify({ id: tid ?? pg.targetId ?? pg.url(), ...await __tether.pageState(pg, true) }));
+        // Site patches are phone CSS: a desktop view gets the site as the laptop has it.
+        await __tether.setPatchTarget(${desktop} ? null : pg);
+        console.log('${MARK}' + JSON.stringify({ id: tid ?? pg.targetId ?? pg.url(), vp, ...await __tether.pageState(pg, true) }));
       }`;
   }
 
   async updateViewport(viewport: Viewport): Promise<void> {
-    if (!this.stream) return;
-    this.stream.viewport = viewport;
-    await this.queue.input(() => this.exec(
+    const s = this.stream;
+    if (!s) return;
+    const wasDesktop = !!s.viewport.desktop;
+    if (!viewport.desktop) s.viewport = viewport;
+    // Desktop mode: the phone's stage does not size the tab; the laptop window does. The size is
+    // known once the REPL has looked (the stream keeps its old one until then).
+    const vp = await this.queue.input(() => this.json<{ width: number; height: number }>(
       `{ const pg = __tether.pg;
+         const vp = ${!!viewport.desktop} ? await __tether.desktopSize(pg, ${JSON.stringify(s.tabId)}) : { width: ${viewport.width}, height: ${viewport.height} };
          if (__tether.hasDialog(pg)) __tether.viewportPending = true;
-         else await pg.setViewportSize({ width: ${viewport.width}, height: ${viewport.height} }); }`,
+         else await pg.setViewportSize(vp);
+         if (${wasDesktop !== !!viewport.desktop}) await __tether.setPatchTarget(${!!viewport.desktop} ? null : pg);
+         console.log('${MARK}' + JSON.stringify(vp)); }`,
       'Resize',
     ));
+    if (viewport.desktop && this.stream === s) s.viewport = resolvedViewport(viewport, vp);
     this.followCast();
   }
 
@@ -531,7 +572,7 @@ export class ReplDriver extends EventEmitter<DriverEvents> implements BrowserDri
     const targetUrl = action === 'goto' ? (url ? normalizeUrl(url) : 'about:blank') : undefined;
     if (targetUrl !== undefined) {
       this.stream.url = targetUrl;
-      await this.frames?.setMobileUa(this.stream.tabId, needsMobileUa(targetUrl));
+      await this.frames?.setMobileUa(this.stream.tabId, !this.stream.viewport.desktop && needsMobileUa(targetUrl));
     }
     const code = {
       goto: `await __tether.pg.goto(${JSON.stringify(targetUrl)})`,
@@ -562,7 +603,10 @@ export class ReplDriver extends EventEmitter<DriverEvents> implements BrowserDri
     const targetId = opts.targetId ?? this.stream?.tabId;
     if (!targetId) throw new Error('No active tab to capture');
     const sameTab = this.stream?.tabId === targetId;
-    const phoneVp = this.stream ? { width: this.stream.viewport.width, height: this.stream.viewport.height } : { width: 390, height: 844 };
+    const streamVp = this.stream ? { width: this.stream.viewport.width, height: this.stream.viewport.height } : null;
+    const streamDesktop = !!this.stream?.viewport.desktop;
+    // A phone shot while the stream is in desktop mode has no phone size to go by: a common one.
+    const phoneVp = streamVp && !streamDesktop ? streamVp : { width: 390, height: 844 };
     const wantDesktop = opts.viewport === 'desktop';
     const fullPage = !!opts.fullPage;
     const normClip = opts.clip ?? null;
@@ -571,7 +615,10 @@ export class ReplDriver extends EventEmitter<DriverEvents> implements BrowserDri
       const tid = ${JSON.stringify(targetId)};
       const sameTab = ${sameTab};
       const phoneVp = ${JSON.stringify(phoneVp)};
+      const streamVp = ${JSON.stringify(streamVp ?? phoneVp)};
       const wantDesktop = ${wantDesktop};
+      // The tab already shows what was asked for: shoot it as it is.
+      const asIs = sameTab && wantDesktop === ${streamDesktop};
       const fullPage = ${fullPage};
       const normClip = ${JSON.stringify(normClip)};
       let pg = sameTab && __tether.pg && !__tether.pg.isClosed?.() ? __tether.pg : __tether.open.get(tid);
@@ -579,11 +626,11 @@ export class ReplDriver extends EventEmitter<DriverEvents> implements BrowserDri
       if (!pg) pg = await __tether.attach(tid);
       if (__tether.hasDialog(pg)) throw new Error('Cannot take a screenshot while a browser dialog is open');
       if (sameTab) {
-        await __tether.prepareViewport(pg, phoneVp);
+        await __tether.prepareViewport(pg, streamVp);
         await __tether.refreshPatch(pg);
       }
       const hadPatch = wantDesktop && pg === __tether.patchedPg;
-      let restoreVp = sameTab ? phoneVp : null;
+      let restoreVp = sameTab ? streamVp : null;
       if (!sameTab) {
         try {
           const cur = pg.viewportSize?.();
@@ -596,35 +643,15 @@ export class ReplDriver extends EventEmitter<DriverEvents> implements BrowserDri
           } catch {}
         }
       }
-      let captureVp = phoneVp;
+      let captureVp = asIs ? streamVp : phoneVp;
       let changed = false;
       try {
-        if (wantDesktop) {
-          let desktopVp = { width: 1440, height: 900 };
-          try {
-            const w = await chrome.windows?.getCurrent?.();
-            if (w && w.width >= 800 && w.height >= 500) {
-              desktopVp = { width: Math.min(2560, Math.round(w.width)), height: Math.max(640, Math.min(1600, Math.round(w.height - 90))) };
-            }
-          } catch {}
-          if (desktopVp.width === 1440 && desktopVp.height === 900) {
-            try {
-              const m = await pg.evaluate(() => typeof window !== 'undefined' ? { ow: window.outerWidth, oh: window.outerHeight } : null);
-              if (m && m.ow >= 800 && m.oh >= 500) {
-                desktopVp = { width: Math.min(2560, Math.round(m.ow)), height: Math.max(640, Math.min(1600, Math.round(m.oh - 90))) };
-              }
-            } catch {}
+        if (!asIs) {
+          if (wantDesktop) {
+            captureVp = await __tether.desktopSize(pg, tid);
+            if (hadPatch) await __tether.removePatch(pg);
           }
-          captureVp = desktopVp;
-          if (hadPatch) await __tether.removePatch(pg);
-          await pg.setViewportSize(desktopVp);
-          changed = true;
-          await Promise.race([
-            pg.evaluate(() => typeof requestAnimationFrame === 'function' ? new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r))) : undefined).catch(() => {}),
-            new Promise((r) => setTimeout(r, 400)),
-          ]);
-        } else if (!sameTab) {
-          await pg.setViewportSize(phoneVp);
+          await pg.setViewportSize(captureVp);
           changed = true;
           await Promise.race([
             pg.evaluate(() => typeof requestAnimationFrame === 'function' ? new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r))) : undefined).catch(() => {}),
@@ -801,7 +828,7 @@ export class ReplDriver extends EventEmitter<DriverEvents> implements BrowserDri
       dpr: s.viewport.dpr,
       quality: s.quality,
       maxFps: s.maxFps,
-      mobileUa: needsMobileUa(s.url),
+      mobileUa: !s.viewport.desktop && needsMobileUa(s.url),
     });
   }
 
@@ -812,7 +839,7 @@ export class ReplDriver extends EventEmitter<DriverEvents> implements BrowserDri
     if (this.castUrl === null) this.castUrl = url;
     if (navigated) {
       if (this.stream?.tabId === tabId) this.stream.url = url;
-      void this.frames!.setMobileUa(tabId, needsMobileUa(url));
+      void this.frames!.setMobileUa(tabId, !this.stream?.viewport.desktop && needsMobileUa(url));
     }
     if (!navigated && (now - this.lastCastAt <= REARM_CAST_MS || now - this.lastRearmAt < REARM_CAST_MS)) return;
     this.castUrl = url;
@@ -928,6 +955,16 @@ function marked(out: string): string[] {
 }
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+
+/**
+ * The viewport a stream runs at: the phone's, or in desktop mode the laptop size the REPL found
+ * (`vp`) at 1x (a desktop page at the phone's 2-3x would be several times the pixels for a picture
+ * shown smaller than 1:1 anyway).
+ */
+export function resolvedViewport(asked: Viewport, vp: { width: number; height: number } | undefined): Viewport {
+  if (!asked.desktop || !vp?.width || !vp?.height) return asked;
+  return { width: vp.width, height: vp.height, dpr: 1, mobile: false, desktop: true };
+}
 
 type Job = { run: () => Promise<any>; resolve: (v: any) => void; reject: (e: unknown) => void; key?: string; acc?: { dx: number; dy: number } };
 

@@ -1,7 +1,7 @@
 import type { ScreenshotViewport, VideoCodec } from '@aside-tether/protocol';
 import { useEffect, useRef, useState } from 'preact/hooks';
 import { closesOnRelease, pullOffset, shadeLeft } from '../state/dismiss-sheet.ts';
-import type { Sharpness, VideoSetting } from '../state/settings.ts';
+import type { Display, Sharpness, VideoSetting } from '../state/settings.ts';
 import type { Transport } from '../state/video.ts';
 import { IconClose, IconDesktop, IconLock, IconPhone } from './icons.tsx';
 
@@ -21,6 +21,9 @@ interface Props {
   /** The dpr each choice casts at on this phone (labels). */
   dpr: Record<Sharpness, number>;
   onSharpness: (v: Sharpness) => void;
+  /** Phone layout (tab resized to this screen) or the laptop's desktop layout. */
+  display: Display;
+  onDisplay: (v: Display) => void;
   /** Called once the sheet has slid away. */
   onDismiss: () => void;
 }
@@ -29,7 +32,7 @@ interface Props {
 const CLOSE_MS = 220;
 const reducedMotion = () => typeof matchMedia === 'function' && matchMedia('(prefers-reduced-motion: reduce)').matches;
 
-export function SettingsSheet({ canScreenshot, onScreenshot, video, stats, showFps, onVideoCodec, onVideoTransport, onShowFps, sharpness, dpr, onSharpness, onDismiss }: Props) {
+export function SettingsSheet({ canScreenshot, onScreenshot, video, stats, showFps, onVideoCodec, onVideoTransport, onShowFps, sharpness, dpr, onSharpness, display, onDisplay, onDismiss }: Props) {
   const sheetRef = useRef<HTMLElement>(null);
   const [closing, setClosing] = useState(false);
   /** Pulled down by this many px while the finger is on the handle; null = not dragging. */
@@ -111,6 +114,24 @@ export function SettingsSheet({ canScreenshot, onScreenshot, video, stats, showF
               <span>Desktop</span>
             </button>
           </div>
+        </div>
+        <div class="setting">
+          <span class="setting-label" id="set-display">
+            Display
+          </span>
+          <div class="segmented" role="radiogroup" aria-labelledby="set-display">
+            {(['phone', 'desktop'] as const).map((v) => (
+              <button key={v} role="radio" aria-checked={display === v} class={display === v ? 'on' : ''} onClick={() => onDisplay(v)}>
+                {v === 'phone' ? <IconPhone size={15} /> : <IconDesktop size={15} />}
+                {v === 'phone' ? 'Phone' : 'Desktop'}
+              </button>
+            ))}
+          </div>
+          <p class="muted setting-note">
+            {display === 'phone'
+              ? 'The laptop tab is resized to this screen and gets its mobile layout.'
+              : 'The laptop tab keeps its size and desktop layout, scaled down here. Turn the phone sideways for a bigger picture.'}
+          </p>
         </div>
         <div class="setting">
           <span class="setting-label" id="set-transport">
