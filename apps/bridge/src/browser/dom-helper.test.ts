@@ -229,7 +229,7 @@ test('M16b tetherDomTap: point inside the box, hit test, text check, gone and st
     assert.deepEqual(tetherDomTap({ doc: s.doc + 1, node: id, fx: 0.5, fy: 0.5 }), { ok: false, why: 'stale' });
     assert.deepEqual(tetherDomTap({ doc: s.doc, node: 99999, fx: 0.5, fy: 0.5 }), { ok: false, why: 'gone' });
     covered = true;
-    assert.deepEqual(tetherDomTap({ doc: s.doc, node: id, fx: 0.5, fy: 0.5 }), { ok: false, why: 'covered' }, 'an overlay on top: no click');
+    assert.deepEqual(tetherDomTap({ doc: s.doc, node: id, fx: 0.5, fy: 0.5 }), { ok: false, why: 'covered', by: 'div#overlay' }, 'an overlay on top: no click, and the log says what covers it');
     covered = false;
     // Off screen on the laptop: scrolled into view, then clicked at the new place.
     rect = { ...rect, top: 900 };

@@ -51,6 +51,10 @@ const DOM_IDLE_AFTER = 5;
 const DOM_TAKE_MS = 4000;
 /** Takes that timed out in a row before the hub is told the page cannot be mirrored. */
 const DOM_FAIL_AFTER = 3;
+/** A REPL call this slow holds up taps and tab switches: it is logged. */
+const SLOW_REPL_MS = 1500;
+/** An in-page DOM take this slow blocks the page's own main thread: it is logged. */
+const SLOW_TAKE_MS = 300;
 /** A tap's check in the page, or a mirrored scroll, that does not answer in this time is given up. */
 const DOM_INPUT_MS = 3000;
 /** Largest resource the browser fetches for /res. */
@@ -326,8 +330,12 @@ export class ReplDriver extends EventEmitter<DriverEvents> implements BrowserDri
   /** HTML mode: the phone's scroll positions not sent to the page yet (latest per node), for one document. */
   private domScrolls: { tabId: string; doc: number; items: Map<number, { node: number; x: number; y: number }> } | null = null;
 
-  constructor(opts: { asideBin: string; profile: string | null; maxFps: number; frames?: CdpFrames | null; sitePatchesDir?: string | null; dom?: boolean; domTakeMs?: number }) {
+  /** Bridge log, for REPL calls slow enough to hold up input. */
+  private log: ((m: string) => void) | null;
+
+  constructor(opts: { asideBin: string; profile: string | null; maxFps: number; frames?: CdpFrames | null; sitePatchesDir?: string | null; dom?: boolean; domTakeMs?: number; log?: (m: string) => void }) {
     super();
+    this.log = opts.log ?? null;
     this.domTakeMs = opts.domTakeMs ?? DOM_TAKE_MS;
     this.sitePatchesDir = opts.sitePatchesDir ?? null;
     this.bin = opts.asideBin;
@@ -555,7 +563,10 @@ export class ReplDriver extends EventEmitter<DriverEvents> implements BrowserDri
   async domTap(tap: DomTap): Promise<DomTapResult> {
     if (!this.capabilities.dom || !this.stream || this.stream.tabId !== tap.tabId) return { ok: false, reason: 'stale' };
     const arg = JSON.stringify({ doc: tap.doc, node: tap.node, fx: tap.fx, fy: tap.fy, ...(typeof tap.text === 'string' ? { text: tap.text } : {}) });
+    const queuedAt = Date.now();
     const place = await this.queue.input(async () => {
+      const waited = Date.now() - queuedAt;
+      if (waited >= SLOW_REPL_MS) this.log?.(`html: tap waited ${waited} ms for the REPL`);
       // Another tab since the tap was queued: never click what is there now. (The page's own check
       // below catches it too: another tab has another document.)
       if (this.stream?.tabId !== tap.tabId) return { ok: false as const, why: 'stale' as const };
@@ -570,7 +581,7 @@ export class ReplDriver extends EventEmitter<DriverEvents> implements BrowserDri
       this.pokeDom(); // show what the click did as soon as it shows
       return { ok: true };
     }
-    return { ok: false, reason: place.why };
+    return { ok: false, reason: place.why, ...('by' in place && place.by ? { detail: place.by } : {}) };
   }
 
   domScroll(sc: DomScroll): void {
@@ -1038,7 +1049,7 @@ export class ReplDriver extends EventEmitter<DriverEvents> implements BrowserDri
       this.domNextAt = ts + DOM_IDLE_MS;
       return;
     }
-    let r: { k: string; doc: number; rev: number; why?: string; url?: string; base?: string; root?: DomNode; styles?: string[]; scroll?: { x: number; y: number }; scrolls?: { i: number; x: number; y: number }[]; ops?: DomOp[] };
+    let r: { k: string; doc: number; rev: number; why?: string; url?: string; base?: string; root?: DomNode; styles?: string[]; scroll?: { x: number; y: number }; scrolls?: { i: number; x: number; y: number }[]; ops?: DomOp[]; ms?: number };
     try {
       r = JSON.parse(line.slice(DOM_MARK.length));
     } catch {
@@ -1055,6 +1066,7 @@ export class ReplDriver extends EventEmitter<DriverEvents> implements BrowserDri
     }
     this.domTimeouts = 0;
     this.domErrors = 0;
+    if ((r.ms ?? 0) >= SLOW_TAKE_MS) this.log?.(`html: ${r.k === 'snap' ? 'snapshot' : 'patch'} took ${r.ms} ms in the page (${line.length >> 10} KB)`);
     if (r.k === 'none') {
       this.domIdle++;
       this.domNextAt = ts + (this.domIdle >= DOM_IDLE_AFTER ? DOM_IDLE_MS : DOM_BUSY_MS);
@@ -1164,10 +1176,15 @@ export class ReplDriver extends EventEmitter<DriverEvents> implements BrowserDri
   private async exec(code: string, title: string, timeoutMs = 30_000): Promise<string> {
     const mcp = this.mcp;
     if (!mcp) throw new Error('aside mcp not connected');
+    const t0 = Date.now();
     try {
       return await this.rawExec(mcp, code, title, timeoutMs);
     } catch (err) {
       if (!HELPER_MISSING.test((err as Error).message)) throw err;
+    } finally {
+      // Everything waits behind a slow call (the REPL runs one at a time): say which one it was.
+      const ms = Date.now() - t0;
+      if (ms >= SLOW_REPL_MS) this.log?.(`repl: "${title}" took ${ms} ms`);
     }
     // Recovery stays inside the current queue job so no other snippet sees a half-restored helper.
     this.helperRestarts++;

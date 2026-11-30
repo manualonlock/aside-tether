@@ -39,7 +39,8 @@ export interface DomTap {
   text?: string;
 }
 
-export type DomTapResult = { ok: true } | { ok: false; reason: DomTapRefusal };
+/** `detail`: for the bridge log only (what covered the point). */
+export type DomTapResult = { ok: true } | { ok: false; reason: DomTapRefusal; detail?: string };
 
 /** HTML mode: the phone scrolled the window (node 0) or an element of `doc` to x, y (CSS px). */
 export interface DomScroll {

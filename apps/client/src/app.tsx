@@ -486,16 +486,22 @@ function Remote({ token, onUnauthorized }: { token: string; onUnauthorized: (rea
     setBusy('new-tab');
     setView(bump(view.current));
     const gen = view.current.gen;
+    // The browser answers only once the site is interactive (seconds for a site that signs in through
+    // redirects): close the sheet and say "Opening tab…" at once, as a tab switch does.
+    setShowTabs(false);
+    setSwitching({ tabId: '', streamId: null });
     void conn
       .request('tabs.create', url ? { url } : {})
       .then(
         (t) => {
-          setShowTabs(false);
           if (gen !== view.current.gen) return;
           setSwitching({ tabId: t.id, streamId: null });
           return startView(t.id, gen);
         },
-        (e) => notify((e as Error).message),
+        (e) => {
+          setSwitching((w) => (w && w.tabId === '' ? null : w));
+          notify((e as Error).message);
+        },
       )
       .finally(() => {
         setBusy(null);

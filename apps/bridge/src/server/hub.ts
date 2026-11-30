@@ -775,7 +775,7 @@ export class Hub {
           r = { ok: false, reason: 'busy' };
         }
         // One line per tap (human pace): what reached the laptop and what did not, and why.
-        this.log(r.ok ? `html: tap clicked (${Date.now() - t0} ms)` : `html: tap refused (${r.reason})`);
+        this.log(r.ok ? `html: tap clicked (${Date.now() - t0} ms)` : `html: tap refused (${r.reason}${r.detail ? `: ${r.detail}` : ''})`);
         s.send(r.ok ? { t: 'dom.tapped', streamId: msg.streamId, ok: true } : { t: 'dom.tapped', streamId: msg.streamId, ok: false, reason: r.reason });
         return;
       }

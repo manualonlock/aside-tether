@@ -517,7 +517,7 @@ export interface DomTapArg {
 }
 
 /** Where to click (viewport CSS px), or why not. */
-export type DomTapPlace = { ok: true; x: number; y: number } | { ok: false; why: 'stale' | 'gone' | 'changed' | 'covered' };
+export type DomTapPlace = { ok: true; x: number; y: number } | { ok: false; why: 'stale' | 'gone' | 'changed' | 'covered'; by?: string };
 
 /**
  * HTML mode: find the point to click for a phone tap, in the page (like `tetherDomTake`, it runs
@@ -589,7 +589,13 @@ export function tetherDomTap(arg: DomTapArg): DomTapPlace {
     const c = { x: r.left + r.width / 2, y: r.top + r.height / 2 };
     if (r.width > 0 && r.height > 0 && hits(c.x, c.y)) return round(c);
   }
-  return { ok: false, why: 'covered' };
+  // For the bridge log: what the laptop shows at that point instead (an overlay, an extension's pop-up).
+  let by = inView(p.x, p.y) ? 'nothing' : 'off screen';
+  try {
+    const h = inView(p.x, p.y) ? document.elementFromPoint(p.x, p.y) : null;
+    if (h) by = String(h.localName) + (h.id ? '#' + h.id : '') + (typeof h.className === 'string' && h.className.trim() ? '.' + h.className.trim().split(/\s+/).slice(0, 2).join('.') : '');
+  } catch {}
+  return { ok: false, why: 'covered', by: by.slice(0, 80) };
 }
 
 export interface DomScrollArg {
