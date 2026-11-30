@@ -44,6 +44,8 @@ export interface Config {
   rtcPorts: [number, number] | null;
   /** Site patches directory (TETHER_SITE_PATCHES, default <repo>/patches; `off` disables). */
   sitePatchesDir: string | null;
+  /** TETHER_DOM=1 (--dom): HTML mode, a live mirror of the tab's DOM that taps, scrolling and typing go through (REPL driver only). */
+  dom: boolean;
 }
 
 export interface LoadConfigOptions {
@@ -127,6 +129,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env, opts: LoadConfi
     rtcHost: rtcHost(effectiveEnv.TETHER_RTC_HOST),
     rtcPorts: portRange(effectiveEnv.TETHER_RTC_PORTS),
     sitePatchesDir: resolveSitePatchesDir(here, effectiveEnv),
+    dom: effectiveEnv.TETHER_DOM === '1',
   };
 }
 

@@ -1,0 +1,178 @@
+/**
+ * HTML mode (M16): every URL in a DOM batch becomes a bridge capability URL before it leaves the
+ * Mac. The phone's mirror frame has no cookies and a deny-by-default CSP, so it can only load what
+ * the bridge registered (`/res/<runKey>/<id>`, see resources.ts), `data:` URLs and `#fragments`.
+ *
+ * Absolute http(s) URLs (attributes, `srcset`, CSS `url()` and `@import`) are resolved against the
+ * document's base and registered; `blob:` URLs (only the laptop page can read them) and oversized
+ * `data:` URLs are dropped with a `data-tether-placeholder` marker; any other scheme is dropped.
+ * Links are inert in v1, so `<a href>` goes away. This is not the security boundary (the phone's
+ * sanitizer and the frame's sandbox and CSP are), it is what makes resources load at all.
+ */
+import type { DomNode, DomOp } from '@aside-tether/protocol';
+
+export type ResourceKind = 'css' | 'asset';
+
+export interface RewriteCtx {
+  /** Base URL of the document (`document.baseURI`). */
+  base: string;
+  /** Register an absolute http(s) URL; returns its capability path, or null when it cannot be served. */
+  register: (url: string, kind: ResourceKind) => string | null;
+  /** Tag of a node the phone already has (patches name nodes by id only). */
+  tagOf: (id: number) => string | undefined;
+  /** Remember the tag of a node that is being sent. */
+  noteTag: (id: number, tag: string) => void;
+  /** `data:` URLs longer than this become placeholders. */
+  maxDataUrl?: number;
+}
+
+const MAX_DATA_URL = 256 * 1024;
+/** Attributes that only point somewhere the mirror never goes (navigation, forms, pings, plugins). */
+const DROP = new Set(['action', 'formaction', 'ping', 'manifest', 'codebase', 'archive', 'cite', 'longdesc', 'srcdoc', 'integrity', 'nonce', 'target', 'download']);
+const PLACEHOLDER = 'data-tether-placeholder';
+
+type Url = { ok: true; value: string } | { ok: false; placeholder: boolean };
+
+/** One URL as the mirror may use it. */
+export function rewriteUrl(raw: string, ctx: Pick<RewriteCtx, 'base' | 'register' | 'maxDataUrl'>, kind: ResourceKind = 'asset'): Url {
+  const s = raw.trim();
+  if (!s) return { ok: false, placeholder: false };
+  if (s.startsWith('#')) return { ok: true, value: s };
+  if (/^data:/i.test(s)) return s.length <= (ctx.maxDataUrl ?? MAX_DATA_URL) ? { ok: true, value: s } : { ok: false, placeholder: true };
+  if (/^blob:/i.test(s)) return { ok: false, placeholder: true };
+  let u: URL;
+  try {
+    u = new URL(s, ctx.base);
+  } catch {
+    return { ok: false, placeholder: false };
+  }
+  if (u.protocol !== 'http:' && u.protocol !== 'https:') return { ok: false, placeholder: false };
+  const hash = u.hash;
+  u.hash = '';
+  const path = ctx.register(u.href, kind);
+  return path ? { ok: true, value: path + hash } : { ok: false, placeholder: true };
+}
+
+/** `srcset` / `imagesrcset`: each candidate's URL rewritten, candidates that cannot load dropped. */
+export function rewriteSrcset(v: string, ctx: Pick<RewriteCtx, 'base' | 'register' | 'maxDataUrl'>): string | null {
+  const out: string[] = [];
+  let pos = 0;
+  while (pos < v.length) {
+    while (pos < v.length && /[\s,]/.test(v[pos]!)) pos++;
+    if (pos >= v.length) break;
+    let end = pos;
+    while (end < v.length && !/\s/.test(v[end]!)) end++;
+    let url = v.slice(pos, end);
+    pos = end;
+    let descriptor = '';
+    if (url.endsWith(',')) url = url.replace(/,+$/, '');
+    else {
+      // Descriptors run to the next comma outside parentheses.
+      let depth = 0;
+      const start = pos;
+      while (pos < v.length && (v[pos] !== ',' || depth > 0)) {
+        if (v[pos] === '(') depth++;
+        else if (v[pos] === ')') depth = Math.max(0, depth - 1);
+        pos++;
+      }
+      descriptor = v.slice(start, pos).trim();
+      pos++;
+    }
+    const r = rewriteUrl(url, ctx);
+    if (r.ok) out.push(descriptor ? `${r.value} ${descriptor}` : r.value);
+  }
+  return out.length ? out.join(', ') : null;
+}
+
+const CSS_URL = /url\(\s*(?:"((?:[^"\\\n]|\\.)*)"|'((?:[^'\\\n]|\\.)*)'|([^)"'\s]*))\s*\)/gi;
+const CSS_IMPORT = /@import\s+(["'])((?:(?!\1)[^\\\n]|\\.)*)\1/gi;
+const unescapeCss = (s: string) => s.replace(/\\([0-9a-fA-F]{1,6}\s?|[^])/g, (_m, c: string) => (/^[0-9a-fA-F]/.test(c) ? String.fromCodePoint(Math.min(0x10ffff, parseInt(c, 16)) || 0xfffd) : c));
+/** A CSS string token (JSON escapes are not CSS escapes). */
+const cssQuote = (s: string) => '"' + s.replace(/[\\"]/g, '\\$&').replace(/[\n\r\f]/g, (c) => '\\' + c.charCodeAt(0).toString(16) + ' ') + '"';
+
+/** CSS text with every `url()` and `@import` resolved against `base` and rewritten. */
+export function rewriteCss(css: string, base: string, ctx: Pick<RewriteCtx, 'register' | 'maxDataUrl'>): string {
+  const c = { ...ctx, base };
+  const urls = css.replace(CSS_URL, (_m, dq: string | undefined, sq: string | undefined, bare: string | undefined, offset: number, all: string) => {
+    const raw = unescapeCss(dq ?? sq ?? bare ?? '');
+    // `@import url(…)` loads CSS, every other url() an image or a font.
+    const kind = /@import\s*$/i.test(all.slice(Math.max(0, offset - 16), offset)) ? 'css' : 'asset';
+    return `url(${cssQuote(cssTarget(raw, c, kind))})`;
+  });
+  // After url(): the rewritten `@import url("/res/…")` must not be resolved a second time.
+  return urls.replace(CSS_IMPORT, (_m, _q, url: string) => `@import url(${cssQuote(cssTarget(unescapeCss(url), c, 'css'))})`);
+}
+
+function cssTarget(raw: string, ctx: Pick<RewriteCtx, 'base' | 'register' | 'maxDataUrl'>, kind: ResourceKind): string {
+  const r = rewriteUrl(raw, ctx, kind);
+  // An empty data: URL keeps the declaration valid and loads nothing.
+  return r.ok ? r.value : 'data:,';
+}
+
+const placeholderWanted = new WeakSet<object>();
+
+/** undefined: unchanged; null: remove the attribute; a string: the new value. */
+function rewriteAttr(tag: string, name: string, value: string, ctx: RewriteCtx, owner?: Record<string, string>): string | null | undefined {
+  const k = name.toLowerCase();
+  if (DROP.has(k) || k.startsWith('on')) return null;
+  if (k === 'style') return rewriteCss(value, ctx.base, ctx);
+  if (k === 'srcset' || k === 'imagesrcset') return rewriteSrcset(value, ctx);
+  if (k === 'crossorigin') return null; // capability URLs are same-origin for the mirror
+  const isLink = tag === 'a' || tag === 'area' || tag === 'svg:a';
+  if (k === 'href' || k === 'xlink:href') {
+    if (isLink || tag === 'base') return null; // links are inert in the mirror (a tap goes to the laptop)
+    const r = rewriteUrl(value, ctx, tag === 'link' ? 'css' : 'asset');
+    return r.ok ? r.value : null;
+  }
+  if (k === 'src' || k === 'poster' || k === 'background' || k === 'data') {
+    const r = rewriteUrl(value, ctx);
+    if (r.ok) return r.value;
+    if (r.placeholder && owner) placeholderWanted.add(owner);
+    return null;
+  }
+  return undefined;
+}
+
+/** A DomNode subtree, rewritten in place; also records the tag of every node in it. */
+export function rewriteNode(n: DomNode, ctx: RewriteCtx): void {
+  ctx.noteTag(n.i, n.n);
+  if (n.a) {
+    const a = n.a;
+    for (const k of Object.keys(a)) {
+      const v = rewriteAttr(n.n, k, a[k]!, ctx, a);
+      if (v === undefined) continue;
+      if (v === null) delete a[k];
+      else a[k] = v;
+    }
+    if (placeholderWanted.has(a)) {
+      placeholderWanted.delete(a);
+      a[PLACEHOLDER] = '';
+    }
+    if (!Object.keys(a).length) delete n.a;
+  }
+  if (n.v !== undefined && (n.n === 'style' || n.n === 'svg:style' || n.n === '#shadow')) n.v = rewriteCss(n.v, ctx.base, ctx);
+  for (const c of n.c ?? []) rewriteNode(c, ctx);
+}
+
+/** A patch's ops, rewritten in place (attribute ops need the tag the phone has for that node). */
+export function rewriteOps(ops: DomOp[], ctx: RewriteCtx): void {
+  for (const op of ops) {
+    switch (op.o) {
+      case 'kids':
+        for (const n of op.add ?? []) rewriteNode(n, ctx);
+        break;
+      case 'attr': {
+        if (op.v === null) break;
+        const v = rewriteAttr(ctx.tagOf(op.i) ?? '', op.k, op.v, ctx);
+        if (v !== undefined) op.v = v;
+        break;
+      }
+      case 'css':
+        op.v = rewriteCss(op.v, ctx.base, ctx);
+        break;
+      case 'styles':
+        op.v = op.v.map((s) => rewriteCss(s, ctx.base, ctx));
+        break;
+    }
+  }
+}

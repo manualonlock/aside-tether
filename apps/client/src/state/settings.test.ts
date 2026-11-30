@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { fpsOverlay, parseDisplay, parseSharpness, parseShowFps, streamDpr, streamStats, videoSetting } from './settings.ts';
+import { fpsOverlay, parseDisplay, parseSharpness, parseShowFps, parseView, streamDpr, streamStats, videoSetting, viewMode, viewSetting } from './settings.ts';
 
 const s = { fps: 15, latencyMs: 55, kbps: 714, codec: 'h264' as const };
 
@@ -109,4 +109,35 @@ test('M15 display: phone unless desktop was chosen', () => {
   assert.equal(parseDisplay(null), 'phone');
   assert.equal(parseDisplay('desktop'), 'desktop');
   assert.equal(parseDisplay('junk'), 'phone');
+});
+
+test('M16 View: Picture unless stored as HTML', () => {
+  assert.equal(parseView('html'), 'html');
+  assert.equal(parseView('picture'), 'picture');
+  assert.equal(parseView(null), 'picture');
+  assert.equal(parseView('dom'), 'picture');
+});
+
+test('M16 View: HTML is locked with a hint without --dom, and in Desktop display', () => {
+  assert.deepEqual(viewSetting('html', true, 'phone'), { value: 'html', htmlEnabled: true, lockHint: null });
+  const noBridge = viewSetting('html', undefined, 'phone');
+  assert.equal(noBridge.value, 'picture');
+  assert.equal(noBridge.htmlEnabled, false);
+  assert.match(noBridge.lockHint ?? '', /--dom/);
+  const desktop = viewSetting('html', true, 'desktop');
+  assert.equal(desktop.value, 'picture');
+  assert.match(desktop.lockHint ?? '', /Display: Phone/);
+});
+
+test('M16 View: the socket mode is dom only for HTML that can be shown and is not blocked for this tab', () => {
+  assert.equal(viewMode('html', true, 'phone', false), 'dom');
+  assert.equal(viewMode('html', true, 'phone', true), 'frames');
+  assert.equal(viewMode('html', false, 'phone', false), 'frames');
+  assert.equal(viewMode('html', true, 'desktop', false), 'frames');
+  assert.equal(viewMode('picture', true, 'phone', false), 'frames');
+});
+
+test('M16 the stats line names HTML', async () => {
+  const { statsLine } = await import('./video.ts');
+  assert.equal(statsLine({ fps: 4, latencyMs: 90, kbps: 12, codec: 'html' }), 'HTML · 4 fps · 90 ms · 12 kbit/s');
 });

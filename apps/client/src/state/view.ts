@@ -1,4 +1,4 @@
-import type { DialogInfo, RequestParams, RequestResult, RequestType, TabInfo, VideoCodec, Viewport } from '@aside-tether/protocol';
+import type { DialogInfo, RequestParams, RequestResult, RequestType, TabInfo, VideoCodec, ViewMode, Viewport } from '@aside-tether/protocol';
 
 /**
  * Pure tab-intent logic for the stream (no preact, no DOM, type-only imports: `node --test` runs it).
@@ -135,12 +135,18 @@ export async function startFor(
   viewport: () => Viewport,
   kind: StartKind = 'explicit',
   codec?: VideoCodec,
-): Promise<{ tabId: string; showJoinedTabNotice: boolean; codec?: VideoCodec } | null> {
+  mode?: ViewMode,
+): Promise<{ tabId: string; showJoinedTabNotice: boolean; codec?: VideoCodec; mode?: ViewMode } | null> {
   if (gen() !== mine) return null;
   const base = kind === 'auto' ? { tabId, viewport: viewport(), join: true } : { tabId, viewport: viewport() };
-  const r = await ask('view.start', codec === undefined ? base : { ...base, codec });
+  const r = await ask('view.start', { ...base, ...(codec === undefined ? {} : { codec }), ...(mode === undefined ? {} : { mode }) });
   if (gen() !== mine) return null;
-  return { tabId: r.tabId, showJoinedTabNotice: r.joined === true && tabId !== undefined && r.tabId !== tabId, ...(r.codec ? { codec: r.codec } : {}) };
+  return {
+    tabId: r.tabId,
+    showJoinedTabNotice: r.joined === true && tabId !== undefined && r.tabId !== tabId,
+    ...(r.codec ? { codec: r.codec } : {}),
+    ...(r.mode ? { mode: r.mode } : {}),
+  };
 }
 
 /**

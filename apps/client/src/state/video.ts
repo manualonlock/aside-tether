@@ -121,8 +121,10 @@ export interface VideoStats {
   fps: number;
   latencyMs: number;
   kbps: number;
-  /** What is on screen: `rtc` is H.264 over the WebRTC track. */
-  codec: VideoCodec | 'rtc' | null;
+  /** What is on screen: `rtc` is H.264 over the WebRTC track, `html` the DOM mirror (fps = batches/s). */
+  codec: VideoCodec | 'rtc' | 'html' | null;
+  /** HTML mode: the last tap, from sending it to the first change on screen (ms). */
+  tapMs?: number;
 }
 
 export const noStats: VideoStats = { fps: 0, latencyMs: 0, kbps: 0, codec: null };
@@ -136,13 +138,14 @@ export const STATS_IDLE_MS = 1500;
  */
 export function idleStats(last: VideoStats, sinceMs: number): VideoStats | null {
   if (sinceMs < STATS_IDLE_MS || last.fps === 0) return null;
-  return { fps: 0, latencyMs: 0, kbps: 0, codec: last.codec };
+  return { fps: 0, latencyMs: 0, kbps: 0, codec: last.codec, ...(last.tapMs !== undefined ? { tapMs: last.tapMs } : {}) };
 }
 
-/** "H.264 · 15 fps · 55 ms · 714 kbit/s"; "H.264 · 0 fps" while the page is still. */
+/** "H.264 · 15 fps · 55 ms · 714 kbit/s"; "H.264 · 0 fps" while the page is still; HTML adds "· tap 120 ms". */
 export function statsLine(s: VideoStats): string {
-  const name = s.codec === 'rtc' ? 'WebRTC' : s.codec === 'h264' ? 'H.264' : s.codec === 'jpeg' ? 'JPEG' : '—';
-  if (s.fps === 0) return `${name} · 0 fps`;
+  const name = s.codec === 'rtc' ? 'WebRTC' : s.codec === 'h264' ? 'H.264' : s.codec === 'jpeg' ? 'JPEG' : s.codec === 'html' ? 'HTML' : '—';
+  const tap = s.tapMs !== undefined ? ` · tap ${s.tapMs} ms` : '';
+  if (s.fps === 0) return `${name} · 0 fps${tap}`;
   const rate = s.kbps >= 10_000 ? `${(s.kbps / 1000).toFixed(1)} Mbit/s` : `${s.kbps} kbit/s`;
-  return `${name} · ${s.fps} fps · ${s.latencyMs} ms · ${rate}`;
+  return `${name} · ${s.fps} fps · ${s.latencyMs} ms · ${rate}${tap}`;
 }

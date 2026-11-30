@@ -1,0 +1,698 @@
+/**
+ * HTML mode (M16): the in-page side of the DOM mirror.
+ *
+ * `tetherDomTake` runs INSIDE the page through `pg.evaluate(fn, arg)` (the REPL serialises it with
+ * toString()), so it must stay self-contained: no imports, no closures over module scope, no
+ * TypeScript that needs more than type stripping. Its state lives on `window.__tetherDom` and dies
+ * with the document; a new document starts over with a new `doc` id and a snapshot.
+ *
+ * The MutationObserver only fills dirty sets. A take reads the DOM as it is now and emits one `kids`
+ * op per dirty parent (its ordered child ids plus the subtrees the phone does not have), so storms
+ * coalesce and op ordering cannot go wrong. Phase 0 replay-checked this against fresh snapshots on
+ * Wikipedia, MDN, Jira and Outlook (apps/bridge/scripts/dom-spike).
+ *
+ * Returns a JSON string, one of:
+ *   {k:'snap', doc, rev, url, base, root, styles, scroll}   keyframe (DomSnapshot + `base`)
+ *   {k:'patch', doc, rev, ops}                             delta on top of rev - 1 (DomPatch)
+ *   {k:'none', doc, rev}                                   nothing changed
+ * Any doubt (no state, another document, `snap`, `ack` that is not the last rev) gives a snapshot.
+ *
+ * Browser extensions change pages in ways the page cannot see: their UI (a host whose shadow root
+ * loads `chrome-extension://` styles, or any element pointing at an extension URL) is left out, and
+ * their CSS (a cookie-banner blocker hiding `#onetrust-consent-sdk`) is invisible to styleSheets.
+ * So the children of `<html>` and `<body>` carry `data-tether-hidden` while the laptop does not
+ * display them, re-checked on every take.
+ *
+ * Phase 2 (interaction): the state keeps id -> node (`byId`, weak) for `tetherDomTap` and
+ * `tetherDomScroll`, which run the same way. Element scroll is tracked through a capture `scroll`
+ * listener plus a poll of the elements known to scroll; form state that has no attribute (value,
+ * checked, selected) and the focused element travel as `prop` ops.
+ */
+
+// The helper runs in a browser page; the bridge only type-checks against Node's globals.
+declare const window: any;
+declare const document: any;
+declare const location: any;
+declare const MutationObserver: any;
+
+export interface DomTakeArg {
+  /** The rev of the last take the bridge received (-1: none). Anything else than the page's rev gives a snapshot. */
+  ack: number;
+  /** Force a snapshot (a phone joined, a patch did not fit). */
+  snap?: boolean;
+}
+
+export function tetherDomTake(arg: DomTakeArg): string {
+  const W = window;
+  const SVG_NS = 'http://www.w3.org/2000/svg';
+  const MATH_NS = 'http://www.w3.org/1998/Math/MathML';
+  const SKIP = new Set(['script', 'noscript', 'template']);
+  const BOX = new Set(['canvas', 'video', 'audio', 'iframe', 'frame', 'object', 'embed']);
+  const OBSERVE = { childList: true, attributes: true, characterData: true, subtree: true };
+  const t0 = performance.now();
+
+  // The state outlives a bridge restart (it lives on the page's window): a helper whose state
+  // shape changed must not reuse an older one. Bump STATE on every such change (3: Phase 2's
+  // byId, scrollers, props and focus; 4: elements the laptop hides, `marked`).
+  const STATE = 4;
+  let S = W.__tetherDom;
+  let snap = !!arg.snap || typeof arg.ack !== 'number';
+  if (!S || S.v !== STATE || S.d !== document) {
+    try {
+      S?.mo?.disconnect();
+      S?.d?.removeEventListener('scroll', S.onScroll, true);
+    } catch {}
+    S = W.__tetherDom = {
+      v: STATE,
+      d: document,
+      doc: (Math.random() * 2 ** 31) | 0,
+      ids: new WeakMap(),
+      sent: new WeakMap(),
+      removed: new WeakSet(),
+      next: 1,
+      gen: 0,
+      rev: 0,
+      kids: new Set(),
+      attrs: new Map(),
+      texts: new Set(),
+      styles: new Set(),
+      shadows: new Set(),
+      hosts: new Set(),
+      hidden: new WeakMap(),
+      sig: new WeakMap(),
+      adopted: '',
+      scroll: null,
+      mo: null,
+      // Phase 2: id -> WeakRef(element or shadow root) for taps and scrolls (rebuilt by each snapshot).
+      byId: new Map(),
+      pruneAt: 20000,
+      // Elements that scrolled (listener) or were scrolled at a snapshot, and what the phone has.
+      scrollers: new Set(),
+      spos: new WeakMap(),
+      // Form state the phone has (a signature per control) and the element it shows focused.
+      props: new WeakMap(),
+      focus: null,
+      // Elements sent with data-tether-hidden because the laptop does not display them.
+      marked: new Set(),
+    };
+    S.onScroll = (e: any) => {
+      const t = e.target;
+      if (t?.nodeType === 1 && t !== document.documentElement && t !== document.scrollingElement && S.scrollers.size < 2000) S.scrollers.add(t);
+    };
+    try {
+      document.addEventListener('scroll', S.onScroll, { capture: true, passive: true });
+    } catch {}
+    S.onRecs = (recs: any[]) => {
+      for (const r of recs) {
+        if (r.type === 'childList') {
+          S.kids.add(r.target);
+          // Mutations inside a detached subtree are not observed: a node that comes back is sent again.
+          for (const n of r.removedNodes) S.removed.add(n);
+        } else if (r.type === 'attributes') {
+          let set = S.attrs.get(r.target);
+          if (!set) S.attrs.set(r.target, (set = new Set()));
+          set.add(r.attributeName);
+        } else S.texts.add(r.target);
+      }
+    };
+    S.mo = new MutationObserver(S.onRecs);
+    S.mo.observe(document, OBSERVE);
+    snap = true;
+  }
+  // Records queued since the last microtask have not reached the callback yet.
+  S.onRecs(S.mo.takeRecords());
+  // The laptop draws classic scrollbars (15 px each) where the phone's overlay ones take no room. JS
+  // that measures the page (a virtual list placing its rows) would then lay out for another width
+  // than the phone shows: while mirroring, the laptop draws none. This sheet is not mirrored.
+  try {
+    let bars = W.__tetherNoScrollbars;
+    if (!bars) {
+      bars = W.__tetherNoScrollbars = new W.CSSStyleSheet();
+      bars.replaceSync('*{scrollbar-width:none!important}');
+    }
+    if (!document.adoptedStyleSheets.includes(bars)) document.adoptedStyleSheets = [...document.adoptedStyleSheets, bars];
+  } catch {}
+  const ownSheet = (sh: any): boolean => sh === W.__tetherNoScrollbars;
+
+  const gen = ++S.gen;
+  const idOf = (n: any): number => {
+    let i = S.ids.get(n);
+    if (!i) S.ids.set(n, (i = S.next++));
+    return i;
+  };
+  /** An element or shadow root a tap or scroll may name later. */
+  const reg = (n: any): number => {
+    const i = idOf(n);
+    S.byId.set(i, new WeakRef(n));
+    return i;
+  };
+  /** Sent in an earlier take and not detached since (the phone has it as it is). */
+  const has = (n: any): boolean => {
+    const g = S.sent.get(n);
+    return g !== undefined && g < gen && !S.removed.has(n);
+  };
+  /** Sent in this take or an earlier one, and not detached since. */
+  const known = (n: any): boolean => S.sent.get(n) !== undefined && !S.removed.has(n);
+  const connected = (n: any): boolean => (n.nodeType === 11 ? !!n.host?.isConnected : n.isConnected);
+  const nameOf = (el: any): string => {
+    const ln = String(el.localName);
+    if (el.namespaceURI === SVG_NS) return 'svg:' + ln;
+    if (el.namespaceURI === MATH_NS) return 'math:' + ln;
+    return ln.toLowerCase();
+  };
+  const hidden = (el: any): boolean => el.localName === 'input' && String(el.type).toLowerCase() === 'hidden';
+  const EXT = /(?:chrome|moz|safari-web)-extension:\/\//i;
+  /** Extension UI: an element pointing at an extension URL, or a shadow root styled from one. */
+  const extension = (el: any): boolean => {
+    for (const at of el.attributes) if (EXT.test(at.value)) return true;
+    const sr = el.shadowRoot;
+    if (!sr) return false;
+    try {
+      for (const x of sr.querySelectorAll('link[href], style')) if (EXT.test(x.localName === 'link' ? x.getAttribute('href') : x.textContent)) return true;
+      for (const sh of sr.adoptedStyleSheets ?? []) {
+        let n = 0;
+        for (const r of sh.cssRules) {
+          if (EXT.test(r.cssText)) return true;
+          if (++n > 50) break;
+        }
+      }
+    } catch {}
+    return false;
+  };
+  const TOP_SKIP = new Set(['head', 'body', 'style', 'link', 'meta', 'title', 'base']);
+  const HTML_NS = 'http://www.w3.org/1999/xhtml';
+  /** Never displayed, or not meaningfully: no point in asking. */
+  const NO_MARK = new Set(['head', 'style', 'link', 'meta', 'title', 'base', 'option', 'optgroup', 'source', 'track', 'area', 'param', 'br', 'wbr', 'datalist']);
+  const MAX_MARKED = 5000;
+  /**
+   * An HTML element the laptop does not display. Browsers hide ads with CSS the page cannot read
+   * (Aside's own ad blocking, extensions): X keeps a promoted row in its list with display:none and
+   * places the next rows as if it took no room, so the mirror must not show it either. Elements the
+   * page hides itself are marked too, which changes nothing (the mirror hides them the same way).
+   * SVG is left alone: display:none on a <symbol> or a gradient would break what refers to it.
+   */
+  const laptopHidden = (el: any): boolean => {
+    if (el.namespaceURI !== HTML_NS || NO_MARK.has(String(el.localName).toLowerCase())) return false;
+    try {
+      return W.getComputedStyle(el).display === 'none';
+    } catch {
+      return false;
+    }
+  };
+  /** A child of <html> or <body> the laptop does not display (also when an extension's CSS hides it). */
+  const topHidden = (el: any): boolean | null => {
+    const p = el.parentNode;
+    if ((p !== document.body && p !== document.documentElement) || TOP_SKIP.has(String(el.localName).toLowerCase())) return null;
+    try {
+      return W.getComputedStyle(el).display === 'none';
+    } catch {
+      return false;
+    }
+  };
+  const secret = (el: any): boolean => el.localName === 'input' && String(el.type).toLowerCase() === 'password';
+  /** The focused element, inside open shadow roots too; null when nothing (or the body) has focus. */
+  const deepActive = (): any => {
+    let a = document.activeElement;
+    for (let k = 0; a?.shadowRoot?.activeElement && k < 32; k++) a = a.shadowRoot.activeElement;
+    return a && a !== document.body && a !== document.documentElement ? a : null;
+  };
+  const active = deepActive();
+  /** Form state of a control, without focus (never a password's value). */
+  const formProps = (el: any): any => {
+    const ln = String(el.localName).toLowerCase();
+    if (ln === 'select') {
+      const sel: number[] = [];
+      const opts = el.options ?? [];
+      for (let k = 0; k < opts.length && sel.length < 64; k++) if (opts[k].selected) sel.push(k);
+      return { selected: sel };
+    }
+    const type = String(el.type).toLowerCase();
+    if (ln === 'input' && (type === 'checkbox' || type === 'radio')) return { checked: !!el.checked };
+    if (secret(el)) return {};
+    return { value: String(el.value ?? '') };
+  };
+  const SCROLL_SKIP = (el: any) => el === document.documentElement || el === document.scrollingElement;
+  /** Element scroll positions found while serialising (a snapshot's `scrolls`, or ops after a patch's kids). */
+  const scrolled: any[] = [];
+  const noteScroll = (el: any, i: number) => {
+    if (!el.firstElementChild || SCROLL_SKIP(el)) return;
+    const x = Math.round(el.scrollLeft || 0);
+    const y = Math.round(el.scrollTop || 0);
+    if (!x && !y && !S.scrollers.has(el)) return;
+    S.scrollers.add(el);
+    S.spos.set(el, x + ',' + y);
+    if (x || y) scrolled.push({ i, x, y });
+  };
+  const sheetText = (sheet: any): string | null => {
+    try {
+      let s = '';
+      for (const r of sheet.cssRules) s += r.cssText + '\n';
+      return s;
+    } catch {
+      return null; // a cross-origin sheet: its rules cannot be read
+    }
+  };
+  const ruleCount = (sheet: any): number => {
+    try {
+      return sheet.cssRules.length;
+    } catch {
+      return -1;
+    }
+  };
+  const adoptedOf = (root: any): string[] => {
+    const out: string[] = [];
+    for (const sh of root.adoptedStyleSheets ?? []) {
+      if (ownSheet(sh)) continue;
+      const t = sheetText(sh);
+      if (t) out.push(t);
+    }
+    return out;
+  };
+  const adoptedSig = (root: any): string => {
+    let s = '';
+    for (const sh of root.adoptedStyleSheets ?? []) if (!ownSheet(sh)) s += ruleCount(sh) + ',';
+    return s;
+  };
+  const styleText = (st: any): string => {
+    const t = st.sheet ? sheetText(st.sheet) : null;
+    S.sig.set(st, st.sheet ? ruleCount(st.sheet) : -1);
+    return t ?? st.textContent ?? '';
+  };
+  const attrsOf = (el: any): Record<string, string> | undefined => {
+    const a: Record<string, string> = {};
+    let any = false;
+    for (const at of el.attributes) {
+      const k = at.name;
+      if (/^on/i.test(k) || (k === 'value' && secret(el))) continue;
+      a[k] = at.value;
+      any = true;
+    }
+    return any ? a : undefined;
+  };
+
+  const serShadow = (sr: any, shown = true): any => {
+    S.sent.set(sr, gen);
+    S.removed.delete(sr);
+    S.shadows.add(sr);
+    S.sig.set(sr, adoptedSig(sr));
+    try {
+      S.mo.observe(sr, OBSERVE);
+      // Scroll events do not leave a shadow root.
+      sr.addEventListener('scroll', S.onScroll, { capture: true, passive: true });
+    } catch {}
+    const out: any = { i: reg(sr), n: '#shadow' };
+    const css = adoptedOf(sr).join('\n');
+    if (css) out.v = css;
+    const c = kidsOf(sr, shown);
+    if (c.length) out.c = c;
+    return out;
+  };
+  /** `shown`: no ancestor in this serialisation is hidden on the laptop (below one, nothing is asked). */
+  const kidsOf = (p: any, shown: boolean): any[] => {
+    const c: any[] = [];
+    for (let k = p.firstChild; k; k = k.nextSibling) {
+      const s = ser(k, shown);
+      if (s) c.push(s);
+    }
+    return c;
+  };
+  const ser = (n: any, shown = true): any => {
+    if (n.nodeType === 3 || n.nodeType === 4) {
+      S.sent.set(n, gen);
+      S.removed.delete(n);
+      return { i: idOf(n), n: '#t', v: n.data };
+    }
+    if (n.nodeType !== 1) return null;
+    const ln = String(n.localName).toLowerCase();
+    if (SKIP.has(ln) || hidden(n) || extension(n)) return null;
+    S.sent.set(n, gen);
+    S.removed.delete(n);
+    const out: any = { i: reg(n), n: nameOf(n) };
+    const a = attrsOf(n);
+    if (a) out.a = a;
+    const off = topHidden(n);
+    let hiddenHere = false;
+    if (off !== null) {
+      S.hidden.set(n, off);
+      if (off) out.a = { ...out.a, 'data-tether-hidden': '' };
+      hiddenHere = off;
+    } else if (shown && S.marked.size < MAX_MARKED && laptopHidden(n)) {
+      S.marked.add(n);
+      out.a = { ...out.a, 'data-tether-hidden': '' };
+      hiddenHere = true;
+    }
+    if (BOX.has(ln)) {
+      const r = n.getBoundingClientRect();
+      out.box = [Math.round(r.width), Math.round(r.height)];
+      return out;
+    }
+    if (ln === 'style') {
+      S.styles.add(n);
+      out.v = styleText(n);
+      return out;
+    }
+    if (ln === 'input' || ln === 'textarea' || ln === 'select') {
+      const fp = formProps(n);
+      S.props.set(n, JSON.stringify(fp));
+      if (fp.checked !== undefined || fp.value || fp.selected?.length) out.p = fp;
+    }
+    if (n === active) {
+      out.p = { ...out.p, focus: true };
+      S.focus = n;
+    }
+    const c = kidsOf(n, shown && !hiddenHere);
+    if (n.shadowRoot) c.unshift(serShadow(n.shadowRoot, shown && !hiddenHere));
+    else if (ln.includes('-') && S.hosts.size < 5000) S.hosts.add(n); // may attach a shadow root when it upgrades
+    if (c.length) out.c = c;
+    noteScroll(n, out.i);
+    return out;
+  };
+
+  const scroll = { x: Math.round(W.scrollX), y: Math.round(W.scrollY) };
+  const clearDirty = () => {
+    S.kids.clear();
+    S.attrs.clear();
+    S.texts.clear();
+  };
+
+  // The document element itself was replaced: no parent the phone has can carry that.
+  const rootGone = S.kids.has(document) || !has(document.documentElement);
+  if (snap || arg.ack !== S.rev || rootGone) {
+    clearDirty();
+    S.removed = new WeakSet();
+    S.styles.clear();
+    S.shadows.clear();
+    S.hosts.clear();
+    S.rev++;
+    S.scroll = scroll;
+    S.byId = new Map();
+    S.focus = null;
+    S.marked = new Set();
+    const root = ser(document.documentElement);
+    S.adopted = adoptedSig(document);
+    const styles = adoptedOf(document);
+    const out: any = { k: 'snap', doc: S.doc, rev: S.rev, url: location.href, base: document.baseURI, root, styles, scroll };
+    if (scrolled.length) out.scrolls = scrolled;
+    out.ms = Math.round(performance.now() - t0);
+    return JSON.stringify(out);
+  }
+  // Ids of nodes that left the page pile up between snapshots: drop the dead ones now and then.
+  if (S.byId.size > S.pruneAt) {
+    for (const [k, w] of S.byId) {
+      const n = w.deref();
+      if (!n || !connected(n)) S.byId.delete(k);
+    }
+    S.pruneAt = Math.max(20000, S.byId.size * 2);
+  }
+
+  const ops: any[] = [];
+  const kidsOp = (p: any) => {
+    const ids: number[] = [];
+    const add: any[] = [];
+    if (p.nodeType === 1 && p.shadowRoot && !extension(p)) {
+      const sr = p.shadowRoot;
+      if (has(sr)) ids.push(idOf(sr));
+      else {
+        ids.push(idOf(sr));
+        add.push(serShadow(sr));
+      }
+    }
+    const shown = !S.marked.has(p);
+    for (let k = p.firstChild; k; k = k.nextSibling) {
+      if (has(k)) ids.push(idOf(k));
+      else {
+        const s = ser(k, shown);
+        if (!s) continue;
+        ids.push(s.i);
+        add.push(s);
+      }
+    }
+    ops.push(add.length ? { o: 'kids', i: idOf(p), ids, add } : { o: 'kids', i: idOf(p), ids });
+  };
+  const cssOp = (st: any) => ops.push({ o: 'css', i: idOf(st), v: styleText(st) });
+
+  for (const p of S.kids) {
+    if (!connected(p) || !has(p)) continue;
+    if (p.nodeType === 1) {
+      const ln = String(p.localName).toLowerCase();
+      if (ln === 'style') {
+        cssOp(p);
+        continue;
+      }
+      if (BOX.has(ln)) continue;
+    }
+    kidsOp(p);
+  }
+  // Custom elements that attached a shadow root after they were sent (no mutation record for that).
+  for (const h of S.hosts) {
+    if (!h.isConnected) S.hosts.delete(h);
+    else if (h.shadowRoot) {
+      S.hosts.delete(h);
+      if (has(h) && !extension(h)) kidsOp(h);
+    }
+  }
+  // Children of <html> and <body> shown or hidden on the laptop since the last take.
+  for (const parent of [document.documentElement, document.body]) {
+    if (!parent) continue;
+    for (let el = parent.firstElementChild; el; el = el.nextElementSibling) {
+      if (!has(el)) continue;
+      const off = topHidden(el);
+      if (off === null || off === !!S.hidden.get(el)) continue;
+      S.hidden.set(el, off);
+      ops.push({ o: 'attr', i: idOf(el), k: 'data-tether-hidden', v: off ? '' : null });
+    }
+  }
+  // Marked elements the laptop shows again (a menu the page opens by a class on an ancestor).
+  for (const el of S.marked) {
+    if (!el.isConnected) S.marked.delete(el);
+    else if (has(el) && !laptopHidden(el)) {
+      S.marked.delete(el);
+      ops.push({ o: 'attr', i: idOf(el), k: 'data-tether-hidden', v: null });
+    }
+  }
+  // Elements whose attributes or content changed may be hidden now: an ad row whose label rendered
+  // after the row (a :has() rule), so the parents of new content and a few of their ancestors too.
+  const recheck = new Set<any>();
+  for (const el of S.attrs.keys()) recheck.add(el);
+  for (const p of S.kids) for (let n = p, k = 0; n && n.nodeType === 1 && k < 4; n = n.parentNode, k++) recheck.add(n);
+  for (const el of recheck) {
+    if (el.nodeType !== 1 || S.marked.has(el) || S.marked.size >= MAX_MARKED || !connected(el) || !has(el) || topHidden(el) !== null) continue;
+    if (laptopHidden(el)) {
+      S.marked.add(el);
+      ops.push({ o: 'attr', i: idOf(el), k: 'data-tether-hidden', v: '' });
+    }
+  }
+  for (const [el, names] of S.attrs) {
+    if (!connected(el) || !has(el)) continue;
+    for (const k of names) {
+      if (/^on/i.test(k) || (k === 'value' && secret(el))) continue;
+      ops.push({ o: 'attr', i: idOf(el), k, v: el.getAttribute(k) });
+    }
+  }
+  for (const t of S.texts) {
+    if (!connected(t) || !has(t)) continue;
+    const st = t.parentNode;
+    if (st?.nodeType === 1 && String(st.localName).toLowerCase() === 'style') {
+      if (has(st)) cssOp(st);
+    } else ops.push({ o: 'text', i: idOf(t), v: t.data });
+  }
+  // CSSOM-only changes (insertRule, adoptedStyleSheets) fire no mutations: compare rule counts.
+  for (const st of S.styles) {
+    if (!st.isConnected) S.styles.delete(st);
+    else if (has(st) && st.sheet && ruleCount(st.sheet) !== S.sig.get(st)) cssOp(st);
+  }
+  for (const sr of S.shadows) {
+    if (!connected(sr)) S.shadows.delete(sr);
+    else if (has(sr)) {
+      const sig = adoptedSig(sr);
+      if (sig !== S.sig.get(sr)) {
+        S.sig.set(sr, sig);
+        ops.push({ o: 'css', i: idOf(sr), v: adoptedOf(sr).join('\n') });
+      }
+    }
+  }
+  const docSig = adoptedSig(document);
+  if (docSig !== S.adopted) {
+    S.adopted = docSig;
+    ops.push({ o: 'styles', v: adoptedOf(document) });
+  }
+  clearDirty();
+  // Form state has no mutation records (typing, a click on a checkbox, a script setting .value):
+  // compare every control the phone has with what it was sent.
+  const roots: any[] = [document];
+  for (const sr of S.shadows) roots.push(sr);
+  let seen = 0;
+  for (const r of roots) {
+    let list: any;
+    try {
+      list = r.querySelectorAll('input, textarea, select');
+    } catch {
+      continue;
+    }
+    for (const el of list) {
+      if (++seen > 3000) break;
+      if (!known(el)) continue;
+      const fp = formProps(el);
+      const sig = JSON.stringify(fp);
+      if (sig === S.props.get(el)) continue;
+      S.props.set(el, sig);
+      ops.push({ o: 'prop', i: idOf(el), p: fp });
+    }
+  }
+  // Focus moved on the laptop (a tap, Tab, the page itself).
+  const f = active && known(active) ? active : null;
+  if (f !== S.focus) {
+    if (S.focus && known(S.focus) && connected(S.focus)) ops.push({ o: 'prop', i: idOf(S.focus), p: { focus: false } });
+    if (f) ops.push({ o: 'prop', i: idOf(f), p: { focus: true } });
+    S.focus = f;
+  }
+  const moved = !S.scroll || S.scroll.x !== scroll.x || S.scroll.y !== scroll.y;
+  S.scroll = scroll;
+  if (moved) ops.push({ o: 'scroll', i: 0, x: scroll.x, y: scroll.y });
+  // Element scroll: subtrees sent in this take, then every element known to scroll.
+  for (const sc of scrolled) ops.push({ o: 'scroll', i: sc.i, x: sc.x, y: sc.y });
+  for (const el of S.scrollers) {
+    if (!el.isConnected) {
+      S.scrollers.delete(el);
+      continue;
+    }
+    if (!has(el)) continue;
+    const x = Math.round(el.scrollLeft || 0);
+    const y = Math.round(el.scrollTop || 0);
+    const key = x + ',' + y;
+    if (S.spos.get(el) === key) continue;
+    S.spos.set(el, key);
+    ops.push({ o: 'scroll', i: idOf(el), x, y });
+  }
+  if (!ops.length) return JSON.stringify({ k: 'none', doc: S.doc, rev: S.rev });
+  S.rev++;
+  return JSON.stringify({ k: 'patch', doc: S.doc, rev: S.rev, ops, ms: Math.round(performance.now() - t0) });
+}
+
+export interface DomTapArg {
+  doc: number;
+  node: number;
+  /** Where on the node, as fractions of its box (0..1). */
+  fx: number;
+  fy: number;
+  /** The node's text as the phone shows it (protocol `domTextKey`); missing: not checked. */
+  text?: string;
+}
+
+/** Where to click (viewport CSS px), or why not. */
+export type DomTapPlace = { ok: true; x: number; y: number } | { ok: false; why: 'stale' | 'gone' | 'changed' | 'covered'; by?: string };
+
+/**
+ * HTML mode: find the point to click for a phone tap, in the page (like `tetherDomTake`, it runs
+ * through `pg.evaluate` and must stay self-contained). Checked when the click is about to happen,
+ * not when the tap arrived: the document is the one the phone mirrors, the node is still on the page
+ * and the phone has it as it is, its text is what the phone showed (a virtual list may have reused
+ * the node for another row), and at the point the laptop would click there is the node or one of
+ * its descendants (no overlay on top). The node is scrolled into view only when the point is not.
+ */
+export function tetherDomTap(arg: DomTapArg): DomTapPlace {
+  const S = window.__tetherDom;
+  if (!S || S.d !== document || S.doc !== arg.doc) return { ok: false, why: 'stale' };
+  const el = S.byId?.get(arg.node)?.deref();
+  if (!el || el.nodeType !== 1 || !el.isConnected || S.removed.has(el) || S.sent.get(el) === undefined) return { ok: false, why: 'gone' };
+  if (typeof arg.text === 'string') {
+    // Same walk as the protocol's domTextKey (the mirror's side).
+    const SKIP = /^(?:script|style|noscript|template|canvas|video|audio|iframe|frame|object|embed)$/i;
+    let out = '';
+    const walk = (n: any): boolean => {
+      for (let c = n.firstChild; c; c = c.nextSibling) {
+        if (c.nodeType === 3 || c.nodeType === 4) {
+          out += c.data;
+          if (out.length > 200) {
+            out = out.replace(/\s+/g, ' ').trimStart();
+            if (out.length > 41) return false;
+          }
+        } else if (c.nodeType === 1 && !SKIP.test(String(c.localName)) && !c.hasAttribute?.('data-tether-box') && !walk(c)) return false;
+      }
+      return true;
+    };
+    walk(el);
+    if (out.replace(/\s+/g, ' ').trim().slice(0, 40).trimEnd() !== arg.text) return { ok: false, why: 'changed' };
+  }
+  const clamp01 = (v: number) => (Number.isFinite(v) ? Math.min(1, Math.max(0, v)) : 0.5);
+  const W = window;
+  // The layout viewport without scrollbars: a point on a scrollbar clicks the scrollbar.
+  const vw = document.documentElement?.clientWidth || W.innerWidth;
+  const vh = document.documentElement?.clientHeight || W.innerHeight;
+  const inView = (x: number, y: number) => x >= 0 && y >= 0 && x < vw && y < vh;
+  const point = () => {
+    const r = el.getBoundingClientRect();
+    // One pixel inside the box: its very edge may belong to a neighbour.
+    const inset = (lo: number, size: number, f: number) => (size > 2 ? Math.min(lo + size - 1, Math.max(lo + 1, lo + f * size)) : lo + size / 2);
+    return { x: inset(r.left, r.width, clamp01(arg.fx)), y: inset(r.top, r.height, clamp01(arg.fy)) };
+  };
+  /** The node or one of its descendants is what a click at x, y reaches (open shadow roots included). */
+  const hits = (x: number, y: number): boolean => {
+    if (!inView(x, y)) return false;
+    let h = document.elementFromPoint(x, y);
+    for (let k = 0; h?.shadowRoot && k < 32; k++) {
+      const d = h.shadowRoot.elementFromPoint(x, y);
+      if (!d || d === h) break;
+      h = d;
+    }
+    for (let n = h; n; n = n.parentNode ?? n.host) if (n === el) return true;
+    return false;
+  };
+  let p = point();
+  if (!inView(p.x, p.y)) {
+    try {
+      el.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+    } catch {}
+    p = point();
+  }
+  const round = (q: { x: number; y: number }) => ({ ok: true as const, x: Math.round(q.x * 10) / 10, y: Math.round(q.y * 10) / 10 });
+  if (hits(p.x, p.y)) return round(p);
+  // A link that wraps: the same fraction of its whole box can fall between its lines. Try each line.
+  for (const r of el.getClientRects()) {
+    const c = { x: r.left + r.width / 2, y: r.top + r.height / 2 };
+    if (r.width > 0 && r.height > 0 && hits(c.x, c.y)) return round(c);
+  }
+  // For the bridge log: what the laptop shows at that point instead (an overlay, an extension's pop-up).
+  let by = inView(p.x, p.y) ? 'nothing' : 'off screen';
+  try {
+    const h = inView(p.x, p.y) ? document.elementFromPoint(p.x, p.y) : null;
+    if (h) by = String(h.localName) + (h.id ? '#' + h.id : '') + (typeof h.className === 'string' && h.className.trim() ? '.' + h.className.trim().split(/\s+/).slice(0, 2).join('.') : '');
+  } catch {}
+  return { ok: false, why: 'covered', by: by.slice(0, 80) };
+}
+
+export interface DomScrollArg {
+  doc: number;
+  /** Node 0 is the window. Absolute CSS px. */
+  items: { node: number; x: number; y: number }[];
+}
+
+/**
+ * HTML mode: scroll the page where the phone scrolled the mirror (in the page, self-contained).
+ * What the phone asked for is recorded as what it has, so the next take does not echo it back;
+ * a position the laptop cannot reach (shorter content) is reported by the next take instead.
+ */
+export function tetherDomScroll(arg: DomScrollArg): 'ok' | 'stale' {
+  const S = window.__tetherDom;
+  if (!S || S.d !== document || S.doc !== arg.doc) return 'stale';
+  const W = window;
+  for (const it of arg.items) {
+    const x = Math.max(0, Math.round(it.x));
+    const y = Math.max(0, Math.round(it.y));
+    if (it.node === 0) {
+      W.scrollTo({ left: x, top: y, behavior: 'instant' });
+      S.scroll = { x, y };
+      continue;
+    }
+    const el = S.byId?.get(it.node)?.deref();
+    if (!el || el.nodeType !== 1 || !el.isConnected) continue;
+    if (typeof el.scrollTo === 'function') el.scrollTo({ left: x, top: y, behavior: 'instant' });
+    else {
+      el.scrollLeft = x;
+      el.scrollTop = y;
+    }
+    S.scrollers.add(el);
+    S.spos.set(el, x + ',' + y);
+  }
+  return 'ok';
+}

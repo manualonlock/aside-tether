@@ -11,7 +11,7 @@ const KEYS = new Set<string>(['Enter', 'Tab', 'Escape', 'ArrowUp', 'ArrowDown', 
  * `beforeinput` / `compositionend`, and forward it as input.text (sent via CDP insertText, so
  * Cyrillic and emoji arrive intact). Deletes map to Backspace.
  */
-export function KeyboardProxy({ conn, open, onClose }: { conn: BridgeConnection; open: boolean; onClose: () => void }) {
+export function KeyboardProxy({ conn, open, focusKey = 0, onClose }: { conn: BridgeConnection; open: boolean; focusKey?: number; onClose: () => void }) {
   const ref = useRef<HTMLTextAreaElement>(null);
   // Read through a ref: a new onClose on every parent render must not re-attach the listeners,
   // which would reset `composing` mid-composition and send the composed text twice.
@@ -24,7 +24,8 @@ export function KeyboardProxy({ conn, open, onClose }: { conn: BridgeConnection;
       ta.value = SENTINEL;
       ta.focus({ preventScroll: true });
     } else ta.blur();
-  }, [open]);
+    // focusKey: focus again although `open` stayed true (HTML mode: a tap on a field moved focus into the mirror).
+  }, [open, focusKey]);
 
   useEffect(() => {
     const ta = ref.current!;

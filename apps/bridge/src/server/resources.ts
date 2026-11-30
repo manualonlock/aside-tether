@@ -1,0 +1,396 @@
+/**
+ * HTML mode (M16): bridge-minted capability URLs for the mirror's images, fonts and stylesheets.
+ *
+ * dom-rewrite.ts registers every absolute URL of a DOM batch here and puts `/res/<runKey>/<id>` in
+ * its place. Only registered ids are served, so this is not an open proxy, and the phone needs no
+ * cookie: the run key (random per bridge run, sent only to authenticated sockets) stands in for
+ * the Bearer token that an `<img>` cannot send. http.ts still checks tailnet identity first.
+ *
+ * Fetch order: (1) Node with the page's Referer and a desktop UA, http(s) only, refusing private
+ * addresses when it connects and on every redirect, at most 6 at a time per host like a browser;
+ * (2) after a 401/403/429 or a redirect to a login page, the REPL's own fetch() (the profile's
+ * cookies, no CORS), on the low lane with a small concurrency limit; the same when the refused
+ * private address belongs to the page's own host (a site behind a VPN), and only then. Responses are limited to images, fonts and CSS (sniffed when the server says
+ * octet-stream), CSS is rewritten against its own URL, and everything is kept in an LRU per run.
+ */
+import { randomBytes, timingSafeEqual } from 'node:crypto';
+import { lookup as dnsLookup, type LookupAddress } from 'node:dns';
+import { request as httpRequest, type IncomingMessage } from 'node:http';
+import { request as httpsRequest } from 'node:https';
+import { BlockList, isIP } from 'node:net';
+import { createBrotliDecompress, createGunzip, createInflate } from 'node:zlib';
+import { rewriteCss, type ResourceKind } from './dom-rewrite.ts';
+
+export interface Fetched {
+  status: number;
+  /** Content-Type as the server sent it. */
+  type: string;
+  body: Buffer;
+  /** Final URL after redirects. */
+  url: string;
+}
+
+/** The REPL's fetch(): cookies of the browser profile. null when there is no browser to ask. */
+export type BrowserFetch = (url: string) => Promise<Fetched | null>;
+
+export interface Served {
+  mime: string;
+  body: Buffer;
+}
+
+export class ResourceError extends Error {
+  status: number;
+  /** The host Node refused to connect to because it resolves to a private address. */
+  privateHost?: string;
+  constructor(status: number, message: string, privateHost?: string) {
+    super(message);
+    this.status = status;
+    if (privateHost) this.privateHost = privateHost;
+  }
+}
+
+/** Lower-case hostname without IPv6 brackets, or null for no or a bad URL. */
+function hostOf(url: string | null): string | null {
+  if (!url) return null;
+  try {
+    return new URL(url).hostname.replace(/^\[|\]$/g, '').toLowerCase();
+  } catch {
+    return null;
+  }
+}
+
+export interface ResourceStoreOptions {
+  runKey?: string;
+  /** Registered URLs kept (oldest forgotten first: its id then answers 404). */
+  maxEntries?: number;
+  maxCacheBytes?: number;
+  maxBodyBytes?: number;
+  timeoutMs?: number;
+  /** Connect-time address policy; default: public unicast only. */
+  allowAddress?: (ip: string, host: string) => boolean;
+  /** DNS lookup (tests). */
+  lookup?: typeof dnsLookup;
+  browserFetch?: BrowserFetch | null;
+  browserConcurrency?: number;
+  /** Node fetches in flight per host (a burst of 60 images makes some CDNs answer 429). */
+  hostConcurrency?: number;
+  userAgent?: string;
+}
+
+type Entry = { id: string; url: string; kind: ResourceKind; referer: string | null };
+
+const MAX_REDIRECTS = 5;
+const DEFAULT_UA = 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/141.0.0.0 Safari/537.36';
+const LOGIN = /(^|[/.?=&_-])(login|log-in|signin|sign-in|sso|oauth2?|saml|auth|authorize)([/.?=&_-]|$)/i;
+
+const BLOCKED = (() => {
+  const b = new BlockList();
+  for (const [net, bits] of [
+    ['0.0.0.0', 8], ['10.0.0.0', 8], ['100.64.0.0', 10], ['127.0.0.0', 8], ['169.254.0.0', 16], ['172.16.0.0', 12],
+    ['192.0.0.0', 24], ['192.0.2.0', 24], ['192.88.99.0', 24], ['192.168.0.0', 16], ['198.18.0.0', 15], ['198.51.100.0', 24],
+    ['203.0.113.0', 24], ['224.0.0.0', 4], ['240.0.0.0', 4],
+  ] as const) b.addSubnet(net, bits, 'ipv4');
+  for (const [net, bits] of [
+    ['::', 128], ['::1', 128], ['64:ff9b::', 96], ['64:ff9b:1::', 48], ['100::', 64], ['2001::', 23], ['2001:db8::', 32],
+    ['2002::', 16], ['fc00::', 7], ['fe80::', 10], ['fec0::', 10], ['ff00::', 8],
+  ] as const) b.addSubnet(net, bits, 'ipv6');
+  return b;
+})();
+
+/** Loopback, private, link-local, CGNAT/tailnet, multicast, documentation and other non-public ranges. */
+export function isPrivateAddress(ip: string): boolean {
+  const mapped = /^::ffff:(\d+\.\d+\.\d+\.\d+)$/i.exec(ip);
+  if (mapped) return isPrivateAddress(mapped[1]!);
+  const v = isIP(ip);
+  if (v === 4) return BLOCKED.check(ip, 'ipv4');
+  if (v === 6) return BLOCKED.check(ip, 'ipv6') || /^::ffff:/i.test(ip);
+  return true;
+}
+
+const ASSET_MIME = new Set([
+  'image/png', 'image/jpeg', 'image/gif', 'image/webp', 'image/avif', 'image/svg+xml', 'image/x-icon', 'image/vnd.microsoft.icon', 'image/bmp', 'image/apng',
+  'font/woff', 'font/woff2', 'font/ttf', 'font/otf', 'font/sfnt', 'font/collection',
+  'application/font-woff', 'application/font-woff2', 'application/x-font-woff', 'application/x-font-ttf', 'application/x-font-otf',
+  'application/font-sfnt', 'application/vnd.ms-fontobject',
+]);
+/** Types a server sends when it does not know better: the bytes decide. */
+const GENERIC = new Set(['', 'application/octet-stream', 'binary/octet-stream', 'application/binary', 'text/plain', 'application/unknown']);
+
+/** Image or font type from the first bytes, or null. */
+export function sniffAsset(b: Buffer): string | null {
+  const at = (o: number, s: string) => b.length >= o + s.length && b.toString('latin1', o, o + s.length) === s;
+  if (at(0, '\x89PNG')) return 'image/png';
+  if (b.length > 3 && b[0] === 0xff && b[1] === 0xd8 && b[2] === 0xff) return 'image/jpeg';
+  if (at(0, 'GIF8')) return 'image/gif';
+  if (at(0, 'RIFF') && at(8, 'WEBP')) return 'image/webp';
+  if (at(4, 'ftypavif') || at(4, 'ftypavis')) return 'image/avif';
+  if (at(0, 'wOFF')) return 'font/woff';
+  if (at(0, 'wOF2')) return 'font/woff2';
+  if (at(0, 'OTTO')) return 'font/otf';
+  if (at(0, '\x00\x01\x00\x00') || at(0, 'true')) return 'font/ttf';
+  if (at(0, '\x00\x00\x01\x00')) return 'image/x-icon';
+  if (at(0, 'BM')) return 'image/bmp';
+  const head = b.toString('utf8', 0, Math.min(b.length, 512)).replace(/^﻿/, '').trimStart();
+  if (/^(<\?xml[^>]*>\s*)?(<!--[\s\S]*?-->\s*)*(<!DOCTYPE svg[^>]*>\s*)?<svg[\s>]/i.test(head)) return 'image/svg+xml';
+  return null;
+}
+
+export class ResourceStore {
+  readonly runKey: string;
+  private byId = new Map<string, Entry>();
+  private byUrl = new Map<string, Entry>();
+  private cache = new Map<string, Served>();
+  private cacheBytes = 0;
+  private inflight = new Map<string, Promise<Served>>();
+  private nextId = 1;
+  private opts: Required<Omit<ResourceStoreOptions, 'runKey' | 'browserFetch'>>;
+  private browserFetch: BrowserFetch | null;
+  private browserBusy = 0;
+  private browserWaiting: (() => void)[] = [];
+  private hosts = new Map<string, { busy: number; waiting: (() => void)[] }>();
+
+  constructor(opts: ResourceStoreOptions = {}) {
+    this.runKey = opts.runKey ?? randomBytes(16).toString('base64url');
+    this.browserFetch = opts.browserFetch ?? null;
+    this.opts = {
+      maxEntries: opts.maxEntries ?? 50_000,
+      maxCacheBytes: opts.maxCacheBytes ?? 96 * 1024 * 1024,
+      maxBodyBytes: opts.maxBodyBytes ?? 8 * 1024 * 1024,
+      timeoutMs: opts.timeoutMs ?? 15_000,
+      allowAddress: opts.allowAddress ?? ((ip) => !isPrivateAddress(ip)),
+      lookup: opts.lookup ?? dnsLookup,
+      browserConcurrency: opts.browserConcurrency ?? 2,
+      hostConcurrency: opts.hostConcurrency ?? 6,
+      userAgent: opts.userAgent ?? DEFAULT_UA,
+    };
+  }
+
+  setBrowserFetch(fn: BrowserFetch | null): void {
+    this.browserFetch = fn;
+  }
+
+  /** Capability path for an absolute http(s) URL; the same URL keeps its id for this run. */
+  register(url: string, kind: ResourceKind, referer: string | null = null): string | null {
+    if (!/^https?:\/\//i.test(url) || url.length > 8192) return null;
+    const key = kind + ' ' + url;
+    let e = this.byUrl.get(key);
+    if (e) {
+      // Recently used: move to the young end.
+      this.byUrl.delete(key);
+      this.byUrl.set(key, e);
+    } else {
+      e = { id: (this.nextId++).toString(36), url, kind, referer };
+      this.byUrl.set(key, e);
+      this.byId.set(e.id, e);
+      while (this.byUrl.size > this.opts.maxEntries) {
+        const [oldKey, old] = this.byUrl.entries().next().value!;
+        this.byUrl.delete(oldKey);
+        this.byId.delete(old.id);
+        this.dropCached(old.id);
+      }
+    }
+    return `/res/${this.runKey}/${e.id}`;
+  }
+
+  /** The registered entry for a request path's key and id, or null (wrong key, unknown or forgotten id). */
+  lookup(runKey: string, id: string): Entry | null {
+    const a = Buffer.from(runKey);
+    const b = Buffer.from(this.runKey);
+    if (a.length !== b.length || !timingSafeEqual(a, b)) return null;
+    return this.byId.get(id) ?? null;
+  }
+
+  /** The bytes to serve for an entry; throws ResourceError (403 private address, 415 type, 502 upstream). */
+  async serve(e: Entry): Promise<Served> {
+    const hit = this.cache.get(e.id);
+    if (hit) {
+      this.cache.delete(e.id);
+      this.cache.set(e.id, hit);
+      return hit;
+    }
+    let p = this.inflight.get(e.id);
+    if (!p) {
+      p = this.load(e).finally(() => this.inflight.delete(e.id));
+      this.inflight.set(e.id, p);
+    }
+    return p;
+  }
+
+  private async load(e: Entry): Promise<Served> {
+    let got: Fetched | null = null;
+    let needsCookies = false;
+    try {
+      const r = await this.perHost(new URL(e.url).host, () => this.nodeFetch(e.url, e.referer));
+      // 429: this CDN does not like a burst from a stranger; the browser (its cache, its cookies) asks politely.
+      if (r === 'login' || r.status === 401 || r.status === 403 || r.status === 429) needsCookies = true;
+      else got = r;
+    } catch (err) {
+      // A site behind a VPN or on the LAN: Node never connects to a private address, but the page's
+      // own host is one the browser already loads, so its stylesheets, fonts and images come through
+      // the browser. Any other private host stays refused: a public page cannot point the bridge at the LAN.
+      if (err instanceof ResourceError && err.privateHost && this.browserFetch && err.privateHost === hostOf(e.referer)) needsCookies = true;
+      else if (err instanceof ResourceError) throw err;
+      else throw new ResourceError(502, `fetch failed: ${(err as Error).message}`);
+    }
+    if (needsCookies) {
+      got = await this.viaBrowser(e.url);
+      if (!got) throw new ResourceError(502, 'the server wants a login and the browser could not fetch it');
+    }
+    if (!got || got.status < 200 || got.status > 299) throw new ResourceError(502, `upstream answered ${got?.status ?? 'nothing'}`);
+    const served = this.accept(e, got);
+    if (served.body.length <= this.opts.maxCacheBytes / 4) {
+      this.cache.set(e.id, served);
+      this.cacheBytes += served.body.length;
+      while (this.cacheBytes > this.opts.maxCacheBytes) {
+        const oldId = this.cache.keys().next().value;
+        if (oldId === undefined) break;
+        this.dropCached(oldId);
+      }
+    }
+    return served;
+  }
+
+  private dropCached(id: string): void {
+    const c = this.cache.get(id);
+    if (!c) return;
+    this.cache.delete(id);
+    this.cacheBytes -= c.body.length;
+  }
+
+  /** Only images, fonts and CSS leave the bridge; CSS is rewritten against its own URL. */
+  private accept(e: Entry, got: Fetched): Served {
+    const type = got.type.split(';')[0]!.trim().toLowerCase();
+    if (e.kind === 'css') {
+      const head = got.body.toString('utf8', 0, Math.min(got.body.length, 256)).replace(/^﻿/, '').trimStart();
+      if (type !== 'text/css' && !(GENERIC.has(type) && !head.startsWith('<'))) throw new ResourceError(415, `not a stylesheet (${type || 'no type'})`);
+      const css = rewriteCss(got.body.toString('utf8').replace(/^﻿/, ''), got.url, { register: (u, k) => this.register(u, k, e.referer) });
+      return { mime: 'text/css; charset=utf-8', body: Buffer.from(css) };
+    }
+    if (ASSET_MIME.has(type)) return { mime: type, body: got.body };
+    const sniffed = GENERIC.has(type) || type === 'image/jpg' ? sniffAsset(got.body) : null;
+    if (!sniffed) throw new ResourceError(415, `not an image or font (${type || 'no type'})`);
+    return { mime: sniffed, body: got.body };
+  }
+
+  private async perHost<T>(host: string, run: () => Promise<T>): Promise<T> {
+    let h = this.hosts.get(host);
+    if (!h) this.hosts.set(host, (h = { busy: 0, waiting: [] }));
+    const slot = h;
+    if (slot.busy >= this.opts.hostConcurrency) await new Promise<void>((resolve) => slot.waiting.push(resolve));
+    slot.busy++;
+    try {
+      return await run();
+    } finally {
+      slot.busy--;
+      const next = slot.waiting.shift();
+      if (next) next();
+      else if (!slot.busy) this.hosts.delete(host);
+    }
+  }
+
+  private async viaBrowser(url: string): Promise<Fetched | null> {
+    const fetchFn = this.browserFetch;
+    if (!fetchFn) return null;
+    if (this.browserBusy >= this.opts.browserConcurrency) {
+      if (this.browserWaiting.length >= 64) throw new ResourceError(503, 'too many resources waiting for the browser');
+      await new Promise<void>((resolve) => this.browserWaiting.push(resolve));
+    }
+    this.browserBusy++;
+    try {
+      const r = await fetchFn(url);
+      if (r && r.body.length > this.opts.maxBodyBytes) throw new ResourceError(502, 'resource too large');
+      return r;
+    } catch (err) {
+      if (err instanceof ResourceError) throw err;
+      throw new ResourceError(502, `browser fetch failed: ${(err as Error).message.split('\n')[0]}`);
+    } finally {
+      this.browserBusy--;
+      this.browserWaiting.shift()?.();
+    }
+  }
+
+  /** GET with redirects followed by hand: each hop is http(s) and connects to a public address only. */
+  private async nodeFetch(url: string, referer: string | null): Promise<Fetched | 'login'> {
+    let current = new URL(url);
+    for (let hop = 0; hop <= MAX_REDIRECTS; hop++) {
+      if (current.protocol !== 'http:' && current.protocol !== 'https:') throw new ResourceError(403, `refused: ${current.protocol} URL`);
+      const res = await this.get(current, referer);
+      const status = res.statusCode ?? 0;
+      if (status >= 300 && status < 400 && res.headers.location) {
+        res.resume();
+        const next = new URL(res.headers.location, current);
+        if (LOGIN.test(next.hostname + next.pathname + next.search) && next.href !== current.href) return 'login';
+        current = next;
+        continue;
+      }
+      if (status === 401 || status === 403 || status === 429) {
+        res.resume();
+        return { status, type: '', body: Buffer.alloc(0), url: current.href };
+      }
+      const body = await this.readBody(res);
+      return { status, type: String(res.headers['content-type'] ?? ''), body, url: current.href };
+    }
+    throw new ResourceError(502, 'too many redirects');
+  }
+
+  private get(u: URL, referer: string | null): Promise<IncomingMessage> {
+    const host = u.hostname.replace(/^\[|\]$/g, '');
+    const allow = this.opts.allowAddress;
+    // An IP literal never goes through lookup(): judge it here.
+    if (isIP(host) && !allow(host, host)) return Promise.reject(new ResourceError(403, `refused: ${host} is a private address`, host.toLowerCase()));
+    const lookupFn = this.opts.lookup;
+    const guarded = ((hostname: string, options: { all?: boolean }, cb: (err: Error | null, address?: string | LookupAddress[], family?: number) => void) => {
+      lookupFn(hostname, { ...options, all: true }, (err, addrs) => {
+        if (err) return cb(err);
+        const list = addrs as unknown as LookupAddress[];
+        if (!list.length || list.some((a) => !allow(a.address, hostname))) {
+          return cb(Object.assign(new Error(`refused: ${hostname} resolves to a private address`), { code: 'ETETHERPRIVATE', host: hostname.toLowerCase() }));
+        }
+        if (options.all) cb(null, list);
+        else cb(null, list[0]!.address, list[0]!.family);
+      });
+    }) as unknown as typeof dnsLookup;
+    const request = u.protocol === 'https:' ? httpsRequest : httpRequest;
+    return new Promise((resolve, reject) => {
+      const req = request(u, {
+        method: 'GET',
+        lookup: guarded,
+        timeout: this.opts.timeoutMs,
+        headers: {
+          'User-Agent': this.opts.userAgent,
+          Accept: 'image/avif,image/webp,image/apng,image/svg+xml,image/*,font/*,text/css,*/*;q=0.8',
+          'Accept-Encoding': 'gzip, deflate, br',
+          ...(referer && /^https?:/i.test(referer) ? { Referer: referer } : {}),
+        },
+      });
+      req.on('response', resolve);
+      req.on('timeout', () => req.destroy(new Error('timed out')));
+      req.on('error', (err: Error & { code?: string; host?: string }) => {
+        reject(err.code === 'ETETHERPRIVATE' ? new ResourceError(403, err.message, err.host) : err);
+      });
+      req.end();
+    });
+  }
+
+  private readBody(res: IncomingMessage): Promise<Buffer> {
+    const enc = String(res.headers['content-encoding'] ?? '').toLowerCase();
+    const stream = enc === 'gzip' || enc === 'x-gzip' ? res.pipe(createGunzip()) : enc === 'br' ? res.pipe(createBrotliDecompress()) : enc === 'deflate' ? res.pipe(createInflate()) : res;
+    const max = this.opts.maxBodyBytes;
+    return new Promise((resolve, reject) => {
+      const chunks: Buffer[] = [];
+      let size = 0;
+      stream.on('data', (c: Buffer) => {
+        size += c.length;
+        if (size > max) {
+          res.destroy();
+          reject(new ResourceError(502, 'resource too large'));
+          return;
+        }
+        chunks.push(c);
+      });
+      stream.on('end', () => resolve(Buffer.concat(chunks)));
+      stream.on('error', reject);
+      res.on('error', reject);
+    });
+  }
+}

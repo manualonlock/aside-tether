@@ -12,6 +12,8 @@ export function isPageInput(msg: ClientEvent): boolean {
     case 'input.scroll':
     case 'input.text':
     case 'input.key':
+    case 'dom.tap':
+    case 'dom.scroll':
       return true;
     default:
       return false;

@@ -1,6 +1,6 @@
 /**
  * M11: `aside-tether start -i` asks what to enable before the bridge starts: Aside profile, frame
- * source, video (JPEG / H.264 / H.264 + WebRTC) and Tailscale. Anything already set by a flag is
+ * source, video (JPEG / H.264 / H.264 + WebRTC), HTML mode and Tailscale. Anything already set by a flag is
  * not asked. The answers become flags for this run only (nothing is saved), and the equivalent
  * command line is printed so the same launch can be repeated without -i.
  */
@@ -91,7 +91,18 @@ export async function runLaunchWizard(cli: Cli, deps: LaunchDeps = {}): Promise<
     }
   }
 
-  // 4. Tailscale link.
+  // 4. HTML mode (the REPL driver mirrors the DOM; CDP does not).
+  if (!('TETHER_DOM' in cli.env) && cfg.driver === 'repl') {
+    const dom = await ui.confirm({
+      message: 'HTML mode (phones can mirror the page as HTML instead of pictures)?',
+      yesLabel: 'Yes',
+      noLabel: 'No, pictures only',
+      defaultValue: cfg.dom,
+    });
+    out.env.TETHER_DOM = dom ? '1' : '0';
+  }
+
+  // 5. Tailscale link.
   if (!cli.tailscaleSet) {
     out.tailscale = tailscale.running
       ? await ui.confirm({
@@ -121,6 +132,7 @@ export function equivalentFlags(cli: Cli): string {
   if (e.TETHER_RTC_HOST) flags.push(`--rtc-host=${e.TETHER_RTC_HOST}`);
   if (e.TETHER_RTC_PORTS) flags.push(`--rtc-ports=${e.TETHER_RTC_PORTS}`);
   if (e.TETHER_MAX_FPS) flags.push(`--max-fps=${e.TETHER_MAX_FPS}`);
+  if (e.TETHER_DOM === '1') flags.push('--dom');
   if (cli.tailscaleSet) flags.push(cli.tailscale ? '--ts' : '--no-ts');
   return flags.join(' ');
 }

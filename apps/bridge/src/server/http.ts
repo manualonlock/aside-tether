@@ -5,6 +5,7 @@ import { WebSocketServer } from 'ws';
 import { checkUpgrade, tokenMatches } from './auth.ts';
 import { ClientSession } from './client-session.ts';
 import type { Hub } from './hub.ts';
+import { ResourceError } from './resources.ts';
 
 const MIME: Record<string, string> = {
   '.html': 'text/html; charset=utf-8',
@@ -32,6 +33,7 @@ export function createBridgeServer(hub: Hub, log: (m: string) => void): Server {
       if (req.url === '/healthz') return json(res, 200, { ok: true });
       if (req.url?.startsWith('/media/')) return serveMedia(hub, req, res);
       if (req.url?.startsWith('/screenshots/')) return serveScreenshot(hub, req, res);
+      if (req.url?.startsWith('/res/')) return void serveResource(hub, req, res, log);
       serveStatic(hub.cfg.clientDist, req, res);
     } catch (e) {
       if (res.headersSent) return void res.destroy();
@@ -100,6 +102,41 @@ function serveScreenshot(hub: Hub, req: IncomingMessage, res: ServerResponse): v
   });
   if (req.method === 'HEAD') return void res.end();
   res.end(png);
+}
+
+/**
+ * HTML mode: `GET /res/<runKey>/<id>`, an image, font or stylesheet of the mirrored page (resources.ts).
+ * The run key stands in for the Bearer token, which an `<img>` cannot send; tailnet identity is still
+ * checked. Unknown ids and wrong keys are 404. The bytes are never a document: `CSP: sandbox`, `nosniff`.
+ */
+async function serveResource(hub: Hub, req: IncomingMessage, res: ServerResponse, log: (m: string) => void): Promise<void> {
+  if (req.method !== 'GET' && req.method !== 'HEAD') return json(res, 405, { error: 'method not allowed' });
+  const auth = checkUpgrade(req, hub.cfg);
+  if (!auth.ok) return json(res, 403, { error: 'forbidden' });
+  const parts = new URL(req.url ?? '/', 'http://x').pathname.split('/').slice(2);
+  const entry = parts.length === 2 && hub.resources ? hub.resources.lookup(parts[0]!, parts[1]!) : null;
+  if (!entry) return json(res, 404, { error: 'not found' });
+  let served;
+  try {
+    served = await hub.resources.serve(entry);
+  } catch (e) {
+    const status = e instanceof ResourceError ? e.status : 502;
+    if (status !== 415) log(`html: resource ${entry.id} not served (${status}): ${(e as Error).message}`);
+    if (!res.headersSent) json(res, status, { error: (e as Error).message });
+    return;
+  }
+  const font = served.mime.startsWith('font/') || served.mime.includes('font');
+  res.writeHead(200, {
+    'Content-Type': served.mime,
+    'Content-Length': String(served.body.length),
+    'Content-Security-Policy': 'sandbox',
+    'X-Content-Type-Options': 'nosniff',
+    'Cache-Control': 'private, max-age=3600',
+    'Referrer-Policy': 'no-referrer',
+    ...(font ? { 'Access-Control-Allow-Origin': '*' } : {}),
+  });
+  if (req.method === 'HEAD') return void res.end();
+  res.end(served.body);
 }
 
 function serveStatic(root: string, req: IncomingMessage, res: ServerResponse): void {

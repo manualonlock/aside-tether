@@ -90,6 +90,91 @@ export type DriverKind = 'cdp' | 'repl';
 /** Video codec a viewer receives: `jpeg` (one image per frame) or `h264` (Annex B access units). */
 export type VideoCodec = 'jpeg' | 'h264';
 
+/**
+ * What a socket receives: pictures of the tab (`frames`, any codec) or, in HTML mode (M16), a live
+ * mirror of the tab's DOM (`dom`: DomSnapshot and DomPatch binary frames).
+ */
+export type ViewMode = 'frames' | 'dom';
+
+/**
+ * One node of the mirrored DOM. Page JavaScript never reaches the phone: scripts, `on*`
+ * attributes, `<noscript>`, hidden inputs and password values are never serialised.
+ */
+export interface DomNode {
+  /** Stable within the document (`doc`); patches name nodes by it. */
+  i: number;
+  /**
+   * Lower-case tag (`svg:` prefix for SVG elements), `#t` for a text node, `#shadow` for an open
+   * shadow root (the first entry of its host's `c`; its `v` is the root's adopted CSS).
+   */
+  n: string;
+  /** Attributes; every URL in them is a bridge capability URL (`/res/…`), a `data:` URL or a `#fragment`. */
+  a?: Record<string, string>;
+  /** Text of a `#t`, CSS text of a `style` element or a `#shadow`. */
+  v?: string;
+  c?: DomNode[];
+  /** canvas, video, audio, iframe, object, embed: a placeholder of this CSS size; no children. */
+  box?: [number, number];
+  /** Form state and focus when serialised (never a password or hidden input's value). */
+  p?: DomProps;
+}
+
+/**
+ * State the DOM does not show as attributes. `value`: an input, textarea or select (never a password).
+ * `checked`: a checkbox or radio. `selected`: a select's selected option indexes. `focus`: true on
+ * the element that has focus on the laptop, false when it lost it.
+ */
+export interface DomProps {
+  value?: string;
+  checked?: boolean;
+  selected?: number[];
+  focus?: boolean;
+}
+
+/** Payload of a BinKind.DomSnapshot frame: the whole document (a keyframe). */
+export interface DomSnapshot {
+  /** New for every document the tab loads; a patch for another doc is dropped. */
+  doc: number;
+  url: string;
+  /** The `<html>` element. */
+  root: DomNode;
+  /** The document's adopted stylesheets (CSS text). */
+  styles: string[];
+  /** Window scroll position (CSS px). */
+  scroll: { x: number; y: number };
+  /** Elements scrolled away from 0,0 (CSS px); apply after the document is built. */
+  scrolls?: { i: number; x: number; y: number }[];
+}
+
+/**
+ * One change. `kids`: the parent's children are now exactly `ids`, in order; `add` holds the
+ * subtrees of ids the phone does not have yet. `css`: new text of a `style` element (or `#shadow`).
+ * `styles`: the document's adopted stylesheets. `scroll`: scroll position of the window (i = 0) or
+ * of an element. `prop`: form state or focus changed (DomProps; only the keys that changed).
+ */
+export type DomOp =
+  | { o: 'kids'; i: number; ids: number[]; add?: DomNode[] }
+  | { o: 'attr'; i: number; k: string; v: string | null }
+  | { o: 'text'; i: number; v: string }
+  | { o: 'css'; i: number; v: string }
+  | { o: 'styles'; v: string[] }
+  | { o: 'scroll'; i: number; x: number; y: number }
+  | { o: 'prop'; i: number; p: DomProps };
+
+/**
+ * Why the bridge did not click a `dom.tap`. `stale`: the tap was for another stream, tab or
+ * document. `gone`: the node is no longer on the page. `changed`: its text is not what the phone
+ * showed (a virtual list reused it). `covered`: at that point the laptop shows something else (an
+ * overlay, or it is off screen). `busy`: a dialog is open or the page did not answer.
+ */
+export type DomTapRefusal = 'stale' | 'gone' | 'changed' | 'covered' | 'busy';
+
+/** Payload of a BinKind.DomPatch frame: applies on top of the revision (seq) just before it. */
+export interface DomPatch {
+  doc: number;
+  ops: DomOp[];
+}
+
 export interface Capabilities {
   driver: DriverKind;
   /** Real touch events (CDP). false = bridge maps touches to mouse; client sends drags as scroll. */
@@ -107,6 +192,8 @@ export interface Capabilities {
    * track instead (`rtc.start`). Missing means no.
    */
   rtc?: boolean;
+  /** HTML mode (bridge started with --dom, REPL driver): `view.start`/`view.mode` accept `mode: 'dom'`. */
+  dom?: boolean;
 }
 
 /** An ICE candidate as RTCIceCandidate.toJSON() gives it. */
@@ -321,10 +408,13 @@ export interface RequestMap {
    * `codec`: what this socket receives (missing: the socket's current codec, `jpeg` on a new socket).
    * `h264` on a bridge that cannot encode it falls back to `jpeg`; the reply's `codec` (present
    * when the request had one) says which is used.
+   * `mode`: pictures or the DOM mirror (missing: the socket's current mode, `frames` on a new
+   * socket). `dom` without `capabilities.dom` falls back to `frames`; the reply's `mode` (present
+   * when the request had one) says which is used.
    */
   'view.start': [
-    { tabId?: string; viewport: Viewport; quality?: number; maxFps?: number; join?: boolean; codec?: VideoCodec },
-    { streamId: number; tabId: string; fellBack?: boolean; joined?: boolean; codec?: VideoCodec },
+    { tabId?: string; viewport: Viewport; quality?: number; maxFps?: number; join?: boolean; codec?: VideoCodec; mode?: ViewMode },
+    { streamId: number; tabId: string; fellBack?: boolean; joined?: boolean; codec?: VideoCodec; mode?: ViewMode },
   ];
   /**
    * Switch this socket's codec mid-stream. The shared stream (its id, tab and viewport) and the other
@@ -332,6 +422,13 @@ export interface RequestMap {
    * `h264` without bridge support fails with `unsupported`.
    */
   'view.codec': [{ codec: VideoCodec }, { streamId: number; codec: VideoCodec }];
+  /**
+   * Switch this socket between pictures and the DOM mirror (HTML mode). The shared stream and the
+   * other viewers are unchanged; a viewing socket gets `view.started` again (same stream), then a
+   * frame or a DomSnapshot. `dom` without `capabilities.dom` fails with `unsupported`. `dom` on a
+   * socket that mirrors already asks for a fresh snapshot (the phone's patch chain broke).
+   */
+  'view.mode': [{ mode: ViewMode }, { streamId: number; mode: ViewMode }];
   /**
    * WebRTC for this socket (needs `capabilities.rtc`, a viewing socket and codec `h264`): the bridge
    * offers a send-only video track. H.264 over the WebSocket goes on until the peer connects
@@ -421,6 +518,16 @@ export type ClientEvent =
   | { t: 'view.stop' }
   /** Ack after the frame was decoded and painted; acks every seq <= this one. */
   | { t: 'frame.ack'; streamId: number; seq: number }
+  /** HTML mode: ack after a DomSnapshot/DomPatch was applied; acks every seq <= this one. */
+  | { t: 'dom.ack'; streamId: number; seq: number }
+  /**
+   * HTML mode: a tap on mirrored node `node` of document `doc`, at (fx, fy) as fractions of the
+   * node's box. `text`: the node's text as the phone shows it (`domTextKey`); the bridge refuses the
+   * tap when the laptop's differs. Answered by `dom.tapped`.
+   */
+  | { t: 'dom.tap'; streamId: number; doc: number; node: number; fx: number; fy: number; text?: string }
+  /** HTML mode: the phone scrolled the window (node 0) or an element to x, y (CSS px); latest wins. */
+  | { t: 'dom.scroll'; streamId: number; doc: number; node: number; x: number; y: number }
   /** Touch phases. Moves are throttled client-side (~33 ms, latest wins). */
   | { t: 'input.touch'; streamId: number; phase: 'start' | 'move' | 'end' | 'cancel'; points: TouchPoint[] }
   /** Wheel/scroll at a point; dx/dy are fractions of the frame size (dpr independent). */
@@ -491,7 +598,16 @@ export type ServerMessage =
    * `rtpTs` (32-bit wrap) belong to `streamId`, earlier ones to the stream before. `captureTs`: the
    * capture time (bridge clock, ms) of the frame at `rtpTs`; the clock runs at 90 kHz from there.
    */
-  | { t: 'rtc.stream'; pcId: string; streamId: number; rtpTs: number; captureTs: number };
+  | { t: 'rtc.stream'; pcId: string; streamId: number; rtpTs: number; captureTs: number }
+  /**
+   * HTML mode, for a socket in `dom` mode. `live`: its first DomSnapshot of this stream is on the
+   * way. `unavailable`: this page cannot be mirrored (`too_large` snapshot, patches that never fit
+   * (`churn`), takes that do not answer (`timeout`) or fail (`error`)); the phone switches to
+   * pictures (`view.mode`).
+   */
+  | { t: 'dom.state'; streamId: number; status: 'live' | 'unavailable'; reason?: 'too_large' | 'churn' | 'timeout' | 'error' }
+  /** HTML mode: what became of this socket's `dom.tap` (`ok`: the laptop clicked it). */
+  | { t: 'dom.tapped'; streamId: number; ok: boolean; reason?: DomTapRefusal };
 
 export type ServerMessageType = ServerMessage['t'];
 export type ServerMessageOf<T extends ServerMessageType> = Extract<ServerMessage, { t: T }>;
@@ -499,6 +615,7 @@ export type ServerMessageOf<T extends ServerMessageType> = Extract<ServerMessage
 const REQUEST_TYPES: ReadonlySet<string> = new Set<RequestType>([
   'view.start',
   'view.codec',
+  'view.mode',
   'rtc.start',
   'rtc.answer',
   'rtc.stop',
@@ -524,4 +641,28 @@ const REQUEST_TYPES: ReadonlySet<string> = new Set<RequestType>([
 
 export function isRequestType(t: string): t is RequestType {
   return REQUEST_TYPES.has(t);
+}
+
+/**
+ * HTML mode: the first 40 characters of an element's text (whitespace collapsed), read the same way
+ * on the laptop (dom-helper.ts has its own copy, since it runs in the page) and in the mirror: light
+ * DOM text only, nothing under script, style, noscript, template or a canvas/video/iframe box.
+ */
+export function domTextKey(el: object): string {
+  const SKIP = /^(?:script|style|noscript|template|canvas|video|audio|iframe|frame|object|embed)$/i;
+  let out = '';
+  const walk = (n: any): boolean => {
+    for (let c = n.firstChild; c; c = c.nextSibling) {
+      if (c.nodeType === 3 || c.nodeType === 4) {
+        out += c.data;
+        if (out.length > 200) {
+          out = out.replace(/\s+/g, ' ').trimStart();
+          if (out.length > 41) return false;
+        }
+      } else if (c.nodeType === 1 && !SKIP.test(String(c.localName)) && !c.hasAttribute?.('data-tether-box') && !walk(c)) return false;
+    }
+    return true;
+  };
+  walk(el);
+  return out.replace(/\s+/g, ' ').trim().slice(0, 40).trimEnd();
 }

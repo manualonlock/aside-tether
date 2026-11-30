@@ -1,16 +1,17 @@
 import assert from 'node:assert/strict';
 import { once } from 'node:events';
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
-import { IncomingMessage, ServerResponse } from 'node:http';
-import { Socket } from 'node:net';
+import { IncomingMessage, ServerResponse, createServer } from 'node:http';
+import { Socket, type AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { test } from 'node:test';
+import { test, type TestContext } from 'node:test';
 import { CloseCode, PROTOCOL_VERSION } from '@aside-tether/protocol';
 import WebSocket from 'ws';
 import { unauthorizedCloseReason, type ClientSession } from './client-session.ts';
 import { createBridgeServer } from './http.ts';
 import type { Hub } from './hub.ts';
+import { ResourceStore } from './resources.ts';
 
 function request(url: string): IncomingMessage {
   const req = new IncomingMessage(new Socket());
@@ -154,3 +155,180 @@ for (const tokenSource of ['env', 'file', 'generated'] as const) {
     else assert.match(reason.toString(), /~\/\.aside-tether\/token/);
   });
 }
+
+// ---------------------------------------------------------------- M16 /res capability URLs
+
+const PNG = Buffer.concat([Buffer.from('\x89PNG\r\n\x1a\n', 'latin1'), Buffer.alloc(16)]);
+const WOFF2 = Buffer.concat([Buffer.from('wOF2'), Buffer.alloc(16)]);
+
+/** An upstream site on 127.0.0.1 that tests reach as allowed.test (public) or evil.test (private). */
+async function resourceRig(t: TestContext, opts: { maxEntries?: number; browser?: boolean; allowedTailscaleUsers?: string[] } = {}) {
+  const upstream = createServer((req, res) => {
+    const url = req.url ?? '/';
+    if (url === '/a.png') return void res.writeHead(200, { 'Content-Type': 'image/png' }).end(PNG);
+    if (url === '/page.html') return void res.writeHead(200, { 'Content-Type': 'text/html' }).end('<script>alert(1)</script>');
+    if (url === '/font') return void res.writeHead(200, { 'Content-Type': 'application/octet-stream' }).end(WOFF2);
+    if (url === '/s.css') return void res.writeHead(200, { 'Content-Type': 'text/css' }).end('.x{background:url(img/b.png)} @import "more.css";');
+    if (url === '/to-private') return void res.writeHead(302, { Location: `http://evil.test:${port()}/a.png` }).end();
+    if (url === '/to-ok') return void res.writeHead(301, { Location: '/a.png' }).end();
+    if (url === '/secret') return void res.writeHead(403).end();
+    if (url === '/busy') return void res.writeHead(429).end();
+    if (url === '/members') return void res.writeHead(302, { Location: '/login?next=/members' }).end();
+    res.writeHead(404).end();
+  });
+  upstream.listen(0, '127.0.0.1');
+  await once(upstream, 'listening');
+  t.after(() => upstream.close());
+  const port = () => (upstream.address() as AddressInfo).port;
+  const browserCalls: string[] = [];
+  const store = new ResourceStore({
+    maxEntries: opts.maxEntries,
+    lookup: ((host: string, o: unknown, cb: (e: Error | null, a: { address: string; family: number }[]) => void) => cb(null, [{ address: '127.0.0.1', family: 4 }])) as never,
+    allowAddress: (_ip, host) => host === 'allowed.test',
+    browserFetch: opts.browser
+      ? async (url) => {
+          browserCalls.push(url);
+          return { status: 200, type: 'image/png', body: PNG, url };
+        }
+      : null,
+  });
+  const hub = { cfg: { clientDist: '.', token: 'unit-test', allowedTailscaleUsers: opts.allowedTailscaleUsers ?? [] }, resources: store } as unknown as Hub;
+  const bridge = createBridgeServer(hub, () => {});
+  bridge.listen(0, '127.0.0.1');
+  await once(bridge, 'listening');
+  t.after(() => bridge.close());
+  const base = `http://127.0.0.1:${(bridge.address() as AddressInfo).port}`;
+  const up = (path: string, host = 'allowed.test') => `http://${host}:${port()}${path}`;
+  const get = (path: string | null, init?: RequestInit) => fetch(base + path, init);
+  return { store, get, up, browserCalls };
+}
+
+test('M16 /res serves a registered image with sandbox CSP and nosniff; unknown ids and wrong keys are 404', async (t) => {
+  const { store, get, up } = await resourceRig(t);
+  const path = store.register(up('/a.png'), 'asset')!;
+  const r = await get(path);
+  assert.equal(r.status, 200);
+  assert.equal(r.headers.get('content-type'), 'image/png');
+  assert.equal(r.headers.get('content-security-policy'), 'sandbox');
+  assert.equal(r.headers.get('x-content-type-options'), 'nosniff');
+  assert.deepEqual(Buffer.from(await r.arrayBuffer()), PNG);
+  assert.equal(store.register(up('/a.png'), 'asset'), path, 'one URL keeps one id');
+  assert.equal((await get(path.replace(/\/[^/]+$/, '/zzz'))).status, 404);
+  assert.equal((await get(`/res/wrong-key/${path.split('/')[3]}`)).status, 404);
+  assert.equal((await get('/res/' + store.runKey)).status, 404);
+  assert.equal((await get(path, { method: 'POST' })).status, 405);
+});
+
+test('M16 /res forgets the oldest ids past its limit', async (t) => {
+  const { store, get, up } = await resourceRig(t, { maxEntries: 2 });
+  const first = store.register(up('/a.png?1'), 'asset')!;
+  store.register(up('/a.png?2'), 'asset');
+  store.register(up('/a.png?3'), 'asset');
+  assert.equal((await get(first)).status, 404);
+});
+
+test('M16 /res refuses private destinations, also behind a redirect', async (t) => {
+  const { store, get, up } = await resourceRig(t);
+  assert.equal((await get(store.register(up('/a.png', 'evil.test'), 'asset'))).status, 403);
+  assert.equal((await get(store.register(up('/a.png', '127.0.0.1'), 'asset'))).status, 403, 'an IP literal is judged without DNS');
+  assert.equal((await get(store.register(up('/to-private'), 'asset'))).status, 403);
+  assert.equal((await get(store.register(up('/to-ok'), 'asset'))).status, 200, 'a redirect to an allowed host is followed');
+  assert.equal(store.register('file:///etc/passwd', 'asset'), null);
+  assert.equal(store.register('javascript:alert(1)', 'asset'), null);
+});
+
+test('M16 the default address policy refuses loopback, private and tailnet ranges', async () => {
+  const { isPrivateAddress } = await import('./resources.ts');
+  for (const ip of ['127.0.0.1', '10.1.2.3', '192.168.1.1', '172.20.0.1', '100.100.1.1', '169.254.169.254', '::1', 'fd00::1', 'fe80::1', '::ffff:127.0.0.1', '0.0.0.0']) {
+    assert.equal(isPrivateAddress(ip), true, ip);
+  }
+  for (const ip of ['93.184.216.34', '2606:4700::1111', '1.1.1.1']) assert.equal(isPrivateAddress(ip), false, ip);
+});
+
+test('M16 /res serves only images, fonts and CSS; generic types are sniffed', async (t) => {
+  const { store, get, up } = await resourceRig(t);
+  assert.equal((await get(store.register(up('/page.html'), 'asset'))).status, 415);
+  assert.equal((await get(store.register(up('/page.html'), 'css'))).status, 415);
+  const font = await get(store.register(up('/font'), 'asset'));
+  assert.equal(font.status, 200);
+  assert.equal(font.headers.get('content-type'), 'font/woff2');
+  assert.equal(font.headers.get('access-control-allow-origin'), '*');
+});
+
+test('M16 a stylesheet is rewritten against its own URL before it is served', async (t) => {
+  const { store, get, up } = await resourceRig(t);
+  const r = await get(store.register(up('/s.css'), 'css'));
+  assert.equal(r.status, 200);
+  assert.equal(r.headers.get('content-type'), 'text/css; charset=utf-8');
+  const css = await r.text();
+  const urls = [...css.matchAll(/url\("(\/res\/[^"]+)"\)/g)].map((m) => m[1]!);
+  assert.equal(urls.length, 2);
+  const key = store.runKey;
+  const [img, more] = urls.map((u) => store.lookup(key, u.split('/')[3]!));
+  assert.deepEqual([img?.url, img?.kind], [up('/img/b.png'), 'asset']);
+  assert.deepEqual([more?.url, more?.kind], [up('/more.css'), 'css']);
+});
+
+test('M16 a 403 or a login redirect goes to the browser (its cookies); without one it is 502', async (t) => {
+  const withBrowser = await resourceRig(t, { browser: true });
+  assert.equal((await withBrowser.get(withBrowser.store.register(withBrowser.up('/secret'), 'asset'))).status, 200);
+  assert.equal((await withBrowser.get(withBrowser.store.register(withBrowser.up('/members'), 'asset'))).status, 200);
+  assert.equal((await withBrowser.get(withBrowser.store.register(withBrowser.up('/busy'), 'asset'))).status, 200, '429 too');
+  assert.deepEqual(withBrowser.browserCalls, [withBrowser.up('/secret'), withBrowser.up('/members'), withBrowser.up('/busy')]);
+  // Never for a private destination.
+  assert.equal((await withBrowser.get(withBrowser.store.register(withBrowser.up('/a.png', 'evil.test'), 'asset'))).status, 403);
+  assert.equal(withBrowser.browserCalls.length, 3);
+  const without = await resourceRig(t);
+  assert.equal((await without.get(without.store.register(without.up('/secret'), 'asset'))).status, 502);
+});
+
+test('M16 a page behind a VPN gets its own host through the browser; other private hosts stay refused', async (t) => {
+  const { store, get, up, browserCalls } = await resourceRig(t, { browser: true });
+  // evil.test plays the VPN site: it resolves to a private address.
+  const vpnPage = up('/portal', 'evil.test');
+  assert.equal((await get(store.register(up('/a.png', 'evil.test'), 'asset', vpnPage))).status, 200);
+  assert.deepEqual(browserCalls, [up('/a.png', 'evil.test')]);
+  // Another private host on that page, by name or IP literal, and a public page naming the VPN host.
+  assert.equal((await get(store.register(up('/a.png', 'other.test'), 'asset', vpnPage))).status, 403);
+  assert.equal((await get(store.register(up('/a.png', '127.0.0.1'), 'asset', vpnPage))).status, 403);
+  assert.equal((await get(store.register(up('/a.png?x', 'evil.test'), 'asset', up('/page')))).status, 403);
+  assert.equal(browserCalls.length, 1);
+  // Without a browser to ask it stays a refusal.
+  const without = await resourceRig(t);
+  assert.equal((await without.get(without.store.register(without.up('/a.png', 'evil.test'), 'asset', without.up('/portal', 'evil.test')))).status, 403);
+});
+
+test('M16 /res still checks tailnet identity', async (t) => {
+  const { store, get, up } = await resourceRig(t, { allowedTailscaleUsers: ['me@example.com'] });
+  const path = store.register(up('/a.png'), 'asset')!;
+  assert.equal((await get(path)).status, 403);
+  assert.equal((await get(path, { headers: { 'Tailscale-User-Login': 'me@example.com' } })).status, 200);
+});
+
+test('M16 at most hostConcurrency Node fetches run per host', async () => {
+  let busy = 0;
+  let peak = 0;
+  const upstream = createServer((_req, res) => {
+    busy++;
+    peak = Math.max(peak, busy);
+    setTimeout(() => {
+      busy--;
+      res.writeHead(200, { 'Content-Type': 'image/png' }).end(PNG);
+    }, 20);
+  });
+  upstream.listen(0, '127.0.0.1');
+  await once(upstream, 'listening');
+  try {
+    const port = (upstream.address() as AddressInfo).port;
+    const store = new ResourceStore({
+      hostConcurrency: 3,
+      lookup: ((_h: string, _o: unknown, cb: (e: Error | null, a: { address: string; family: number }[]) => void) => cb(null, [{ address: '127.0.0.1', family: 4 }])) as never,
+      allowAddress: () => true,
+    });
+    const ids = Array.from({ length: 10 }, (_, k) => store.register(`http://cdn.test:${port}/i${k}.png`, 'asset')!.split('/')[3]!);
+    await Promise.all(ids.map((id) => store.serve(store.lookup(store.runKey, id)!)));
+    assert.equal(peak, 3);
+  } finally {
+    upstream.close();
+  }
+});

@@ -1,4 +1,5 @@
 import {
+  BinKind,
   CloseCode,
   PROTOCOL_VERSION,
   decodeFrame,
@@ -67,6 +68,8 @@ export class BridgeConnection {
   /** Stream stamped on keyboard input; survives a same-tab restart. */
   readonly keyboard = new KeyboardStream();
   onFrame: ((h: FrameHeader, payload: Uint8Array) => void) | null = null;
+  /** HTML mode: DomSnapshot / DomPatch batches (set by DomView while it is mounted). */
+  onDom: ((h: FrameHeader, payload: Uint8Array) => void) | null = null;
 
   private url: string;
   private token: string;
@@ -180,7 +183,8 @@ export class BridgeConnection {
       this.lastSeen = performance.now();
       if (typeof ev.data !== 'string') {
         const { header, payload } = decodeFrame(ev.data as ArrayBuffer);
-        this.onFrame?.(header, payload);
+        if (header.kind === BinKind.VideoFrame) this.onFrame?.(header, payload);
+        else if (header.kind === BinKind.DomSnapshot || header.kind === BinKind.DomPatch) this.onDom?.(header, payload);
         return;
       }
       this.dispatch(JSON.parse(ev.data) as ServerMessage);
