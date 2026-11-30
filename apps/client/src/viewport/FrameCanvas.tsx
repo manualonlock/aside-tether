@@ -95,18 +95,20 @@ export function FrameCanvas({ conn, touch, codec, onStats, onFirstFrame, onVideo
         canvas.width = Math.round(cw * dpr);
         canvas.height = Math.round(ch * dpr);
       }
-      // Contain, top-aligned: the remote viewport is sized to this box, so this is ~1:1.
+      // Contain, top-aligned: the remote viewport is sized to this box, so this is ~1:1. A picture
+      // much wider than the box (desktop mode in portrait) is centred instead of hanging at the top.
       const { w: pw, h: ph } = size(pic);
       const scale = Math.min(cw / pw, ch / ph);
       const w = pw * scale;
       const h = ph * scale;
       const x = (cw - w) / 2;
+      const y = pw / ph > (cw / ch) * 1.2 ? Math.round((ch - h) / 2) : 0;
       ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
       ctx.fillStyle = '#111214';
       ctx.fillRect(0, 0, cw, ch);
       ctx.imageSmoothingQuality = 'high';
-      ctx.drawImage(pic, x, 0, w, h);
-      rectRef.current = { ...rectRef.current, x, y: 0, w, h };
+      ctx.drawImage(pic, x, y, w, h);
+      rectRef.current = { ...rectRef.current, x, y, w, h };
     };
 
     const ack = (h: FrameHeader, stream: FrameStream) => {

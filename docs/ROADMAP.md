@@ -22,4 +22,5 @@ Status as of 2026-11-30. M1–M8 are implemented. Planned and idea milestones li
 | **M10** | **Screenshots: pick a viewport, then an area** | **required** | ✅ 2026-11-30 | [M10-screenshots.md](features/archive/M10-screenshots.md) |
 | M12 | New tab: address-bar input by default, Chrome new tab next to it | idea | ✅ 2026-11-30 | [M12-new-tab-input.md](features/archive/M12-new-tab-input.md) |
 | M11 | Interactive launch: `start -i` asks the options, prints the pairing QR | idea | ✅ 2026-11-30 | [M11-interactive-launch.md](features/archive/M11-interactive-launch.md) |
+| M15 | Desktop mode: Menu → Display keeps the laptop tab's size and layout (no phone resize) | idea | ✅ 2026-11-30 | [M15-desktop-mode.md](features/archive/M15-desktop-mode.md) |
 | M4 | WebRTC video (`--h264 --rtc`; Phase 3 real-use week open) | post-MVP | ✅ 2026-11-28 | [RTC-PLAN.md](RTC-PLAN.md) |

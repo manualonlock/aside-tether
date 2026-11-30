@@ -150,20 +150,42 @@ test('ReplDriver.captureScreenshot handles phone, desktop with safe restore, and
   assert.equal(phoneShot.data.toString('utf8'), `a ${phoneViewport.width}x${phoneViewport.height}`);
   assert.equal(fake.count(`png a ${phoneViewport.width}x${phoneViewport.height} full=false clip=39,140,195x350`), 1);
 
-  // Desktop capture: resizes to desktop, captures fullPage, then restores phone viewport.
+  // Desktop capture: resizes to the tab's laptop size (noted at attach), captures fullPage, then restores phone viewport.
   const desktopShot = await driver.captureScreenshot({ viewport: 'desktop', fullPage: true });
-  assert.equal(desktopShot.data.toString('utf8'), 'a 1440x900');
-  assert.equal(fake.count('png a 1440x900 full=true clip=none'), 1);
+  assert.equal(desktopShot.data.toString('utf8'), 'a 1520x1008');
+  assert.equal(fake.count('png a 1520x1008 full=true clip=none'), 1);
   const vpLines = fake.lines().filter((l) => l.startsWith('viewport a '));
-  assert.equal(vpLines.at(-2), 'viewport a 1440x900');
+  assert.equal(vpLines.at(-2), 'viewport a 1520x1008');
   assert.equal(vpLines.at(-1), `viewport a ${phoneViewport.width}x${phoneViewport.height}`);
 
   // Failed desktop capture: still restores phone viewport in finally.
   fake.command('fail-shot');
   await assert.rejects(() => driver.captureScreenshot({ viewport: 'desktop' }), /synthetic failure/);
   const vpLinesAfterFail = fake.lines().filter((l) => l.startsWith('viewport a '));
-  assert.equal(vpLinesAfterFail.at(-2), 'viewport a 1440x900');
+  assert.equal(vpLinesAfterFail.at(-2), 'viewport a 1520x1008');
   assert.equal(vpLinesAfterFail.at(-1), `viewport a ${phoneViewport.width}x${phoneViewport.height}`);
+});
+
+test('ReplDriver.captureScreenshot during a desktop-mode stream: desktop as is, phone at a common size then back', { timeout: 5000 }, async (t: TestContext) => {
+  const fake = fakeRepl();
+  const driver = new ReplDriver({ asideBin: fake.asideBin, profile: null, maxFps: 15 });
+  t.after(async () => {
+    await driver.close();
+    fake.cleanup();
+  });
+
+  await driver.connect();
+  await driver.startStream({ tabId: 'a', viewport: { ...phoneViewport, desktop: true }, quality: 60, maxFps: 15 });
+  const before = fake.lines().filter((l) => l.startsWith('viewport a ')).length;
+
+  const desktopShot = await driver.captureScreenshot({ viewport: 'desktop' });
+  assert.equal(desktopShot.data.toString('utf8'), 'a 1520x1008');
+  assert.equal(fake.lines().filter((l) => l.startsWith('viewport a ')).length, before, 'no resize for what the tab already shows');
+
+  const phoneShot = await driver.captureScreenshot({ viewport: 'phone' });
+  assert.equal(phoneShot.data.toString('utf8'), 'a 390x844');
+  const vp = fake.lines().filter((l) => l.startsWith('viewport a '));
+  assert.deepEqual(vp.slice(-2), ['viewport a 390x844', 'viewport a 1520x1008']);
 });
 
 test('CdpDriver.captureScreenshot restores phone emulation and screencast after desktop success and failure', async () => {

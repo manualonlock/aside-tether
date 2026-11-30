@@ -292,3 +292,34 @@ test('a cast that a restart does not bring back falls back to keep-alive screens
   driver.setFrameDemand(true);
   await waitFor(t, () => fake.count('picture a') >= 3, 'screenshots while the cast sends nothing', 6000);
 });
+
+test('desktop mode: the tab keeps its laptop size, frames are labelled with it, and phone mode resizes again', { timeout: 5000 }, async (t) => {
+  const { fake, driver } = setup(t);
+  const frames: string[] = [];
+  driver.on('frame', (f) => frames.push(`${f.viewport.width}x${f.viewport.height} ${f.data.toString().split(' ')[1]}`));
+  await driver.connect();
+  await driver.startStream({ ...stream, viewport: { ...viewport, desktop: true } });
+  // The natural (unemulated) size is what the tab gets, not the phone's 390x700.
+  assert.equal(fake.count('viewport a 1520x1008'), 1);
+  assert.equal(fake.count('viewport a 390x700'), 0);
+  driver.setFrameDemand(true);
+  await waitFor(t, () => frames.length > 0, 'first desktop frame', 2000);
+  assert.equal(frames[0], '1520x1008 1520x1008');
+
+  // A phone rotation in desktop mode does not size the tab to the phone.
+  await driver.updateViewport({ ...viewport, width: 700, height: 390, desktop: true });
+  assert.equal(fake.count('viewport a 700x390'), 0);
+
+  // Back to phone: the tab is sized to the phone's stage again.
+  await driver.updateViewport(viewport);
+  assert.equal(fake.count('viewport a 390x700'), 1);
+  frames.length = 0;
+  await waitFor(t, () => frames.some((f) => f === '390x700 390x700'), 'phone frames', 2000);
+  driver.setFrameDemand(false);
+});
+
+test('resolvedViewport: desktop runs at the size found, at 1x; phone is unchanged', async () => {
+  const { resolvedViewport } = await import('./repl-driver.ts');
+  assert.deepEqual(resolvedViewport(viewport, { width: 1, height: 1 }), viewport);
+  assert.deepEqual(resolvedViewport({ ...viewport, desktop: true }, { width: 1520, height: 1008 }), { width: 1520, height: 1008, dpr: 1, mobile: false, desktop: true });
+});

@@ -153,6 +153,24 @@ test('B-031 only the phone that owns the viewport resizes the stream', async (t)
   assert.deepEqual(driver.viewports, [rotated]);
 });
 
+test('M15 a Display switch on a joined phone takes the viewport (a plain resize does not)', async (t) => {
+  const { hub, driver, phone } = testHub(t);
+  const a = phone();
+  const b = phone();
+  const desk = { ...vpA, mobile: false, desktop: true };
+  await hub.handlers['view.start'](a, { tabId: '1', viewport: desk });
+  await hub.handlers['view.start'](b, { tabId: '1', viewport: { ...vpB, mobile: false, desktop: true }, join: true });
+
+  await hub.onEvent(b, { t: 'view.resize', viewport: vpB });
+  assert.deepEqual(driver.viewports, [vpB], 'b switched the stream back to phone');
+
+  // b owns it now: its resizes apply, a's (same mode) do not.
+  await hub.onEvent(b, { t: 'view.resize', viewport: { ...vpB, height: 500 } });
+  assert.deepEqual(driver.viewports.at(-1), { ...vpB, height: 500 });
+  await hub.onEvent(a, { t: 'view.resize', viewport: { ...vpA, height: 600 } });
+  assert.equal(driver.viewports.length, 2, "a plain resize of the phone that lost the viewport is kept for later");
+});
+
 test('B-031 when the owner leaves, the viewport goes to a phone that still watches', async (t) => {
   const { hub, driver, phone } = testHub(t);
   const a = phone();

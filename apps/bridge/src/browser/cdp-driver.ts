@@ -262,9 +262,14 @@ export class CdpDriver extends EventEmitter<DriverEvents> implements BrowserDriv
           height: Math.max(1, Math.round(lv?.clientHeight ?? 900)),
         };
       } else {
-        const phoneVp = s?.viewport ?? { width: 390, height: 844, dpr: 2, mobile: true };
+        // A desktop-mode stream has no phone size to go by: a common one.
+        const phoneVp = s?.viewport && !s.viewport.desktop ? s.viewport : { width: 390, height: 844, dpr: 2, mobile: true };
         captureVp = { width: phoneVp.width, height: phoneVp.height };
-        if (!sameTab) {
+        if (!sameTab || s?.viewport.desktop) {
+          if (sameTab) {
+            await send('Page.stopScreencast').catch(() => {});
+            stoppedCast = true;
+          }
           await send('Emulation.setDeviceMetricsOverride', {
             width: phoneVp.width,
             height: phoneVp.height,
@@ -321,7 +326,13 @@ export class CdpDriver extends EventEmitter<DriverEvents> implements BrowserDriv
       this.activeTouches.clear();
       await this.cdp!.send('Input.dispatchTouchEvent', { type: 'touchCancel', touchPoints: [] }, s.sessionId);
     }
-    await this.cdp!.send('Emulation.setDeviceMetricsOverride', { width, height, deviceScaleFactor: dpr, mobile }, s.sessionId);
+    if (s.viewport.desktop) {
+      // Desktop mode: the tab keeps its laptop size; the stream runs at that size, at 1x.
+      await this.cdp!.send('Emulation.clearDeviceMetricsOverride', {}, s.sessionId);
+      const m = await this.cdp!.send<{ cssLayoutViewport?: { clientWidth: number; clientHeight: number } }>('Page.getLayoutMetrics', {}, s.sessionId).catch(() => null);
+      const lv = m?.cssLayoutViewport;
+      s.viewport = { width: Math.round(lv?.clientWidth || 1440), height: Math.round(lv?.clientHeight || 900), dpr: 1, mobile: false, desktop: true };
+    } else await this.cdp!.send('Emulation.setDeviceMetricsOverride', { width, height, deviceScaleFactor: dpr, mobile }, s.sessionId);
     await this.cdp!.send('Emulation.setTouchEmulationEnabled', { enabled: true, maxTouchPoints: 5 }, s.sessionId);
     await this.syncMobileUa(this.targets.get(s.targetId)?.url);
   }

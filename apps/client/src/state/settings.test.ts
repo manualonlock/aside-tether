@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { fpsOverlay, parseSharpness, parseShowFps, streamDpr, streamStats, videoSetting } from './settings.ts';
+import { fpsOverlay, parseDisplay, parseSharpness, parseShowFps, streamDpr, streamStats, videoSetting } from './settings.ts';
 
 const s = { fps: 15, latencyMs: 55, kbps: 714, codec: 'h264' as const };
 
@@ -103,4 +103,10 @@ test("sharpness: sharp is the laptop's 2x (less on a low-density phone), fast is
   assert.equal(streamDpr('sharp', 1), 1);
   assert.equal(streamDpr('fast', 1), 1, 'never above sharp');
   assert.equal(streamDpr('sharp', 0), 1);
+});
+
+test('M15 display: phone unless desktop was chosen', () => {
+  assert.equal(parseDisplay(null), 'phone');
+  assert.equal(parseDisplay('desktop'), 'desktop');
+  assert.equal(parseDisplay('junk'), 'phone');
 });

@@ -677,8 +677,10 @@ export class Hub {
       case 'view.resize': {
         const viewport = sanitizeViewport(msg.viewport);
         s.viewport = viewport;
-        // Another phone owns the viewport: this size is kept for when it is handed over.
-        if (!d || !s.viewing || (this.viewportOwner?.viewing && this.viewportOwner !== s)) return;
+        // Another phone owns the viewport: this size is kept for when it is handed over. A Display
+        // switch (phone <-> desktop) is a choice, not a size: the phone that makes it takes the viewport.
+        const modeSwitch = !!viewport.desktop !== !!this.viewport?.desktop;
+        if (!d || !s.viewing || (!modeSwitch && this.viewportOwner?.viewing && this.viewportOwner !== s)) return;
         this.viewportOwner = s;
         await this.pauseInput(async () => {
           this.viewport = viewport;
@@ -875,7 +877,7 @@ export class Hub {
       this.keyboardStreamId = this.streamId;
       this.keyboardReady = false;
     }
-    this.log(`stream ${this.streamId}: tab ${tabId.slice(0, 8)} at ${this.viewport?.width}x${this.viewport?.height}`);
+    this.log(`stream ${this.streamId}: tab ${tabId.slice(0, 8)} at ${this.viewport?.desktop ? 'desktop size (phone ' : ''}${this.viewport?.width}x${this.viewport?.height}${this.viewport?.desktop ? ')' : ''}`);
     this.streamTabId = tabId;
     this.freshStream = true;
     this.h264Held = null;
@@ -1272,7 +1274,7 @@ function validatePageNumber(name: string, value: unknown): void {
 }
 
 function sameViewport(a: Viewport, b: Viewport | null): boolean {
-  return !!b && a.width === b.width && a.height === b.height && a.dpr === b.dpr && a.mobile === b.mobile;
+  return !!b && a.width === b.width && a.height === b.height && a.dpr === b.dpr && a.mobile === b.mobile && !!a.desktop === !!b.desktop;
 }
 
 function sanitizeViewport(v: Viewport | undefined): Viewport {
@@ -1281,7 +1283,8 @@ function sanitizeViewport(v: Viewport | undefined): Viewport {
     width: clampInt(v.width, 240, 1600),
     height: clampInt(v.height, 320, 2400),
     dpr: Math.min(3, Math.max(1, Number(v.dpr) || 2)),
-    mobile: v.mobile !== false,
+    mobile: v.desktop === true ? false : v.mobile !== false,
+    ...(v.desktop === true ? { desktop: true } : {}),
   };
 }
 
