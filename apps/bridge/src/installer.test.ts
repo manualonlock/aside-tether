@@ -260,7 +260,10 @@ test('launchd: buildLaunchdPlist emits valid XML with permanent paths, env, and 
   assert.match(xml, /<string>\/Users\/alice\/\.aside-tether\/app\/bin\/aside-tether\.mjs<\/string>/);
   assert.match(xml, /<string>start<\/string>/);
   assert.match(xml, /<key>RunAtLoad<\/key>\s*<true\/>/);
-  assert.match(xml, /<key>KeepAlive<\/key>\s*<true\/>/);
+  assert.match(
+    xml,
+    /<key>KeepAlive<\/key>\s*<dict>\s*<key>PathState<\/key>\s*<dict>\s*<key>\/Users\/alice\/\.aside-tether\/app\/bin\/aside-tether\.mjs<\/key>\s*<true\/>\s*<\/dict>\s*<\/dict>/,
+  );
   assert.match(xml, /<key>HOME<\/key>\s*<string>\/Users\/alice &amp; co<\/string>/);
   assert.match(xml, /<key>TETHER_HOME<\/key>\s*<string>\/Users\/alice &amp; co\/\.aside-tether-custom<\/string>/);
   assert.match(xml, /\/opt\/homebrew\/bin/);

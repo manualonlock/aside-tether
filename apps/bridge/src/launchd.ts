@@ -115,7 +115,13 @@ ${envXml}
   <key>RunAtLoad</key>
   <true/>
   <key>KeepAlive</key>
-  <true/>
+  <dict>
+    <key>PathState</key>
+    <dict>
+      <key>${escapeXml(opts.entryScript)}</key>
+      <true/>
+    </dict>
+  </dict>
   <key>ThrottleInterval</key>
   <integer>5</integer>
   <key>StandardOutPath</key>
