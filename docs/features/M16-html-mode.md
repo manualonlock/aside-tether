@@ -1,0 +1,139 @@
+# M16: HTML mode (mirror the tab's DOM instead of pixels)
+
+**Priority:** idea · **Status:** Phase 0 done, Phase 1 next (council plan 2026-11-30: Sol 6.2 + Fable 5.2, chaired by Opus 5.5)
+
+Problem: the phone sees a JPEG/H.264 picture of the tab. Text is soft, scrolling and zoom are remote, and a static page still costs ~81 KB × 15 fps. HTML mode mirrors the tab's live DOM into the phone and renders it natively, while the laptop tab stays the only place page JavaScript runs.
+
+## Decisions
+
+- **Mirror, not reader mode.** A read-only mirror is the cheap first step, and a reader mode shares almost no code with it.
+- **Page JS never runs on the phone.** The phone builds the mirror with DOM APIs from data. Taps go back to the laptop as `{node, action}` and become trusted `pg.mouse` input there.
+- **No new REPL calls per tick.** The DOM take piggybacks on the existing `frameLoop` exec (`repl-driver.ts:717`), which already returns page state and dialogs in one round trip. It stays on the low `queue.frame` lane, so input still jumps ahead.
+- **Binary stream, keyed like H.264.** Snapshots and patches travel in the existing 24-byte frame header as new `BinKind`s. The snapshot is a keyframe and patches are deltas. A second keyed `FramePump` per socket reuses ack, backpressure and `needKey` recovery (`frame-pump.ts:10`).
+- **Resources: bridge-minted capability URLs.** The bridge rewrites every URL in a batch to `/res/<runKey>/<id>` and serves only registered ids. It is not an open proxy and needs no cookie on the phone.
+- **REPL only.** The CDP driver does not implement it, so `capabilities.dom` stays off there. The frame source (`--frames=repl|cdp`) does not matter.
+
+## Live REPL facts (probed 2026-11-30)
+
+| API | Result | Consequence |
+|---|---|---|
+| `context().request`, `page.route`, `exposeBinding`, `addInitScript`, `evaluateHandle`, CDP session | missing | Re-inject the helper after navigation (detected by the doc id); no push from the page. |
+| REPL global `fetch(url)` | sends the profile's cookies, no CORS; cross-origin SVG returned 200 with bytes | Logged-in media fallback without in-page fetch. |
+| `page.evaluate` returning a Promise | waits (1.5 s tested) | A long-poll is possible later; v1 polls. |
+| `page.on('framenavigated')` | fires; `'console'` is not supported | |
+| `frames()`, `mainFrame().evaluate` | exist (`childFrames` missing) | Same-origin iframes possible in Phase 3. |
+| 2 MB string from `evaluate` | ~100 ms inside the REPL | Still measure end to end over stdio (Phase 0). |
+
+## Plan
+
+### Phase 0: spike (nothing merged)
+
+- [x] `apps/bridge/scripts/dom-spike/` (`helper.mjs` is the in-page dirty-set helper prototype; `run.ts` drives it on `McpStdioClient`). Outlook replaced Gmail, because this profile is not signed in to Gmail.
+- [x] **Go: every criterion met** (2026-11-30, 390×844, 150 ms takes, 10 s per phase):
+
+  | Site | JPEG q60 | Snapshot gzip (raw) | Snapshot round trip | Idle | Scrolling | Take p50 / p95 | Replay check |
+  |---|---|---|---|---|---|---|---|
+  | Wikipedia article | 91 KB/frame ≈ 1.37 MB/s | 92 KB (602 KB) | 94 ms | 0 B/s | 3.3 KB/s | 43 / 204 ms | 0 diffs |
+  | MDN article | 91 KB ≈ 1.36 MB/s | 18 KB (102 KB) | 37 ms | 0 B/s | 0.2 KB/s | 50 / 119 ms | 0 diffs |
+  | Jira issue | 93 KB ≈ 1.40 MB/s | 301 KB (1.6 MB) | 200 ms | 0 B/s | 0.1 KB/s ¹ | 42 / 77 ms | 0 diffs |
+  | Outlook inbox | 123 KB ≈ 1.85 MB/s | 80 KB (517 KB) | 112 ms | 4.2 KB/s | 33 KB/s | 87 / 247 ms | 0 diffs |
+
+  - In-page serialisation takes 1–8 ms. Over stdio, a 1 MB REPL result costs 15–21 ms and 5 MB costs about 105 ms, so result size is not a blocker.
+  - Bandwidth is 40×–10,000× below JPEG.
+  - "Replay check" applies every patch to a Node-side mirror, then compares it with a fresh snapshot taken in the same synchronous call.
+  - ¹ Jira scrolls an inner container, not the window. The helper must track element scroll (Phase 2 scroll sync).
+  - **Findings folded into Phase 1:**
+    - The helper must call `observer.takeRecords()` at the start of every take; records queued since the last microtask are otherwise lost.
+    - MDN has 24 open shadow roots (header web components), so open shadow DOM moves up from Phase 3 to Phase 1.
+    - Stylesheet links (MDN 18, Jira 5) stay URLs served through `/res`. Inline and adopted CSS is up to 220 KB raw per page, so it should be deduplicated by hash early.
+- [x] **Phone check** (`serve.mjs` + `iphone-check.html`, which posts its results back). Run 2026-11-30 on the real phone, Chrome 158 on Android (not an iPhone).
+  - **11/11 pass:** the parent builds the `sandbox="allow-same-origin"` frame with DOM APIs; inline `onclick`/`onerror` and `javascript:` links stay dead; `DecompressionStream` gzip works; parent listeners get `click`, `pointerdown`/`touchstart`, page scroll, inner-box scroll (capture), long-press selection and pinch (visual viewport scale); the opaque `allow-scripts` fallback frame with a hashed script relays taps through a `MessageChannel`.
+  - **Not exercised:** the tapped-link `preventDefault` check (the link was never tapped). Phase 1 makes links inert anyway.
+  - **Decision:** Phase 2 input uses parent listeners on the script-less frame. The opaque-frame fallback stays documented for iOS WebKit, which is still untested.
+
+### Phase 1: read-only mirror (M16a)
+
+- [ ] **Toggle:** `--dom` / `TETHER_DOM=1` (`config.ts`, `cli.ts`, `.env.example`, `start -i`) gates `capabilities.dom`. On the phone, **Settings → View: Picture | HTML** (`tether.view.v1`) defaults to Picture and is locked with a hint when the capability is missing. HTML mode is Phone display only; Desktop display stays Picture in v1.
+- [ ] **Protocol** (`frame.ts`, `messages.ts`, `docs/PROTOCOL.md`):
+  ```ts
+  BinKind = { VideoFrame: 1, DomSnapshot: 2, DomPatch: 3 } // seq = dom rev; KeyFrame flag on snapshots; payload = gzip(JSON)
+  type ViewMode = 'frames' | 'dom';
+  Capabilities.dom?: boolean;
+  'view.start': [{ …; mode?: ViewMode }, { …; mode?: ViewMode }];
+  'view.mode':  [{ mode: ViewMode }, { streamId: number; mode: ViewMode }];
+  interface DomNode { i: number; n: string; a?: Record<string, string>; v?: string; c?: DomNode[]; box?: [number, number] }
+  interface DomSnapshot { doc: number; url: string; root: DomNode; styles: string[]; scroll: { x: number; y: number } }
+  type DomOp = { o: 'kids'; i: number; ids: number[]; add?: DomNode[] } | { o: 'attr'; i: number; k: string; v: string | null }
+    | { o: 'text'; i: number; v: string } | { o: 'css'; i: number; v: string } | { o: 'scroll'; i: number; x: number; y: number };
+  // client → bridge: { t: 'dom.ack'; streamId; seq }
+  // bridge → client: { t: 'dom.state'; streamId; status: 'live' | 'unavailable'; reason?: 'too_large' | 'churn' | 'timeout' }
+  ```
+- [ ] **In-page helper** (`apps/bridge/src/browser/dom-helper.ts`): one self-contained function injected with `toString()`, like `matchSitePatch` (`repl-driver.ts:164`).
+  - Node ids live in a `WeakMap`. A new document gets a new `doc` id.
+  - The MutationObserver only fills a dirty set. `take(ack)` reads the current DOM and emits one `kids` op per dirty parent: ordered child ids plus new subtrees. Storms coalesce, and op-ordering bugs cannot happen.
+  - `<style>` and readable `adoptedStyleSheets` are read from `cssRules` and re-emitted when the rule count changes. `<link rel=stylesheet>` stays a URL.
+  - Open shadow roots are serialised as a `#shadow` child (MDN has 24). Canvas, video and iframes become `box` placeholders. Scripts, `on*`, `<noscript>`, password values and hidden inputs are never serialised.
+  - It returns a JSON string. Any doubt (ack mismatch, new doc, batch over cap) returns a snapshot instead.
+  - Seed caps: 512 KiB per snapshot and 128 KiB per patch (gzip), then tune from Phase 0.
+- [ ] **Driver** (`driver.ts`, `repl-driver.ts`): optional `setDomDemand?()`, `requestDomSnapshot?()` and a `dom` event.
+  - `frameLoop` runs while `demand || domDemand`. With only DOM demand it skips the screenshot and adds one `MARK` line from `__tether.domTake(pg, ack, snap)` to the same exec.
+  - Skip the take while `hasDialog` (evaluate hangs, `:742`). Re-install when the helper is missing, as `patchStale` does (`:395`).
+  - DOM-only pacing: 120 ms while changing, 400 ms after five empty takes, immediately after input.
+  - A slow take must never trigger the screenshot-stall reload.
+- [ ] **Hub** (`hub.ts`, `client-session.ts`):
+  - Add `s.mode` and a keyed `s.domPump`. A dropped delta sets `needKey`, which calls `requestDomSnapshot()`, as H.264 does (`hub.ts:1052`).
+  - `refreshDemand` splits frame and DOM demand, so DOM-only viewers cause no screenshots.
+  - `onDom` must clear `freshStream`, set `keyboardReady` and set the frame viewport. Today only `onFrame` does (`hub.ts:954`), and `acceptsInput` refuses input until it does (`hub.ts:748`).
+  - `view.mode` resets that socket's pumps and re-sends `view.started`.
+  - Reset on resize, tab/profile switch, stop and reconnect. `dom.state unavailable` makes the phone switch to Picture with a toast.
+- [ ] **Resources** (`server/resources.ts`, `server/dom-rewrite.ts`, route in `http.ts`):
+  - The bridge registers every absolute URL in a batch (attributes, `srcset`, CSS `url()` resolved against the sheet's URL) and rewrites it to `/res/<runKey>/<id>`.
+  - Fetch order: (1) Node `fetch` with the page's `Referer`/UA, http(s) only, refusing private addresses at connect time and on redirect; (2) on 401/403/login redirect, the REPL's own `fetch()` (cookies, no CORS), low lane, limited concurrency.
+  - LRU cache per run. Headers: `Content-Security-Policy: sandbox`, `nosniff`, an image/font/css MIME allowlist, and CORS `*` for fonts.
+  - `/res` still goes through `checkUpgrade` (tailnet identity). The `runKey` replaces the Bearer token, which `<img>` cannot send.
+  - Exclude `/res/` in `sw.js` and in the `vite.config.ts` dev proxy.
+  - `blob:` and `data:` URLs over the cap become placeholders in v1.
+- [ ] **Client** (`apps/client/src/domview/{DomView.tsx,dom-apply.ts,sanitize.ts}`, `connection.ts`, `app.tsx`, `SettingsSheet.tsx`, `state/settings.ts`):
+  - `connection.ts` dispatches on `header.kind`. `app.tsx` mounts `DomView` or `FrameCanvas`, never both.
+  - `dom-apply` is pure over a `Document`: `createElement`/`setAttribute` only, never `innerHTML`. It drops `script`, `on*`, `javascript:`, `base`, `meta[http-equiv]`, `object`/`embed`, `form` actions and `target`.
+  - The iframe is a fixed `srcdoc` shell with `sandbox="allow-same-origin"`, a deny-by-default CSP meta and no navigation, sized to the tab viewport from `view.started`. In Phone display the laptop tab is already phone-sized, so layout matches.
+  - `DomView` sets `conn.paintedStreamId`, `conn.keyboard.painted` and `onFirstFrame`, as `FrameCanvas` does, and acks after applying.
+- [ ] **Tests:**
+  - `fake-repl.mjs`: answer `domTake` from a per-tab script; new controls `dom-mutate`, `dom-navigate`, `dom-big`, `delete-helper`.
+  - Driver: one MCP call per tick; a snapshot after navigate and after `delete-helper`; no take during a dialog; backoff.
+  - Hub: a DOM viewer creates no frame demand; a dropped patch leads to a snapshot request; `view.mode` round trip; input accepted after the first snapshot; a second viewer in Picture mode still gets frames.
+  - `http.test.ts`: unknown or expired id → 404, wrong `runKey`, private destination and redirect to one refused, MIME refusal, headers.
+  - Client: `dom-apply` and `sanitize` under `node --test` with `linkedom` (devDependency), including script/`on*`/`javascript:` injection in snapshots and patches.
+  - Frame mode byte-identical with `--dom` off.
+- [ ] **Exit:** an article and a Jira issue read crisply; the switch is instant; an article renders in under 1 s; patch-to-apply p95 is under 350 ms.
+
+### Phase 2: interaction (M16b)
+
+- [ ] **Protocol:**
+  ```ts
+  | { t: 'dom.tap'; streamId: number; doc: number; node: number; fx: number; fy: number }
+  | { t: 'dom.scroll'; streamId: number; doc: number; node: number; x: number; y: number } // absolute CSS px, latest wins; root = 0
+  DomOp += { o: 'prop'; i: number; p: { value?: string; checked?: boolean; selected?: number[]; focus?: boolean } }
+  ```
+- [ ] **Tap:** one input-lane job checks the doc and that the node is still attached, runs `scrollIntoView` and reads the rect, then sends `pg.mouse` at rect + (fx, fy). It verifies `elementFromPoint` hits the node or a descendant, and otherwise refuses. A stale doc or detached node is rejected at execution time, not only on arrival.
+- [ ] **Typing:** a tap on an editable node opens the existing `KeyboardProxy`. `input.text`/`input.key` are unchanged, and values come back as `prop` ops. Mirrored inputs are `readonly`.
+- [ ] **Scroll:** `queue.coalesce('domscroll')` runs in-page `scrollTo`. Laptop `scroll` ops are ignored for 500 ms after a local touch (no echo loop). Virtual lists (Gmail, Jira) must be checked live; there the laptop follows the phone.
+- [ ] **If the Phase 0 iPhone check fails:** move `dom-apply` into an opaque-origin `sandbox="allow-scripts"` frame fed by a `MessageChannel`, with a hash-only `script-src`. Page JS still never runs, and capability URLs keep working without cookies.
+- [ ] **Exit:** tap-to-visible-update p95 under 500 ms on an article and a Jira issue. Tests cover a stale or recycled node, wrong-tab rejection, nested scroll and echo suppression.
+
+### Phase 3: hardening (later, by measurement)
+
+Same-origin iframes via `frames()`, `canvas.toDataURL` stills, Desktop display (scaled like `FrameCanvas`), churn/size auto-fallback tuning, CSS dedupe by hash, `blob:` inlining, and a long-poll take if polling proves too slow.
+
+## Risks
+
+- **Blocker — XSS into the PWA origin** (the token sits in localStorage). Mitigations: structural build plus sanitize, the iframe CSP, `CSP: sandbox` and the MIME allowlist on `/res`, and injection tests for both snapshots and patches.
+- **Blocker — stale taps on recycled nodes** (virtual lists reuse elements). Mitigations: the doc id plus the attached and hit checks at execution time. Don't enable taps on virtual lists until they are tested.
+- **Blocker until Phase 0 — REPL cost of multi-MB results and the iOS sandbox listener.** Mitigations: caps with `dom.state unavailable`, and the opaque-frame fallback.
+- **Important — mutation storms and REPL contention:** dirty-set coalescing, the low lane, backoff, and fallback to Picture.
+- **Important — layout drift:** the iframe must equal the tab viewport; v1 is Phone display only.
+- **Nit:** font substitution, `:hover` not mirrored, `window.__tetherDom` visible to page JS.
+
+## Not in scope (v1)
+
+CDP driver, closed shadow roots, cross-origin iframes, region screenshots of canvas/video (the placeholder offers "Show picture" = `view.mode frames`), local editing in mirrored inputs, native `<select>`, drag and drop, file inputs, selection sync, WebRTC in HTML mode, Desktop display.

@@ -1,0 +1,165 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>M16 iPhone check</title>
+<style>
+  :root { color-scheme: light dark; --bg: #fff; --fg: #111; --muted: #666; --ok: #0a7a2f; --bad: #b3261e; --line: #ddd; }
+  @media (prefers-color-scheme: dark) { :root { --bg: #111; --fg: #eee; --muted: #999; --ok: #4cc26b; --bad: #ff7a70; --line: #333; } }
+  html, body { margin: 0; height: 100%; background: var(--bg); color: var(--fg); font: 14px/1.35 -apple-system, system-ui, sans-serif; }
+  body { display: flex; flex-direction: column; }
+  header { padding: 8px 16px; border-bottom: 1px solid var(--line); }
+  h1 { font-size: 15px; margin: 0 0 4px; }
+  p.hint { margin: 0; color: var(--muted); font-size: 12px; }
+  #results { padding: 6px 16px; border-bottom: 1px solid var(--line); font-size: 12px; max-height: 32vh; overflow: auto; }
+  #results div { display: flex; justify-content: space-between; gap: 8px; }
+  .ok { color: var(--ok); } .bad { color: var(--bad); } .wait { color: var(--muted); }
+  #a { flex: 1; width: 100%; border: 0; border-bottom: 1px solid var(--line); }
+  #b { height: 64px; width: 100%; border: 0; }
+</style>
+</head>
+<body>
+<header>
+  <h1>HTML mode: iPhone iframe check</h1>
+  <p class="hint">In the big frame: tap the button, tap the link, scroll the page and the grey box, long-press to select text, pinch-zoom. Then tap the small bottom frame. Results go to the laptop on their own.</p>
+</header>
+<section id="results"></section>
+<iframe id="a" sandbox="allow-same-origin" title="mirror (no scripts)"></iframe>
+<iframe id="b" title="fallback (opaque, scripts)"></iframe>
+<script>
+const R = {};
+const ORDER = [
+  ['build', 'Parent builds the frame with DOM APIs'],
+  ['inlineBlocked', 'onclick/onerror inside the frame do NOT run'],
+  ['jsUrlBlocked', 'javascript: link does NOT run'],
+  ['decompress', 'DecompressionStream (gzip) works'],
+  ['click', 'Parent click listener fires on tap'],
+  ['pointer', 'pointerdown / touchstart reach the parent'],
+  ['linkPrevented', 'Tapped link does not navigate (preventDefault)'],
+  ['docScroll', 'Page scroll inside the frame reaches the parent'],
+  ['boxScroll', 'Inner scroll box reaches the parent (capture)'],
+  ['selection', 'Long-press selection readable from the parent'],
+  ['pinch', 'Visual viewport zoom observed (pinch)'],
+  ['fallback', 'Fallback frame (opaque + hashed script) posts taps'],
+];
+function set(k, ok, note) { R[k] = { ok, note: note ?? '' }; render(); }
+function render() {
+  const el = document.getElementById('results');
+  el.replaceChildren(...ORDER.map(([k, label]) => {
+    const row = document.createElement('div');
+    const a = document.createElement('span'); a.textContent = label;
+    const b = document.createElement('span');
+    const r = R[k];
+    b.textContent = !r ? '…' : (r.ok ? 'PASS' : 'FAIL') + (r.note ? ' (' + r.note + ')' : '');
+    b.className = !r ? 'wait' : r.ok ? 'ok' : 'bad';
+    row.append(a, b);
+    return row;
+  }));
+}
+render();
+let lastSent = '';
+async function report() {
+  const body = JSON.stringify({ ua: navigator.userAgent, standalone: !!navigator.standalone, dpr: devicePixelRatio, results: R });
+  if (body === lastSent) return;
+  lastSent = body;
+  try { await fetch('report', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body }); } catch {}
+}
+setInterval(report, 1500);
+
+// ---------- Frame A: sandbox="allow-same-origin", no scripts, CSP meta, built by the parent ----------
+const a = document.getElementById('a');
+a.srcdoc = '<!doctype html><html><head><meta charset="utf-8">'
+  + '<meta http-equiv="Content-Security-Policy" content="default-src \'none\'; style-src \'unsafe-inline\'; img-src data:">'
+  + '<meta name="viewport" content="width=device-width, initial-scale=1"></head><body></body></html>';
+a.addEventListener('load', () => {
+  const d = a.contentDocument;
+  const w = a.contentWindow;
+  if (!d) return set('build', false, 'no contentDocument');
+  try {
+    const st = d.createElement('style');
+    st.textContent = 'body{font:16px/1.5 -apple-system,system-ui,sans-serif;margin:0;padding:16px;background:#fafafa;color:#111}'
+      + '@media (prefers-color-scheme:dark){body{background:#181818;color:#eee}}'
+      + 'button{font-size:16px;padding:10px 16px}#box{height:120px;overflow:auto;background:#8884;margin:12px 0;padding:8px}';
+    d.head.append(st);
+    const h = d.createElement('h2'); h.textContent = 'Mirrored page';
+    const btn = d.createElement('button'); btn.id = 'btn'; btn.textContent = 'Tap me';
+    btn.setAttribute('onclick', 'document.title = "INLINE RAN"');
+    const link = d.createElement('a'); link.href = 'https://example.com/'; link.textContent = 'A normal link (tap it)';
+    const js = d.createElement('a'); js.href = 'javascript:document.title="JSURL RAN"'; js.textContent = 'javascript: link';
+    const img = d.createElement('img'); img.setAttribute('onerror', 'document.title = "ONERROR RAN"'); img.src = 'data:image/png;base64,broken';
+    const box = d.createElement('div'); box.id = 'box';
+    for (let i = 1; i <= 30; i++) { const p = d.createElement('div'); p.textContent = 'Inner scroll row ' + i; box.append(p); }
+    const paras = [];
+    for (let i = 1; i <= 40; i++) { const p = d.createElement('p'); p.textContent = 'Paragraph ' + i + '. Long-press here to select some words of this sentence and drag the handles.'; paras.push(p); }
+    d.body.append(h, btn, d.createElement('br'), link, d.createElement('br'), js, img, box, ...paras);
+    set('build', true);
+
+    // Inline handlers must stay dead: fire them programmatically from the parent.
+    btn.click();
+    js.click();
+    setTimeout(() => {
+      set('inlineBlocked', d.title !== 'INLINE RAN' && d.title !== 'ONERROR RAN', d.title || 'title untouched');
+      set('jsUrlBlocked', d.title !== 'JSURL RAN', d.title || 'title untouched');
+    }, 500);
+
+    let clicks = 0;
+    d.addEventListener('click', (e) => {
+      const t = e.target;
+      if (t === js) return void e.preventDefault();
+      if (t === btn) set('click', true, 'count ' + ++clicks);
+      if (t.closest && t.closest('a') === link) {
+        e.preventDefault();
+        setTimeout(() => set('linkPrevented', a.contentDocument === d && d.body.contains(link)), 400);
+      }
+    }, true);
+    let pd = 0, ts = 0;
+    d.addEventListener('pointerdown', () => { pd++; set('pointer', pd > 0 && ts > 0, 'pointer ' + pd + ', touch ' + ts); }, true);
+    d.addEventListener('touchstart', () => { ts++; set('pointer', pd > 0 && ts > 0, 'pointer ' + pd + ', touch ' + ts); }, { capture: true, passive: true });
+    w.addEventListener('scroll', () => set('docScroll', true, 'y=' + Math.round(w.scrollY)), { passive: true });
+    d.addEventListener('scroll', (e) => { if (e.target === box) set('boxScroll', true, 'top=' + Math.round(box.scrollTop)); }, { capture: true, passive: true });
+    d.addEventListener('selectionchange', () => {
+      const s = String(w.getSelection());
+      if (s.trim()) set('selection', true, JSON.stringify(s.slice(0, 24)));
+    });
+    const vv = window.visualViewport;
+    const checkZoom = () => { if (vv && vv.scale > 1.05) set('pinch', true, 'scale ' + vv.scale.toFixed(2)); };
+    vv?.addEventListener('resize', checkZoom);
+  } catch (e) {
+    set('build', false, String(e).slice(0, 80));
+  }
+});
+
+// ---------- DecompressionStream ----------
+(async () => {
+  try {
+    const text = 'hello '.repeat(200);
+    const gz = await new Response(new Blob([text]).stream().pipeThrough(new CompressionStream('gzip'))).arrayBuffer();
+    const back = await new Response(new Blob([gz]).stream().pipeThrough(new DecompressionStream('gzip'))).text();
+    set('decompress', back === text, gz.byteLength + ' B gz');
+  } catch (e) { set('decompress', false, String(e).slice(0, 60)); }
+})();
+
+// ---------- Frame B: opaque origin (allow-scripts only), script allowed by hash, MessageChannel ----------
+(async () => {
+  const code = 'onmessage=(e)=>{const port=e.ports[0];document.addEventListener("click",(ev)=>port.postMessage({tap:ev.target.id||ev.target.tagName}),true);port.postMessage({ready:true});};';
+  const hash = btoa(String.fromCharCode(...new Uint8Array(await crypto.subtle.digest('SHA-256', new TextEncoder().encode(code)))));
+  const b = document.getElementById('b');
+  b.setAttribute('sandbox', 'allow-scripts');
+  b.srcdoc = '<!doctype html><html><head><meta charset="utf-8">'
+    + '<meta http-equiv="Content-Security-Policy" content="default-src \'none\'; style-src \'unsafe-inline\'; script-src \'sha256-' + hash + '\'">'
+    + '<style>body{margin:0;font:15px -apple-system,sans-serif;display:flex;align-items:center;justify-content:center;height:64px;background:#08f3}</style>'
+    + '</head><body><button id="fb">Fallback frame: tap me</button><script>' + code + '</' + 'script></body></html>';
+  b.addEventListener('load', () => {
+    const ch = new MessageChannel();
+    let taps = 0;
+    ch.port1.onmessage = (e) => {
+      if (e.data.ready) set('fallback', false, 'ready, tap it');
+      if (e.data.tap) set('fallback', true, 'taps ' + ++taps);
+    };
+    b.contentWindow.postMessage('init', '*', [ch.port2]);
+  });
+})();
+</script>
+</body>
+</html>
