@@ -1,5 +1,5 @@
 import type { EventEmitter } from 'node:events';
-import type { Capabilities, Codec, DialogInfo, DriverKind, KeyName, Modifiers, NavAction, PageState, TabInfo, Viewport } from '@aside-tether/protocol';
+import type { Capabilities, Codec, DialogInfo, DriverKind, KeyName, Modifiers, NavAction, PageState, ScreenshotClip, ScreenshotViewport, TabInfo, Viewport } from '@aside-tether/protocol';
 
 /** A captured frame, already decoded from base64. */
 export interface RawFrame {
@@ -8,6 +8,42 @@ export interface RawFrame {
   /** CSS viewport the frame represents (for input mapping on the phone). */
   viewport: { width: number; height: number };
   ts: number;
+}
+
+export interface ScreenshotOptions {
+  targetId?: string;
+  viewport: ScreenshotViewport;
+  clip?: ScreenshotClip;
+  fullPage?: boolean;
+}
+
+export interface CapturedScreenshot {
+  data: Buffer;
+  width: number;
+  height: number;
+  viewport: { width: number; height: number };
+  tabId: string;
+}
+
+const PNG_SIG = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+
+/** Read pixel dimensions from a PNG's IHDR chunk; falls back for non-PNG test buffers. */
+export function pngDimensions(buf: Buffer, fallback: { width: number; height: number }): { width: number; height: number } {
+  if (buf.length >= 24 && buf.subarray(0, 8).equals(PNG_SIG)) {
+    const width = buf.readUInt32BE(16);
+    const height = buf.readUInt32BE(20);
+    if (width > 0 && height > 0) return { width, height };
+  }
+  return fallback;
+}
+
+/** Convert a normalized clip (0..1) into CSS pixel coordinates inside `size`. */
+export function clipToCssRect(clip: ScreenshotClip, size: { width: number; height: number }): { x: number; y: number; width: number; height: number } {
+  const x = Math.max(0, Math.min(size.width - 1, Math.round(clip.x * size.width)));
+  const y = Math.max(0, Math.min(size.height - 1, Math.round(clip.y * size.height)));
+  const width = Math.max(1, Math.min(size.width - x, Math.round(clip.width * size.width)));
+  const height = Math.max(1, Math.min(size.height - y, Math.round(clip.height * size.height)));
+  return { x, y, width, height };
 }
 
 /** Input in remote CSS pixels (the hub de-normalises client coordinates). */
@@ -67,6 +103,7 @@ export interface BrowserDriver extends EventEmitter<DriverEvents> {
   input(ev: DriverInput): Promise<void>;
   navigate(action: NavAction, url?: string): Promise<PageState | null>;
   respondDialog(dialogId: string, accept: boolean, promptText?: string): Promise<void>;
+  captureScreenshot(opts: ScreenshotOptions): Promise<CapturedScreenshot>;
 }
 
 /** Turn what the user typed in the URL bar into a navigable URL. */

@@ -39,3 +39,19 @@ test('service worker never caches a failed or HTML response under /assets/', asy
   await dispatch('/');
   assert.deepEqual(puts, ['/assets/app-1.js', '/']);
 });
+
+test('service worker ignores /screenshots/ and /media/ requests', () => {
+  const listeners = new Map<string, (e: unknown) => void>();
+  runInNewContext(readFileSync(new URL('../public/sw.js', import.meta.url), 'utf8'), {
+    self: { addEventListener: (type: string, fn: (e: unknown) => void) => listeners.set(type, fn), skipWaiting: () => {}, clients: { claim: async () => {} } },
+    caches: { open: async () => ({ put: async () => {}, addAll: async () => {} }), match: async () => undefined },
+    fetch: async () => { throw new Error('should not intercept'); },
+    location: { origin: 'https://tether.test' },
+    URL,
+  });
+  for (const path of ['/screenshots/abc', '/media/s1/tmp/a.png']) {
+    let called = false;
+    listeners.get('fetch')!({ request: new Request('https://tether.test' + path), respondWith: () => { called = true; } });
+    assert.equal(called, false, `expected SW to ignore ${path}`);
+  }
+});

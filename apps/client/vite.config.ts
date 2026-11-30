@@ -9,7 +9,11 @@ export default defineConfig({
     // Reachable from the phone over the tailnet during development (http only: no PWA install).
     host: true,
     port: 5173,
-    proxy: { '/ws': { target: bridge, ws: true } },
+    proxy: {
+      '/ws': { target: bridge, ws: true },
+      '/media': { target: bridge },
+      '/screenshots': { target: bridge },
+    },
   },
   build: { target: 'es2022', sourcemap: true },
 });

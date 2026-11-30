@@ -1,7 +1,7 @@
 import { EventEmitter } from 'node:events';
 import { Codec, type Capabilities, type DialogInfo, type NavAction, type PageState, type TabInfo, type Viewport } from '@aside-tether/protocol';
 import { CdpConnection } from './cdp-client.ts';
-import { KEY_CODES, normalizeUrl, type BrowserDriver, type DriverEvents, type DriverInput, type RawFrame, type StreamOptions } from './driver.ts';
+import { KEY_CODES, clipToCssRect, normalizeUrl, pngDimensions, type BrowserDriver, type CapturedScreenshot, type DriverEvents, type DriverInput, type RawFrame, type ScreenshotOptions, type StreamOptions } from './driver.ts';
 import { FrameThrottle } from './frame-throttle.ts';
 import { DESKTOP_UA_RESET, mobileUaParams, needsMobileUa } from './mobile-ua.ts';
 
@@ -209,6 +209,106 @@ export class CdpDriver extends EventEmitter<DriverEvents> implements BrowserDriv
   async respondDialog(dialogId: string, accept: boolean, promptText?: string): Promise<void> {
     if (!this.cdp || this.openDialog?.id !== dialogId) return;
     await this.cdp.send('Page.handleJavaScriptDialog', { accept, promptText }, this.openDialog.sessionId);
+  }
+
+  async captureScreenshot(opts: ScreenshotOptions): Promise<CapturedScreenshot> {
+    const cdp = this.must();
+    const s = this.session;
+    const targetId = opts.targetId ?? s?.targetId;
+    if (!targetId) throw new Error('No active tab to capture');
+    const sameTab = !!s && s.targetId === targetId;
+
+    let sessionId: string;
+    let tempAttached = false;
+    if (sameTab) {
+      sessionId = s.sessionId;
+    } else {
+      const attached = await cdp.send<{ sessionId: string }>('Target.attachToTarget', { targetId, flatten: true });
+      sessionId = attached.sessionId;
+      tempAttached = true;
+      await Promise.all([cdp.send('Page.enable', {}, sessionId), cdp.send('Runtime.enable', {}, sessionId)]);
+    }
+
+    const send = <T = any>(method: string, params: object = {}) => cdp.send<T>(method, params, sessionId);
+    let toggledEmulation = false;
+    let stoppedCast = false;
+
+    try {
+      let captureVp: { width: number; height: number };
+      if (opts.viewport === 'desktop') {
+        if (sameTab) {
+          await send('Page.stopScreencast').catch(() => {});
+          stoppedCast = true;
+          await Promise.all([
+            send('Emulation.clearDeviceMetricsOverride'),
+            send('Emulation.setTouchEmulationEnabled', { enabled: false }),
+            ...(s.mobileUa ? [send('Emulation.setUserAgentOverride', DESKTOP_UA_RESET)] : []),
+          ]);
+          s.mobileUa = false;
+          toggledEmulation = true;
+          await send('Runtime.evaluate', {
+            expression: 'new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(() => r(true))))',
+            awaitPromise: true,
+          }).catch(() => {});
+        }
+        const metrics = await send<{
+          cssLayoutViewport?: { clientWidth: number; clientHeight: number };
+          layoutViewport?: { clientWidth: number; clientHeight: number };
+          cssContentSize?: { width: number; height: number };
+        }>('Page.getLayoutMetrics');
+        const lv = metrics.cssLayoutViewport ?? metrics.layoutViewport;
+        captureVp = {
+          width: Math.max(1, Math.round(lv?.clientWidth ?? 1440)),
+          height: Math.max(1, Math.round(lv?.clientHeight ?? 900)),
+        };
+      } else {
+        const phoneVp = s?.viewport ?? { width: 390, height: 844, dpr: 2, mobile: true };
+        captureVp = { width: phoneVp.width, height: phoneVp.height };
+        if (!sameTab) {
+          await send('Emulation.setDeviceMetricsOverride', {
+            width: phoneVp.width,
+            height: phoneVp.height,
+            deviceScaleFactor: phoneVp.dpr,
+            mobile: phoneVp.mobile,
+          });
+          toggledEmulation = true;
+          await send('Runtime.evaluate', {
+            expression: 'new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(() => r(true))))',
+            awaitPromise: true,
+          }).catch(() => {});
+        }
+      }
+
+      const params: Record<string, unknown> = { format: 'png' };
+      if (opts.fullPage) {
+        const metrics = await send<{ cssContentSize?: { width: number; height: number }; contentSize?: { width: number; height: number } }>('Page.getLayoutMetrics');
+        const cs = metrics.cssContentSize ?? metrics.contentSize ?? captureVp;
+        const fullW = Math.max(1, Math.min(8192, Math.round(cs.width)));
+        const fullH = Math.max(1, Math.min(16384, Math.round(cs.height)));
+        params.captureBeyondViewport = true;
+        if (opts.clip) {
+          params.clip = { ...clipToCssRect(opts.clip, { width: fullW, height: fullH }), scale: 1 };
+        } else {
+          params.clip = { x: 0, y: 0, width: fullW, height: fullH, scale: 1 };
+        }
+      } else if (opts.clip) {
+        params.clip = { ...clipToCssRect(opts.clip, captureVp), scale: 1 };
+      }
+
+      const res = await send<{ data: string }>('Page.captureScreenshot', params);
+      const data = Buffer.from(res.data, 'base64');
+      const fallback = opts.clip ? clipToCssRect(opts.clip, captureVp) : captureVp;
+      const { width, height } = pngDimensions(data, fallback);
+      return { data, width, height, viewport: captureVp, tabId: targetId };
+    } finally {
+      if (sameTab && this.session === s && this.cdp) {
+        if (toggledEmulation) await this.applyEmulation().catch(() => {});
+        if (stoppedCast) await this.restartScreencast().catch(() => {});
+      } else if (tempAttached && this.cdp) {
+        if (toggledEmulation) await cdp.send('Emulation.clearDeviceMetricsOverride', {}, sessionId).catch(() => {});
+        await cdp.send('Target.detachFromTarget', { sessionId }).catch(() => {});
+      }
+    }
   }
 
   // -------------------------------------------------------------------------

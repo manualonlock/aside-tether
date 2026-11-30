@@ -16,8 +16,9 @@ export function fakeRepl() {
   return {
     dir,
     asideBin,
-    command: (cmd: 'reset' | 'brick' | 'repeat-reset' | 'delete-helper' | 'dialog' | 'dialog-on-shot' | 'exit-on-list' | 'foreign-navigation' | 'navigate-eval-fails' | 'hang' | 'slow-shot') => writeFileSync(join(dir, 'control'), cmd),
+    command: (cmd: 'reset' | 'brick' | 'repeat-reset' | 'delete-helper' | 'dialog' | 'dialog-on-shot' | 'fail-shot' | 'exit-on-list' | 'foreign-navigation' | 'navigate-eval-fails' | 'hang' | 'slow-shot') => writeFileSync(join(dir, 'control'), cmd),
     count: (entry: string) => existsSync(trace) ? readFileSync(trace, 'utf8').split('\n').filter((line) => line === entry).length : 0,
+    lines: () => existsSync(trace) ? readFileSync(trace, 'utf8').split('\n').filter(Boolean) : [],
     cleanup: () => rmSync(dir, { recursive: true, force: true }),
   };
 }
