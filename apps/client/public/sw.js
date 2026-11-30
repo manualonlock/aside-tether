@@ -5,7 +5,7 @@ self.addEventListener('install', (e) => e.waitUntil(caches.open(CACHE).then((c) 
 self.addEventListener('activate', (e) => e.waitUntil(self.clients.claim()));
 self.addEventListener('fetch', (e) => {
   const url = new URL(e.request.url);
-  if (e.request.method !== 'GET' || url.origin !== location.origin || url.pathname === '/ws') return;
+  if (e.request.method !== 'GET' || url.origin !== location.origin || url.pathname === '/ws' || url.pathname.startsWith('/media/') || url.pathname.startsWith('/screenshots/')) return;
   // Network first, cache fallback: the bridge is the source of truth.
   e.respondWith(
     fetch(e.request)

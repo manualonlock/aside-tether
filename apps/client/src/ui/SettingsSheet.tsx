@@ -1,11 +1,14 @@
-import type { VideoCodec } from '@aside-tether/protocol';
+import type { ScreenshotViewport, VideoCodec } from '@aside-tether/protocol';
 import { useEffect, useRef, useState } from 'preact/hooks';
 import { closesOnRelease, pullOffset, shadeLeft } from '../state/dismiss-sheet.ts';
 import type { Sharpness, VideoSetting } from '../state/settings.ts';
 import type { Transport } from '../state/video.ts';
-import { IconClose, IconLock } from './icons.tsx';
+import { IconClose, IconDesktop, IconLock, IconPhone } from './icons.tsx';
 
 interface Props {
+  /** Whether the active tab can be screenshotted right now. */
+  canScreenshot: boolean;
+  onScreenshot: (viewport: ScreenshotViewport) => void;
   /** The Transport and Codec rows (unavailable options are disabled/locked with a hint). */
   video: VideoSetting;
   /** Live numbers of the stream ("H.264 · 15 fps · 55 ms · 714 kbit/s"); null when nothing streams. */
@@ -26,7 +29,7 @@ interface Props {
 const CLOSE_MS = 220;
 const reducedMotion = () => typeof matchMedia === 'function' && matchMedia('(prefers-reduced-motion: reduce)').matches;
 
-export function SettingsSheet({ video, stats, showFps, onVideoCodec, onVideoTransport, onShowFps, sharpness, dpr, onSharpness, onDismiss }: Props) {
+export function SettingsSheet({ canScreenshot, onScreenshot, video, stats, showFps, onVideoCodec, onVideoTransport, onShowFps, sharpness, dpr, onSharpness, onDismiss }: Props) {
   const sheetRef = useRef<HTMLElement>(null);
   const [closing, setClosing] = useState(false);
   /** Pulled down by this many px while the finger is on the handle; null = not dragging. */
@@ -54,7 +57,7 @@ export function SettingsSheet({ video, stats, showFps, onVideoCodec, onVideoTran
         class={`sheet settings slide${pull !== null ? ' dragging' : ''}`}
         style={transform && { transform }}
         role="dialog"
-        aria-label="Settings"
+        aria-label="Menu"
         onClick={(e) => e.stopPropagation()}
       >
         <div
@@ -88,9 +91,24 @@ export function SettingsSheet({ video, stats, showFps, onVideoCodec, onVideoTran
         >
           <span class="grip" aria-hidden="true" />
           <div class="sheet-head">
-            <h2>Settings</h2>
+            <h2>Menu</h2>
             <button class="icon" aria-label="Close" onClick={close}>
               <IconClose size={18} />
+            </button>
+          </div>
+        </div>
+        <div class="setting">
+          <span class="setting-label" id="set-screenshot">
+            Screenshot
+          </span>
+          <div class="shot-pick" role="group" aria-labelledby="set-screenshot">
+            <button type="button" class="shot-pick-btn" disabled={!canScreenshot} onClick={() => onScreenshot('phone')}>
+              <IconPhone size={18} />
+              <span>Phone</span>
+            </button>
+            <button type="button" class="shot-pick-btn" disabled={!canScreenshot} onClick={() => onScreenshot('desktop')}>
+              <IconDesktop size={18} />
+              <span>Desktop</span>
             </button>
           </div>
         </div>

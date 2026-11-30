@@ -260,6 +260,29 @@ export interface AgentEvent {
 
 export type NavAction = 'back' | 'forward' | 'reload' | 'stop' | 'goto';
 
+export type ScreenshotViewport = 'desktop' | 'phone';
+
+/** Normalized crop rectangle on the captured viewport (0..1 on each axis, top-left origin). */
+export interface ScreenshotClip {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+}
+
+export interface ScreenshotResult {
+  /** Ephemeral id on this bridge: fetch the PNG from `GET /screenshots/<id>` with the Bearer token. */
+  id: string;
+  mime: 'image/png';
+  /** Natural pixel dimensions of the PNG. */
+  width: number;
+  height: number;
+  /** CSS viewport the page was captured at. */
+  viewport: { width: number; height: number };
+  /** Tab that was captured. */
+  tabId: string;
+}
+
 export type KeyName =
   | 'Enter'
   | 'Backspace'
@@ -332,6 +355,15 @@ export interface RequestMap {
   'tabs.activate': [{ tabId: string }, { streamId: number | null; tabId?: string }];
   'tabs.create': [{ url?: string }, TabInfo];
   'tabs.close': [{ tabId: string }, {}];
+  /**
+   * Capture a lossless PNG of the streamed (or named) tab at full browser resolution.
+   * `desktop` temporarily switches the tab to desktop dimensions (removing phone site patches),
+   * captures, and always restores the phone viewport. Fetch the PNG from `GET /screenshots/<id>`.
+   */
+  'tab.screenshot': [
+    { targetId?: string; viewport: ScreenshotViewport; clip?: ScreenshotClip; fullPage?: boolean },
+    ScreenshotResult,
+  ];
   /**
    * New session (no sessionId) or follow-up. profileId/model/effort/speed only apply to new
    * sessions; skills and tabRefs are added to the prompt as context for any run.
@@ -471,6 +503,7 @@ const REQUEST_TYPES: ReadonlySet<string> = new Set<RequestType>([
   'tabs.activate',
   'tabs.create',
   'tabs.close',
+  'tab.screenshot',
   'agent.run',
   'agent.steer',
   'agent.queue',

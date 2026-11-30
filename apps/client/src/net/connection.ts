@@ -156,6 +156,13 @@ export class BridgeConnection {
     return p;
   }
 
+  /** Fetch a freshly captured lossless PNG from `GET /screenshots/<id>` with the token header. */
+  async fetchScreenshot(id: string): Promise<Blob> {
+    const r = await fetch(`/screenshots/${encodeURIComponent(id)}`, { headers: { Authorization: `Bearer ${this.token}` } });
+    if (!r.ok) throw new Error(`screenshot ${r.status}`);
+    return r.blob();
+  }
+
   // ---------------------------------------------------------------------------
 
   private open(): void {

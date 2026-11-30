@@ -16,7 +16,7 @@ import {
   type SuggestRow,
 } from '../state/url-bar.ts';
 import { preserveKeyboardFocus } from '../viewport/keyboard-toggle.ts';
-import { IconBack, IconClock, IconForward, IconKeyboard, IconReload, IconSettings, IconStar, IconTab } from './icons.tsx';
+import { IconBack, IconClock, IconForward, IconKeyboard, IconMore, IconReload, IconStar, IconTab } from './icons.tsx';
 
 /** Wait this long after a keystroke before asking the bridge, so fast typing sends one request. */
 const SUGGEST_DEBOUNCE_MS = 90;
@@ -209,8 +209,8 @@ export function TopBar({ page, tabCount, status, keyboardOpen, onNav, onTabs, on
       <button class="icon tabs" aria-label={`${tabCount} tabs`} onClick={onTabs}>
         <span>{tabCount}</span>
       </button>
-      <button class="icon" aria-label="Settings" onClick={onSettings}>
-        <IconSettings />
+      <button class="icon" aria-label="Menu" onClick={onSettings}>
+        <IconMore />
       </button>
       {navLoading(inFlight, page) && <div class="nav-progress" role="progressbar" aria-label="Loading page" />}
     </header>

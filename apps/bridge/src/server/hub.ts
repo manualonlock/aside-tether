@@ -10,6 +10,7 @@ import {
   type RequestParams,
   type RequestResult,
   type RequestType,
+  type ScreenshotClip,
   type ServerMessage,
   type TabInfo,
   type VideoCodec,
@@ -27,6 +28,7 @@ import { RequestError, type ClientSession, type RtcSlot } from './client-session
 import { H264Encoder, ffmpegHasH264, type EncodedUnit, type FrameEncoder } from './h264-encoder.ts';
 import { isTailnetIPv4, loadWeriftFactory, tailnetIPv4, type RtcFactory, type RtcPeerState } from './rtc-peer.ts';
 import { RtpClock, packetizeH264 } from './rtp-packetizer.ts';
+import { ScreenshotStore } from './screenshots.ts';
 
 type Handlers = { [T in RequestType]: (s: ClientSession, p: RequestParams<T>) => Promise<RequestResult<T>> };
 type ValidatedProfile = { profileId: string; order: number };
@@ -68,6 +70,7 @@ export class Hub {
   readonly agent: AsideAgent;
   readonly history: SessionHistory;
   readonly suggester: UrlSuggester;
+  readonly screenshots = new ScreenshotStore();
   private log: (m: string) => void;
   private driver: BrowserDriver | null = null;
   private driverStatus: 'connecting' | 'ready' | 'down' = 'connecting';
@@ -213,6 +216,7 @@ export class Hub {
     this.refreshDemand();
     this.syncAgentPoll();
     this.skills.stop();
+    this.screenshots.clear();
     for (const s of this.sessions) {
       this.closeRtc(s, 'shutdown');
       s.close('shutdown');
@@ -467,6 +471,25 @@ export class Hub {
         this.broadcast({ t: 'tabs.state', tabs });
       }
       return {};
+    },
+    'tab.screenshot': async (_s, p) => {
+      if (p.viewport !== 'desktop' && p.viewport !== 'phone') {
+        throw new RequestError('bad_request', 'viewport must be desktop or phone');
+      }
+      if (p.targetId !== undefined && (typeof p.targetId !== 'string' || !p.targetId.trim())) {
+        throw new RequestError('bad_request', 'targetId must be a non-empty string');
+      }
+      if (p.fullPage !== undefined && typeof p.fullPage !== 'boolean') {
+        throw new RequestError('bad_request', 'fullPage must be a boolean');
+      }
+      const clip = sanitizeClip(p.clip);
+      const d = this.mustDriver();
+      const targetId = p.targetId ?? this.streamTabId ?? undefined;
+      const shot = await d
+        .captureScreenshot({ targetId, viewport: p.viewport, clip, fullPage: p.fullPage })
+        .catch((e) => Promise.reject(targetId ? tabGone(e) : e));
+      const id = this.screenshots.put(shot.data);
+      return { id, mime: 'image/png', width: shot.width, height: shot.height, viewport: shot.viewport, tabId: shot.tabId };
     },
     'agent.run': async (_s, p) => {
       validatePrompt(p.prompt);
@@ -1260,4 +1283,24 @@ function sanitizeViewport(v: Viewport | undefined): Viewport {
     dpr: Math.min(3, Math.max(1, Number(v.dpr) || 2)),
     mobile: v.mobile !== false,
   };
+}
+
+function sanitizeClip(c: ScreenshotClip | undefined): ScreenshotClip | undefined {
+  if (c === undefined) return undefined;
+  if (
+    typeof c !== 'object' ||
+    c === null ||
+    !Number.isFinite(c.x) ||
+    !Number.isFinite(c.y) ||
+    !Number.isFinite(c.width) ||
+    !Number.isFinite(c.height)
+  ) {
+    throw new RequestError('bad_request', 'clip must have finite x, y, width, height');
+  }
+  const x = clamp01(c.x);
+  const y = clamp01(c.y);
+  const width = Math.min(1 - x, Math.max(0, c.width));
+  const height = Math.min(1 - y, Math.max(0, c.height));
+  if (width <= 0 || height <= 0) throw new RequestError('bad_request', 'clip width and height must be positive');
+  return { x, y, width, height };
 }

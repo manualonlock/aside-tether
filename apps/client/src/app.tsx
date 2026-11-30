@@ -1,4 +1,4 @@
-import type { AgentEvent, AgentSessionSummary, DialogInfo, DriverKind, PageState, TabInfo, VideoCodec, Viewport } from '@aside-tether/protocol';
+import type { AgentEvent, AgentSessionSummary, DialogInfo, DriverKind, PageState, ScreenshotViewport, TabInfo, VideoCodec, Viewport } from '@aside-tether/protocol';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'preact/hooks';
 import { BridgeConnection, connMessage, unauthorizedMessage, type ConnState } from './net/connection.ts';
 import { appendAgentEvent, applyAgentState, approvalBanner, approvalKey, type RunState } from './state/agent-events.ts';
@@ -13,6 +13,7 @@ import { afterActivate, applied, asking, autoStart, bump, choose, failed, initia
 import { ChatSheet } from './ui/ChatSheet.tsx';
 import { DialogModal } from './ui/DialogModal.tsx';
 import { PairScreen } from './ui/PairScreen.tsx';
+import { ScreenshotOverlay } from './ui/ScreenshotOverlay.tsx';
 import { SettingsSheet } from './ui/SettingsSheet.tsx';
 import { TabSheet } from './ui/TabSheet.tsx';
 import { TopBar } from './ui/TopBar.tsx';
@@ -117,6 +118,7 @@ function Remote({ token, onUnauthorized }: { token: string; onUnauthorized: (rea
   const [tabSheetMode, setTabSheetMode] = useState<TabSheetMode>('tabs');
   const [bookmarkMemory] = useState(() => new BookmarkMemory());
   const [showSettings, setShowSettings] = useState(false);
+  const [screenshotVp, setScreenshotVp] = useState<ScreenshotViewport | null>(null);
   const [showFps, setShowFps] = useState(loadShowFps);
   const [sharpness, setSharpness] = useState(loadSharpness);
   const sharpRef = useRef(sharpness);
@@ -567,6 +569,11 @@ function Remote({ token, onUnauthorized }: { token: string; onUnauthorized: (rea
       )}
       {showSettings && (
         <SettingsSheet
+          canScreenshot={conState === 'open' && driver.status === 'ready' && !!streamTab}
+          onScreenshot={(vp) => {
+            setShowSettings(false);
+            setScreenshotVp(vp);
+          }}
           video={videoSetting(driver.codecs, deviceH264, codec, driver.rtc, deviceDoesRtc(), videoPref.transport)}
           stats={streamStats(conState === 'open', streamTab, stats)}
           showFps={showFps}
@@ -577,6 +584,17 @@ function Remote({ token, onUnauthorized }: { token: string; onUnauthorized: (rea
           dpr={{ sharp: streamDpr('sharp', window.devicePixelRatio || 1), fast: streamDpr('fast', window.devicePixelRatio || 1) }}
           onSharpness={chooseSharpness}
           onDismiss={() => setShowSettings(false)}
+        />
+      )}
+      {screenshotVp && (
+        <ScreenshotOverlay
+          conn={conn}
+          initialViewport={screenshotVp}
+          tabId={streamTab}
+          pageUrl={page?.url}
+          pageTitle={page?.title}
+          onClose={() => setScreenshotVp(null)}
+          onNotify={notify}
         />
       )}
       {dialogs[0] && (

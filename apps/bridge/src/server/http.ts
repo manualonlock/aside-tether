@@ -31,6 +31,7 @@ export function createBridgeServer(hub: Hub, log: (m: string) => void): Server {
     try {
       if (req.url === '/healthz') return json(res, 200, { ok: true });
       if (req.url?.startsWith('/media/')) return serveMedia(hub, req, res);
+      if (req.url?.startsWith('/screenshots/')) return serveScreenshot(hub, req, res);
       serveStatic(hub.cfg.clientDist, req, res);
     } catch (e) {
       if (res.headersSent) return void res.destroy();
@@ -79,6 +80,26 @@ function serveMedia(hub: Hub, req: IncomingMessage, res: ServerResponse): void {
   if (!media) return json(res, 404, { error: 'not found' });
   res.writeHead(200, { 'Content-Type': media.mime, 'Cache-Control': 'private, max-age=86400', 'X-Content-Type-Options': 'nosniff' });
   pipeFile(media.path, res);
+}
+
+/** Ephemeral lossless PNG captured by `tab.screenshot`: `GET /screenshots/<id>` with Bearer token. */
+function serveScreenshot(hub: Hub, req: IncomingMessage, res: ServerResponse): void {
+  if (req.method !== 'GET' && req.method !== 'HEAD') return json(res, 405, { error: 'method not allowed' });
+  const auth = checkUpgrade(req, hub.cfg);
+  const bearer = /^Bearer (.+)$/.exec(req.headers.authorization ?? '')?.[1];
+  if (!auth.ok || !tokenMatches(bearer, hub.cfg.token)) return json(res, 401, { error: 'unauthorized' });
+  const parts = new URL(req.url ?? '/', 'http://x').pathname.split('/').slice(2).map(decodeURIComponent);
+  if (parts.length !== 1 || !parts[0]) return json(res, 404, { error: 'not found' });
+  const png = hub.screenshots?.get(parts[0]);
+  if (!png) return json(res, 404, { error: 'not found' });
+  res.writeHead(200, {
+    'Content-Type': 'image/png',
+    'Content-Length': String(png.length),
+    'Cache-Control': 'private, max-age=300',
+    'X-Content-Type-Options': 'nosniff',
+  });
+  if (req.method === 'HEAD') return void res.end();
+  res.end(png);
 }
 
 function serveStatic(root: string, req: IncomingMessage, res: ServerResponse): void {

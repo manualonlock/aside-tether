@@ -1,7 +1,7 @@
 import { EventEmitter } from 'node:events';
 import { Codec, type Capabilities, type DialogInfo, type NavAction, type PageState, type TabInfo, type Viewport } from '@aside-tether/protocol';
 import type { CastFrame, CdpFrames } from './cdp-frames.ts';
-import { KEY_CODES, normalizeUrl, type BrowserDriver, type DriverEvents, type DriverInput, type StreamOptions } from './driver.ts';
+import { KEY_CODES, clipToCssRect, normalizeUrl, pngDimensions, type BrowserDriver, type CapturedScreenshot, type DriverEvents, type DriverInput, type ScreenshotOptions, type StreamOptions } from './driver.ts';
 import { McpStdioClient } from './mcp-stdio.ts';
 import { needsMobileUa } from './mobile-ua.ts';
 import { loadSitePatches, matchSitePatch } from './site-patches.ts';
@@ -556,6 +556,124 @@ export class ReplDriver extends EventEmitter<DriverEvents> implements BrowserDri
     );
     this.announcedDialogs.delete(dialogId);
     this.emit('dialogClosed', dialogId);
+  }
+
+  async captureScreenshot(opts: ScreenshotOptions): Promise<CapturedScreenshot> {
+    const targetId = opts.targetId ?? this.stream?.tabId;
+    if (!targetId) throw new Error('No active tab to capture');
+    const sameTab = this.stream?.tabId === targetId;
+    const phoneVp = this.stream ? { width: this.stream.viewport.width, height: this.stream.viewport.height } : { width: 390, height: 844 };
+    const wantDesktop = opts.viewport === 'desktop';
+    const fullPage = !!opts.fullPage;
+    const normClip = opts.clip ?? null;
+
+    const code = `{
+      const tid = ${JSON.stringify(targetId)};
+      const sameTab = ${sameTab};
+      const phoneVp = ${JSON.stringify(phoneVp)};
+      const wantDesktop = ${wantDesktop};
+      const fullPage = ${fullPage};
+      const normClip = ${JSON.stringify(normClip)};
+      let pg = sameTab && __tether.pg && !__tether.pg.isClosed?.() ? __tether.pg : __tether.open.get(tid);
+      if (pg?.isClosed?.()) { __tether.open.delete(tid); pg = null; }
+      if (!pg) pg = await __tether.attach(tid);
+      if (__tether.hasDialog(pg)) throw new Error('Cannot take a screenshot while a browser dialog is open');
+      if (sameTab) {
+        await __tether.prepareViewport(pg, phoneVp);
+        await __tether.refreshPatch(pg);
+      }
+      const hadPatch = wantDesktop && pg === __tether.patchedPg;
+      let restoreVp = sameTab ? phoneVp : null;
+      if (!sameTab) {
+        try {
+          const cur = pg.viewportSize?.();
+          if (cur?.width && cur?.height) restoreVp = cur;
+        } catch {}
+        if (!restoreVp) {
+          try {
+            const m = await pg.evaluate(() => typeof window !== 'undefined' ? { width: Math.round(window.innerWidth), height: Math.round(window.innerHeight) } : null);
+            if (m?.width && m?.height) restoreVp = m;
+          } catch {}
+        }
+      }
+      let captureVp = phoneVp;
+      let changed = false;
+      try {
+        if (wantDesktop) {
+          let desktopVp = { width: 1440, height: 900 };
+          try {
+            const w = await chrome.windows?.getCurrent?.();
+            if (w && w.width >= 800 && w.height >= 500) {
+              desktopVp = { width: Math.min(2560, Math.round(w.width)), height: Math.max(640, Math.min(1600, Math.round(w.height - 90))) };
+            }
+          } catch {}
+          if (desktopVp.width === 1440 && desktopVp.height === 900) {
+            try {
+              const m = await pg.evaluate(() => typeof window !== 'undefined' ? { ow: window.outerWidth, oh: window.outerHeight } : null);
+              if (m && m.ow >= 800 && m.oh >= 500) {
+                desktopVp = { width: Math.min(2560, Math.round(m.ow)), height: Math.max(640, Math.min(1600, Math.round(m.oh - 90))) };
+              }
+            } catch {}
+          }
+          captureVp = desktopVp;
+          if (hadPatch) await __tether.removePatch(pg);
+          await pg.setViewportSize(desktopVp);
+          changed = true;
+          await Promise.race([
+            pg.evaluate(() => typeof requestAnimationFrame === 'function' ? new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r))) : undefined).catch(() => {}),
+            new Promise((r) => setTimeout(r, 400)),
+          ]);
+        } else if (!sameTab) {
+          await pg.setViewportSize(phoneVp);
+          changed = true;
+          await Promise.race([
+            pg.evaluate(() => typeof requestAnimationFrame === 'function' ? new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r))) : undefined).catch(() => {}),
+            new Promise((r) => setTimeout(r, 400)),
+          ]);
+        }
+        const shotOpts = { type: 'png', fullPage, timeout: 20000 };
+        if (normClip) {
+          let base = captureVp;
+          if (fullPage) {
+            try {
+              const doc = await pg.evaluate(() => typeof document !== 'undefined' && document.documentElement
+                ? { width: Math.max(1, Math.round(document.documentElement.scrollWidth)), height: Math.max(1, Math.round(document.documentElement.scrollHeight)) }
+                : null);
+              if (doc?.width && doc?.height) base = doc;
+            } catch {}
+          }
+          const x = Math.max(0, Math.min(base.width - 1, Math.round(normClip.x * base.width)));
+          const y = Math.max(0, Math.min(base.height - 1, Math.round(normClip.y * base.height)));
+          const width = Math.max(1, Math.min(base.width - x, Math.round(normClip.width * base.width)));
+          const height = Math.max(1, Math.min(base.height - y, Math.round(normClip.height * base.height)));
+          shotOpts.clip = { x, y, width, height };
+        }
+        const buf = await pg.screenshot(shotOpts);
+        console.log('${MARK}' + JSON.stringify({ tabId: tid, viewport: captureVp }));
+        console.log('${MARK}' + buf.toString('base64'));
+      } finally {
+        if (changed && restoreVp) {
+          try { await pg.setViewportSize(restoreVp); } catch {}
+        }
+        if (hadPatch) {
+          try { await __tether.applyPatch(pg); } catch {}
+        }
+      }
+    }`;
+
+    try {
+      const out = await this.queue.input(() => this.exec(code, 'Capture screenshot', 30_000));
+      const parts = marked(out);
+      const meta = JSON.parse(parts[0] ?? '{}') as { tabId: string; viewport: { width: number; height: number } };
+      const b64 = parts[1];
+      if (!b64) throw new Error('Screenshot returned no image data');
+      const data = Buffer.from(b64, 'base64');
+      const fallback = normClip ? clipToCssRect(normClip, meta.viewport) : meta.viewport;
+      const { width, height } = pngDimensions(data, fallback);
+      return { data, width, height, viewport: meta.viewport, tabId: meta.tabId || targetId };
+    } finally {
+      if (wantDesktop && sameTab && this.stream && this.frames) this.followCast();
+    }
   }
 
   // -------------------------------------------------------------------------

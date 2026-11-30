@@ -128,3 +128,39 @@ export const IconHome = (p: P) => (
     <path d="M6.5 9.5v9a1.5 1.5 0 0 0 1.5 1.5h8a1.5 1.5 0 0 0 1.5-1.5v-9" />
   </Svg>
 );
+
+export const IconMore = (p: P) => (
+  <Svg {...p}>
+    <circle cx="5.5" cy="12" r="1.25" fill="currentColor" stroke="none" />
+    <circle cx="12" cy="12" r="1.25" fill="currentColor" stroke="none" />
+    <circle cx="18.5" cy="12" r="1.25" fill="currentColor" stroke="none" />
+  </Svg>
+);
+
+export const IconPhone = (p: P) => (
+  <Svg {...p}>
+    <rect x="7" y="3" width="10" height="18" rx="2.5" />
+    <path d="M11 17.5h2" />
+  </Svg>
+);
+
+export const IconDesktop = (p: P) => (
+  <Svg {...p}>
+    <rect x="3" y="4.5" width="18" height="12.5" rx="2" />
+    <path d="M8.5 20h7M12 17v3" />
+  </Svg>
+);
+
+export const IconShare = (p: P) => (
+  <Svg {...p}>
+    <path d="M12 4v11M8 8l4-4 4 4" />
+    <path d="M5 13.5v4.5a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2v-4.5" />
+  </Svg>
+);
+
+export const IconDownload = (p: P) => (
+  <Svg {...p}>
+    <path d="M12 4v11M8 11l4 4 4-4" />
+    <path d="M5 18.5h14" />
+  </Svg>
+);

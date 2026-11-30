@@ -27,6 +27,7 @@ let context = newIsolate();
 let broken = false;
 let resetAfterSetup = false;
 let dialogOnShot = false;
+let failShot = false;
 let slowShotMs = 0;
 
 function newIsolate() {
@@ -43,11 +44,16 @@ function newIsolate() {
     async setViewportSize(size) {
       if (this.pending) throw new Error('page.setViewportSize timed out');
       this.size = size;
+      trace(`viewport ${this.targetId} ${size.width}x${size.height}`);
     },
-    async screenshot() {
+    async screenshot(opts = {}) {
       if (dialogOnShot) {
         dialogOnShot = false;
         openDialog(this);
+      }
+      if (failShot) {
+        failShot = false;
+        throw new Error('page.screenshot synthetic failure');
       }
       if (this.pending) throw new Error('page.screenshot timed out');
       // The picture shows the size the page had when the shot started.
@@ -57,6 +63,10 @@ function newIsolate() {
         slowShotMs = 0;
         trace('slow shot ' + size);
         await sleep(ms);
+      }
+      if (opts?.type === 'png') {
+        const clip = opts.clip ? `${opts.clip.x},${opts.clip.y},${opts.clip.width}x${opts.clip.height}` : 'none';
+        trace(`png ${this.targetId} ${size} full=${!!opts.fullPage} clip=${clip}`);
       }
       trace('picture ' + this.targetId);
       return Buffer.from(`${this.targetId} ${size}`);
@@ -125,6 +135,7 @@ for await (const line of createInterface({ input: process.stdin })) {
       if (command === 'repeat-reset') resetAfterSetup = true;
       if (command === 'dialog') openDialog(context.__tether.pg);
       if (command === 'dialog-on-shot') dialogOnShot = true;
+      if (command === 'fail-shot') failShot = true;
       if (command === 'slow-shot') slowShotMs = 300;
       const current = tabs.find((tab) => tab.targetId === context.__tether?.pg?.targetId);
       // The streamed tab opens a site with its own global `navigation`, one history entry behind it.
