@@ -13,7 +13,7 @@ function page(html: string) {
   const w = parseHTML(html);
   const g = globalThis as Record<string, unknown>;
   const saved = { window: g.window, document: g.document, location: g.location, MutationObserver: g.MutationObserver };
-  const win = { scrollX: 0, scrollY: 0 } as Record<string, unknown>;
+  const win = { scrollX: 0, scrollY: 0 } as Record<string, unknown> & { getComputedStyle?: (el: { id?: string }) => { display: string } };
   Object.assign(g, { window: win, document: w.document, location: { href: 'https://site.test/a' }, MutationObserver: w.MutationObserver });
   const take = (arg: { ack: number; snap?: boolean }) => JSON.parse(tetherDomTake(arg));
   return { doc: w.document as unknown as { getElementById(id: string): { setAttribute(k: string, v: string): void } | null }, win, take, restore: () => Object.assign(g, saved) };
@@ -84,6 +84,41 @@ test('M16 helper: nothing changed is "none"; an attribute change is a patch; a s
     const fresh = p.take({ ack: again.rev + 1 });
     assert.equal(fresh.k, 'snap');
     assert.notEqual(fresh.doc, s.doc);
+  } finally {
+    p.restore();
+  }
+});
+
+test('M16 helper: extension UI is left out; top-level elements the laptop hides carry data-tether-hidden', () => {
+  const p = page(`<!doctype html><html><head></head><body>
+    <div id="banner">cookies</div><main id="main">page</main>
+    <img id="ext-img" src="chrome-extension://abc/icon.png"><deepl-input-controller id="deepl"></deepl-input-controller>
+  </body></html>`);
+  try {
+    const sr = p.doc.getElementById('deepl') as unknown as { attachShadow(o: object): { appendChild(n: unknown): void } };
+    const link = (p.doc as unknown as { createElement(t: string): { setAttribute(k: string, v: string): void } }).createElement('link');
+    link.setAttribute('rel', 'stylesheet');
+    link.setAttribute('href', 'chrome-extension://cofd/build/content.css');
+    sr.attachShadow({ mode: 'open' }).appendChild(link);
+    // An extension's cookie-banner CSS: the page cannot see the rule, only its effect.
+    const hiddenIds = new Set(['banner']);
+    p.win.getComputedStyle = (el: { id?: string }) => ({ display: hiddenIds.has(el.id ?? '') ? 'none' : 'block' });
+    const s = p.take({ ack: -1 });
+    const nodes = all(s.root);
+    assert.ok(!nodes.some((n) => n.a?.id === 'ext-img' || n.a?.id === 'deepl'), 'extension UI is not mirrored');
+    const banner = nodes.find((n) => n.a?.id === 'banner')!;
+    assert.equal(banner.a!['data-tether-hidden'], '');
+    assert.equal(nodes.find((n) => n.a?.id === 'main')!.a!['data-tether-hidden'], undefined);
+    // The laptop shows the banner again, and hides the main part: one attribute op each.
+    hiddenIds.clear();
+    hiddenIds.add('main');
+    const patch = p.take({ ack: s.rev });
+    const mainId = nodes.find((n) => n.a?.id === 'main')!.i;
+    assert.deepEqual(patch.ops, [
+      { o: 'attr', i: banner.i, k: 'data-tether-hidden', v: null },
+      { o: 'attr', i: mainId, k: 'data-tether-hidden', v: '' },
+    ]);
+    assert.equal(p.take({ ack: patch.rev }).k, 'none', 'reported once');
   } finally {
     p.restore();
   }

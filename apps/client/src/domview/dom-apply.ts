@@ -11,13 +11,14 @@ import { BOX_TAGS, allowElement, parseTag, safeAttr, sanitizeCss } from './sanit
 
 /** Marks the mirror's own nodes (adopted styles, placeholders): never part of the page. */
 export const OWN = 'data-tether';
-/** Placeholder look for canvas, video, iframe…, and for images the bridge could not offer. */
+/** Placeholder look for canvas, video, iframe…, images the bridge could not offer, and what the laptop does not display. */
 export const BASE_CSS = `
 [data-tether-box]{display:inline-flex;align-items:center;justify-content:center;box-sizing:border-box;max-width:100%;
   background:repeating-linear-gradient(135deg,#eef0f3 0 10px,#e3e6eb 10px 20px);color:#5b6472;font:12px/1.3 system-ui,sans-serif;
   border-radius:6px;overflow:hidden;vertical-align:middle;cursor:pointer}
 [data-tether-box]::after{content:attr(data-tether-box) " — tap for picture";padding:4px 8px}
 img[data-tether-placeholder]{background:#e3e6eb}
+[data-tether-hidden]{display:none!important}
 `;
 
 export interface ApplyResult {

@@ -191,3 +191,12 @@ test('M16 a snapshot replaces what was shown; clear() empties the mirror', () =>
   assert.equal(m.docId, null);
   assert.equal(doc.documentElement.childNodes.length, 0);
 });
+
+test('M16 what the laptop does not display stays hidden in the mirror', () => {
+  const { doc, m } = mirror();
+  m.load(snapshot([{ i: 140, n: 'div', a: { id: 'onetrust-consent-sdk', 'data-tether-hidden': '' } }]));
+  assert.equal((m.node(140) as Element).hasAttribute('data-tether-hidden'), true);
+  assert.match(doc.documentElement.lastElementChild!.textContent!, /\[data-tether-hidden\]\{display:none!important\}/);
+  m.apply({ doc: 1, ops: [{ o: 'attr', i: 140, k: 'data-tether-hidden', v: null }] });
+  assert.equal((m.node(140) as Element).hasAttribute('data-tether-hidden'), false);
+});

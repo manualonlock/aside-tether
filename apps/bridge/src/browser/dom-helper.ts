@@ -16,6 +16,12 @@
  *   {k:'patch', doc, rev, ops}                             delta on top of rev - 1 (DomPatch)
  *   {k:'none', doc, rev}                                   nothing changed
  * Any doubt (no state, another document, `snap`, `ack` that is not the last rev) gives a snapshot.
+ *
+ * Browser extensions change pages in ways the page cannot see: their UI (a host whose shadow root
+ * loads `chrome-extension://` styles, or any element pointing at an extension URL) is left out, and
+ * their CSS (a cookie-banner blocker hiding `#onetrust-consent-sdk`) is invisible to styleSheets.
+ * So the children of `<html>` and `<body>` carry `data-tether-hidden` while the laptop does not
+ * display them, re-checked on every take.
  */
 
 // The helper runs in a browser page; the bridge only type-checks against Node's globals.
@@ -62,6 +68,7 @@ export function tetherDomTake(arg: DomTakeArg): string {
       styles: new Set(),
       shadows: new Set(),
       hosts: new Set(),
+      hidden: new WeakMap(),
       sig: new WeakMap(),
       adopted: '',
       scroll: null,
@@ -106,6 +113,35 @@ export function tetherDomTake(arg: DomTakeArg): string {
     return ln.toLowerCase();
   };
   const hidden = (el: any): boolean => el.localName === 'input' && String(el.type).toLowerCase() === 'hidden';
+  const EXT = /(?:chrome|moz|safari-web)-extension:\/\//i;
+  /** Extension UI: an element pointing at an extension URL, or a shadow root styled from one. */
+  const extension = (el: any): boolean => {
+    for (const at of el.attributes) if (EXT.test(at.value)) return true;
+    const sr = el.shadowRoot;
+    if (!sr) return false;
+    try {
+      for (const x of sr.querySelectorAll('link[href], style')) if (EXT.test(x.localName === 'link' ? x.getAttribute('href') : x.textContent)) return true;
+      for (const sh of sr.adoptedStyleSheets ?? []) {
+        let n = 0;
+        for (const r of sh.cssRules) {
+          if (EXT.test(r.cssText)) return true;
+          if (++n > 50) break;
+        }
+      }
+    } catch {}
+    return false;
+  };
+  const TOP_SKIP = new Set(['head', 'body', 'style', 'link', 'meta', 'title', 'base']);
+  /** A child of <html> or <body> the laptop does not display (also when an extension's CSS hides it). */
+  const topHidden = (el: any): boolean | null => {
+    const p = el.parentNode;
+    if ((p !== document.body && p !== document.documentElement) || TOP_SKIP.has(String(el.localName).toLowerCase())) return null;
+    try {
+      return W.getComputedStyle(el).display === 'none';
+    } catch {
+      return false;
+    }
+  };
   const secret = (el: any): boolean => el.localName === 'input' && String(el.type).toLowerCase() === 'password';
   const sheetText = (sheet: any): string | null => {
     try {
@@ -184,12 +220,17 @@ export function tetherDomTake(arg: DomTakeArg): string {
     }
     if (n.nodeType !== 1) return null;
     const ln = String(n.localName).toLowerCase();
-    if (SKIP.has(ln) || hidden(n)) return null;
+    if (SKIP.has(ln) || hidden(n) || extension(n)) return null;
     S.sent.set(n, gen);
     S.removed.delete(n);
     const out: any = { i: idOf(n), n: nameOf(n) };
     const a = attrsOf(n);
     if (a) out.a = a;
+    const off = topHidden(n);
+    if (off !== null) {
+      S.hidden.set(n, off);
+      if (off) out.a = { ...out.a, 'data-tether-hidden': '' };
+    }
     if (BOX.has(ln)) {
       const r = n.getBoundingClientRect();
       out.box = [Math.round(r.width), Math.round(r.height)];
@@ -238,7 +279,7 @@ export function tetherDomTake(arg: DomTakeArg): string {
   const kidsOp = (p: any) => {
     const ids: number[] = [];
     const add: any[] = [];
-    if (p.nodeType === 1 && p.shadowRoot) {
+    if (p.nodeType === 1 && p.shadowRoot && !extension(p)) {
       const sr = p.shadowRoot;
       if (has(sr)) ids.push(idOf(sr));
       else {
@@ -276,7 +317,18 @@ export function tetherDomTake(arg: DomTakeArg): string {
     if (!h.isConnected) S.hosts.delete(h);
     else if (h.shadowRoot) {
       S.hosts.delete(h);
-      if (has(h)) kidsOp(h);
+      if (has(h) && !extension(h)) kidsOp(h);
+    }
+  }
+  // Children of <html> and <body> shown or hidden on the laptop since the last take.
+  for (const parent of [document.documentElement, document.body]) {
+    if (!parent) continue;
+    for (let el = parent.firstElementChild; el; el = el.nextElementSibling) {
+      if (!has(el)) continue;
+      const off = topHidden(el);
+      if (off === null || off === !!S.hidden.get(el)) continue;
+      S.hidden.set(el, off);
+      ops.push({ o: 'attr', i: idOf(el), k: 'data-tether-hidden', v: off ? '' : null });
     }
   }
   for (const [el, names] of S.attrs) {
