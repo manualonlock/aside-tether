@@ -566,6 +566,21 @@ a.pill { text-decoration: none; }
   /* Bottom sheets (tabs, menu): centred, not wall to wall, and allowed most of the short height. */
   .scrim { justify-content: center; }
   .sheet { width: min(100%, 560px); max-height: 92dvh; }
+
+  /* Screenshot: the picture takes the full height on the left, the controls stack in a column on the right. */
+  .shot-overlay {
+    grid-template-columns: minmax(0, 1fr) calc(min(320px, 42vw) + env(safe-area-inset-right));
+    grid-template-rows: auto minmax(0, 1fr);
+    grid-template-areas: 'stage head' 'stage foot';
+  }
+  .shot-stage { grid-area: stage; padding: 10px 10px calc(10px + env(safe-area-inset-bottom)) calc(10px + env(safe-area-inset-left)); }
+  .shot-stage.full { padding: 0 10px 0 calc(10px + env(safe-area-inset-left)); }
+  .shot-head, .shot-foot { background: rgb(18 22 30 / 0.92); border-left: 1px solid rgb(255 255 255 / 0.1); }
+  .shot-head { grid-area: head; grid-template-columns: 40px 1fr; padding: 8px calc(12px + env(safe-area-inset-right)) 4px 10px; }
+  .shot-vp { width: 100%; }
+  .shot-dims { grid-column: 1 / -1; text-align: center; }
+  .shot-foot { grid-area: foot; align-content: end; border-top: 0; padding: 10px calc(12px + env(safe-area-inset-right)) calc(12px + env(safe-area-inset-bottom)) 12px; }
+  .shot-bar { flex-wrap: wrap; }
 }
 @media (orientation: landscape) and (max-height: 330px) {
   .topbar:not(.editing) { gap: 0; padding-top: 4px; }
