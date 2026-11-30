@@ -31,9 +31,13 @@ test('M16 URLs: only capability URLs, data: images and fonts, and fragments', ()
 });
 
 test('M16 attributes: no handlers, no navigation, no foreign URLs', () => {
-  for (const name of ['onclick', 'ONERROR', 'onLoad', 'formaction', 'action', 'target', 'srcdoc', 'http-equiv', 'xmlns', 'xmlns:xlink', 'integrity', 'nonce', 'ping', 'autofocus', 'contenteditable', 'bad name', 'a"b']) {
+  for (const name of ['onclick', 'ONERROR', 'onLoad', 'formaction', 'action', 'target', 'srcdoc', 'http-equiv', 'xmlns', 'xmlns:xlink', 'integrity', 'nonce', 'ping', 'autofocus', 'bad name', 'a"b']) {
     assert.equal(safeAttr('div', name, 'x'), null, name);
   }
+  // The mirror is never editable; what the page makes editable is kept under the mirror's own names.
+  assert.deepEqual(safeAttr('div', 'contenteditable', 'true'), { ns: null, name: 'data-tether-editable', value: 'true' });
+  assert.deepEqual(safeAttr('input', 'readonly', ''), { ns: null, name: 'data-tether-readonly', value: '' });
+  assert.deepEqual(safeAttr('div', 'readonly', ''), { ns: null, name: 'readonly', value: '' });
   assert.equal(safeAttr('a', 'href', '/res/k/1'), null, 'links are inert');
   assert.equal(safeAttr('svg:a', 'href', '#x'), null);
   assert.equal(safeAttr('img', 'src', 'javascript:alert(1)'), null);

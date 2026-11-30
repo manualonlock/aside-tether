@@ -22,6 +22,11 @@
  * their CSS (a cookie-banner blocker hiding `#onetrust-consent-sdk`) is invisible to styleSheets.
  * So the children of `<html>` and `<body>` carry `data-tether-hidden` while the laptop does not
  * display them, re-checked on every take.
+ *
+ * Phase 2 (interaction): the state keeps id -> node (`byId`, weak) for `tetherDomTap` and
+ * `tetherDomScroll`, which run the same way. Element scroll is tracked through a capture `scroll`
+ * listener plus a poll of the elements known to scroll; form state that has no attribute (value,
+ * checked, selected) and the focused element travel as `prop` ops.
  */
 
 // The helper runs in a browser page; the bridge only type-checks against Node's globals.
@@ -47,13 +52,15 @@ export function tetherDomTake(arg: DomTakeArg): string {
   const t0 = performance.now();
 
   // The state outlives a bridge restart (it lives on the page's window): a helper whose state
-  // shape changed must not reuse an older one. Bump STATE on every such change.
-  const STATE = 2;
+  // shape changed must not reuse an older one. Bump STATE on every such change (3: Phase 2's
+  // byId, scrollers, props and focus).
+  const STATE = 3;
   let S = W.__tetherDom;
   let snap = !!arg.snap || typeof arg.ack !== 'number';
   if (!S || S.v !== STATE || S.d !== document) {
     try {
       S?.mo?.disconnect();
+      S?.d?.removeEventListener('scroll', S.onScroll, true);
     } catch {}
     S = W.__tetherDom = {
       v: STATE,
@@ -76,7 +83,23 @@ export function tetherDomTake(arg: DomTakeArg): string {
       adopted: '',
       scroll: null,
       mo: null,
+      // Phase 2: id -> WeakRef(element or shadow root) for taps and scrolls (rebuilt by each snapshot).
+      byId: new Map(),
+      pruneAt: 20000,
+      // Elements that scrolled (listener) or were scrolled at a snapshot, and what the phone has.
+      scrollers: new Set(),
+      spos: new WeakMap(),
+      // Form state the phone has (a signature per control) and the element it shows focused.
+      props: new WeakMap(),
+      focus: null,
     };
+    S.onScroll = (e: any) => {
+      const t = e.target;
+      if (t?.nodeType === 1 && t !== document.documentElement && t !== document.scrollingElement && S.scrollers.size < 2000) S.scrollers.add(t);
+    };
+    try {
+      document.addEventListener('scroll', S.onScroll, { capture: true, passive: true });
+    } catch {}
     S.onRecs = (recs: any[]) => {
       for (const r of recs) {
         if (r.type === 'childList') {
@@ -103,11 +126,19 @@ export function tetherDomTake(arg: DomTakeArg): string {
     if (!i) S.ids.set(n, (i = S.next++));
     return i;
   };
+  /** An element or shadow root a tap or scroll may name later. */
+  const reg = (n: any): number => {
+    const i = idOf(n);
+    S.byId.set(i, new WeakRef(n));
+    return i;
+  };
   /** Sent in an earlier take and not detached since (the phone has it as it is). */
   const has = (n: any): boolean => {
     const g = S.sent.get(n);
     return g !== undefined && g < gen && !S.removed.has(n);
   };
+  /** Sent in this take or an earlier one, and not detached since. */
+  const known = (n: any): boolean => S.sent.get(n) !== undefined && !S.removed.has(n);
   const connected = (n: any): boolean => (n.nodeType === 11 ? !!n.host?.isConnected : n.isConnected);
   const nameOf = (el: any): string => {
     const ln = String(el.localName);
@@ -146,6 +177,39 @@ export function tetherDomTake(arg: DomTakeArg): string {
     }
   };
   const secret = (el: any): boolean => el.localName === 'input' && String(el.type).toLowerCase() === 'password';
+  /** The focused element, inside open shadow roots too; null when nothing (or the body) has focus. */
+  const deepActive = (): any => {
+    let a = document.activeElement;
+    for (let k = 0; a?.shadowRoot?.activeElement && k < 32; k++) a = a.shadowRoot.activeElement;
+    return a && a !== document.body && a !== document.documentElement ? a : null;
+  };
+  const active = deepActive();
+  /** Form state of a control, without focus (never a password's value). */
+  const formProps = (el: any): any => {
+    const ln = String(el.localName).toLowerCase();
+    if (ln === 'select') {
+      const sel: number[] = [];
+      const opts = el.options ?? [];
+      for (let k = 0; k < opts.length && sel.length < 64; k++) if (opts[k].selected) sel.push(k);
+      return { selected: sel };
+    }
+    const type = String(el.type).toLowerCase();
+    if (ln === 'input' && (type === 'checkbox' || type === 'radio')) return { checked: !!el.checked };
+    if (secret(el)) return {};
+    return { value: String(el.value ?? '') };
+  };
+  const SCROLL_SKIP = (el: any) => el === document.documentElement || el === document.scrollingElement;
+  /** Element scroll positions found while serialising (a snapshot's `scrolls`, or ops after a patch's kids). */
+  const scrolled: any[] = [];
+  const noteScroll = (el: any, i: number) => {
+    if (!el.firstElementChild || SCROLL_SKIP(el)) return;
+    const x = Math.round(el.scrollLeft || 0);
+    const y = Math.round(el.scrollTop || 0);
+    if (!x && !y && !S.scrollers.has(el)) return;
+    S.scrollers.add(el);
+    S.spos.set(el, x + ',' + y);
+    if (x || y) scrolled.push({ i, x, y });
+  };
   const sheetText = (sheet: any): string | null => {
     try {
       let s = '';
@@ -199,8 +263,10 @@ export function tetherDomTake(arg: DomTakeArg): string {
     S.sig.set(sr, adoptedSig(sr));
     try {
       S.mo.observe(sr, OBSERVE);
+      // Scroll events do not leave a shadow root.
+      sr.addEventListener('scroll', S.onScroll, { capture: true, passive: true });
     } catch {}
-    const out: any = { i: idOf(sr), n: '#shadow' };
+    const out: any = { i: reg(sr), n: '#shadow' };
     const css = adoptedOf(sr).join('\n');
     if (css) out.v = css;
     const c = kidsOf(sr);
@@ -226,7 +292,7 @@ export function tetherDomTake(arg: DomTakeArg): string {
     if (SKIP.has(ln) || hidden(n) || extension(n)) return null;
     S.sent.set(n, gen);
     S.removed.delete(n);
-    const out: any = { i: idOf(n), n: nameOf(n) };
+    const out: any = { i: reg(n), n: nameOf(n) };
     const a = attrsOf(n);
     if (a) out.a = a;
     const off = topHidden(n);
@@ -244,14 +310,20 @@ export function tetherDomTake(arg: DomTakeArg): string {
       out.v = styleText(n);
       return out;
     }
-    if ((ln === 'input' || ln === 'textarea' || ln === 'select') && !secret(n)) {
-      if (n.type === 'checkbox' || n.type === 'radio') out.p = { checked: !!n.checked };
-      else if (n.value) out.p = { value: String(n.value) };
+    if (ln === 'input' || ln === 'textarea' || ln === 'select') {
+      const fp = formProps(n);
+      S.props.set(n, JSON.stringify(fp));
+      if (fp.checked !== undefined || fp.value || fp.selected?.length) out.p = fp;
+    }
+    if (n === active) {
+      out.p = { ...out.p, focus: true };
+      S.focus = n;
     }
     const c = kidsOf(n);
     if (n.shadowRoot) c.unshift(serShadow(n.shadowRoot));
     else if (ln.includes('-') && S.hosts.size < 5000) S.hosts.add(n); // may attach a shadow root when it upgrades
     if (c.length) out.c = c;
+    noteScroll(n, out.i);
     return out;
   };
 
@@ -272,10 +344,23 @@ export function tetherDomTake(arg: DomTakeArg): string {
     S.hosts.clear();
     S.rev++;
     S.scroll = scroll;
+    S.byId = new Map();
+    S.focus = null;
     const root = ser(document.documentElement);
     S.adopted = adoptedSig(document);
     const styles = adoptedOf(document);
-    return JSON.stringify({ k: 'snap', doc: S.doc, rev: S.rev, url: location.href, base: document.baseURI, root, styles, scroll, ms: Math.round(performance.now() - t0) });
+    const out: any = { k: 'snap', doc: S.doc, rev: S.rev, url: location.href, base: document.baseURI, root, styles, scroll };
+    if (scrolled.length) out.scrolls = scrolled;
+    out.ms = Math.round(performance.now() - t0);
+    return JSON.stringify(out);
+  }
+  // Ids of nodes that left the page pile up between snapshots: drop the dead ones now and then.
+  if (S.byId.size > S.pruneAt) {
+    for (const [k, w] of S.byId) {
+      const n = w.deref();
+      if (!n || !connected(n)) S.byId.delete(k);
+    }
+    S.pruneAt = Math.max(20000, S.byId.size * 2);
   }
 
   const ops: any[] = [];
@@ -369,10 +454,176 @@ export function tetherDomTake(arg: DomTakeArg): string {
     ops.push({ o: 'styles', v: adoptedOf(document) });
   }
   clearDirty();
+  // Form state has no mutation records (typing, a click on a checkbox, a script setting .value):
+  // compare every control the phone has with what it was sent.
+  const roots: any[] = [document];
+  for (const sr of S.shadows) roots.push(sr);
+  let seen = 0;
+  for (const r of roots) {
+    let list: any;
+    try {
+      list = r.querySelectorAll('input, textarea, select');
+    } catch {
+      continue;
+    }
+    for (const el of list) {
+      if (++seen > 3000) break;
+      if (!known(el)) continue;
+      const fp = formProps(el);
+      const sig = JSON.stringify(fp);
+      if (sig === S.props.get(el)) continue;
+      S.props.set(el, sig);
+      ops.push({ o: 'prop', i: idOf(el), p: fp });
+    }
+  }
+  // Focus moved on the laptop (a tap, Tab, the page itself).
+  const f = active && known(active) ? active : null;
+  if (f !== S.focus) {
+    if (S.focus && known(S.focus) && connected(S.focus)) ops.push({ o: 'prop', i: idOf(S.focus), p: { focus: false } });
+    if (f) ops.push({ o: 'prop', i: idOf(f), p: { focus: true } });
+    S.focus = f;
+  }
   const moved = !S.scroll || S.scroll.x !== scroll.x || S.scroll.y !== scroll.y;
   S.scroll = scroll;
   if (moved) ops.push({ o: 'scroll', i: 0, x: scroll.x, y: scroll.y });
+  // Element scroll: subtrees sent in this take, then every element known to scroll.
+  for (const sc of scrolled) ops.push({ o: 'scroll', i: sc.i, x: sc.x, y: sc.y });
+  for (const el of S.scrollers) {
+    if (!el.isConnected) {
+      S.scrollers.delete(el);
+      continue;
+    }
+    if (!has(el)) continue;
+    const x = Math.round(el.scrollLeft || 0);
+    const y = Math.round(el.scrollTop || 0);
+    const key = x + ',' + y;
+    if (S.spos.get(el) === key) continue;
+    S.spos.set(el, key);
+    ops.push({ o: 'scroll', i: idOf(el), x, y });
+  }
   if (!ops.length) return JSON.stringify({ k: 'none', doc: S.doc, rev: S.rev });
   S.rev++;
   return JSON.stringify({ k: 'patch', doc: S.doc, rev: S.rev, ops, ms: Math.round(performance.now() - t0) });
+}
+
+export interface DomTapArg {
+  doc: number;
+  node: number;
+  /** Where on the node, as fractions of its box (0..1). */
+  fx: number;
+  fy: number;
+  /** The node's text as the phone shows it (protocol `domTextKey`); missing: not checked. */
+  text?: string;
+}
+
+/** Where to click (viewport CSS px), or why not. */
+export type DomTapPlace = { ok: true; x: number; y: number } | { ok: false; why: 'stale' | 'gone' | 'changed' | 'covered' };
+
+/**
+ * HTML mode: find the point to click for a phone tap, in the page (like `tetherDomTake`, it runs
+ * through `pg.evaluate` and must stay self-contained). Checked when the click is about to happen,
+ * not when the tap arrived: the document is the one the phone mirrors, the node is still on the page
+ * and the phone has it as it is, its text is what the phone showed (a virtual list may have reused
+ * the node for another row), and at the point the laptop would click there is the node or one of
+ * its descendants (no overlay on top). The node is scrolled into view only when the point is not.
+ */
+export function tetherDomTap(arg: DomTapArg): DomTapPlace {
+  const S = window.__tetherDom;
+  if (!S || S.d !== document || S.doc !== arg.doc) return { ok: false, why: 'stale' };
+  const el = S.byId?.get(arg.node)?.deref();
+  if (!el || el.nodeType !== 1 || !el.isConnected || S.removed.has(el) || S.sent.get(el) === undefined) return { ok: false, why: 'gone' };
+  if (typeof arg.text === 'string') {
+    // Same walk as the protocol's domTextKey (the mirror's side).
+    const SKIP = /^(?:script|style|noscript|template|canvas|video|audio|iframe|frame|object|embed)$/i;
+    let out = '';
+    const walk = (n: any): boolean => {
+      for (let c = n.firstChild; c; c = c.nextSibling) {
+        if (c.nodeType === 3 || c.nodeType === 4) {
+          out += c.data;
+          if (out.length > 200) {
+            out = out.replace(/\s+/g, ' ').trimStart();
+            if (out.length > 41) return false;
+          }
+        } else if (c.nodeType === 1 && !SKIP.test(String(c.localName)) && !c.hasAttribute?.('data-tether-box') && !walk(c)) return false;
+      }
+      return true;
+    };
+    walk(el);
+    if (out.replace(/\s+/g, ' ').trim().slice(0, 40).trimEnd() !== arg.text) return { ok: false, why: 'changed' };
+  }
+  const clamp01 = (v: number) => (Number.isFinite(v) ? Math.min(1, Math.max(0, v)) : 0.5);
+  const W = window;
+  // The layout viewport without scrollbars: a point on a scrollbar clicks the scrollbar.
+  const vw = document.documentElement?.clientWidth || W.innerWidth;
+  const vh = document.documentElement?.clientHeight || W.innerHeight;
+  const inView = (x: number, y: number) => x >= 0 && y >= 0 && x < vw && y < vh;
+  const point = () => {
+    const r = el.getBoundingClientRect();
+    // One pixel inside the box: its very edge may belong to a neighbour.
+    const inset = (lo: number, size: number, f: number) => (size > 2 ? Math.min(lo + size - 1, Math.max(lo + 1, lo + f * size)) : lo + size / 2);
+    return { x: inset(r.left, r.width, clamp01(arg.fx)), y: inset(r.top, r.height, clamp01(arg.fy)) };
+  };
+  /** The node or one of its descendants is what a click at x, y reaches (open shadow roots included). */
+  const hits = (x: number, y: number): boolean => {
+    if (!inView(x, y)) return false;
+    let h = document.elementFromPoint(x, y);
+    for (let k = 0; h?.shadowRoot && k < 32; k++) {
+      const d = h.shadowRoot.elementFromPoint(x, y);
+      if (!d || d === h) break;
+      h = d;
+    }
+    for (let n = h; n; n = n.parentNode ?? n.host) if (n === el) return true;
+    return false;
+  };
+  let p = point();
+  if (!inView(p.x, p.y)) {
+    try {
+      el.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+    } catch {}
+    p = point();
+  }
+  const round = (q: { x: number; y: number }) => ({ ok: true as const, x: Math.round(q.x * 10) / 10, y: Math.round(q.y * 10) / 10 });
+  if (hits(p.x, p.y)) return round(p);
+  // A link that wraps: the same fraction of its whole box can fall between its lines. Try each line.
+  for (const r of el.getClientRects()) {
+    const c = { x: r.left + r.width / 2, y: r.top + r.height / 2 };
+    if (r.width > 0 && r.height > 0 && hits(c.x, c.y)) return round(c);
+  }
+  return { ok: false, why: 'covered' };
+}
+
+export interface DomScrollArg {
+  doc: number;
+  /** Node 0 is the window. Absolute CSS px. */
+  items: { node: number; x: number; y: number }[];
+}
+
+/**
+ * HTML mode: scroll the page where the phone scrolled the mirror (in the page, self-contained).
+ * What the phone asked for is recorded as what it has, so the next take does not echo it back;
+ * a position the laptop cannot reach (shorter content) is reported by the next take instead.
+ */
+export function tetherDomScroll(arg: DomScrollArg): 'ok' | 'stale' {
+  const S = window.__tetherDom;
+  if (!S || S.d !== document || S.doc !== arg.doc) return 'stale';
+  const W = window;
+  for (const it of arg.items) {
+    const x = Math.max(0, Math.round(it.x));
+    const y = Math.max(0, Math.round(it.y));
+    if (it.node === 0) {
+      W.scrollTo({ left: x, top: y, behavior: 'instant' });
+      S.scroll = { x, y };
+      continue;
+    }
+    const el = S.byId?.get(it.node)?.deref();
+    if (!el || el.nodeType !== 1 || !el.isConnected) continue;
+    if (typeof el.scrollTo === 'function') el.scrollTo({ left: x, top: y, behavior: 'instant' });
+    else {
+      el.scrollLeft = x;
+      el.scrollTop = y;
+    }
+    S.scrollers.add(el);
+    S.spos.set(el, x + ',' + y);
+  }
+  return 'ok';
 }

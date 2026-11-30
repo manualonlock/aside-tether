@@ -168,6 +168,95 @@ test('M16 without --dom, DOM demand does nothing and frame calls carry no take',
   assert.equal(doms.length, 0);
 });
 
+// ---------------------------------------------------------------- Phase 2: interaction
+
+async function mirrored(t: TestContext) {
+  const ctx = setup(t);
+  await ctx.driver.connect();
+  await ctx.driver.startStream(stream);
+  ctx.driver.setDomDemand(true);
+  await waitFor(t, () => ctx.doms.length === 1, 'first snapshot', 2000);
+  const clicks = () => ctx.fake.lines().filter((l) => l.startsWith('click '));
+  return { ...ctx, doc: ctx.doms[0]!.doc, clicks };
+}
+
+test('M16b a tap is checked in the page and clicked in one input job, then the page is looked at at once', { timeout: 5000 }, async (t) => {
+  const { fake, driver, doc, doms, clicks } = await mirrored(t);
+  await sleep(700); // idle pace from here on
+  const takes = doms.length;
+  const calls = fake.count('call Tap node');
+  const r = await driver.domTap({ tabId: 'a', doc, node: 3, fx: 0.5, fy: 0.2, text: 'hello a' });
+  assert.deepEqual(r, { ok: true });
+  assert.equal(fake.count('call Tap node') - calls, 1, 'one REPL call');
+  assert.deepEqual(clicks(), ['click a 60,30'], 'trusted mouse input at the point the page chose');
+  fake.command('dom-mutate');
+  const tappedAt = performance.now();
+  await waitFor(t, () => doms.length > takes, 'a take right after the tap', 300);
+  assert.ok(performance.now() - tappedAt < 300, 'not at the idle pace');
+});
+
+test('M16b stale document, removed node, recycled node and an overlay are refused without a click', { timeout: 6000 }, async (t) => {
+  const { fake, driver, doc, clicks } = await mirrored(t);
+  // The page moved on to another document after the phone's last snapshot (no take in between).
+  fake.command('dom-navigate');
+  assert.deepEqual(await driver.domTap({ tabId: 'a', doc, node: 3, fx: 0.5, fy: 0.5 }), { ok: false, reason: 'stale' }, 'checked when it runs, not on arrival');
+  const fresh = await mirrored(t);
+  fresh.fake.command('dom-remove');
+  assert.deepEqual(await fresh.driver.domTap({ tabId: 'a', doc: fresh.doc, node: 5, fx: 0.5, fy: 0.5, text: '' }), { ok: false, reason: 'gone' });
+  fresh.fake.command('dom-recycle');
+  assert.deepEqual(await fresh.driver.domTap({ tabId: 'a', doc: fresh.doc, node: 3, fx: 0.5, fy: 0.5, text: 'hello a' }), { ok: false, reason: 'changed' }, 'a reused node shows another row');
+  fresh.fake.command('dom-cover');
+  assert.deepEqual(await fresh.driver.domTap({ tabId: 'a', doc: fresh.doc, node: 3, fx: 0.5, fy: 0.5 }), { ok: false, reason: 'covered' });
+  assert.deepEqual([...clicks(), ...fresh.clicks()], [], 'nothing was clicked');
+});
+
+test('M16b a tap for another tab is refused, also when it was queued before the switch', { timeout: 6000 }, async (t) => {
+  const { fake, driver, doc, clicks } = await mirrored(t);
+  await driver.startStream({ ...stream, tabId: 'b' });
+  assert.deepEqual(await driver.domTap({ tabId: 'a', doc, node: 3, fx: 0.5, fy: 0.5 }), { ok: false, reason: 'stale' });
+  assert.equal(fake.count('call Tap node'), 0, 'refused before the REPL');
+  // Queued for tab b's document while the switch back to a is in flight: the page check refuses it.
+  const bdoc = (await waitForSnap(t, driver)).doc;
+  const switching = driver.startStream(stream);
+  const tap = driver.domTap({ tabId: 'b', doc: bdoc, node: 3, fx: 0.5, fy: 0.5 });
+  await switching;
+  assert.equal((await tap).ok, false);
+  assert.deepEqual(clicks(), []);
+});
+
+async function waitForSnap(t: TestContext, driver: ReplDriver): Promise<Extract<RawDom, { kind: 'snap' }>> {
+  return new Promise((resolve, reject) => {
+    const timer = setTimeout(() => reject(new Error('no snapshot')), 2000);
+    t.after(() => clearTimeout(timer));
+    const on = (d: RawDom) => {
+      if (d.kind !== 'snap') return;
+      clearTimeout(timer);
+      driver.off('dom', on);
+      resolve(d);
+    };
+    driver.on('dom', on);
+  });
+}
+
+test('M16b mirrored scrolling: latest position per node, one REPL call for a burst, a take after it', { timeout: 5000 }, async (t) => {
+  const { fake, driver, doc } = await mirrored(t);
+  await sleep(700);
+  // A burst: the first one runs at once, the rest wait for it and coalesce (nested scrollers keep their own).
+  for (let y = 10; y <= 300; y += 10) driver.domScroll({ tabId: 'a', doc, node: 0, x: 0, y });
+  driver.domScroll({ tabId: 'a', doc, node: 42, x: 0, y: 120 });
+  driver.domScroll({ tabId: 'a', doc, node: 42, x: 5, y: 160 });
+  const scrolls = () => fake.lines().filter((l) => l.startsWith('domscroll '));
+  const final = `domscroll a doc ${doc} 0:0,300 42:5,160`;
+  await waitFor(t, () => scrolls().includes(final), 'the page is scrolled to the latest positions', 1000);
+  assert.deepEqual(scrolls(), [`domscroll a doc ${doc} 0:0,10`, final], 'two REPL calls for 32 positions');
+  const after = () => fake.lines().slice(fake.lines().indexOf(final) + 1);
+  await waitFor(t, () => after().some((l) => l.startsWith('dom ')), 'a take follows the scroll at once', 250);
+  // Another tab's scroll never reaches this page.
+  driver.domScroll({ tabId: 'b', doc, node: 0, x: 0, y: 999 });
+  await sleep(200);
+  assert.equal(scrolls().length, 2);
+});
+
 test('M16 a helper that throws in the page is reported once with its error, not retried silently forever', { timeout: 5000 }, async (t) => {
   const { fake, driver, doms } = setup(t);
   const fails: [string, string][] = [];

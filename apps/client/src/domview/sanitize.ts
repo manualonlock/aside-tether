@@ -105,6 +105,20 @@ export function sanitizeCss(css: string): string {
     .replace(/-moz-binding/gi, 'x-binding');
 }
 
+/** The page's `contenteditable` value (the mirror never sets the real one). */
+export const EDITABLE_ATTR = 'data-tether-editable';
+/** The page's own `readonly` on a form control (the mirror sets `readonly` on all of them). */
+export const READONLY_ATTR = 'data-tether-readonly';
+const FORM_TAGS = new Set(['input', 'textarea', 'select']);
+
+/** The attribute the mirror uses for a page attribute (for removing it again). */
+export function mirrorAttrName(tag: string, name: string): string {
+  const k = name.toLowerCase();
+  if (k === 'contenteditable') return EDITABLE_ATTR;
+  if (k === 'readonly' && FORM_TAGS.has(tag)) return READONLY_ATTR;
+  return name;
+}
+
 export interface SafeAttr {
   ns: string | null;
   name: string;
@@ -115,6 +129,10 @@ export interface SafeAttr {
 export function safeAttr(tag: string, name: string, value: string): SafeAttr | null {
   if (!/^[A-Za-z_][A-Za-z0-9_.:-]*$/.test(name)) return null;
   const k = name.toLowerCase();
+  // The mirror is never editable itself (input goes to the laptop), but the phone needs to know
+  // what is: a tap there opens the keyboard. A page's own readonly is kept apart from the mirror's.
+  if (k === 'contenteditable') return { ns: null, name: EDITABLE_ATTR, value: String(value) };
+  if (k === 'readonly' && FORM_TAGS.has(tag)) return { ns: null, name: READONLY_ATTR, value: '' };
   if (k.startsWith('on') || k === 'xmlns' || k.startsWith('xmlns:') || DROP_ATTRS.has(k)) return null;
   if (typeof value !== 'string') return null;
   if (k === 'style') return { ns: null, name, value: sanitizeCss(value) };

@@ -115,8 +115,20 @@ export interface DomNode {
   c?: DomNode[];
   /** canvas, video, audio, iframe, object, embed: a placeholder of this CSS size; no children. */
   box?: [number, number];
-  /** Form state when serialised (never for password or hidden inputs). */
-  p?: { value?: string; checked?: boolean };
+  /** Form state and focus when serialised (never a password or hidden input's value). */
+  p?: DomProps;
+}
+
+/**
+ * State the DOM does not show as attributes. `value`: an input, textarea or select (never a password).
+ * `checked`: a checkbox or radio. `selected`: a select's selected option indexes. `focus`: true on
+ * the element that has focus on the laptop, false when it lost it.
+ */
+export interface DomProps {
+  value?: string;
+  checked?: boolean;
+  selected?: number[];
+  focus?: boolean;
 }
 
 /** Payload of a BinKind.DomSnapshot frame: the whole document (a keyframe). */
@@ -130,12 +142,15 @@ export interface DomSnapshot {
   styles: string[];
   /** Window scroll position (CSS px). */
   scroll: { x: number; y: number };
+  /** Elements scrolled away from 0,0 (CSS px); apply after the document is built. */
+  scrolls?: { i: number; x: number; y: number }[];
 }
 
 /**
  * One change. `kids`: the parent's children are now exactly `ids`, in order; `add` holds the
  * subtrees of ids the phone does not have yet. `css`: new text of a `style` element (or `#shadow`).
- * `styles`: the document's adopted stylesheets. `scroll`: window (i = 0) scroll position.
+ * `styles`: the document's adopted stylesheets. `scroll`: scroll position of the window (i = 0) or
+ * of an element. `prop`: form state or focus changed (DomProps; only the keys that changed).
  */
 export type DomOp =
   | { o: 'kids'; i: number; ids: number[]; add?: DomNode[] }
@@ -143,7 +158,16 @@ export type DomOp =
   | { o: 'text'; i: number; v: string }
   | { o: 'css'; i: number; v: string }
   | { o: 'styles'; v: string[] }
-  | { o: 'scroll'; i: number; x: number; y: number };
+  | { o: 'scroll'; i: number; x: number; y: number }
+  | { o: 'prop'; i: number; p: DomProps };
+
+/**
+ * Why the bridge did not click a `dom.tap`. `stale`: the tap was for another stream, tab or
+ * document. `gone`: the node is no longer on the page. `changed`: its text is not what the phone
+ * showed (a virtual list reused it). `covered`: at that point the laptop shows something else (an
+ * overlay, or it is off screen). `busy`: a dialog is open or the page did not answer.
+ */
+export type DomTapRefusal = 'stale' | 'gone' | 'changed' | 'covered' | 'busy';
 
 /** Payload of a BinKind.DomPatch frame: applies on top of the revision (seq) just before it. */
 export interface DomPatch {
@@ -496,6 +520,14 @@ export type ClientEvent =
   | { t: 'frame.ack'; streamId: number; seq: number }
   /** HTML mode: ack after a DomSnapshot/DomPatch was applied; acks every seq <= this one. */
   | { t: 'dom.ack'; streamId: number; seq: number }
+  /**
+   * HTML mode: a tap on mirrored node `node` of document `doc`, at (fx, fy) as fractions of the
+   * node's box. `text`: the node's text as the phone shows it (`domTextKey`); the bridge refuses the
+   * tap when the laptop's differs. Answered by `dom.tapped`.
+   */
+  | { t: 'dom.tap'; streamId: number; doc: number; node: number; fx: number; fy: number; text?: string }
+  /** HTML mode: the phone scrolled the window (node 0) or an element to x, y (CSS px); latest wins. */
+  | { t: 'dom.scroll'; streamId: number; doc: number; node: number; x: number; y: number }
   /** Touch phases. Moves are throttled client-side (~33 ms, latest wins). */
   | { t: 'input.touch'; streamId: number; phase: 'start' | 'move' | 'end' | 'cancel'; points: TouchPoint[] }
   /** Wheel/scroll at a point; dx/dy are fractions of the frame size (dpr independent). */
@@ -573,7 +605,9 @@ export type ServerMessage =
    * (`churn`), takes that do not answer (`timeout`) or fail (`error`)); the phone switches to
    * pictures (`view.mode`).
    */
-  | { t: 'dom.state'; streamId: number; status: 'live' | 'unavailable'; reason?: 'too_large' | 'churn' | 'timeout' | 'error' };
+  | { t: 'dom.state'; streamId: number; status: 'live' | 'unavailable'; reason?: 'too_large' | 'churn' | 'timeout' | 'error' }
+  /** HTML mode: what became of this socket's `dom.tap` (`ok`: the laptop clicked it). */
+  | { t: 'dom.tapped'; streamId: number; ok: boolean; reason?: DomTapRefusal };
 
 export type ServerMessageType = ServerMessage['t'];
 export type ServerMessageOf<T extends ServerMessageType> = Extract<ServerMessage, { t: T }>;
@@ -607,4 +641,28 @@ const REQUEST_TYPES: ReadonlySet<string> = new Set<RequestType>([
 
 export function isRequestType(t: string): t is RequestType {
   return REQUEST_TYPES.has(t);
+}
+
+/**
+ * HTML mode: the first 40 characters of an element's text (whitespace collapsed), read the same way
+ * on the laptop (dom-helper.ts has its own copy, since it runs in the page) and in the mirror: light
+ * DOM text only, nothing under script, style, noscript, template or a canvas/video/iframe box.
+ */
+export function domTextKey(el: object): string {
+  const SKIP = /^(?:script|style|noscript|template|canvas|video|audio|iframe|frame|object|embed)$/i;
+  let out = '';
+  const walk = (n: any): boolean => {
+    for (let c = n.firstChild; c; c = c.nextSibling) {
+      if (c.nodeType === 3 || c.nodeType === 4) {
+        out += c.data;
+        if (out.length > 200) {
+          out = out.replace(/\s+/g, ' ').trimStart();
+          if (out.length > 41) return false;
+        }
+      } else if (c.nodeType === 1 && !SKIP.test(String(c.localName)) && !c.hasAttribute?.('data-tether-box') && !walk(c)) return false;
+    }
+    return true;
+  };
+  walk(el);
+  return out.replace(/\s+/g, ' ').trim().slice(0, 40).trimEnd();
 }

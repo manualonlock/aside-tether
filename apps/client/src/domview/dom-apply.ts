@@ -6,8 +6,8 @@
  * markup, and everything goes through sanitize.ts first. Node ids (DomNode.i) map to the nodes
  * built for them; a `kids` op puts exactly the listed ids, in order, under their parent.
  */
-import type { DomNode, DomOp, DomPatch, DomSnapshot } from '@aside-tether/protocol';
-import { BOX_TAGS, allowElement, parseTag, safeAttr, sanitizeCss } from './sanitize.ts';
+import type { DomNode, DomOp, DomPatch, DomProps, DomSnapshot } from '@aside-tether/protocol';
+import { BOX_TAGS, allowElement, mirrorAttrName, parseTag, safeAttr, sanitizeCss } from './sanitize.ts';
 
 /** Marks the mirror's own nodes (adopted styles, placeholders): never part of the page. */
 export const OWN = 'data-tether';
@@ -19,13 +19,21 @@ export const BASE_CSS = `
 [data-tether-box]::after{content:attr(data-tether-box) " — tap for picture";padding:4px 8px}
 img[data-tether-placeholder]{background:#e3e6eb}
 [data-tether-hidden]{display:none!important}
+[data-tether-focus]{outline:2px solid #1a73e8!important;outline-offset:1px!important}
+select{pointer-events:none!important}
 `;
+/** The element that has focus on the laptop (prop focus). */
+export const FOCUS_ATTR = 'data-tether-focus';
 
 export interface ApplyResult {
   /** false: the patch did not fit this mirror (other document, unknown node); wait for a snapshot. */
   ok: boolean;
   /** Latest window scroll in the batch, if any. */
   scroll: { x: number; y: number } | null;
+  /** Element scroll positions in the batch, in order (apply after the batch is in place). */
+  scrolls: { i: number; x: number; y: number }[];
+  /** Elements that got focus on the laptop in this batch. */
+  focused: Element[];
 }
 
 type Container = Element | ShadowRoot;
@@ -35,7 +43,7 @@ export class DomMirror {
   /** Document id of the snapshot on display; null: none yet. */
   docId: number | null = null;
   private byId = new Map<number, Node>();
-  private idOf = new WeakMap<Node, number>();
+  private idMap = new WeakMap<Node, number>();
   /** Ids the sanitizer left out (their subtree too): a kids op that lists one is fine. */
   private dropped = new Set<number>();
   /** The document's adopted stylesheets, plus the mirror's own rules first. */
@@ -43,8 +51,26 @@ export class DomMirror {
   /** A shadow root's adopted CSS (`#shadow` v), by shadow id. */
   private shadowCss = new Map<number, HTMLStyleElement>();
 
+  /** Called for every shadow root the mirror attaches (scroll events do not leave one). */
+  onShadow: ((root: ShadowRoot) => void) | null = null;
+
   constructor(doc: Document) {
     this.doc = doc;
+  }
+
+  /** The id of a node of the mirror (undefined: the mirror's own, or not mapped). */
+  idOf(n: Node): number | undefined {
+    const id = this.idMap.get(n);
+    return id !== undefined && this.byId.get(id) === n ? id : undefined;
+  }
+
+  /** Scroll a mirrored element (CSS px); false when the id is unknown or not an element. */
+  setScroll(id: number, x: number, y: number): boolean {
+    const el = this.byId.get(id);
+    if (!el || el.nodeType !== 1) return false;
+    (el as Element).scrollLeft = x;
+    (el as Element).scrollTop = y;
+    return true;
   }
 
   /** Nodes currently mapped (tests, stats). */
@@ -59,7 +85,7 @@ export class DomMirror {
   /** Show nothing (a new tab is on its way, or the view ended). */
   clear(): void {
     this.byId.clear();
-    this.idOf = new WeakMap();
+    this.idMap = new WeakMap();
     this.dropped.clear();
     this.shadowCss.clear();
     this.docId = null;
@@ -72,7 +98,7 @@ export class DomMirror {
   /** Replace everything with a snapshot. Returns its scroll position. */
   load(s: DomSnapshot): { x: number; y: number } {
     this.byId.clear();
-    this.idOf = new WeakMap();
+    this.idMap = new WeakMap();
     this.dropped.clear();
     this.shadowCss.clear();
     this.docId = s.doc;
@@ -94,13 +120,26 @@ export class DomMirror {
 
   /** Apply one patch on top of what is shown. */
   apply(p: DomPatch): ApplyResult {
-    if (this.docId === null || p.doc !== this.docId) return { ok: false, scroll: null };
+    if (this.docId === null || p.doc !== this.docId) return { ok: false, scroll: null, scrolls: [], focused: [] };
     let ok = true;
     let scroll: ApplyResult['scroll'] = null;
+    const scrolls: ApplyResult['scrolls'] = [];
+    const focused: Element[] = [];
     const removed: Node[] = [];
     for (const op of p.ops) {
       if (op.o === 'scroll') {
         if (op.i === 0) scroll = { x: op.x, y: op.y };
+        else scrolls.push({ i: op.i, x: op.x, y: op.y });
+        continue;
+      }
+      if (op.o === 'prop') {
+        if (this.dropped.has(op.i)) continue;
+        const el = this.byId.get(op.i);
+        if (!el) ok = false;
+        else if (el.nodeType === 1) {
+          this.setProps(el as Element, op.p);
+          if (op.p.focus) focused.push(el as Element);
+        }
         continue;
       }
       if (op.o === 'styles') {
@@ -110,12 +149,12 @@ export class DomMirror {
       if (!this.applyOp(op, removed)) ok = false;
     }
     this.forget(removed);
-    return { ok, scroll };
+    return { ok, scroll, scrolls, focused };
   }
 
   // -------------------------------------------------------------------------
 
-  private applyOp(op: Exclude<DomOp, { o: 'scroll' } | { o: 'styles' }>, removed: Node[]): boolean {
+  private applyOp(op: Exclude<DomOp, { o: 'scroll' } | { o: 'styles' } | { o: 'prop' }>, removed: Node[]): boolean {
     if (this.dropped.has(op.i)) return true; // a node the sanitizer left out: its changes go nowhere
     const target = this.byId.get(op.i);
     if (!target) return false;
@@ -127,12 +166,14 @@ export class DomMirror {
         const el = target as Element;
         if (el.hasAttribute(OWN + '-box')) return true; // placeholders keep only their size
         const tag = this.tagName(el);
+        // A page's readonly and contenteditable live under the mirror's own names (sanitize.ts), so
+        // the page can never make the mirror editable by removing them.
         if (op.v === null) {
-          el.removeAttribute(op.k);
+          el.removeAttribute(mirrorAttrName(tag, op.k));
           return true;
         }
         const a = safeAttr(tag, op.k, op.v);
-        if (!a) el.removeAttribute(op.k);
+        if (!a) el.removeAttribute(mirrorAttrName(tag, op.k));
         else this.setAttr(el, a.ns, a.name, a.value);
         return true;
       }
@@ -198,7 +239,7 @@ export class DomMirror {
       const stack: Node[] = [n];
       while (stack.length) {
         const x = stack.pop()!;
-        const id = this.idOf.get(x);
+        const id = this.idMap.get(x);
         if (id !== undefined && this.byId.get(id) === x) this.byId.delete(id);
         for (let c = x.firstChild; c; c = c.nextSibling) stack.push(c);
         const sr = (x as Element).shadowRoot;
@@ -261,6 +302,7 @@ export class DomMirror {
     }
     while (root.firstChild) root.removeChild(root.firstChild);
     this.register(n.i, root);
+    this.onShadow?.(root);
     if (n.v) this.shadowStyle(n.i, root).textContent = sanitizeCss(n.v);
     for (const c of n.c ?? []) {
       const k = this.build(c, root);
@@ -299,7 +341,7 @@ export class DomMirror {
 
   private register(id: number, n: Node): void {
     this.byId.set(id, n);
-    this.idOf.set(n, id);
+    this.idMap.set(n, id);
   }
 
   private setAdopted(styles: string[]): void {
@@ -325,18 +367,37 @@ export class DomMirror {
 
   /** Values typed on the laptop when the snapshot was taken. The mirror is read-only. */
   private formState(el: Element, local: string, p: DomNode['p']): void {
+    if (local === 'input' || local === 'textarea') el.setAttribute('readonly', '');
+    if (p) this.setProps(el, p);
+  }
+
+  /** Form state and focus from the laptop (snapshot `p`, prop ops). */
+  private setProps(el: Element, p: DomProps): void {
+    const local = el.localName;
+    if (p.focus !== undefined) {
+      if (p.focus) el.setAttribute(FOCUS_ATTR, '');
+      else el.removeAttribute(FOCUS_ATTR);
+    }
     if (local !== 'input' && local !== 'textarea' && local !== 'select') return;
-    if (local !== 'select') el.setAttribute('readonly', '');
-    if (!p) return;
     const f = el as HTMLInputElement;
     if (p.checked !== undefined) {
       f.checked = p.checked;
       if (p.checked) el.setAttribute('checked', '');
       else el.removeAttribute('checked');
     }
-    if (p.value !== undefined) {
+    if (p.value !== undefined && local !== 'select') {
       f.value = p.value;
       if (local === 'input') el.setAttribute('value', p.value);
+    }
+    if (p.selected && local === 'select') {
+      const sel = new Set(p.selected);
+      const opts = (el as HTMLSelectElement).options ?? el.querySelectorAll('option');
+      for (let k = 0; k < opts.length; k++) {
+        const o = opts[k] as HTMLOptionElement;
+        o.selected = sel.has(k);
+        if (sel.has(k)) o.setAttribute('selected', '');
+        else o.removeAttribute('selected');
+      }
     }
   }
 

@@ -44,7 +44,7 @@ export interface Config {
   rtcPorts: [number, number] | null;
   /** Site patches directory (TETHER_SITE_PATCHES, default <repo>/patches; `off` disables). */
   sitePatchesDir: string | null;
-  /** TETHER_DOM=1 (--dom): HTML mode, a read-only mirror of the tab's DOM (REPL driver only). */
+  /** TETHER_DOM=1 (--dom): HTML mode, a live mirror of the tab's DOM that taps, scrolling and typing go through (REPL driver only). */
   dom: boolean;
 }
 

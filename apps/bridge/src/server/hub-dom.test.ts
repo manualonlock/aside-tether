@@ -7,7 +7,7 @@ import { test, type TestContext } from 'node:test';
 import { randomBytes } from 'node:crypto';
 import { gunzipSync } from 'node:zlib';
 import { BinKind, Codec, FrameFlags, decodeFrame, encodeFrame, type DomSnapshot, type ServerMessage, type Viewport } from '@aside-tether/protocol';
-import type { BrowserDriver, DriverEvents, DriverInput, RawDom, StreamOptions } from '../browser/driver.ts';
+import type { BrowserDriver, DomScroll, DomTap, DomTapResult, DriverEvents, DriverInput, RawDom, StreamOptions } from '../browser/driver.ts';
 import type { Config } from '../config.ts';
 import type { ClientSession } from './client-session.ts';
 import { FramePump } from './frame-pump.ts';
@@ -39,6 +39,16 @@ class FakeDriver extends EventEmitter<DriverEvents> {
   }
   requestDomSnapshot(): void {
     this.snapshots++;
+  }
+  taps: DomTap[] = [];
+  tapResult: DomTapResult = { ok: true };
+  async domTap(tap: DomTap): Promise<DomTapResult> {
+    this.taps.push(tap);
+    return this.tapResult;
+  }
+  scrolls: DomScroll[] = [];
+  domScroll(sc: DomScroll): void {
+    this.scrolls.push(sc);
   }
 }
 
@@ -316,4 +326,79 @@ test('M16 view.mode dom on a socket that mirrors already asks for a fresh snapsh
   driver.emit('dom', snap());
   await flush();
   assert.equal(p.doms.length, 2);
+});
+
+// ---------------------------------------------------------------- Phase 2: interaction
+
+const tapped = (p: Phone) => p.sent.filter((m): m is Extract<ServerMessage, { t: 'dom.tapped' }> => m.t === 'dom.tapped');
+
+test('M16b dom.tap reaches the driver with the streamed tab and is answered; refusals carry the reason', async (t) => {
+  const { hub, driver, phone, flush } = testHub(t);
+  const p = phone();
+  const { streamId } = await hub.handlers['view.start'](p, { tabId: 'A', viewport, mode: 'dom' });
+  await hub.onEvent(p, { t: 'dom.tap', streamId, doc: 7, node: 6, fx: 0.5, fy: 0.5, text: 'link' });
+  assert.equal(driver.taps.length, 0, 'nothing on screen yet');
+  assert.deepEqual(tapped(p).at(-1), { t: 'dom.tapped', streamId, ok: false, reason: 'stale' });
+  driver.emit('dom', snap());
+  await flush();
+  await hub.onEvent(p, { t: 'dom.tap', streamId, doc: 7, node: 6, fx: 1.5, fy: -1, text: 'link' });
+  assert.deepEqual(driver.taps, [{ tabId: 'A', doc: 7, node: 6, fx: 1, fy: 0, text: 'link' }], 'fractions clamped to the box');
+  assert.deepEqual(tapped(p).at(-1), { t: 'dom.tapped', streamId, ok: true });
+  driver.tapResult = { ok: false, reason: 'changed' };
+  await hub.onEvent(p, { t: 'dom.tap', streamId, doc: 7, node: 6, fx: 0.5, fy: 0.5 });
+  assert.deepEqual(tapped(p).at(-1), { t: 'dom.tapped', streamId, ok: false, reason: 'changed' });
+  // Malformed: never reaches the driver.
+  const n = driver.taps.length;
+  for (const bad of [{ node: 0 }, { node: 1.5 }, { doc: 'x' }, { fx: Number.NaN }, { text: 'x'.repeat(201) }]) {
+    await hub.onEvent(p, { t: 'dom.tap', streamId, doc: 7, node: 6, fx: 0.5, fy: 0.5, ...bad } as never);
+  }
+  assert.equal(driver.taps.length, n);
+});
+
+test('M16b a tap for another tab or an older stream is refused on arrival (wrong-tab rejection)', async (t) => {
+  const { hub, driver, phone, flush } = testHub(t);
+  const p = phone();
+  const first = await hub.handlers['view.start'](p, { tabId: 'A', viewport, mode: 'dom' });
+  driver.emit('dom', snap(7));
+  await flush();
+  // The phone tapped tab A's mirror while the stream moved to tab B.
+  const second = await hub.handlers['view.start'](p, { tabId: 'B', viewport, mode: 'dom' });
+  driver.emit('dom', snap(8));
+  await flush();
+  await hub.onEvent(p, { t: 'dom.tap', streamId: first.streamId, doc: 7, node: 6, fx: 0.5, fy: 0.5 });
+  assert.equal(driver.taps.length, 0);
+  assert.deepEqual(tapped(p).at(-1), { t: 'dom.tapped', streamId: first.streamId, ok: false, reason: 'stale' });
+  await hub.onEvent(p, { t: 'dom.tap', streamId: second.streamId, doc: 8, node: 6, fx: 0.5, fy: 0.5 });
+  assert.equal(driver.taps.at(-1)?.tabId, 'B');
+  // A socket on pictures cannot send DOM taps.
+  const pics = phone();
+  const { streamId } = await hub.handlers['view.start'](pics, { tabId: 'B', viewport, join: true });
+  await hub.onEvent(pics, { t: 'dom.tap', streamId, doc: 8, node: 6, fx: 0.5, fy: 0.5 });
+  assert.equal(driver.taps.length, 1);
+});
+
+test('M16b dom.scroll goes to the driver for the streamed tab; bad positions and stale streams are dropped', async (t) => {
+  const { hub, driver, phone, flush } = testHub(t);
+  const p = phone();
+  const { streamId } = await hub.handlers['view.start'](p, { tabId: 'A', viewport, mode: 'dom' });
+  driver.emit('dom', snap());
+  await flush();
+  await hub.onEvent(p, { t: 'dom.scroll', streamId, doc: 7, node: 0, x: 0, y: 812.6 });
+  await hub.onEvent(p, { t: 'dom.scroll', streamId, doc: 7, node: 42, x: 3, y: 90 });
+  for (const bad of [{ y: -5 }, { y: Number.POSITIVE_INFINITY }, { node: -1 }, { doc: 1.5 }, { streamId: streamId + 1 }]) {
+    await hub.onEvent(p, { t: 'dom.scroll', streamId, doc: 7, node: 0, x: 0, y: 1, ...bad } as never);
+  }
+  assert.deepEqual(driver.scrolls, [
+    { tabId: 'A', doc: 7, node: 0, x: 0, y: 813 },
+    { tabId: 'A', doc: 7, node: 42, x: 3, y: 90 },
+  ]);
+});
+
+test('M16b element scroll positions of a snapshot reach the phone', async (t) => {
+  const { hub, driver, phone, flush } = testHub(t);
+  const p = phone();
+  await hub.handlers['view.start'](p, { tabId: 'A', viewport, mode: 'dom' });
+  driver.emit('dom', snap(7, { scrolls: [{ i: 4, x: 0, y: 250 }] }));
+  await flush();
+  assert.deepEqual(payload<DomSnapshot>(p.doms[0]!).scrolls, [{ i: 4, x: 0, y: 250 }]);
 });

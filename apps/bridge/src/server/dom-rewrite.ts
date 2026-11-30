@@ -120,7 +120,7 @@ function rewriteAttr(tag: string, name: string, value: string, ctx: RewriteCtx, 
   if (k === 'crossorigin') return null; // capability URLs are same-origin for the mirror
   const isLink = tag === 'a' || tag === 'area' || tag === 'svg:a';
   if (k === 'href' || k === 'xlink:href') {
-    if (isLink || tag === 'base') return null; // links are inert in the read-only mirror
+    if (isLink || tag === 'base') return null; // links are inert in the mirror (a tap goes to the laptop)
     const r = rewriteUrl(value, ctx, tag === 'link' ? 'css' : 'asset');
     return r.ok ? r.value : null;
   }

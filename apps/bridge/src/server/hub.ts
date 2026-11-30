@@ -25,7 +25,7 @@ import { SessionHistory } from '../agent/history.ts';
 import { MAX_QUERY, UrlSuggester } from '../browser/suggest.ts';
 import { OptionError, buildPrompt, validateRunOptions } from '../agent/prompt.ts';
 import type { Config } from '../config.ts';
-import type { BrowserDriver, RawDom, RawFrame } from '../browser/driver.ts';
+import type { BrowserDriver, DomTap, DomTapResult, RawDom, RawFrame } from '../browser/driver.ts';
 import { connectDriver } from '../browser/select.ts';
 import { RequestError, type ClientSession, type RtcSlot } from './client-session.ts';
 import { rewriteCss, rewriteNode, rewriteOps, type RewriteCtx } from './dom-rewrite.ts';
@@ -757,6 +757,32 @@ export class Hub {
         s.domPump.ack(msg.streamId, msg.seq);
         this.refreshDemand();
         return;
+      case 'dom.tap': {
+        // HTML mode: answered either way, so the phone can say a refused tap did nothing.
+        const tabId = this.streamTabId;
+        const tap = domTapOf(msg);
+        if (!d?.domTap || !tap || !domViewer(s) || tabId === null || !this.acceptsInput(s, msg.streamId)) {
+          if (typeof msg.streamId === 'number') s.send({ t: 'dom.tapped', streamId: msg.streamId, ok: false, reason: 'stale' });
+          return;
+        }
+        let r: DomTapResult;
+        try {
+          r = await d.domTap({ tabId, ...tap });
+        } catch (e) {
+          this.log(`html: tap failed: ${(e as Error).message.slice(0, 200)}`);
+          r = { ok: false, reason: 'busy' };
+        }
+        if (!r.ok) this.log(`html: tap refused (${r.reason})`);
+        s.send(r.ok ? { t: 'dom.tapped', streamId: msg.streamId, ok: true } : { t: 'dom.tapped', streamId: msg.streamId, ok: false, reason: r.reason });
+        return;
+      }
+      case 'dom.scroll': {
+        const tabId = this.streamTabId;
+        if (!d?.domScroll || !domViewer(s) || tabId === null || !this.acceptsInput(s, msg.streamId)) return;
+        if (!isInt(msg.doc) || !isInt(msg.node) || msg.node < 0 || !isCss(msg.x) || !isCss(msg.y)) return;
+        d.domScroll({ tabId, doc: msg.doc, node: msg.node, x: Math.round(msg.x), y: Math.round(msg.y) });
+        return;
+      }
       case 'input.touch':
         if (!d || !this.acceptsInput(s, msg.streamId)) return;
         await d.input({ type: 'touch', phase: msg.phase, points: msg.points.map((p) => ({ id: p.id, ...this.toCss(p.x, p.y) })) });
@@ -1292,7 +1318,7 @@ export class Hub {
     let json: string;
     if (d.kind === 'snap') {
       rewriteNode(d.root, ctx);
-      json = JSON.stringify({ doc: d.doc, url: d.url, root: d.root, styles: d.styles.map((css) => rewriteCss(css, doc.base, ctx)), scroll: d.scroll });
+      json = JSON.stringify({ doc: d.doc, url: d.url, root: d.root, styles: d.styles.map((css) => rewriteCss(css, doc.base, ctx)), scroll: d.scroll, ...(d.scrolls?.length ? { scrolls: d.scrolls } : {}) });
     } else {
       rewriteOps(d.ops, ctx);
       json = JSON.stringify({ doc: d.doc, ops: d.ops });
@@ -1443,6 +1469,20 @@ export class Hub {
     if (!this.driver) throw new RequestError('driver_unavailable', `browser driver is ${this.driverStatus}${this.driverDetail ? `: ${this.driverDetail}` : ''}`);
     return this.driver;
   }
+}
+
+const isInt = (v: unknown): v is number => typeof v === 'number' && Number.isInteger(v);
+/** A scroll position in CSS px a page can have. */
+const isCss = (v: unknown): v is number => typeof v === 'number' && Number.isFinite(v) && v >= 0 && v <= 10_000_000;
+
+/** A well-formed dom.tap (fractions clamped to the box), or null. */
+function domTapOf(msg: { doc?: unknown; node?: unknown; fx?: unknown; fy?: unknown; text?: unknown }): Omit<DomTap, 'tabId'> | null {
+  const { doc, node, fx, fy, text } = msg;
+  if (!isInt(doc) || !isInt(node) || node <= 0) return null;
+  if (typeof fx !== 'number' || typeof fy !== 'number' || !Number.isFinite(fx) || !Number.isFinite(fy)) return null;
+  if (text !== undefined && (typeof text !== 'string' || text.length > 200)) return null;
+  const clamp = (v: number) => Math.min(1, Math.max(0, v));
+  return { doc, node, fx: clamp(fx), fy: clamp(fy), ...(text !== undefined ? { text } : {}) };
 }
 
 /** Gets pictures (any codec). */

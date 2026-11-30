@@ -26,7 +26,7 @@ Flags override the TETHER_* variables in .env and ~/.aside-tether/config.json:
   --rtc-ports=MIN-MAX  UDP port range for WebRTC                       TETHER_RTC_PORTS (default: any)
   --max-fps=N          frame rate cap, 1-60                            TETHER_MAX_FPS (default 24)
   --dom, --no-dom      HTML mode: the phone can mirror the tab's DOM   TETHER_DOM (default off)
-                       instead of pictures (read-only; REPL driver)
+                       instead of pictures (REPL driver)
   --driver=repl|cdp|auto
                        browser driver                                  TETHER_DRIVER (default repl)
                          repl  \`aside mcp\` for tabs, input and navigation (use this with Aside)
@@ -363,7 +363,7 @@ export function describeVideo(cfg: Config, cli: Cli, env: NodeJS.ProcessEnv): st
   if (cfg.dom) {
     lines.push(cfg.driver === 'cdp'
       ? `html: --dom (${src('TETHER_DOM')}) needs the repl driver; the cdp driver shows pictures only`
-      : `html: on (${src('TETHER_DOM')}): phones can mirror the tab's DOM (Settings → View: HTML), read-only`);
+      : `html: on (${src('TETHER_DOM')}): phones can mirror the tab's DOM (Settings → View: HTML) and tap, scroll and type in it`);
   }
   if (cfg.driver === 'auto') {
     lines.push(

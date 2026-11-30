@@ -129,7 +129,7 @@ test('M16 attr, text, css, styles and scroll ops', () => {
       { o: 'scroll', i: 0, x: 0, y: 30 },
     ],
   });
-  assert.deepEqual(r, { ok: true, scroll: { x: 0, y: 30 } });
+  assert.deepEqual(r, { ok: true, scroll: { x: 0, y: 30 }, scrolls: [], focused: [] });
   const p = m.node(90) as Element;
   assert.equal(p.getAttribute('class'), 'b');
   assert.equal(p.getAttribute('title'), 'hi');
@@ -199,4 +199,68 @@ test('M16 what the laptop does not display stays hidden in the mirror', () => {
   assert.match(doc.documentElement.lastElementChild!.textContent!, /\[data-tether-hidden\]\{display:none!important\}/);
   m.apply({ doc: 1, ops: [{ o: 'attr', i: 140, k: 'data-tether-hidden', v: null }] });
   assert.equal((m.node(140) as Element).hasAttribute('data-tether-hidden'), false);
+});
+
+// ---------------------------------------------------------------- Phase 2: interaction
+
+test('M16b prop ops: typed values, checkboxes, selects and the laptop focus ring', () => {
+  const { m } = mirror();
+  m.load(
+    snapshot([
+      { i: 140, n: 'input', a: { type: 'text' }, p: { value: 'a', focus: true } },
+      { i: 141, n: 'input', a: { type: 'checkbox' } },
+      { i: 142, n: 'select', c: [{ i: 143, n: 'option', c: [{ i: 144, n: '#t', v: 'x' }] }, { i: 145, n: 'option', c: [{ i: 146, n: '#t', v: 'y' }] }] },
+      { i: 147, n: 'textarea' },
+    ]),
+  );
+  const input = m.node(140) as HTMLInputElement;
+  assert.equal(input.hasAttribute('data-tether-focus'), true, 'focus from the snapshot');
+  const r = m.apply({
+    doc: 1,
+    ops: [
+      { o: 'prop', i: 140, p: { value: 'ab' } },
+      { o: 'prop', i: 141, p: { checked: true } },
+      { o: 'prop', i: 142, p: { selected: [1] } },
+      { o: 'prop', i: 140, p: { focus: false } },
+      { o: 'prop', i: 147, p: { value: 'note', focus: true } },
+    ],
+  });
+  assert.equal(r.ok, true);
+  assert.equal(input.getAttribute('value'), 'ab');
+  assert.equal(input.hasAttribute('data-tether-focus'), false);
+  assert.equal((m.node(141) as Element).hasAttribute('checked'), true);
+  assert.equal((m.node(145) as Element).hasAttribute('selected'), true);
+  assert.equal((m.node(143) as Element).hasAttribute('selected'), false);
+  assert.deepEqual(r.focused, [m.node(147)]);
+  assert.equal(m.apply({ doc: 1, ops: [{ o: 'prop', i: 999, p: { value: 'x' } }] }).ok, false, 'an unknown node breaks the chain');
+});
+
+test('M16b the page cannot make the mirror editable: readonly stays, contenteditable is only a marker', () => {
+  const { m } = mirror();
+  m.load(snapshot([{ i: 150, n: 'input', a: { type: 'text', readonly: '' } }, { i: 151, n: 'div', a: { contenteditable: 'true' } }, { i: 152, n: 'textarea' }]));
+  const input = m.node(150) as Element;
+  assert.equal(input.hasAttribute('readonly'), true);
+  assert.equal(input.hasAttribute('data-tether-readonly'), true, "the page's own readonly");
+  m.apply({ doc: 1, ops: [{ o: 'attr', i: 150, k: 'readonly', v: null }, { o: 'attr', i: 152, k: 'readonly', v: null }, { o: 'attr', i: 151, k: 'contenteditable', v: 'plaintext-only' }] });
+  assert.equal(input.hasAttribute('readonly'), true, 'still read-only in the mirror');
+  assert.equal(input.hasAttribute('data-tether-readonly'), false, 'but no longer on the laptop');
+  assert.equal((m.node(152) as Element).hasAttribute('readonly'), true);
+  const div = m.node(151) as Element;
+  assert.equal(div.hasAttribute('contenteditable'), false);
+  assert.equal(div.getAttribute('data-tether-editable'), 'plaintext-only');
+  m.apply({ doc: 1, ops: [{ o: 'attr', i: 151, k: 'contenteditable', v: null }] });
+  assert.equal(div.hasAttribute('data-tether-editable'), false);
+});
+
+test('M16b element scroll ops come back in order for the view to apply; ids map both ways', () => {
+  const { m } = mirror();
+  m.load(snapshot([{ i: 160, n: 'div', c: [{ i: 161, n: 'p' }] }], { scrolls: [{ i: 160, x: 0, y: 40 }] }));
+  const r = m.apply({ doc: 1, ops: [{ o: 'scroll', i: 160, x: 0, y: 90 }, { o: 'scroll', i: 0, x: 0, y: 5 }, { o: 'scroll', i: 160, x: 0, y: 95 }] });
+  assert.deepEqual(r.scroll, { x: 0, y: 5 });
+  assert.deepEqual(r.scrolls, [{ i: 160, x: 0, y: 90 }, { i: 160, x: 0, y: 95 }]);
+  const div = m.node(160) as Element;
+  assert.equal(m.setScroll(160, 0, 95), true);
+  assert.equal(div.scrollTop, 95);
+  assert.equal(m.idOf(div), 160);
+  assert.equal(m.idOf(m.doc.querySelector('[data-tether]')!), undefined, "the mirror's own nodes have no id");
 });

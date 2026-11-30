@@ -1,8 +1,8 @@
 import { EventEmitter } from 'node:events';
 import { Codec, type Capabilities, type DialogInfo, type DomNode, type DomOp, type NavAction, type PageState, type TabInfo, type Viewport } from '@aside-tether/protocol';
 import type { CastFrame, CdpFrames } from './cdp-frames.ts';
-import { tetherDomTake } from './dom-helper.ts';
-import { KEY_CODES, clipToCssRect, normalizeUrl, pngDimensions, type BrowserDriver, type BrowserResource, type CapturedScreenshot, type DriverEvents, type DriverInput, type RawDom, type ScreenshotOptions, type StreamOptions } from './driver.ts';
+import { tetherDomScroll, tetherDomTake, tetherDomTap, type DomTapPlace } from './dom-helper.ts';
+import { KEY_CODES, clipToCssRect, normalizeUrl, pngDimensions, type BrowserDriver, type BrowserResource, type CapturedScreenshot, type DomScroll, type DomTap, type DomTapResult, type DriverEvents, type DriverInput, type RawDom, type ScreenshotOptions, type StreamOptions } from './driver.ts';
 import { McpStdioClient } from './mcp-stdio.ts';
 import { needsMobileUa } from './mobile-ua.ts';
 import { loadSitePatches, matchSitePatch } from './site-patches.ts';
@@ -51,6 +51,8 @@ const DOM_IDLE_AFTER = 5;
 const DOM_TAKE_MS = 4000;
 /** Takes that timed out in a row before the hub is told the page cannot be mirrored. */
 const DOM_FAIL_AFTER = 3;
+/** A tap's check in the page, or a mirrored scroll, that does not answer in this time is given up. */
+const DOM_INPUT_MS = 3000;
 /** Largest resource the browser fetches for /res. */
 const MAX_RESOURCE_BYTES = 8 * 1024 * 1024;
 
@@ -235,6 +237,31 @@ __tether.domTake = async (pg, arg, ms) => {
     return await Promise.race([take, bound]);
   } finally { clearTimeout(timer); }
 };
+// HTML mode input (dom-helper.ts). A tap is checked in the page right before the click (document,
+// node, text, hit test), then clicked with trusted mouse input, all in one REPL call.
+__tether.domTapFn = ${tetherDomTap.toString()};
+__tether.domScrollFn = ${tetherDomScroll.toString()};
+__tether.domBounded = async (pg, fn, arg, ms, late) => {
+  let timer;
+  try {
+    const bound = new Promise((resolve) => { timer = setTimeout(() => resolve(late), ms); });
+    return await Promise.race([pg.evaluate(fn, arg).catch(() => late), bound]);
+  } finally { clearTimeout(timer); }
+};
+__tether.domTap = async (pg, arg, ms) => {
+  if (__tether.hasDialog(pg)) return { ok: false, why: 'busy' };
+  const place = await __tether.domBounded(pg, __tether.domTapFn, arg, ms, { ok: false, why: 'busy' });
+  if (!place?.ok) return place ?? { ok: false, why: 'busy' };
+  const m = pg.mouse;
+  await m.move(place.x, place.y);
+  await m.down();
+  await m.up();
+  return place;
+};
+__tether.domScroll = async (pg, arg, ms) => {
+  if (__tether.hasDialog(pg)) return 'busy';
+  return __tether.domBounded(pg, __tether.domScrollFn, arg, ms, 'busy');
+};
 'ready'
 `;
 
@@ -296,6 +323,8 @@ export class ReplDriver extends EventEmitter<DriverEvents> implements BrowserDri
   private domTakeMs: number;
   /** Wakes the frame loop from its pause (DOM demand, a snapshot request, input). */
   private wakeLoop: (() => void) | null = null;
+  /** HTML mode: the phone's scroll positions not sent to the page yet (latest per node), for one document. */
+  private domScrolls: { tabId: string; doc: number; items: Map<number, { node: number; x: number; y: number }> } | null = null;
 
   constructor(opts: { asideBin: string; profile: string | null; maxFps: number; frames?: CdpFrames | null; sitePatchesDir?: string | null; dom?: boolean; domTakeMs?: number }) {
     super();
@@ -520,6 +549,46 @@ export class ReplDriver extends EventEmitter<DriverEvents> implements BrowserDri
     this.domAck = -1;
     this.domTimeouts = 0;
     this.domErrors = 0;
+    this.pokeDom();
+  }
+
+  async domTap(tap: DomTap): Promise<DomTapResult> {
+    if (!this.capabilities.dom || !this.stream || this.stream.tabId !== tap.tabId) return { ok: false, reason: 'stale' };
+    const arg = JSON.stringify({ doc: tap.doc, node: tap.node, fx: tap.fx, fy: tap.fy, ...(typeof tap.text === 'string' ? { text: tap.text } : {}) });
+    const place = await this.queue.input(async () => {
+      // Another tab since the tap was queued: never click what is there now. (The page's own check
+      // below catches it too: another tab has another document.)
+      if (this.stream?.tabId !== tap.tabId) return { ok: false as const, why: 'stale' as const };
+      return this.json<DomTapPlace | { ok: false; why: 'busy' }>(
+        `console.log('${MARK}' + JSON.stringify(await __tether.domTap(__tether.pg, ${arg}, ${DOM_INPUT_MS})))`,
+        'Tap node',
+        DOM_INPUT_MS + 5000,
+      );
+    });
+    if (place.ok) {
+      this.mouseAt = null;
+      this.pokeDom(); // show what the click did as soon as it shows
+      return { ok: true };
+    }
+    return { ok: false, reason: place.why };
+  }
+
+  domScroll(sc: DomScroll): void {
+    if (!this.capabilities.dom || !this.stream || this.stream.tabId !== sc.tabId || !this.mcp) return;
+    let p = this.domScrolls;
+    if (!p || p.tabId !== sc.tabId || p.doc !== sc.doc) p = this.domScrolls = { tabId: sc.tabId, doc: sc.doc, items: new Map() };
+    p.items.set(sc.node, { node: sc.node, x: sc.x, y: sc.y });
+    void this.queue.coalesce('domscroll', () => this.flushDomScroll()).catch(() => {});
+  }
+
+  /** One REPL call scrolls every node the phone moved since the last one. */
+  private async flushDomScroll(): Promise<void> {
+    const p = this.domScrolls;
+    this.domScrolls = null;
+    if (!p?.items.size || this.stream?.tabId !== p.tabId) return;
+    const arg = JSON.stringify({ doc: p.doc, items: [...p.items.values()] });
+    await this.exec(`await __tether.domScroll(__tether.pg, ${arg}, ${DOM_INPUT_MS})`, 'Scroll mirror', DOM_INPUT_MS + 5000);
+    // A virtual list renders other rows for the new position: look at them now.
     this.pokeDom();
   }
 
@@ -969,7 +1038,7 @@ export class ReplDriver extends EventEmitter<DriverEvents> implements BrowserDri
       this.domNextAt = ts + DOM_IDLE_MS;
       return;
     }
-    let r: { k: string; doc: number; rev: number; why?: string; url?: string; base?: string; root?: DomNode; styles?: string[]; scroll?: { x: number; y: number }; ops?: DomOp[] };
+    let r: { k: string; doc: number; rev: number; why?: string; url?: string; base?: string; root?: DomNode; styles?: string[]; scroll?: { x: number; y: number }; scrolls?: { i: number; x: number; y: number }[]; ops?: DomOp[] };
     try {
       r = JSON.parse(line.slice(DOM_MARK.length));
     } catch {
@@ -1000,7 +1069,7 @@ export class ReplDriver extends EventEmitter<DriverEvents> implements BrowserDri
     }
     this.domAck = r.rev;
     if (r.k === 'snap') {
-      this.emit('dom', { kind: 'snap', doc: r.doc, url: r.url ?? '', base: r.base ?? r.url ?? '', root: r.root!, styles: r.styles ?? [], scroll: r.scroll ?? { x: 0, y: 0 }, viewport, ts });
+      this.emit('dom', { kind: 'snap', doc: r.doc, url: r.url ?? '', base: r.base ?? r.url ?? '', root: r.root!, styles: r.styles ?? [], scroll: r.scroll ?? { x: 0, y: 0 }, ...(r.scrolls?.length ? { scrolls: r.scrolls } : {}), viewport, ts });
     } else if (r.k === 'patch') {
       this.emit('dom', { kind: 'patch', doc: r.doc, ops: r.ops ?? [], viewport, ts });
     }

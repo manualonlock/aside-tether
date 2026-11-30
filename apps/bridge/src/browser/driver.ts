@@ -1,5 +1,5 @@
 import type { EventEmitter } from 'node:events';
-import type { Capabilities, Codec, DialogInfo, DomNode, DomOp, DriverKind, KeyName, Modifiers, NavAction, PageState, ScreenshotClip, ScreenshotViewport, TabInfo, Viewport } from '@aside-tether/protocol';
+import type { Capabilities, Codec, DialogInfo, DomNode, DomOp, DomTapRefusal, DriverKind, KeyName, Modifiers, NavAction, PageState, ScreenshotClip, ScreenshotViewport, TabInfo, Viewport } from '@aside-tether/protocol';
 
 /** A captured frame, already decoded from base64. */
 export interface RawFrame {
@@ -15,8 +15,40 @@ export interface RawFrame {
  * `patch` applies on top of the take before it. URLs are still the page's own (the hub rewrites them).
  */
 export type RawDom =
-  | { kind: 'snap'; doc: number; url: string; base: string; root: DomNode; styles: string[]; scroll: { x: number; y: number }; viewport: { width: number; height: number }; ts: number }
+  | {
+      kind: 'snap';
+      doc: number;
+      url: string;
+      base: string;
+      root: DomNode;
+      styles: string[];
+      scroll: { x: number; y: number };
+      scrolls?: { i: number; x: number; y: number }[];
+      viewport: { width: number; height: number };
+      ts: number;
+    }
   | { kind: 'patch'; doc: number; ops: DomOp[]; viewport: { width: number; height: number }; ts: number };
+
+/** HTML mode: a phone tap on mirrored node `node` of document `doc` in tab `tabId` (see `dom.tap`). */
+export interface DomTap {
+  tabId: string;
+  doc: number;
+  node: number;
+  fx: number;
+  fy: number;
+  text?: string;
+}
+
+export type DomTapResult = { ok: true } | { ok: false; reason: DomTapRefusal };
+
+/** HTML mode: the phone scrolled the window (node 0) or an element of `doc` to x, y (CSS px). */
+export interface DomScroll {
+  tabId: string;
+  doc: number;
+  node: number;
+  x: number;
+  y: number;
+}
 
 /** A resource fetched by the browser itself (its cookies), for /res (server/resources.ts). */
 export interface BrowserResource {
@@ -131,6 +163,14 @@ export interface BrowserDriver extends EventEmitter<DriverEvents> {
   requestDomSnapshot?(): void;
   /** HTML mode: fetch a page resource with the browser profile's cookies (low priority). */
   fetchResource?(url: string): Promise<BrowserResource | null>;
+  /**
+   * HTML mode: click a mirrored node. One input job checks, right before the click, that the tab and
+   * document are still the ones tapped, that the node is on the page as the phone showed it, and
+   * that a click at its point reaches it; then it clicks there with trusted mouse input.
+   */
+  domTap?(tap: DomTap): Promise<DomTapResult>;
+  /** HTML mode: follow the phone's scrolling (coalesced: the latest position per node wins). */
+  domScroll?(scroll: DomScroll): void;
 
   input(ev: DriverInput): Promise<void>;
   navigate(action: NavAction, url?: string): Promise<PageState | null>;

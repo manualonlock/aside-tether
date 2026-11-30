@@ -63,6 +63,8 @@ test('the stats line names the codec and the bitrate', () => {
 test('a still page reads 0 fps, without a stale latency or bitrate', () => {
   assert.equal(statsLine({ fps: 0, latencyMs: 0, kbps: 0, codec: 'jpeg' }), 'JPEG · 0 fps');
   assert.equal(statsLine({ fps: 0, latencyMs: 0, kbps: 0, codec: null }), '— · 0 fps');
+  assert.equal(statsLine({ fps: 3, latencyMs: 40, kbps: 12, codec: 'html', tapMs: 95 }), 'HTML · 3 fps · 40 ms · 12 kbit/s · tap 95 ms');
+  assert.equal(statsLine({ fps: 0, latencyMs: 0, kbps: 0, codec: 'html', tapMs: 95 }), 'HTML · 0 fps · tap 95 ms');
 });
 
 test('no frames for a while: one 0 fps report, then nothing until frames come back', () => {

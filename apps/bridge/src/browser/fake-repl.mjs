@@ -55,6 +55,22 @@ function domTake(tab, arg) {
   trace(`dom none ${tab.targetId}`);
   return JSON.stringify({ k: 'none', doc: d.doc, rev: d.rev });
 }
+
+/**
+ * What tetherDomTap would answer: body (3) and img (5) can be tapped. The body's text is what the
+ * phone was sent, unless `dom-recycle` changed it behind the phone's back; `dom-remove` takes the
+ * img off the page and `dom-cover` puts an overlay over everything.
+ */
+function domTap(tab, arg) {
+  const d = tab.dom;
+  trace(`tap ${tab.targetId} doc ${arg.doc} node ${arg.node} text ${JSON.stringify(arg.text ?? null)}`);
+  if (arg.doc !== d.doc) return { ok: false, why: 'stale' };
+  if (![3, 5].includes(arg.node) || (arg.node === 5 && d.removed)) return { ok: false, why: 'gone' };
+  const text = arg.node === 5 ? '' : d.recycled ? 'another row' : d.changes ? `changed ${d.changes}` : `hello ${tab.targetId}`;
+  if (typeof arg.text === 'string' && arg.text !== text) return { ok: false, why: 'changed' };
+  if (d.covered) return { ok: false, why: 'covered' };
+  return { ok: true, x: Math.round(10 + arg.fx * 100), y: Math.round(20 + arg.fy * 50) };
+}
 let output = [];
 let context = newIsolate();
 let broken = false;
@@ -106,6 +122,14 @@ function newIsolate() {
       return Buffer.from(`${this.targetId} ${size}`);
     },
     async evaluate(fn, arg) {
+      if (typeof fn === 'function' && fn.name === 'tetherDomTap') {
+        if (tab.hang || tab.domHang) return new Promise(() => {});
+        return domTap(tab, arg);
+      }
+      if (typeof fn === 'function' && fn.name === 'tetherDomScroll') {
+        trace(`domscroll ${tab.targetId} doc ${arg.doc} ${arg.items.map((it) => `${it.node}:${it.x},${it.y}`).join(' ')}`);
+        return arg.doc === tab.dom.doc ? 'ok' : 'stale';
+      }
       if (typeof fn === 'function' && String(fn).includes('__tetherDom')) {
         if (tab.hang || tab.domHang) return new Promise(() => {});
         if (tab.domError) throw new Error("TypeError: Cannot read properties of undefined (reading 'set')");
@@ -123,7 +147,13 @@ function newIsolate() {
       return runInNewContext(`(${fn})()`, { history: { length }, navigation, window: {}, innerWidth: this.size?.width ?? 1520, innerHeight: this.size?.height ?? 1008 });
     },
     keyboard: { press: async (key) => trace('key ' + key), insertText: async (text) => trace('text ' + text) },
-    mouse: { move: async () => {}, down: async () => {}, up: async () => {}, wheel: async () => trace('wheel') },
+    mouse: {
+      at: '',
+      async move(x, y) { this.at = `${x},${y}`; },
+      down: async () => {},
+      async up() { trace(`click ${tab.targetId} ${this.at}`); },
+      wheel: async () => trace('wheel'),
+    },
     async reload() {
       trace('reload ' + this.targetId);
       if (this.pending) throw new Error('page.reload timed out');
@@ -193,6 +223,11 @@ for await (const line of createInterface({ input: process.stdin })) {
       if (command === 'dom-big') current.dom = newDocument(true);
       if (command === 'dom-hang') current.domHang = true;
       if (command === 'dom-error') current.domError = true;
+      // HTML mode taps: the body shows another row than the phone has (a virtual list reused it), the
+      // img left the page, or an overlay covers the page; none of them reported to the phone yet.
+      if (command === 'dom-recycle') current.dom.recycled = true;
+      if (command === 'dom-remove') current.dom.removed = true;
+      if (command === 'dom-cover') current.dom.covered = true;
     }
     output = [];
     try {

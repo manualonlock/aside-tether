@@ -140,6 +140,8 @@ function Remote({ token, onUnauthorized }: { token: string; onUnauthorized: (rea
   // Tab switch in progress: the old picture is cleared and an overlay waits for the first frame.
   const [switching, setSwitching] = useState<{ tabId: string; streamId: number | null } | null>(null);
   const [kbd, setKbd] = useState(false);
+  /** Bumped to focus the keyboard proxy again although `kbd` did not change (HTML mode: a tap on another field). */
+  const [kbdFocus, setKbdFocus] = useState(0);
   const [toast, setToast] = useState<string | null>(null);
   const stageRef = useRef<HTMLDivElement>(null);
 
@@ -562,6 +564,11 @@ function Remote({ token, onUnauthorized }: { token: string; onUnauthorized: (rea
               chooseView('picture');
               notify('Showing pictures. Switch back in Menu → View.');
             }}
+            onKeyboard={(open) => {
+              setKbd(open);
+              if (open) setKbdFocus((n) => n + 1);
+            }}
+            onNotice={notify}
           />
         ) : (
           <FrameCanvas
@@ -614,6 +621,7 @@ function Remote({ token, onUnauthorized }: { token: string; onUnauthorized: (rea
       <KeyboardProxy
         conn={conn}
         open={kbd}
+        focusKey={kbdFocus}
         onClose={() => setKbd(false)}
       />
       {showTabs && (

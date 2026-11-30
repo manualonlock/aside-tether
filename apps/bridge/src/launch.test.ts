@@ -71,7 +71,7 @@ test('wizard asks profile, frames, video (with WebRTC on a tailnet), HTML mode a
     'select:Aside profile:p1,p2',
     'select:Frames:repl,cdp',
     'select:Video:h264,jpeg,rtc',
-    'confirm:HTML mode (phones can mirror the page as HTML instead of pictures; read-only)?',
+    'confirm:HTML mode (phones can mirror the page as HTML instead of pictures)?',
     'confirm:Share over Tailscale (`tailscale serve`)?',
   ]);
   assert.deepEqual(cli.env, { TETHER_ASIDE_PROFILE: 'p2', TETHER_FRAMES: 'cdp', TETHER_H264: '1', TETHER_RTC: '1', TETHER_DOM: '1' });

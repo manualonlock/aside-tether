@@ -94,7 +94,7 @@ export async function runLaunchWizard(cli: Cli, deps: LaunchDeps = {}): Promise<
   // 4. HTML mode (the REPL driver mirrors the DOM; CDP does not).
   if (!('TETHER_DOM' in cli.env) && cfg.driver === 'repl') {
     const dom = await ui.confirm({
-      message: 'HTML mode (phones can mirror the page as HTML instead of pictures; read-only)?',
+      message: 'HTML mode (phones can mirror the page as HTML instead of pictures)?',
       yesLabel: 'Yes',
       noLabel: 'No, pictures only',
       defaultValue: cfg.dom,

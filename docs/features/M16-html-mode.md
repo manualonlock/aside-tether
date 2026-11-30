@@ -1,6 +1,6 @@
 # M16: HTML mode (mirror the tab's DOM instead of pixels)
 
-**Priority:** idea · **Status:** Phase 1 built (read-only mirror, 2026-11-30); its exit check on the phone is next (council plan 2026-11-30: Sol 6.2 + Fable 5.2, chaired by Opus 5.5)
+**Priority:** idea · **Status:** Phase 1 (read-only mirror) and Phase 2 (taps, scrolling, typing) built 2026-11-30; the phone checks of both exits are next (council plan 2026-11-30: Sol 6.2 + Fable 5.2, chaired by Opus 5.5)
 
 Problem: the phone sees a JPEG/H.264 picture of the tab. Text is soft, scrolling and zoom are remote, and a static page still costs ~81 KB × 15 fps. HTML mode mirrors the tab's live DOM into the phone and renders it natively, while the laptop tab stays the only place page JavaScript runs.
 
@@ -117,17 +117,28 @@ Problem: the phone sees a JPEG/H.264 picture of the tab. Text is soft, scrolling
 
 ### Phase 2: interaction (M16b)
 
-- [ ] **Protocol:**
+- [x] **Protocol** (`messages.ts`, `docs/PROTOCOL.md`):
   ```ts
-  | { t: 'dom.tap'; streamId: number; doc: number; node: number; fx: number; fy: number }
+  | { t: 'dom.tap'; streamId: number; doc: number; node: number; fx: number; fy: number; text?: string } // fx, fy: fractions of the node's box
   | { t: 'dom.scroll'; streamId: number; doc: number; node: number; x: number; y: number } // absolute CSS px, latest wins; root = 0
   DomOp += { o: 'prop'; i: number; p: { value?: string; checked?: boolean; selected?: number[]; focus?: boolean } }
+  // bridge → client: { t: 'dom.tapped'; streamId; ok; reason?: 'stale' | 'gone' | 'changed' | 'covered' | 'busy' }
+  // DomSnapshot.scrolls?: { i, x, y }[]; the scroll op also names elements (i ≠ 0)
   ```
-- [ ] **Tap:** one input-lane job checks the doc and that the node is still attached, runs `scrollIntoView` and reads the rect, then sends `pg.mouse` at rect + (fx, fy). It verifies `elementFromPoint` hits the node or a descendant, and otherwise refuses. A stale doc or detached node is rejected at execution time, not only on arrival.
-- [ ] **Typing:** a tap on an editable node opens the existing `KeyboardProxy`. `input.text`/`input.key` are unchanged, and values come back as `prop` ops. Mirrored inputs are `readonly`.
-- [ ] **Scroll:** `queue.coalesce('domscroll')` runs in-page `scrollTo`. Laptop `scroll` ops are ignored for 500 ms after a local touch (no echo loop). Virtual lists (Gmail, Jira) must be checked live; there the laptop follows the phone.
-- [ ] **If the Phase 0 iPhone check fails:** move `dom-apply` into an opaque-origin `sandbox="allow-scripts"` frame fed by a `MessageChannel`, with a hash-only `script-src`. Page JS still never runs, and capability URLs keep working without cookies.
-- [ ] **Exit:** tap-to-visible-update p95 under 500 ms on an article and a Jira issue. Tests cover a stale or recycled node, wrong-tab rejection, nested scroll and echo suppression.
+- [x] **Tap** (`tetherDomTap` in `dom-helper.ts`, `ReplDriver.domTap`): one input-lane REPL call runs the check in the page and then `pg.mouse` move/down/up at the point it returns. The check refuses a doc that is not the page's (`stale`), a node that is detached or was never sent (`gone`), a node whose text differs from what the phone showed (`changed`), and a point where `elementFromPoint` (through open shadow roots) reaches neither the node nor a descendant (`covered`). `scrollIntoView({block: 'nearest'})` runs only when the point is outside the layout viewport. For a link that wraps, the centre of each client rect is tried. The hub refuses taps for another stream or tab on arrival, and the driver checks the tab again when the job runs.
+- [x] **Recycled nodes:** the phone sends `text` (the node's first 40 characters, `domTextKey` in the protocol package; the helper has the same walk). A virtual list that reused a row for another item fails that check.
+- [x] **Typing:** a tap on a text field, textarea or `contenteditable` region opens the `KeyboardProxy`, also when the laptop focuses a field within 3 s of a tap (an editor that opens on click). `input.text`/`input.key` are unchanged. The helper compares every input, textarea and select with what it sent on each take and sends `prop` ops for value, checked and selected (never a password value), plus `focus`. Mirrored fields stay `readonly`: the page's own `readonly` and `contenteditable` are kept as `data-tether-readonly`/`data-tether-editable`, so a page can never make the mirror editable. The focused element gets an outline. Native `<select>` is inert in the mirror and a tap on it says drop-downs are not supported yet. A refused tap closes the keyboard it opened.
+- [x] **Scroll:** native in the mirror. The phone sends `dom.scroll` for the window and for elements (capture listeners on the frame and on each shadow root), throttled to 50 ms per node. The driver keeps the latest position per node and flushes them in one `queue.coalesce('domscroll')` call (`tetherDomScroll`, `behavior: 'instant'`), then takes the DOM at once. The helper records the requested position as sent, so nothing echoes back; a position the laptop cannot reach is reported instead. Element scroll is tracked with a capture `scroll` listener plus a poll of the known scrollers; a snapshot carries `scrolls`. On the phone (`ScrollSync` in `dom-input.ts`) a scroll counts as the user's while a finger is down or within 300 ms of a touch, wheel or user scroll; laptop positions within 500 ms of that are held, latest per node, and applied when the phone is quiet.
+- [x] **Virtual lists:** checked live on a test page whose list recycles 7 row elements: the laptop follows the phone's scrolling, the rows re-render, and a tap with the phone's stale view of a reused row is refused as `changed`.
+- [ ] **If the Phase 0 iPhone check fails:** move `dom-apply` into an opaque-origin `sandbox="allow-scripts"` frame fed by a `MessageChannel`, with a hash-only `script-src`. Not needed for Android (Phase 0 passed there); iOS is still untested.
+- [x] **Tests:** helper on linkedom (nested scroll ops and no echo after `tetherDomScroll`, prop ops and focus without passwords, tap point, hit test, `changed`, `gone`, `stale`, the text key against the protocol's); driver on the fake REPL (one REPL call per tap and a take right after it; stale doc refused at execution time; removed, recycled and covered nodes refused without a click; wrong tab, also when queued before a switch; coalesced scroll bursts); hub (`dom.tapped`, refusal reasons, malformed taps, wrong tab and old stream, frames sockets, `dom.scroll` validation, snapshot `scrolls`); client (`prop` ops, the page cannot make the mirror editable, element scroll results, tap target, editability, `ScrollSync` echo suppression).
+- [ ] **Exit:** tap-to-visible-update p95 under 500 ms on an article and a Jira issue (on the phone). Tests cover a stale or recycled node, wrong-tab rejection, nested scroll and echo suppression.
+- **Built 2026-11-30** (live on this Mac over the real `aside mcp` REPL; the phone check is the open exit item):
+  - Tap to the first visible change, measured at a WebSocket client on the bridge host (bridge REPL call, click, take, gzip, apply; the phone adds its Tailscale round trip): Wikipedia (Alan Turing, the main-menu dropdown) 20/20, p50 101 ms, p95 185 ms; Jira issue (CART-9783, the "More actions" menu) 20/20, p50 86 ms, p95 119 ms; local test page counter 20/20, p50 42 ms, p95 49 ms. The PWA shows the last value in the stats overlay (`· tap N ms`); in headless Chrome it read 45–53 ms.
+  - Local test page, all through the bridge: typing (Unicode and emoji) comes back as a value in 146–152 ms, checkbox, `contenteditable`, window scroll followed with no echo, nested scroll both ways (the page moving its own box is reported), a recycled row refused then tapped, a removed node `gone`, an overlay `covered` and clear again after it closes, a stale doc and an old stream `stale`, a password never in a batch.
+  - Headless PWA (touch emulation): taps through the frame's click listener, the keyboard proxy takes focus for a field, typed text shows in the readonly mirror field with the focus outline, wheel and a synthesized touch drag scroll the mirror and the laptop follows to the same pixel (9 messages for a 400 px drag, no accidental tap).
+  - Found live: after typing into a password field the laptop's 1Password extension showed a notification over the page; taps there were correctly refused as `covered` (extension UI is not mirrored). The message says "a pop-up or an extension".
+  - The helper's state version is 3 (Phase 2 added `byId`, scrollers, props and focus), so a page that still carries Phase 1's state starts over.
 
 ### Phase 3: hardening (later, by measurement)
 

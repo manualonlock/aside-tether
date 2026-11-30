@@ -1,8 +1,8 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import type { DomNode } from '@aside-tether/protocol';
+import { domTextKey, type DomNode } from '@aside-tether/protocol';
 import { parseHTML } from 'linkedom';
-import { tetherDomTake } from './dom-helper.ts';
+import { tetherDomScroll, tetherDomTake, tetherDomTap } from './dom-helper.ts';
 
 /**
  * The in-page helper against linkedom. Its MutationObserver reports childList records on the wrong
@@ -120,6 +120,146 @@ test('M16 helper: extension UI is left out; top-level elements the laptop hides 
     ]);
     assert.equal(p.take({ ack: patch.rev }).k, 'none', 'reported once');
   } finally {
+    p.restore();
+  }
+});
+
+// ---------------------------------------------------------------- Phase 2: interaction
+
+type El = Record<string, any>;
+
+test('M16b helper: element scroll is a snapshot field and then scroll ops (nested scrollers), echo-free after tetherDomScroll', () => {
+  const p = page('<!doctype html><html><head></head><body><div id="outer"><div id="inner"><p>a</p></div><p>b</p></div></body></html>');
+  try {
+    const d = p.doc as unknown as { getElementById(id: string): El; dispatch?: unknown };
+    const outer = d.getElementById('outer');
+    const inner = d.getElementById('inner');
+    outer.scrollTop = 120;
+    const s = p.take({ ack: -1 });
+    const ids = Object.fromEntries(all(s.root).filter((n) => n.a?.id).map((n) => [n.a!.id, n.i]));
+    assert.deepEqual(s.scrolls, [{ i: ids.outer, x: 0, y: 120 }], 'only elements away from 0,0');
+    // The inner box scrolls on the laptop: the capture listener notes it, the next take reports it.
+    inner.scrollTop = 40;
+    (globalThis as any).window.__tetherDom.onScroll({ target: inner });
+    outer.scrollTop = 150;
+    const patch = p.take({ ack: s.rev });
+    assert.deepEqual(patch.ops, [
+      { o: 'scroll', i: ids.outer, x: 0, y: 150 },
+      { o: 'scroll', i: ids.inner, x: 0, y: 40 },
+    ]);
+    assert.equal(p.take({ ack: patch.rev }).k, 'none', 'reported once');
+    p.win.scrollTo = (o: { left: number; top: number }) => Object.assign(p.win, { scrollX: o.left, scrollY: o.top });
+    // The phone scrolls both: the page follows and the next take has nothing to echo back.
+    const scrolled = tetherDomScroll({ doc: s.doc, items: [{ node: ids.inner, x: 0, y: 300 }, { node: 0, x: 0, y: 500 }] });
+    assert.equal(scrolled, 'ok');
+    assert.equal(inner.scrollTop, 300);
+    assert.equal(p.take({ ack: patch.rev }).k, 'none', 'no echo of what the phone asked for');
+    // The laptop could not go that far (shorter content): the truth goes back to the phone.
+    inner.scrollTop = 260;
+    assert.deepEqual(p.take({ ack: patch.rev }).ops, [{ o: 'scroll', i: ids.inner, x: 0, y: 260 }]);
+    assert.equal(tetherDomScroll({ doc: s.doc + 1, items: [{ node: 0, x: 0, y: 1 }] }), 'stale');
+  } finally {
+    p.restore();
+  }
+});
+
+test('M16b helper: typed values, checkboxes, selects and focus travel as prop ops (never a password)', () => {
+  const p = page(`<!doctype html><html><head></head><body>
+    <input id="q" type="text"><input id="c" type="checkbox"><input id="pw" type="password">
+    <select id="s"><option>a</option><option>b</option></select><textarea id="t"></textarea>
+  </body></html>`);
+  try {
+    const d = p.doc as unknown as { getElementById(id: string): El };
+    const q = d.getElementById('q');
+    const s = p.take({ ack: -1 });
+    const ids = Object.fromEntries(all(s.root).filter((n) => n.a?.id).map((n) => [n.a!.id, n.i]));
+    const doc = (globalThis as any).document;
+    // Typing on the laptop changes no attribute: only the value.
+    Object.defineProperty(q, 'value', { value: 'hello', configurable: true, writable: true });
+    Object.defineProperty(d.getElementById('pw'), 'value', { value: 'hunter2', configurable: true, writable: true });
+    Object.defineProperty(d.getElementById('c'), 'checked', { value: true, configurable: true, writable: true });
+    Object.defineProperty(doc, 'activeElement', { value: q, configurable: true });
+    const patch = p.take({ ack: s.rev });
+    assert.doesNotMatch(JSON.stringify(patch), /hunter2/);
+    assert.deepEqual(patch.ops, [
+      { o: 'prop', i: ids.q, p: { value: 'hello' } },
+      { o: 'prop', i: ids.c, p: { checked: true } },
+      { o: 'prop', i: ids.q, p: { focus: true } },
+    ]);
+    Object.defineProperty(doc, 'activeElement', { value: d.getElementById('t'), configurable: true });
+    assert.deepEqual(p.take({ ack: patch.rev }).ops, [
+      { o: 'prop', i: ids.q, p: { focus: false } },
+      { o: 'prop', i: ids.t, p: { focus: true } },
+    ]);
+    const again = p.take({ ack: -1 });
+    const t = all(again.root).find((n) => n.a?.id === 't')!;
+    assert.deepEqual(t.p, { focus: true }, 'a snapshot says which element has focus');
+    assert.deepEqual(all(again.root).find((n) => n.a?.id === 'q')!.p, { value: 'hello' });
+  } finally {
+    delete (globalThis as any).document?.activeElement;
+    p.restore();
+  }
+});
+
+test('M16b tetherDomTap: point inside the box, hit test, text check, gone and stale nodes', () => {
+  const p = page('<!doctype html><html><head></head><body><ul><li id="row"><a id="link">Open the report</a></li></ul><div id="overlay"></div></body></html>');
+  try {
+    const d = p.doc as unknown as { getElementById(id: string): El };
+    const doc = (globalThis as any).document;
+    Object.assign(p.win, { innerWidth: 390, innerHeight: 700 });
+    const link = d.getElementById('link');
+    const overlay = d.getElementById('overlay');
+    let rect = { left: 20, top: 100, width: 200, height: 40 };
+    link.getBoundingClientRect = () => ({ ...rect, right: rect.left + rect.width, bottom: rect.top + rect.height });
+    link.getClientRects = () => [{ left: 150, top: 100, width: 70, height: 20 }, { left: 20, top: 120, width: 60, height: 20 }];
+    let covered = false;
+    let scrolledIntoView = 0;
+    link.scrollIntoView = () => {
+      scrolledIntoView++;
+      rect = { ...rect, top: 300 };
+    };
+    // The link's text node is what a real elementFromPoint returns the element of.
+    doc.elementFromPoint = (x: number, y: number) => (covered ? overlay : x >= rect.left && x < rect.left + rect.width && y >= rect.top && y < rect.top + rect.height ? link : d.getElementById('row'));
+    const s = p.take({ ack: -1 });
+    const id = all(s.root).find((n) => n.a?.id === 'link')!.i;
+    assert.deepEqual(tetherDomTap({ doc: s.doc, node: id, fx: 0.25, fy: 0.5, text: 'Open the report' }), { ok: true, x: 70, y: 120 });
+    assert.equal(scrolledIntoView, 0, 'a visible point needs no scrolling');
+    assert.deepEqual(tetherDomTap({ doc: s.doc, node: id, fx: 0, fy: 1 }), { ok: true, x: 21, y: 139 }, 'one pixel inside the box');
+    assert.deepEqual(tetherDomTap({ doc: s.doc, node: id, fx: 0.5, fy: 0.5, text: 'Another row' }), { ok: false, why: 'changed' });
+    assert.deepEqual(tetherDomTap({ doc: s.doc + 1, node: id, fx: 0.5, fy: 0.5 }), { ok: false, why: 'stale' });
+    assert.deepEqual(tetherDomTap({ doc: s.doc, node: 99999, fx: 0.5, fy: 0.5 }), { ok: false, why: 'gone' });
+    covered = true;
+    assert.deepEqual(tetherDomTap({ doc: s.doc, node: id, fx: 0.5, fy: 0.5 }), { ok: false, why: 'covered' }, 'an overlay on top: no click');
+    covered = false;
+    // Off screen on the laptop: scrolled into view, then clicked at the new place.
+    rect = { ...rect, top: 900 };
+    assert.deepEqual(tetherDomTap({ doc: s.doc, node: id, fx: 0.5, fy: 0.5 }), { ok: true, x: 120, y: 320 });
+    assert.equal(scrolledIntoView, 1);
+    // Detached since the phone got it.
+    link.remove();
+    assert.deepEqual(tetherDomTap({ doc: s.doc, node: id, fx: 0.5, fy: 0.5 }), { ok: false, why: 'gone' });
+  } finally {
+    delete (globalThis as any).document?.elementFromPoint;
+    p.restore();
+  }
+});
+
+test('M16b the in-page text key matches the protocol one the phone uses', () => {
+  const p = page(`<!doctype html><html><head></head><body><div id="row">  Ticket <b>PYT-1</b>
+     <style>.x{}</style><script>var a = 1</script><video>fallback</video>  — a very long summary that goes on and on beyond forty characters</div></body></html>`);
+  try {
+    const d = p.doc as unknown as { getElementById(id: string): El };
+    const row = d.getElementById('row');
+    const key = domTextKey(row);
+    assert.equal(key, 'Ticket PYT-1 — a very long summary that');
+    row.getBoundingClientRect = () => ({ left: 0, top: 0, width: 100, height: 20 });
+    (globalThis as any).document.elementFromPoint = () => row;
+    Object.assign(p.win, { innerWidth: 390, innerHeight: 700 });
+    const s = p.take({ ack: -1 });
+    const id = all(s.root).find((n) => n.a?.id === 'row')!.i;
+    assert.equal(tetherDomTap({ doc: s.doc, node: id, fx: 0.5, fy: 0.5, text: key }).ok, true);
+  } finally {
+    delete (globalThis as any).document?.elementFromPoint;
     p.restore();
   }
 });
