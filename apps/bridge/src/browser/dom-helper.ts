@@ -53,8 +53,8 @@ export function tetherDomTake(arg: DomTakeArg): string {
 
   // The state outlives a bridge restart (it lives on the page's window): a helper whose state
   // shape changed must not reuse an older one. Bump STATE on every such change (3: Phase 2's
-  // byId, scrollers, props and focus).
-  const STATE = 3;
+  // byId, scrollers, props and focus; 4: elements the laptop hides, `marked`).
+  const STATE = 4;
   let S = W.__tetherDom;
   let snap = !!arg.snap || typeof arg.ack !== 'number';
   if (!S || S.v !== STATE || S.d !== document) {
@@ -92,6 +92,8 @@ export function tetherDomTake(arg: DomTakeArg): string {
       // Form state the phone has (a signature per control) and the element it shows focused.
       props: new WeakMap(),
       focus: null,
+      // Elements sent with data-tether-hidden because the laptop does not display them.
+      marked: new Set(),
     };
     S.onScroll = (e: any) => {
       const t = e.target;
@@ -119,6 +121,18 @@ export function tetherDomTake(arg: DomTakeArg): string {
   }
   // Records queued since the last microtask have not reached the callback yet.
   S.onRecs(S.mo.takeRecords());
+  // The laptop draws classic scrollbars (15 px each) where the phone's overlay ones take no room. JS
+  // that measures the page (a virtual list placing its rows) would then lay out for another width
+  // than the phone shows: while mirroring, the laptop draws none. This sheet is not mirrored.
+  try {
+    let bars = W.__tetherNoScrollbars;
+    if (!bars) {
+      bars = W.__tetherNoScrollbars = new W.CSSStyleSheet();
+      bars.replaceSync('*{scrollbar-width:none!important}');
+    }
+    if (!document.adoptedStyleSheets.includes(bars)) document.adoptedStyleSheets = [...document.adoptedStyleSheets, bars];
+  } catch {}
+  const ownSheet = (sh: any): boolean => sh === W.__tetherNoScrollbars;
 
   const gen = ++S.gen;
   const idOf = (n: any): number => {
@@ -166,6 +180,25 @@ export function tetherDomTake(arg: DomTakeArg): string {
     return false;
   };
   const TOP_SKIP = new Set(['head', 'body', 'style', 'link', 'meta', 'title', 'base']);
+  const HTML_NS = 'http://www.w3.org/1999/xhtml';
+  /** Never displayed, or not meaningfully: no point in asking. */
+  const NO_MARK = new Set(['head', 'style', 'link', 'meta', 'title', 'base', 'option', 'optgroup', 'source', 'track', 'area', 'param', 'br', 'wbr', 'datalist']);
+  const MAX_MARKED = 5000;
+  /**
+   * An HTML element the laptop does not display. Browsers hide ads with CSS the page cannot read
+   * (Aside's own ad blocking, extensions): X keeps a promoted row in its list with display:none and
+   * places the next rows as if it took no room, so the mirror must not show it either. Elements the
+   * page hides itself are marked too, which changes nothing (the mirror hides them the same way).
+   * SVG is left alone: display:none on a <symbol> or a gradient would break what refers to it.
+   */
+  const laptopHidden = (el: any): boolean => {
+    if (el.namespaceURI !== HTML_NS || NO_MARK.has(String(el.localName).toLowerCase())) return false;
+    try {
+      return W.getComputedStyle(el).display === 'none';
+    } catch {
+      return false;
+    }
+  };
   /** A child of <html> or <body> the laptop does not display (also when an extension's CSS hides it). */
   const topHidden = (el: any): boolean | null => {
     const p = el.parentNode;
@@ -229,6 +262,7 @@ export function tetherDomTake(arg: DomTakeArg): string {
   const adoptedOf = (root: any): string[] => {
     const out: string[] = [];
     for (const sh of root.adoptedStyleSheets ?? []) {
+      if (ownSheet(sh)) continue;
       const t = sheetText(sh);
       if (t) out.push(t);
     }
@@ -236,7 +270,7 @@ export function tetherDomTake(arg: DomTakeArg): string {
   };
   const adoptedSig = (root: any): string => {
     let s = '';
-    for (const sh of root.adoptedStyleSheets ?? []) s += ruleCount(sh) + ',';
+    for (const sh of root.adoptedStyleSheets ?? []) if (!ownSheet(sh)) s += ruleCount(sh) + ',';
     return s;
   };
   const styleText = (st: any): string => {
@@ -256,7 +290,7 @@ export function tetherDomTake(arg: DomTakeArg): string {
     return any ? a : undefined;
   };
 
-  const serShadow = (sr: any): any => {
+  const serShadow = (sr: any, shown = true): any => {
     S.sent.set(sr, gen);
     S.removed.delete(sr);
     S.shadows.add(sr);
@@ -269,19 +303,20 @@ export function tetherDomTake(arg: DomTakeArg): string {
     const out: any = { i: reg(sr), n: '#shadow' };
     const css = adoptedOf(sr).join('\n');
     if (css) out.v = css;
-    const c = kidsOf(sr);
+    const c = kidsOf(sr, shown);
     if (c.length) out.c = c;
     return out;
   };
-  const kidsOf = (p: any): any[] => {
+  /** `shown`: no ancestor in this serialisation is hidden on the laptop (below one, nothing is asked). */
+  const kidsOf = (p: any, shown: boolean): any[] => {
     const c: any[] = [];
     for (let k = p.firstChild; k; k = k.nextSibling) {
-      const s = ser(k);
+      const s = ser(k, shown);
       if (s) c.push(s);
     }
     return c;
   };
-  const ser = (n: any): any => {
+  const ser = (n: any, shown = true): any => {
     if (n.nodeType === 3 || n.nodeType === 4) {
       S.sent.set(n, gen);
       S.removed.delete(n);
@@ -296,9 +331,15 @@ export function tetherDomTake(arg: DomTakeArg): string {
     const a = attrsOf(n);
     if (a) out.a = a;
     const off = topHidden(n);
+    let hiddenHere = false;
     if (off !== null) {
       S.hidden.set(n, off);
       if (off) out.a = { ...out.a, 'data-tether-hidden': '' };
+      hiddenHere = off;
+    } else if (shown && S.marked.size < MAX_MARKED && laptopHidden(n)) {
+      S.marked.add(n);
+      out.a = { ...out.a, 'data-tether-hidden': '' };
+      hiddenHere = true;
     }
     if (BOX.has(ln)) {
       const r = n.getBoundingClientRect();
@@ -319,8 +360,8 @@ export function tetherDomTake(arg: DomTakeArg): string {
       out.p = { ...out.p, focus: true };
       S.focus = n;
     }
-    const c = kidsOf(n);
-    if (n.shadowRoot) c.unshift(serShadow(n.shadowRoot));
+    const c = kidsOf(n, shown && !hiddenHere);
+    if (n.shadowRoot) c.unshift(serShadow(n.shadowRoot, shown && !hiddenHere));
     else if (ln.includes('-') && S.hosts.size < 5000) S.hosts.add(n); // may attach a shadow root when it upgrades
     if (c.length) out.c = c;
     noteScroll(n, out.i);
@@ -346,6 +387,7 @@ export function tetherDomTake(arg: DomTakeArg): string {
     S.scroll = scroll;
     S.byId = new Map();
     S.focus = null;
+    S.marked = new Set();
     const root = ser(document.documentElement);
     S.adopted = adoptedSig(document);
     const styles = adoptedOf(document);
@@ -375,10 +417,11 @@ export function tetherDomTake(arg: DomTakeArg): string {
         add.push(serShadow(sr));
       }
     }
+    const shown = !S.marked.has(p);
     for (let k = p.firstChild; k; k = k.nextSibling) {
       if (has(k)) ids.push(idOf(k));
       else {
-        const s = ser(k);
+        const s = ser(k, shown);
         if (!s) continue;
         ids.push(s.i);
         add.push(s);
@@ -417,6 +460,26 @@ export function tetherDomTake(arg: DomTakeArg): string {
       if (off === null || off === !!S.hidden.get(el)) continue;
       S.hidden.set(el, off);
       ops.push({ o: 'attr', i: idOf(el), k: 'data-tether-hidden', v: off ? '' : null });
+    }
+  }
+  // Marked elements the laptop shows again (a menu the page opens by a class on an ancestor).
+  for (const el of S.marked) {
+    if (!el.isConnected) S.marked.delete(el);
+    else if (has(el) && !laptopHidden(el)) {
+      S.marked.delete(el);
+      ops.push({ o: 'attr', i: idOf(el), k: 'data-tether-hidden', v: null });
+    }
+  }
+  // Elements whose attributes or content changed may be hidden now: an ad row whose label rendered
+  // after the row (a :has() rule), so the parents of new content and a few of their ancestors too.
+  const recheck = new Set<any>();
+  for (const el of S.attrs.keys()) recheck.add(el);
+  for (const p of S.kids) for (let n = p, k = 0; n && n.nodeType === 1 && k < 4; n = n.parentNode, k++) recheck.add(n);
+  for (const el of recheck) {
+    if (el.nodeType !== 1 || S.marked.has(el) || S.marked.size >= MAX_MARKED || !connected(el) || !has(el) || topHidden(el) !== null) continue;
+    if (laptopHidden(el)) {
+      S.marked.add(el);
+      ops.push({ o: 'attr', i: idOf(el), k: 'data-tether-hidden', v: '' });
     }
   }
   for (const [el, names] of S.attrs) {

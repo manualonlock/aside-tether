@@ -276,3 +276,36 @@ test('M16 helper: state left on the window by an older helper is not reused', ()
     p.restore();
   }
 });
+
+test('M16b helper: a row the laptop hides with CSS the page cannot read (an ad blocker) is hidden in the mirror too', () => {
+  const p = page(`<!doctype html><html><head></head><body><main><ul style="height:900px">
+    <li id="r1">one</li><li id="ad"><div id="ad-inner">Ad</div></li><li id="r2">two</li></ul>
+    <div id="menu"><svg><symbol id="sym"></symbol></svg></div></main></body></html>`);
+  try {
+    // What the laptop computes: the ad row and the closed menu are not displayed; SVG is never asked.
+    const off = new Set(['ad', 'menu', 'sym']);
+    p.win.getComputedStyle = (el: { id?: string }) => ({ display: off.has(el.id ?? '') ? 'none' : 'block' });
+    const s = p.take({ ack: -1 });
+    const byId = (id: string) => all(s.root).find((n) => n.a?.id === id)!;
+    assert.equal(byId('ad').a!['data-tether-hidden'], '', 'the hidden row');
+    assert.equal(byId('ad-inner').a!['data-tether-hidden'], undefined, 'nothing is asked below a hidden element');
+    assert.equal(byId('r1').a!['data-tether-hidden'], undefined);
+    assert.equal(byId('menu').a!['data-tether-hidden'], '');
+    assert.equal(byId('sym').a!['data-tether-hidden'], undefined, 'SVG is left alone');
+    // The page opens the menu (a class on an ancestor, no mutation on the menu itself): unmarked.
+    off.delete('menu');
+    const opened = p.take({ ack: s.rev });
+    assert.deepEqual(opened.ops, [{ o: 'attr', i: byId('menu').i, k: 'data-tether-hidden', v: null }]);
+    // A row hidden after it was sent (its attributes changed): marked.
+    off.add('r2');
+    (p.doc.getElementById('r2') as unknown as { setAttribute(k: string, v: string): void }).setAttribute('data-x', '1');
+    const later = p.take({ ack: opened.rev });
+    assert.deepEqual(later.ops, [
+      { o: 'attr', i: byId('r2').i, k: 'data-tether-hidden', v: '' },
+      { o: 'attr', i: byId('r2').i, k: 'data-x', v: '1' },
+    ]);
+    assert.equal(p.take({ ack: later.rev }).k, 'none', 'reported once');
+  } finally {
+    p.restore();
+  }
+});
