@@ -35,7 +35,27 @@ export function maskPairingUrl(url: string): string {
 }
 
 export async function renderQr(url: string): Promise<string> {
-  return QRCode.toString(url, { type: 'terminal', small: true, errorCorrectionLevel: 'L' });
+  const { modules } = QRCode.create(url, { errorCorrectionLevel: 'M' });
+  const quietZone = 4;
+  const end = modules.size + quietZone;
+  const darkAt = (row: number, col: number): number =>
+    row >= 0 && row < modules.size && col >= 0 && col < modules.size
+      ? modules.get(row, col)
+      : 0;
+  // Paint dark modules with the background so terminal glyph padding does not
+  // cut white seams through dark borders. In mixed cells, draw the light half.
+  const cells = ['\x1b[107m ', '\x1b[97;40m▀', '\x1b[97;40m▄', '\x1b[40m '];
+  const lines: string[] = [];
+
+  for (let row = -quietZone; row < end; row += 2) {
+    let line = '';
+    for (let col = -quietZone; col < end; col++) {
+      line += cells[2 * darkAt(row, col) + darkAt(row + 1, col)];
+    }
+    lines.push(line + '\x1b[0m');
+  }
+
+  return lines.join('\n');
 }
 
 export async function runPair(opts: PairOptions = {}): Promise<PairOutput> {
