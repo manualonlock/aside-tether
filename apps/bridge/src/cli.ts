@@ -20,8 +20,8 @@ Flags override the TETHER_* variables in .env and ~/.aside-tether/config.json:
   --port=N             loopback HTTP/WS port, 1-65535                  TETHER_PORT (default 8787)
   --h264, --no-h264    offer H.264 next to JPEG when ffmpeg+libx264    TETHER_H264 (default auto)
                        is found (use --no-h264 to force JPEG only)
-  --rtc, --no-rtc      experimental: H.264 over a WebRTC track (needs  TETHER_RTC
-                       H.264; UDP on the tailnet IP must reach this Mac)
+  --rtc, --no-rtc      H.264 over a WebRTC track (needs H.264; UDP on  TETHER_RTC
+                       the tailnet IP must reach this Mac)
   --rtc-host=IPv4      address the WebRTC peers bind to                TETHER_RTC_HOST (default: tailnet IP)
   --rtc-ports=MIN-MAX  UDP port range for WebRTC                       TETHER_RTC_PORTS (default: any)
   --max-fps=N          frame rate cap, 1-60                            TETHER_MAX_FPS (default 24)
@@ -31,13 +31,15 @@ Flags override the TETHER_* variables in .env and ~/.aside-tether/config.json:
                          cdp   raw CDP only, for a Chromium started with --remote-debugging-port
                          auto  deprecated: try raw CDP at TETHER_CDP_URL first, then repl
   --ts, --no-ts        start \`tailscale serve\` and print the tailnet pairing link
+  -i, --interactive    ask for the profile, frames, video and Tailscale before starting
+                       (flags given here are not asked), then print the pairing QR code
   -h, --help           print this and exit`;
 
 export const CLI_USAGE = `Usage: aside-tether <command> [options]
 
 Commands:
   setup       Interactive installer & configuration wizard (supports --yes)
-  start       Start the bridge in the foreground
+  start       Start the bridge in the foreground (-i: choose options first)
   stop        Stop the running bridge (launchd background service or process)
   pair        Show the phone pairing QR code and URL (--copy to copy URL)
   config      View or change profile, capture mode, Tailscale, or autostart
@@ -56,6 +58,8 @@ export interface Cli {
   tailscale: boolean;
   /** True when --ts or --no-ts was explicitly passed on the command line. */
   tailscaleSet: boolean;
+  /** -i / --interactive: ask before starting and print the pairing QR code once up. */
+  interactive: boolean;
   help: boolean;
 }
 
@@ -120,6 +124,7 @@ export function parseCli(argv: string[]): Cli {
         'rtc-ports': { type: 'string' },
         'max-fps': { type: 'string' },
         ts: { type: 'boolean' },
+        interactive: { type: 'boolean', short: 'i' },
         help: { type: 'boolean', short: 'h' },
       },
     }));
@@ -136,7 +141,13 @@ export function parseCli(argv: string[]): Cli {
   if (values['rtc-host'] !== undefined) env.TETHER_RTC_HOST = values['rtc-host'];
   if (values['rtc-ports'] !== undefined) env.TETHER_RTC_PORTS = values['rtc-ports'];
   if (values['max-fps'] !== undefined) env.TETHER_MAX_FPS = String(parseIntRange('--max-fps', values['max-fps'], 1, 60));
-  return { env, tailscale: !!values.ts, tailscaleSet: values.ts !== undefined, help: !!values.help };
+  return {
+    env,
+    tailscale: !!values.ts,
+    tailscaleSet: values.ts !== undefined,
+    interactive: !!values.interactive,
+    help: !!values.help,
+  };
 }
 
 export function parseCommand(argv: string[]): ParsedCommand {
@@ -343,7 +354,7 @@ export function describeVideo(cfg: Config, cli: Cli, env: NodeJS.ProcessEnv): st
   lines.push(`video: max ${cfg.maxFps} fps (${src('TETHER_MAX_FPS')}), h264 ${h264Label}`);
   if (cfg.rtc) {
     const ports = cfg.rtcPorts ? `UDP ${cfg.rtcPorts[0]}-${cfg.rtcPorts[1]}` : 'any UDP port';
-    lines.push(`video: rtc on (${src('TETHER_RTC')}), experimental: WebRTC on ${cfg.rtcHost ?? 'the tailnet IP'}, ${ports}`);
+    lines.push(`video: rtc on (${src('TETHER_RTC')}): WebRTC on ${cfg.rtcHost ?? 'the tailnet IP'}, ${ports}`);
   }
   if (cfg.driver === 'auto') {
     lines.push(

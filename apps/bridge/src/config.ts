@@ -36,7 +36,7 @@ export interface Config {
   /** Auto-enabled when ffmpeg with libx264 is available; set TETHER_H264=0 (--no-h264) to disable. */
   h264: boolean;
   ffmpegBin: string;
-  /** TETHER_RTC=1: experimental WebRTC track for H.264 sockets (needs ffmpeg with libx264 and werift). */
+  /** TETHER_RTC=1: WebRTC track for H.264 sockets (needs ffmpeg with libx264 and werift). */
   rtc: boolean;
   /** IPv4 the WebRTC peers bind to (TETHER_RTC_HOST); null: the first tailnet address (100.64.0.0/10). */
   rtcHost: string | null;

@@ -20,7 +20,7 @@ interface Props {
   /** H.264 cannot be shown here (decoder error, unsupported config, no picture in time): use JPEG. */
   onVideoError?: (reason: string) => void;
   /**
-   * Experimental: take the H.264 video over a WebRTC track (bridge with --rtc). Tried once per
+   * Take the H.264 video over a WebRTC track (bridge with --rtc). Tried once per
    * connection, after the first H.264 picture; H.264 over the WebSocket stays the fallback.
    */
   rtc?: boolean;
@@ -193,7 +193,7 @@ export function FrameCanvas({ conn, touch, codec, onStats, onFirstFrame, onVideo
       } else clearTimeout(watchdog);
     };
 
-    // ---- WebRTC (experimental): the same H.264, over a track, painted through show() like the rest.
+    // ---- WebRTC: the same H.264, over a track, painted through show() like the rest.
     const video = videoRef.current!;
     const marks = new RtcMarks();
     let link: RtcLink | null = null;
