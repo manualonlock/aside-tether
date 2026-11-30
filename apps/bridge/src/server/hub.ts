@@ -878,7 +878,10 @@ export class Hub {
   private wire(d: BrowserDriver): void {
     d.on('frame', (f) => this.onFrame(f));
     d.on('dom', (dom) => this.onDom(dom));
-    d.on('domFail', (reason) => this.domUnavailable(reason));
+    d.on('domFail', (reason, detail) => {
+      this.log(`html: takes keep failing (${reason}): ${detail.slice(0, 200)}`);
+      this.domUnavailable(reason);
+    });
     d.on('tabs', (tabs) => {
       this.tabs = tabs;
       this.broadcast({ t: 'tabs.state', tabs });
@@ -1346,7 +1349,7 @@ export class Hub {
   }
 
   /** This page cannot be mirrored: the DOM viewers are told (they switch to pictures) and get no more takes. */
-  private domUnavailable(reason: 'too_large' | 'churn' | 'timeout'): void {
+  private domUnavailable(reason: 'too_large' | 'churn' | 'timeout' | 'error'): void {
     let n = 0;
     for (const s of this.sessions) {
       if (!domViewer(s)) continue;

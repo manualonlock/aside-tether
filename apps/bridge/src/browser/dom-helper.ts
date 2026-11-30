@@ -46,14 +46,17 @@ export function tetherDomTake(arg: DomTakeArg): string {
   const OBSERVE = { childList: true, attributes: true, characterData: true, subtree: true };
   const t0 = performance.now();
 
+  // The state outlives a bridge restart (it lives on the page's window): a helper whose state
+  // shape changed must not reuse an older one. Bump STATE on every such change.
+  const STATE = 2;
   let S = W.__tetherDom;
   let snap = !!arg.snap || typeof arg.ack !== 'number';
-  if (!S || S.v !== 1 || S.d !== document) {
+  if (!S || S.v !== STATE || S.d !== document) {
     try {
       S?.mo?.disconnect();
     } catch {}
     S = W.__tetherDom = {
-      v: 1,
+      v: STATE,
       d: document,
       doc: (Math.random() * 2 ** 31) | 0,
       ids: new WeakMap(),

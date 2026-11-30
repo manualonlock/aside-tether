@@ -108,6 +108,7 @@ function newIsolate() {
     async evaluate(fn, arg) {
       if (typeof fn === 'function' && String(fn).includes('__tetherDom')) {
         if (tab.hang || tab.domHang) return new Promise(() => {});
+        if (tab.domError) throw new Error("TypeError: Cannot read properties of undefined (reading 'set')");
         if (this.pending) throw new Error('page.evaluate timed out');
         return domTake(tab, arg);
       }
@@ -191,6 +192,7 @@ for await (const line of createInterface({ input: process.stdin })) {
       if (command === 'dom-navigate') current.dom = newDocument();
       if (command === 'dom-big') current.dom = newDocument(true);
       if (command === 'dom-hang') current.domHang = true;
+      if (command === 'dom-error') current.domError = true;
     }
     output = [];
     try {

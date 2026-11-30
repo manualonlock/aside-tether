@@ -289,6 +289,8 @@ export class ReplDriver extends EventEmitter<DriverEvents> implements BrowserDri
   private domIdle = 0;
   private domNextAt = 0;
   private domTimeouts = 0;
+  /** Failed takes in a row (timeouts included); DOM_FAIL_AFTER of them is reported once. */
+  private domErrors = 0;
   /** Times the REPL helper had to be installed again; a take that straddles one is not trusted. */
   private helperRestarts = 0;
   private domTakeMs: number;
@@ -517,6 +519,7 @@ export class ReplDriver extends EventEmitter<DriverEvents> implements BrowserDri
   private resetDom(): void {
     this.domAck = -1;
     this.domTimeouts = 0;
+    this.domErrors = 0;
     this.pokeDom();
   }
 
@@ -976,10 +979,13 @@ export class ReplDriver extends EventEmitter<DriverEvents> implements BrowserDri
     if (r.k === 'err') {
       this.domAck = -1;
       this.domNextAt = ts + DOM_BUSY_MS;
-      if (r.why === 'timeout' && ++this.domTimeouts === DOM_FAIL_AFTER) this.emit('domFail', 'timeout');
+      if (r.why === 'timeout') this.domTimeouts++;
+      // Reported once per run of failures, then the hub stops asking for takes.
+      if (++this.domErrors === DOM_FAIL_AFTER) this.emit('domFail', this.domTimeouts >= DOM_FAIL_AFTER ? 'timeout' : 'error', r.why ?? 'unknown');
       return;
     }
     this.domTimeouts = 0;
+    this.domErrors = 0;
     if (r.k === 'none') {
       this.domIdle++;
       this.domNextAt = ts + (this.domIdle >= DOM_IDLE_AFTER ? DOM_IDLE_MS : DOM_BUSY_MS);

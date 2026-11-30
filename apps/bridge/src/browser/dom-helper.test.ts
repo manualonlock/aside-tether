@@ -123,3 +123,16 @@ test('M16 helper: extension UI is left out; top-level elements the laptop hides 
     p.restore();
   }
 });
+
+test('M16 helper: state left on the window by an older helper is not reused', () => {
+  const p = page('<!doctype html><html><head></head><body><p>hi</p></body></html>');
+  try {
+    // What the first Phase 1 helper left behind: same document, older shape (no `hidden` map).
+    (p.win as Record<string, unknown>).__tetherDom = { v: 1, d: (globalThis as Record<string, unknown>).document, doc: 42, rev: 7, ids: new WeakMap(), sent: new WeakMap() };
+    const s = p.take({ ack: 7 });
+    assert.equal(s.k, 'snap');
+    assert.notEqual(s.doc, 42);
+  } finally {
+    p.restore();
+  }
+});

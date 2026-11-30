@@ -570,9 +570,10 @@ export type ServerMessage =
   /**
    * HTML mode, for a socket in `dom` mode. `live`: its first DomSnapshot of this stream is on the
    * way. `unavailable`: this page cannot be mirrored (`too_large` snapshot, patches that never fit
-   * (`churn`), takes that do not answer (`timeout`)); the phone switches to pictures (`view.mode`).
+   * (`churn`), takes that do not answer (`timeout`) or fail (`error`)); the phone switches to
+   * pictures (`view.mode`).
    */
-  | { t: 'dom.state'; streamId: number; status: 'live' | 'unavailable'; reason?: 'too_large' | 'churn' | 'timeout' };
+  | { t: 'dom.state'; streamId: number; status: 'live' | 'unavailable'; reason?: 'too_large' | 'churn' | 'timeout' | 'error' };
 
 export type ServerMessageType = ServerMessage['t'];
 export type ServerMessageOf<T extends ServerMessageType> = Extract<ServerMessage, { t: T }>;

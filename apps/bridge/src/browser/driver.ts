@@ -90,8 +90,11 @@ export interface DriverEvents {
   down: [Error];
   /** HTML mode: a DOM take (only while DOM demand is set). */
   dom: [RawDom];
-  /** HTML mode: takes of this tab keep failing (`timeout`: the page does not answer them). */
-  domFail: ['timeout'];
+  /**
+   * HTML mode: takes of this tab keep failing: `timeout` (the page does not answer them) or `error`
+   * (the helper throws there); `detail` is the last error, for the log.
+   */
+  domFail: [reason: 'timeout' | 'error', detail: string];
 }
 
 /**

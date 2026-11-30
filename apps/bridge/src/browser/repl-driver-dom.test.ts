@@ -167,3 +167,19 @@ test('M16 without --dom, DOM demand does nothing and frame calls carry no take',
   assert.equal(takes(), 0);
   assert.equal(doms.length, 0);
 });
+
+test('M16 a helper that throws in the page is reported once with its error, not retried silently forever', { timeout: 5000 }, async (t) => {
+  const { fake, driver, doms } = setup(t);
+  const fails: [string, string][] = [];
+  driver.on('domFail', (r, detail) => fails.push([r, detail]));
+  await driver.connect();
+  await driver.startStream(stream);
+  driver.setDomDemand(true);
+  await waitFor(t, () => doms.length === 1, 'first snapshot', 2000);
+  fake.command('dom-error');
+  await waitFor(t, () => fails.length === 1, 'three failed takes are reported', 3000);
+  assert.equal(fails[0]![0], 'error');
+  assert.match(fails[0]![1], /reading 'set'/);
+  await sleep(400);
+  assert.equal(fails.length, 1, 'reported once');
+});

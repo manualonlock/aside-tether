@@ -346,7 +346,7 @@ function Remote({ token, onUnauthorized }: { token: string; onUnauthorized: (rea
         if (m.status !== 'unavailable') return;
         // This tab cannot be mirrored: pictures for it (the bridge already stopped its takes).
         setHtmlBlocked(streamTabRef.current ?? '');
-        const why = m.reason === 'too_large' ? 'the page is too large' : m.reason === 'churn' ? 'the page changes too fast' : 'the page does not answer';
+        const why = m.reason === 'too_large' ? 'the page is too large' : m.reason === 'churn' ? 'the page changes too fast' : m.reason === 'error' ? 'the page could not be read' : 'the page does not answer';
         notify(`HTML mode can't show this tab (${why}). Showing pictures.`);
       }),
       // Only input that reached the page counts for "Hand back" (not a bare tap or the keyboard

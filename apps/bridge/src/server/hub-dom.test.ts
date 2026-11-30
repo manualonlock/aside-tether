@@ -264,7 +264,7 @@ test('M16 takes that time out are reported to DOM viewers as unavailable', async
   const { hub, driver, phone } = testHub(t);
   const p = phone();
   const { streamId } = await hub.handlers['view.start'](p, { tabId: 'A', viewport, mode: 'dom' });
-  driver.emit('domFail', 'timeout');
+  driver.emit('domFail', 'timeout', 'timeout');
   assert.deepEqual(p.sent.find((m) => m.t === 'dom.state'), { t: 'dom.state', streamId, status: 'unavailable', reason: 'timeout' });
 });
 
