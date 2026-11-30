@@ -306,8 +306,9 @@ export class ReplDriver extends EventEmitter<DriverEvents> implements BrowserDri
       `console.log('${MARK}' + JSON.stringify(await __tether.tabs()))`,
       'List tabs',
     );
-    // The REPL can close only the tabs its own session opened; closeTab() on any other one just detaches it.
-    return tabs.map((t) => ({ id: t.targetId, title: t.title, url: t.url, active: t.active, faviconUrl: t.faviconUrl, asleep: t.asleep || undefined, closeable: t.own ? undefined : false }));
+    // Any other tab closes only through window.close() in the page (closeTab), which needs an attach:
+    // a sleeping tab cannot be attached, so it cannot be closed from here.
+    return tabs.map((t) => ({ id: t.targetId, title: t.title, url: t.url, active: t.active, faviconUrl: t.faviconUrl, asleep: t.asleep || undefined, closeable: t.own || !t.asleep ? undefined : false }));
   }
 
   async createTab(url?: string): Promise<TabInfo> {
@@ -328,14 +329,41 @@ export class ReplDriver extends EventEmitter<DriverEvents> implements BrowserDri
 
   async closeTab(tabId: string): Promise<void> {
     const id = JSON.stringify(tabId);
+    // closeTab() closes only the tabs this REPL session opened and chrome.tabs.remove is blocked, so
+    // any other tab is asked to close itself with window.close(). Chrome honours that only for a tab
+    // with one history entry (or one a script opened); the others stay open and are reported.
     const { left } = await this.queue.input(() =>
       this.json<{ left: boolean }>(
-        `{ const p = __tether.open.get(${id}) ?? getTabByTargetId(${id}); if (p) { await closeTab(p); __tether.open.delete(${id}); }
-           console.log('${MARK}' + JSON.stringify({ left: (await listBrowserTabs()).some((t) => t.targetId === ${id}) })) }`,
+        `{ const id = ${id};
+           const isOpen = async () => (await listBrowserTabs()).some((t) => t.targetId === id);
+           const own = __tether.open.get(id);
+           if (own) { await closeTab(own); __tether.open.delete(id); }
+           else {
+             const t = (await __tether.tabs()).find((t) => t.targetId === id);
+             if (t && !t.asleep) {
+               const had = getTabByTargetId(id);
+               let pg = had;
+               try { pg ??= await __tether.attach(id); } catch {}
+               if (pg) {
+                 for (const x of __tether.dialogs.filter((x) => x.pg === pg)) {
+                   __tether.dialogs.splice(__tether.dialogs.indexOf(x), 1);
+                   try { await x.d.dismiss(); } catch {}
+                 }
+                 let tm;
+                 try { await Promise.race([pg.evaluate(() => window.close()), new Promise((r) => { tm = setTimeout(r, 1500); })]); } catch {}
+                 finally { clearTimeout(tm); }
+                 for (let i = 0; i < 10 && await isOpen(); i++) await sleep(100);
+                 // Still open: let go of a tab attached only for this, keep one the phone was viewing.
+                 if (!had && await isOpen()) { try { await closeTab(pg); } catch {} }
+               }
+             }
+           }
+           console.log('${MARK}' + JSON.stringify({ left: await isOpen() })) }`,
         'Close tab',
+        20_000,
       ),
     );
-    if (this.stream?.tabId === tabId) {
+    if (!left && this.stream?.tabId === tabId) {
       this.stream = null;
       void this.frames?.stop();
       this.emit('streamLost', tabId);
