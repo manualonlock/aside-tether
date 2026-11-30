@@ -467,6 +467,7 @@ function Remote({ token, onUnauthorized }: { token: string; onUnauthorized: (rea
   };
 
   const overlayStats = fpsOverlay(showFps, conState === 'open', streamTab, stats);
+  const suggestUrls = (q: string) => conn.request('nav.suggest', { q, limit: 8 }).then((r) => r.items, () => []);
 
   return (
     <div class="app">
@@ -483,7 +484,7 @@ function Remote({ token, onUnauthorized }: { token: string; onUnauthorized: (rea
         }}
         onNav={(action, url) => conn.request('nav', { action, url }).catch((e) => notify(e.message))}
         tabs={tabs}
-        onSuggest={(q) => conn.request('nav.suggest', { q, limit: 8 }).then((r) => r.items, () => [])}
+        onSuggest={suggestUrls}
         onSwitchTab={activateTab}
       />
       <div class="stage" ref={stageRef}>
@@ -559,6 +560,7 @@ function Remote({ token, onUnauthorized }: { token: string; onUnauthorized: (rea
           onMode={setTabSheetMode}
           bookmarkMemory={bookmarkMemory}
           loadBookmarks={(profileId) => conn.request('bookmarks.list', profileId ? { profileId } : {}).then((r) => r.roots)}
+          onSuggest={suggestUrls}
           onOpenUrl={(url) => openNewTab(url)}
           onNew={() => openNewTab()}
         />

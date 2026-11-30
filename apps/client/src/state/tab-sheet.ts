@@ -41,3 +41,9 @@ export function agentTab(sessions: AgentSessionSummary[], running: ReadonlySet<s
     .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt))[0];
   return hit?.anchorTargetId ?? null;
 }
+
+/** Trim what the user typed into the new-tab address input; null when blank (do not submit). */
+export function newTabTarget(raw: string): string | null {
+  const target = raw.trim();
+  return target ? target : null;
+}

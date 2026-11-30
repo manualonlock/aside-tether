@@ -121,3 +121,10 @@ export const IconLock = (p: P) => (
     <path d="M8.5 11V8a3.5 3.5 0 0 1 7 0v3" />
   </Svg>
 );
+
+export const IconHome = (p: P) => (
+  <Svg {...p}>
+    <path d="M4 10.5L12 4l8 6.5" />
+    <path d="M6.5 9.5v9a1.5 1.5 0 0 0 1.5 1.5h8a1.5 1.5 0 0 0 1.5-1.5v-9" />
+  </Svg>
+);

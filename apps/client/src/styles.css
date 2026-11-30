@@ -299,6 +299,13 @@ svg { display: block; flex: none; }
 .segmented button.on { background: var(--raised); color: var(--text); font-weight: 500; box-shadow: var(--shadow); }
 .tabsheet .segmented { margin: 0 4px 10px; }
 .tabsheet .agent-tab { margin: 0 4px 10px; }
+.new-tab-bar { display: flex; align-items: center; gap: 6px; padding: 0 4px 10px; }
+.new-tab-form { margin: 0; padding: 0 6px 0 12px; gap: 6px; }
+.new-tab-go { width: 28px; height: 28px; border-radius: 50%; display: grid; place-items: center; flex: none; background: var(--accent); color: var(--on-accent); }
+.new-tab-home { height: 40px; padding: 0 12px; border-radius: 13px; font-size: 14px; border: 1px solid var(--line); }
+.tabsheet .new-tab-suggest { margin: 0 4px 10px; padding: 4px; list-style: none; background: var(--raised); border: 1px solid var(--line); border-radius: 14px; }
+.tabsheet .new-tab-suggest button { width: 100%; display: flex; align-items: center; gap: 10px; padding: 8px 10px; border-radius: 10px; text-align: left; color: var(--text); }
+.tabsheet .new-tab-suggest button:active { background: var(--panel-2); }
 .sheet-mode { display: flex; gap: 14px; }
 .sheet-mode button { font-size: 17px; font-weight: 400; letter-spacing: -0.01em; color: var(--faint); padding: 2px 0; }
 .sheet-mode button.on { color: var(--text); font-weight: 500; }

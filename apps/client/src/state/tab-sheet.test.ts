@@ -39,3 +39,11 @@ test('G-015: while an agent run is live in this profile the sheet offers the tab
   assert.equal(agentTab([s('run1', 't2', '2026-11-27T10:01:00Z', 'work')], running, tabs, 'home'), null, 'a run in another profile');
   assert.equal(agentTab([s('run1', 't2', '2026-11-27T10:01:00Z', 'work')], running, tabs, null), 't2', 'no profile notion (CDP)');
 });
+
+test('M12: new-tab address input trims values and ignores blank submits', async () => {
+  const { newTabTarget } = await import('./tab-sheet.ts');
+  assert.equal(newTabTarget(''), null);
+  assert.equal(newTabTarget('   \t\n '), null);
+  assert.equal(newTabTarget('  github.com/openai  '), 'github.com/openai');
+  assert.equal(newTabTarget('weather berlin'), 'weather berlin');
+});
