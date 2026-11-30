@@ -37,6 +37,39 @@ export const IconKeyboard = (p: P) => (
   </Svg>
 );
 
+export const IconSearch = (p: P) => (
+  <Svg {...p}>
+    <circle cx="11" cy="11" r="6.5" />
+    <path d="M16 16l4 4" />
+  </Svg>
+);
+
+export const IconChat = (p: P) => (
+  <Svg {...p}>
+    <path d="M5 18.5V7a2 2 0 0 1 2-2h10a2 2 0 0 1 2 2v7a2 2 0 0 1-2 2H8.5L5 18.5z" />
+  </Svg>
+);
+
+export const IconList = (p: P) => (
+  <Svg {...p}>
+    <path d="M9 7h10M9 12h10M9 17h10" />
+    <path d="M5 7h.01M5 12h.01M5 17h.01" stroke-width="2.2" />
+  </Svg>
+);
+
+export const IconStop = (p: P) => (
+  <Svg {...p}>
+    <rect x="7" y="7" width="10" height="10" rx="2" fill="currentColor" stroke="none" />
+  </Svg>
+);
+
+export const IconHandBack = (p: P) => (
+  <Svg {...p}>
+    <path d="M9 14l-4-4 4-4" />
+    <path d="M5 10h9a5 5 0 0 1 0 10h-2" />
+  </Svg>
+);
+
 export const IconClose = (p: P) => (
   <Svg {...p}>
     <path d="M6.5 6.5l11 11M17.5 6.5l-11 11" />

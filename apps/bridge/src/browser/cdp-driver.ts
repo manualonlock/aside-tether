@@ -28,7 +28,8 @@ export class CdpDriver extends EventEmitter<DriverEvents> implements BrowserDriv
   private cdp: CdpConnection | null = null;
   private targets = new Map<string, TargetInfo>();
   private activeTargetId: string | null = null;
-  private session: { targetId: string; sessionId: string; viewport: Viewport; quality: number; maxFps: number; mobileUa: boolean } | null = null;
+  /** `stage`: the phone's own stage size; in desktop mode `viewport` holds the laptop size instead. */
+  private session: { targetId: string; sessionId: string; viewport: Viewport; stage: { width: number; height: number }; quality: number; maxFps: number; mobileUa: boolean } | null = null;
   private pendingCapture: { starting: boolean; latest: RawFrame | null } | null = null;
   /** maxFps is kept here, not with everyNthFrame (see FrameThrottle). */
   private throttle = new FrameThrottle<RawFrame>((f) => this.emit('frame', f), () => 1000 / (this.session?.maxFps ?? 60));
@@ -99,11 +100,11 @@ export class CdpDriver extends EventEmitter<DriverEvents> implements BrowserDriv
       // Attach first: a target that is gone must not cost the stream that is running.
       const { sessionId } = await cdp.send<{ sessionId: string }>('Target.attachToTarget', { targetId, flatten: true });
       await this.stopStream();
-      this.session = { targetId, sessionId, viewport: opts.viewport, quality: opts.quality, maxFps: opts.maxFps, mobileUa: false };
+      this.session = { targetId, sessionId, viewport: opts.viewport, stage: { width: opts.viewport.width, height: opts.viewport.height }, quality: opts.quality, maxFps: opts.maxFps, mobileUa: false };
       await Promise.all([cdp.send('Page.enable', {}, sessionId), cdp.send('Runtime.enable', {}, sessionId)]);
     }
     const s = this.session!;
-    Object.assign(s, { viewport: opts.viewport, quality: opts.quality, maxFps: opts.maxFps });
+    Object.assign(s, { viewport: opts.viewport, stage: { width: opts.viewport.width, height: opts.viewport.height }, quality: opts.quality, maxFps: opts.maxFps });
     // Background tabs do not paint, so the streamed tab must be the foreground one.
     await cdp.send('Target.activateTarget', { targetId });
     this.activeTargetId = targetId;
@@ -117,6 +118,7 @@ export class CdpDriver extends EventEmitter<DriverEvents> implements BrowserDriv
   async updateViewport(viewport: Viewport): Promise<void> {
     if (!this.session) return;
     this.session.viewport = viewport;
+    this.session.stage = { width: viewport.width, height: viewport.height };
     await this.applyEmulation();
     await this.restartScreencast();
   }
@@ -262,8 +264,13 @@ export class CdpDriver extends EventEmitter<DriverEvents> implements BrowserDriv
           height: Math.max(1, Math.round(lv?.clientHeight ?? 900)),
         };
       } else {
-        // A desktop-mode stream has no phone size to go by: a common one.
-        const phoneVp = s?.viewport && !s.viewport.desktop ? s.viewport : { width: 390, height: 844, dpr: 2, mobile: true };
+        // Desktop mode: the phone's stage size (landscape included) at 2x mobile; the stream itself runs
+        // at the laptop size, 1x.
+        const phoneVp = s?.viewport
+          ? s.viewport.desktop
+            ? { ...s.stage, dpr: 2, mobile: true }
+            : s.viewport
+          : { width: 390, height: 844, dpr: 2, mobile: true };
         captureVp = { width: phoneVp.width, height: phoneVp.height };
         if (!sameTab || s?.viewport.desktop) {
           if (sameTab) {

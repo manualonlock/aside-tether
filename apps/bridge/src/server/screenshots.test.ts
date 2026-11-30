@@ -166,7 +166,7 @@ test('ReplDriver.captureScreenshot handles phone, desktop with safe restore, and
   assert.equal(vpLinesAfterFail.at(-1), `viewport a ${phoneViewport.width}x${phoneViewport.height}`);
 });
 
-test('ReplDriver.captureScreenshot during a desktop-mode stream: desktop as is, phone at a common size then back', { timeout: 5000 }, async (t: TestContext) => {
+test('ReplDriver.captureScreenshot during a desktop-mode stream: desktop as is, phone at the stage size of the phone (landscape too) then back', { timeout: 5000 }, async (t: TestContext) => {
   const fake = fakeRepl();
   const driver = new ReplDriver({ asideBin: fake.asideBin, profile: null, maxFps: 15 });
   t.after(async () => {
@@ -175,7 +175,7 @@ test('ReplDriver.captureScreenshot during a desktop-mode stream: desktop as is, 
   });
 
   await driver.connect();
-  await driver.startStream({ tabId: 'a', viewport: { ...phoneViewport, desktop: true }, quality: 60, maxFps: 15 });
+  await driver.startStream({ tabId: 'a', viewport: { ...phoneViewport, width: 744, height: 390, desktop: true }, quality: 60, maxFps: 15 });
   const before = fake.lines().filter((l) => l.startsWith('viewport a ')).length;
 
   const desktopShot = await driver.captureScreenshot({ viewport: 'desktop' });
@@ -183,9 +183,9 @@ test('ReplDriver.captureScreenshot during a desktop-mode stream: desktop as is, 
   assert.equal(fake.lines().filter((l) => l.startsWith('viewport a ')).length, before, 'no resize for what the tab already shows');
 
   const phoneShot = await driver.captureScreenshot({ viewport: 'phone' });
-  assert.equal(phoneShot.data.toString('utf8'), 'a 390x844');
+  assert.equal(phoneShot.data.toString('utf8'), 'a 744x390', 'the phone is held sideways: a landscape phone shot');
   const vp = fake.lines().filter((l) => l.startsWith('viewport a '));
-  assert.deepEqual(vp.slice(-2), ['viewport a 390x844', 'viewport a 1520x1008']);
+  assert.deepEqual(vp.slice(-2), ['viewport a 744x390', 'viewport a 1520x1008']);
 });
 
 test('CdpDriver.captureScreenshot restores phone emulation and screencast after desktop success and failure', async () => {
@@ -224,4 +224,25 @@ test('CdpDriver.captureScreenshot restores phone emulation and screencast after 
   assert.ok(methods.includes('Emulation.clearDeviceMetricsOverride'));
   assert.equal(methods.filter((m) => m === 'Emulation.setDeviceMetricsOverride').length, 1);
   assert.equal(methods.filter((m) => m === 'Page.startScreencast').length, 1);
+});
+
+test('CdpDriver.captureScreenshot during a desktop-mode stream: a phone shot uses the stage size of the phone (landscape)', async () => {
+  const calls: { method: string; params?: Record<string, unknown> }[] = [];
+  const cdp = {
+    async send(method: string, params?: Record<string, unknown>) {
+      calls.push({ method, params });
+      if (method === 'Page.captureScreenshot') return { data: fakePng(1488, 780).toString('base64') };
+      return {};
+    },
+  } as unknown as CdpConnection;
+  const driver = new CdpDriver({ cdpUrl: 'unused', maxFps: 24 });
+  const desktopVp: Viewport = { width: 1440, height: 900, dpr: 1, mobile: false, desktop: true };
+  Object.assign(driver, { cdp, session: { targetId: 'T1', sessionId: 'S1', viewport: desktopVp, stage: { width: 744, height: 390 }, quality: 60, maxFps: 24, mobileUa: false } });
+
+  const shot = await driver.captureScreenshot({ viewport: 'phone' });
+  assert.deepEqual(shot.viewport, { width: 744, height: 390 });
+  const set = calls.find((c) => c.method === 'Emulation.setDeviceMetricsOverride');
+  assert.equal(set?.params?.width, 744);
+  assert.equal(set?.params?.height, 390);
+  assert.equal(set?.params?.mobile, true);
 });
