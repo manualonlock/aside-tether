@@ -119,7 +119,7 @@ for await (const line of createInterface({ input: process.stdin })) {
     if (command && (command !== 'exit-on-list' || title === 'List tabs')) {
       unlinkSync(control);
       if (command === 'exit-on-list') process.exit(1);
-      if (command === 'delete-helper') delete context.__tether;
+      if (command === 'delete-helper') runInContext('delete globalThis.__tether', context);
       if (command === 'reset' || command === 'brick' || command === 'repeat-reset') context = newIsolate();
       if (command === 'brick') broken = true;
       if (command === 'repeat-reset') resetAfterSetup = true;
