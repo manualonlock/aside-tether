@@ -9,7 +9,8 @@
  * Fetch order: (1) Node with the page's Referer and a desktop UA, http(s) only, refusing private
  * addresses when it connects and on every redirect, at most 6 at a time per host like a browser;
  * (2) after a 401/403/429 or a redirect to a login page, the REPL's own fetch() (the profile's
- * cookies, no CORS), on the low lane with a small concurrency limit. Responses are limited to images, fonts and CSS (sniffed when the server says
+ * cookies, no CORS), on the low lane with a small concurrency limit; the same when the refused
+ * private address belongs to the page's own host (a site behind a VPN), and only then. Responses are limited to images, fonts and CSS (sniffed when the server says
  * octet-stream), CSS is rewritten against its own URL, and everything is kept in an LRU per run.
  */
 import { randomBytes, timingSafeEqual } from 'node:crypto';
@@ -39,9 +40,22 @@ export interface Served {
 
 export class ResourceError extends Error {
   status: number;
-  constructor(status: number, message: string) {
+  /** The host Node refused to connect to because it resolves to a private address. */
+  privateHost?: string;
+  constructor(status: number, message: string, privateHost?: string) {
     super(message);
     this.status = status;
+    if (privateHost) this.privateHost = privateHost;
+  }
+}
+
+/** Lower-case hostname without IPv6 brackets, or null for no or a bad URL. */
+function hostOf(url: string | null): string | null {
+  if (!url) return null;
+  try {
+    return new URL(url).hostname.replace(/^\[|\]$/g, '').toLowerCase();
+  } catch {
+    return null;
   }
 }
 
@@ -211,8 +225,12 @@ export class ResourceStore {
       if (r === 'login' || r.status === 401 || r.status === 403 || r.status === 429) needsCookies = true;
       else got = r;
     } catch (err) {
-      if (err instanceof ResourceError) throw err;
-      throw new ResourceError(502, `fetch failed: ${(err as Error).message}`);
+      // A site behind a VPN or on the LAN: Node never connects to a private address, but the page's
+      // own host is one the browser already loads, so its stylesheets, fonts and images come through
+      // the browser. Any other private host stays refused: a public page cannot point the bridge at the LAN.
+      if (err instanceof ResourceError && err.privateHost && this.browserFetch && err.privateHost === hostOf(e.referer)) needsCookies = true;
+      else if (err instanceof ResourceError) throw err;
+      else throw new ResourceError(502, `fetch failed: ${(err as Error).message}`);
     }
     if (needsCookies) {
       got = await this.viaBrowser(e.url);
@@ -319,14 +337,14 @@ export class ResourceStore {
     const host = u.hostname.replace(/^\[|\]$/g, '');
     const allow = this.opts.allowAddress;
     // An IP literal never goes through lookup(): judge it here.
-    if (isIP(host) && !allow(host, host)) return Promise.reject(new ResourceError(403, `refused: ${host} is a private address`));
+    if (isIP(host) && !allow(host, host)) return Promise.reject(new ResourceError(403, `refused: ${host} is a private address`, host.toLowerCase()));
     const lookupFn = this.opts.lookup;
     const guarded = ((hostname: string, options: { all?: boolean }, cb: (err: Error | null, address?: string | LookupAddress[], family?: number) => void) => {
       lookupFn(hostname, { ...options, all: true }, (err, addrs) => {
         if (err) return cb(err);
         const list = addrs as unknown as LookupAddress[];
         if (!list.length || list.some((a) => !allow(a.address, hostname))) {
-          return cb(Object.assign(new Error(`refused: ${hostname} resolves to a private address`), { code: 'ETETHERPRIVATE' }));
+          return cb(Object.assign(new Error(`refused: ${hostname} resolves to a private address`), { code: 'ETETHERPRIVATE', host: hostname.toLowerCase() }));
         }
         if (options.all) cb(null, list);
         else cb(null, list[0]!.address, list[0]!.family);
@@ -347,8 +365,8 @@ export class ResourceStore {
       });
       req.on('response', resolve);
       req.on('timeout', () => req.destroy(new Error('timed out')));
-      req.on('error', (err: Error & { code?: string }) => {
-        reject(err.code === 'ETETHERPRIVATE' ? new ResourceError(403, err.message) : err);
+      req.on('error', (err: Error & { code?: string; host?: string }) => {
+        reject(err.code === 'ETETHERPRIVATE' ? new ResourceError(403, err.message, err.host) : err);
       });
       req.end();
     });

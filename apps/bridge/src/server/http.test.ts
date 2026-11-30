@@ -282,6 +282,22 @@ test('M16 a 403 or a login redirect goes to the browser (its cookies); without o
   assert.equal((await without.get(without.store.register(without.up('/secret'), 'asset'))).status, 502);
 });
 
+test('M16 a page behind a VPN gets its own host through the browser; other private hosts stay refused', async (t) => {
+  const { store, get, up, browserCalls } = await resourceRig(t, { browser: true });
+  // evil.test plays the VPN site: it resolves to a private address.
+  const vpnPage = up('/portal', 'evil.test');
+  assert.equal((await get(store.register(up('/a.png', 'evil.test'), 'asset', vpnPage))).status, 200);
+  assert.deepEqual(browserCalls, [up('/a.png', 'evil.test')]);
+  // Another private host on that page, by name or IP literal, and a public page naming the VPN host.
+  assert.equal((await get(store.register(up('/a.png', 'other.test'), 'asset', vpnPage))).status, 403);
+  assert.equal((await get(store.register(up('/a.png', '127.0.0.1'), 'asset', vpnPage))).status, 403);
+  assert.equal((await get(store.register(up('/a.png?x', 'evil.test'), 'asset', up('/page')))).status, 403);
+  assert.equal(browserCalls.length, 1);
+  // Without a browser to ask it stays a refusal.
+  const without = await resourceRig(t);
+  assert.equal((await without.get(without.store.register(without.up('/a.png', 'evil.test'), 'asset', without.up('/portal', 'evil.test')))).status, 403);
+});
+
 test('M16 /res still checks tailnet identity', async (t) => {
   const { store, get, up } = await resourceRig(t, { allowedTailscaleUsers: ['me@example.com'] });
   const path = store.register(up('/a.png'), 'asset')!;
