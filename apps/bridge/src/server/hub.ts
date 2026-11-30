@@ -762,9 +762,11 @@ export class Hub {
         const tabId = this.streamTabId;
         const tap = domTapOf(msg);
         if (!d?.domTap || !tap || !domViewer(s) || tabId === null || !this.acceptsInput(s, msg.streamId)) {
+          this.log(`html: tap refused on arrival (${this.tapRefusal(s, msg.streamId, !!d?.domTap, !!tap)})`);
           if (typeof msg.streamId === 'number') s.send({ t: 'dom.tapped', streamId: msg.streamId, ok: false, reason: 'stale' });
           return;
         }
+        const t0 = Date.now();
         let r: DomTapResult;
         try {
           r = await d.domTap({ tabId, ...tap });
@@ -772,7 +774,8 @@ export class Hub {
           this.log(`html: tap failed: ${(e as Error).message.slice(0, 200)}`);
           r = { ok: false, reason: 'busy' };
         }
-        if (!r.ok) this.log(`html: tap refused (${r.reason})`);
+        // One line per tap (human pace): what reached the laptop and what did not, and why.
+        this.log(r.ok ? `html: tap clicked (${Date.now() - t0} ms)` : `html: tap refused (${r.reason})`);
         s.send(r.ok ? { t: 'dom.tapped', streamId: msg.streamId, ok: true } : { t: 'dom.tapped', streamId: msg.streamId, ok: false, reason: r.reason });
         return;
       }
@@ -819,6 +822,19 @@ export class Hub {
       case 'ping':
         return; // handled by the session
     }
+  }
+
+  /** Why a dom.tap was refused before reaching the driver, for the log. */
+  private tapRefusal(s: ClientSession, streamId: unknown, driver: boolean, wellFormed: boolean): string {
+    if (!driver) return 'no HTML-mode driver';
+    if (!wellFormed) return 'malformed';
+    if (s.mode !== 'dom') return 'the phone is not in HTML mode';
+    if (s.domBlocked) return 'this page cannot be mirrored';
+    if (!s.viewing) return 'the phone is not viewing';
+    if (this.streamTabId === null) return 'nothing is streamed';
+    if (this.inputTransitions !== 0) return 'a tab or size change is in flight';
+    if (this.freshStream) return 'the new stream is not on screen yet';
+    return `stream ${String(streamId)}, now ${this.streamId}`;
   }
 
   private acceptsInput(s: ClientSession, streamId: number | undefined): boolean {
