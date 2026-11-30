@@ -16,7 +16,7 @@ import {
   type SuggestRow,
 } from '../state/url-bar.ts';
 import { preserveKeyboardFocus } from '../viewport/keyboard-toggle.ts';
-import { IconBack, IconClock, IconForward, IconKeyboard, IconMore, IconReload, IconStar, IconTab } from './icons.tsx';
+import { IconBack, IconClock, IconForward, IconKeyboard, IconMore, IconReload, IconSearch, IconStar, IconTab } from './icons.tsx';
 
 /** Wait this long after a keystroke before asking the bridge, so fast typing sends one request. */
 const SUGGEST_DEBOUNCE_MS = 90;
@@ -143,6 +143,10 @@ export function TopBar({ page, tabCount, status, keyboardOpen, onNav, onTabs, on
         }}
       >
         <span class={`dot ${status.tone}`} title={status.label} />
+        {/* Only on the landscape rail, where the field folds into this button (the input covers it, so a tap focuses it). */}
+        <span class="url-glyph" aria-hidden="true">
+          <IconSearch size={19} />
+        </span>
         <input
           name="u"
           ref={inputRef}

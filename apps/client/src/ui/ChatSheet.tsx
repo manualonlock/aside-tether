@@ -15,18 +15,19 @@ import { TabPicker } from './TabPicker.tsx';
 import { IconArrowUp, IconPlus } from './icons.tsx';
 import { TabCards } from './tabs.tsx';
 import { dragHeight, openHeight, releaseHeight, TAP_SLOP, type Bounds, type SheetHeight } from '../state/sheet.ts';
+import { dragDelta, sheetKey, type SheetAxis } from '../state/layout.ts';
+import { useLandscape } from './use-landscape.ts';
 
-const SHEET_KEY = 'aside-tether.sheet-height';
-const loadLastOpen = () => {
+const loadLastOpen = (axis: SheetAxis) => {
   try {
-    return Number(localStorage.getItem(SHEET_KEY)) || 0;
+    return Number(localStorage.getItem(sheetKey(axis))) || 0;
   } catch {
     return 0;
   }
 };
-const saveLastOpen = (h: number) => {
+const saveLastOpen = (axis: SheetAxis, h: number) => {
   try {
-    localStorage.setItem(SHEET_KEY, String(h));
+    localStorage.setItem(sheetKey(axis), String(h));
   } catch {
     /* private mode: the height is just not remembered */
   }
@@ -57,12 +58,14 @@ interface Props {
  * What the chat talks to is `composer.sel` (see `ChatSel` in state/chat.ts).
  */
 export function ChatSheet({ conn, events, runState, online, opts, prefs, onPrefs, tabs, lastInputAt, onOpenSession, onError }: Props) {
+  /** Sideways phone: the sheet is a panel on the right and `height` is its width (M16). */
+  const axis: SheetAxis = useLandscape() ? 'side' : 'bottom';
   /** Open height in px, or null when collapsed (see state/sheet.ts). */
   const [height, setHeight] = useState<SheetHeight>(null);
   const [dragging, setDragging] = useState(false);
   const sheetEl = useRef<HTMLElement>(null);
-  /** The last height the user dragged the sheet to: a tap or a send reopens it there. */
-  const lastOpen = useRef(loadLastOpen());
+  /** The last size the user dragged the sheet to, per axis: a tap or a send reopens it there. */
+  const lastOpen = useRef({ bottom: loadLastOpen('bottom'), side: loadLastOpen('side') });
   const [view, setView] = useState<'chat' | 'sessions'>('chat');
   const [composer, setComposer] = useState<Composer>({ sel: LATEST, draft: '', refs: [] });
   const { sel, draft, refs } = composer;
@@ -104,7 +107,7 @@ export function ChatSheet({ conn, events, runState, online, opts, prefs, onPrefs
   const scrollFix = useRef<{ mode: 'bottom' } | { mode: 'keep'; fromBottom: number } | null>(null);
   const [optsOpen, setOptsOpen] = useState(false);
   const [picking, setPicking] = useState(false);
-  const drag = useRef<{ y: number; startH: SheetHeight; startPx: number; b: Bounds; moved: boolean } | null>(null);
+  const drag = useRef<{ x: number; y: number; startH: SheetHeight; startPx: number; b: Bounds; moved: boolean } | null>(null);
 
   const runs = useMemo(() => groupRuns(events, runState?.detached), [events, runState]);
   const live = runState?.runningSessionIds;
@@ -373,28 +376,39 @@ export function ChatSheet({ conn, events, runState, online, opts, prefs, onPrefs
     toFull();
   };
 
-  /** Collapsed height and the tallest allowed, read from the sheet's own CSS (safe areas included). */
+  /** Collapsed size and the biggest allowed, read from the sheet's own CSS (safe areas included). */
   const bounds = (): Bounds => {
     const el = sheetEl.current;
     const cs = el ? getComputedStyle(el) : null;
     const peekVar = parseFloat(getComputedStyle(document.documentElement).getPropertyValue('--peek')) || 64;
-    const peek = peekVar + (cs ? parseFloat(cs.paddingBottom) || 0 : 0);
-    const max = (cs && parseFloat(cs.maxHeight)) || window.innerHeight - 56;
+    const side = axis === 'side';
+    const peek = peekVar + (cs ? parseFloat(side ? cs.paddingRight : cs.paddingBottom) || 0 : 0);
+    const max = (cs && parseFloat(side ? cs.maxWidth : cs.maxHeight)) || (side ? window.innerWidth - 100 : window.innerHeight - 56);
     return { peek, max: Math.max(peek, max) };
   };
-  const expand = () => setHeight(openHeight(lastOpen.current, bounds()));
+  const expand = () => setHeight(openHeight(lastOpen.current[axis], bounds()));
   const toFull = () => setHeight(bounds().max);
+  // Turning the phone: an open sheet reopens at the size last used on the new axis.
+  const prevAxis = useRef(axis);
+  useEffect(() => {
+    if (prevAxis.current === axis) return;
+    prevAxis.current = axis;
+    drag.current = null;
+    setDragging(false);
+    setHeight((h) => (h === null ? null : openHeight(lastOpen.current[axis], bounds())));
+  }, [axis]);
 
   // The sheet follows the finger 1:1 and stays wherever it is let go (see state/sheet.ts).
   const onHandleDown = (e: PointerEvent) => {
     (e.currentTarget as HTMLElement).setPointerCapture(e.pointerId);
-    const startPx = sheetEl.current?.getBoundingClientRect().height ?? 0;
-    drag.current = { y: e.clientY, startH: height, startPx, b: bounds(), moved: false };
+    const r = sheetEl.current?.getBoundingClientRect();
+    const startPx = (axis === 'side' ? r?.width : r?.height) ?? 0;
+    drag.current = { x: e.clientX, y: e.clientY, startH: height, startPx, b: bounds(), moved: false };
   };
   const onHandleMove = (e: PointerEvent) => {
     const d = drag.current;
     if (!d) return;
-    const dy = e.clientY - d.y;
+    const dy = dragDelta(axis, d, { x: e.clientX, y: e.clientY });
     if (!d.moved && Math.abs(dy) < TAP_SLOP) return;
     if (!d.moved) setDragging(true);
     d.moved = true;
@@ -405,10 +419,10 @@ export function ChatSheet({ conn, events, runState, online, opts, prefs, onPrefs
     drag.current = null;
     if (!d) return;
     setDragging(false);
-    const next = releaseHeight(d.startH, e.clientY - d.y, d.startPx, lastOpen.current, d.b, d.moved);
+    const next = releaseHeight(d.startH, dragDelta(axis, d, { x: e.clientX, y: e.clientY }), d.startPx, lastOpen.current[axis], d.b, d.moved);
     if (d.moved && next !== null) {
-      lastOpen.current = next;
-      saveLastOpen(next);
+      lastOpen.current[axis] = next;
+      saveLastOpen(axis, next);
     }
     setHeight(next);
   };
@@ -420,7 +434,7 @@ export function ChatSheet({ conn, events, runState, online, opts, prefs, onPrefs
     <section
       ref={sheetEl}
       class={`chat ${height === null ? 'peek' : 'open'}${dragging ? ' dragging' : ''}`}
-      style={height === null ? undefined : { height: `${height}px` }}
+      style={height === null ? undefined : axis === 'side' ? { width: `${height}px` } : { height: `${height}px` }}
       aria-label="Agent chat"
     >
       <div class="handle" onPointerDown={onHandleDown} onPointerMove={onHandleMove} onPointerUp={onHandleUp} onPointerCancel={onHandleUp}>

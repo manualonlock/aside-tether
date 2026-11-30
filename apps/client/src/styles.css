@@ -132,6 +132,7 @@ svg { display: block; flex: none; }
 .suggest-title, .suggest-url { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
 .suggest-title { font-size: 15px; }
 .suggest-url { font-size: 12.5px; color: var(--muted); }
+.url-glyph { display: none; }
 .dot { width: 7px; height: 7px; border-radius: 50%; flex: none; }
 .dot.ok { background: var(--ok); }
 .dot.warn { background: var(--warn); }
@@ -488,3 +489,82 @@ a.pill { text-decoration: none; }
 .shot-actions { display: flex; gap: 8px; }
 .shot-save { background: rgb(255 255 255 / 0.14); color: #eef2fa; }
 .shot-primary { flex: 1; }
+
+/*
+ * M16 landscape (phone turned sideways; keep the query in sync with LANDSCAPE_QUERY in state/layout.ts).
+ * Height is what is short, so the top bar becomes a button rail on the left (the address field folds
+ * into a search button and opens as a bar across the top while typing), and the chat is a strip on
+ * the right that slides open as a side panel over the page.
+ */
+@media (orientation: landscape) and (max-height: 560px) {
+  :root { --peek: 48px; --rail: 52px; }
+  .app {
+    grid-template-rows: minmax(0, 1fr);
+    grid-template-columns: calc(var(--rail) + env(safe-area-inset-left)) minmax(0, 1fr) calc(var(--peek) + env(safe-area-inset-right));
+  }
+  .topbar { grid-row: 1; grid-column: 1; }
+  .stage { grid-row: 1; grid-column: 2; }
+  .chat-spacer { grid-row: 1; grid-column: 3; }
+
+  /* The rail. */
+  .topbar:not(.editing) {
+    flex-direction: column; align-items: center; gap: 2px;
+    padding: 6px 6px calc(6px + env(safe-area-inset-bottom)) calc(6px + env(safe-area-inset-left));
+    overflow-y: auto; scrollbar-width: none;
+  }
+  .topbar:not(.editing) > .icon { width: 40px; min-width: 40px; flex: none; }
+  .topbar:not(.editing) .url { order: -1; flex: none; position: relative; width: 40px; height: 40px; padding: 0; margin: 0 0 6px; justify-content: center; border-radius: 12px; }
+  .topbar:not(.editing) .url-glyph { display: grid; place-items: center; color: var(--muted); }
+  .topbar:not(.editing) .url input { position: absolute; inset: 0; width: 100%; height: 100%; opacity: 0; -webkit-mask-image: none; mask-image: none; }
+  .topbar:not(.editing) .url .dot { position: absolute; top: 5px; right: 5px; }
+  .topbar:not(.editing) .url-cancel { display: none; }
+  .topbar:not(.editing) .nav-progress { top: 0; bottom: 0; left: auto; right: 0; width: 2px; height: auto; }
+  .topbar:not(.editing) .nav-progress::after { left: 0; right: 0; width: auto; height: 35%; animation-name: nav-progress-v; }
+  /* Typing: the address bar spans the top, over the page. */
+  .topbar.editing {
+    position: absolute; top: 0; left: 0; right: 0;
+    padding: calc(6px + env(safe-area-inset-top)) calc(6px + env(safe-area-inset-right)) 8px calc(6px + env(safe-area-inset-left));
+    box-shadow: var(--shadow);
+  }
+
+  /* The chat: a strip on the right, a side panel when open. */
+  .chat {
+    top: 0; left: auto; right: 0; bottom: 0;
+    height: auto; min-height: 0; max-height: none;
+    min-width: calc(var(--peek) + env(safe-area-inset-right));
+    max-width: min(560px, calc(100vw - var(--rail) - env(safe-area-inset-left) - 40px));
+    padding: env(safe-area-inset-top) env(safe-area-inset-right) env(safe-area-inset-bottom) 0;
+    border-top: 0; border-left: 1px solid var(--line);
+    border-radius: var(--radius) 0 0 var(--radius);
+    box-shadow: -10px 0 30px rgb(29 36 51 / 0.08);
+    transition: width 240ms cubic-bezier(0.2, 0.8, 0.2, 1);
+  }
+  .chat.peek { height: auto; width: calc(var(--peek) + env(safe-area-inset-right)); }
+  .chat.open .handle { display: flex; align-items: center; gap: 10px; padding: 10px 14px 10px 8px; }
+  .chat.open .chat-head { flex: 1; min-width: 0; }
+  .grip { width: 4px; height: 34px; margin: 0; flex: none; }
+  /* Collapsed: the header turned on its side, title and buttons reading top to bottom. */
+  .chat.peek .handle { flex: 1; min-height: 0; display: flex; flex-direction: column; align-items: center; gap: 10px; padding: 14px 0; }
+  .chat.peek .chat-head { writing-mode: vertical-rl; flex: 1; min-height: 0; gap: 8px; }
+  .chat.peek .chat-head strong { min-height: 0; }
+  .chat.peek .pill.small { height: auto; width: 30px; padding: 12px 0; }
+
+  .approval-banner {
+    top: calc(env(safe-area-inset-top) + 8px);
+    left: calc(var(--rail) + env(safe-area-inset-left) + 8px);
+    right: calc(var(--peek) + env(safe-area-inset-right) + 8px);
+  }
+  .toast {
+    left: calc(var(--rail) + env(safe-area-inset-left) + 16px);
+    right: calc(var(--peek) + env(safe-area-inset-right) + 16px);
+    bottom: calc(16px + env(safe-area-inset-bottom));
+  }
+  /* Bottom sheets (tabs, menu): centred, not wall to wall, and allowed most of the short height. */
+  .scrim { justify-content: center; }
+  .sheet { width: min(100%, 560px); max-height: 92dvh; }
+}
+@media (orientation: landscape) and (max-height: 330px) {
+  .topbar:not(.editing) { gap: 0; padding-top: 4px; }
+  .topbar:not(.editing) > .icon, .topbar:not(.editing) .url { height: 36px; }
+}
+@keyframes nav-progress-v { from { top: -35%; } to { top: 100%; } }

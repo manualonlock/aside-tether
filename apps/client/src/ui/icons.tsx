@@ -37,6 +37,13 @@ export const IconKeyboard = (p: P) => (
   </Svg>
 );
 
+export const IconSearch = (p: P) => (
+  <Svg {...p}>
+    <circle cx="11" cy="11" r="6.5" />
+    <path d="M16 16l4 4" />
+  </Svg>
+);
+
 export const IconClose = (p: P) => (
   <Svg {...p}>
     <path d="M6.5 6.5l11 11M17.5 6.5l-11 11" />
