@@ -3,6 +3,7 @@ import { fileURLToPath } from 'node:url';
 import { CLI_USAGE, CliError, parseCommand, USAGE } from './cli.ts';
 import { runConfig, runSetup, runStop, runUninstall, runUpdate } from './commands.ts';
 import { findPackageRoot, readPackageVersion } from './install.ts';
+import { runLaunchWizard } from './launch.ts';
 import { startBridge } from './main.ts';
 import { runPair } from './pair.ts';
 
@@ -32,7 +33,7 @@ export async function runCli(argv: string[] = process.argv.slice(2)): Promise<nu
         console.log(USAGE);
         return 0;
       }
-      startBridge(parsed.cli);
+      startBridge(parsed.cli.interactive ? await runLaunchWizard(parsed.cli) : parsed.cli);
       return 0;
     case 'stop':
       return runStop(parsed);

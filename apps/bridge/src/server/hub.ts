@@ -188,7 +188,7 @@ export class Hub {
     }
     if (this.closing) return;
     if (!isTailnetIPv4(host)) this.log(`rtc: warning: ${host} is not a tailnet address; offers carry tailnet candidates only, so phones will not connect (H.264 over the WebSocket takes over)`);
-    this.log(`rtc: available (experimental), UDP on ${host}${this.cfg.rtcPorts ? ` ports ${this.cfg.rtcPorts.join('-')}` : ''}`);
+    this.log(`rtc: available, UDP on ${host}${this.cfg.rtcPorts ? ` ports ${this.cfg.rtcPorts.join('-')}` : ''}`);
     this.broadcast(this.driverStateMessage());
   }
 

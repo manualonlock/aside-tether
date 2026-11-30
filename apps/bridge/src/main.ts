@@ -2,6 +2,8 @@ import { realpathSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { CliError, describeVideo, parseCli, USAGE, type Cli } from './cli.ts';
 import { loadConfig } from './config.ts';
+import { runLaunchWizard } from './launch.ts';
+import { renderQr } from './pair.ts';
 import { ensureTailscaleServe, localOrigin, pairingBase, pairingUrl } from './pairing.ts';
 import { readSavedConfig, removePidFile, writePidFile } from './saved-config.ts';
 import { createBridgeServer } from './server/http.ts';
@@ -34,11 +36,15 @@ export function startBridge(cli: Cli, env: NodeJS.ProcessEnv = process.env, log:
       if (ts.started) log(`started tailscale serve for port ${cfg.port}`);
       if (ts.error) log(`warning: failed to start tailscale serve: ${ts.error}`);
       const { base, via } = await pairingBase(cfg.host, cfg.port, env);
-      log(`pair the phone once: ${pairingUrl(base, cfg.token)} (or run \`aside-tether pair\` for a QR code)`);
+      const url = pairingUrl(base, cfg.token);
+      if (cli.interactive) await printQr(url);
+      log(`pair the phone once: ${url}${cli.interactive ? '' : ' (or run `aside-tether pair` for a QR code)'}`);
       if (via === 'tailnet' && !ts.error) log(`expose it on the tailnet (once): tailscale serve --bg ${cfg.port}`);
       if (via === 'local' && !ts.error) log('warning: Tailscale not found; this link only works on the laptop itself.');
     } else {
-      log(`open locally: ${pairingUrl(localOrigin(cfg.host, cfg.port), cfg.token)} (pass --ts for Tailscale)`);
+      const url = pairingUrl(localOrigin(cfg.host, cfg.port), cfg.token);
+      if (cli.interactive) await printQr(url);
+      log(`open locally: ${url} (pass --ts for Tailscale)`);
     }
     hub.start();
   });
@@ -54,6 +60,14 @@ export function startBridge(cli: Cli, env: NodeJS.ProcessEnv = process.env, log:
   }
 }
 
+async function printQr(url: string): Promise<void> {
+  try {
+    console.log(`${await renderQr(url)}\n`);
+  } catch {
+    // The link below still pairs the phone.
+  }
+}
+
 function isDirectEntry(metaUrl: string): boolean {
   if (!process.argv[1]) return false;
   try {
@@ -66,7 +80,7 @@ function isDirectEntry(metaUrl: string): boolean {
 if (isDirectEntry(import.meta.url)) {
   try {
     const cli = parseCli(process.argv.slice(2));
-    startBridge(cli);
+    startBridge(cli.interactive ? await runLaunchWizard(cli) : cli);
   } catch (e) {
     console.error(`aside-tether: ${(e as Error).message}`);
     if (e instanceof CliError) console.error(`\n${USAGE}`);

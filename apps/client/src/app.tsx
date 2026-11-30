@@ -107,7 +107,7 @@ function Remote({ token, onUnauthorized }: { token: string; onUnauthorized: (rea
   const [videoPref, setVideoPref] = useState<VideoPref>(loadVideoPref);
   const [deviceH264, setDeviceH264] = useState(false);
   const codec = effectiveCodec(videoPref, driver.codecs, deviceH264);
-  // Experimental WebRTC: H.264 over a track, when the bridge runs with --rtc and this browser can.
+  // WebRTC: H.264 over a track, when the bridge runs with --rtc and this browser can.
   const rtcOk = rtcOffered(driver.rtc, h264Offered(driver.codecs, deviceH264), deviceDoesRtc());
   const rtcOn = rtcOk && videoPref.transport === 'rtc' && codec === 'h264';
   const codecRef = useRef(codec);

@@ -7,7 +7,7 @@ import type { VideoCodec } from '@aside-tether/protocol';
  * socket's codec is still `h264`, which is also the fallback when the track does not connect.
  */
 
-/** How frames travel; `rtc` is experimental (bridge started with --rtc). */
+/** How frames travel; `rtc` needs a bridge started with --rtc. */
 export type Transport = 'ws' | 'rtc';
 
 /**
