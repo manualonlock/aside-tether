@@ -12,7 +12,7 @@ import { HistoryTurns, ImageViewer, Markdown, UserMessage } from './History.tsx'
 import { RunOptions, RunOptionsSummary } from './RunOptions.tsx';
 import { SessionsList } from './SessionsList.tsx';
 import { TabPicker } from './TabPicker.tsx';
-import { IconArrowUp, IconPlus } from './icons.tsx';
+import { IconArrowUp, IconChat, IconHandBack, IconList, IconPlus, IconStop } from './icons.tsx';
 import { TabCards } from './tabs.tsx';
 import { dragHeight, openHeight, releaseHeight, TAP_SLOP, type Bounds, type SheetHeight } from '../state/sheet.ts';
 import { dragDelta, sheetKey, type SheetAxis } from '../state/layout.ts';
@@ -439,11 +439,17 @@ export function ChatSheet({ conn, events, runState, online, opts, prefs, onPrefs
     >
       <div class="handle" onPointerDown={onHandleDown} onPointerMove={onHandleMove} onPointerUp={onHandleUp} onPointerCancel={onHandleUp}>
         <span class="grip" />
+        {/* Each control has a word and an icon; the collapsed landscape strip shows only the icons (M16). */}
         <div class="chat-head">
           <strong class="ellipsis">{title}</strong>
+          <span class="strip-icon" title={title} aria-hidden="true">
+            {view === 'sessions' ? <IconList size={20} /> : <IconChat size={20} />}
+            {(running || starting) && <span class="live" />}
+          </span>
           {view === 'chat' && showHandBack && (
-            <button class="pill small" onPointerDown={stop} onClick={() => handBack(sessionId!)} title="Tell the agent you finished the manual step">
-              Hand back
+            <button class="pill small" aria-label="Hand back" onPointerDown={stop} onClick={() => handBack(sessionId!)} title="Tell the agent you finished the manual step">
+              <span class="lbl">Hand back</span>
+              <span class="ico"><IconHandBack size={17} /></span>
             </button>
           )}
           {view === 'chat' && stopFor && (
@@ -451,21 +457,25 @@ export function ChatSheet({ conn, events, runState, online, opts, prefs, onPrefs
               class={`pill small ${stopping ? 'ghost' : 'danger'}`}
               disabled={stopping}
               aria-busy={stopping}
+              aria-label={stopping ? 'Stopping' : 'Stop'}
               onPointerDown={stop}
               onClick={() => ('runId' in stopFor ? stopRun(stopFor.runId) : stopSession(stopFor.sessionId))}
             >
-              {stopping ? 'Stopping…' : 'Stop'}
+              <span class="lbl">{stopping ? 'Stopping…' : 'Stop'}</span>
+              <span class="ico">{stopping ? <span class="spinner" /> : <IconStop size={17} />}</span>
             </button>
           )}
           <button
             class="pill small ghost"
+            aria-label={view === 'sessions' ? 'Chat' : 'Sessions'}
             onPointerDown={stop}
             onClick={() => {
               setView(view === 'sessions' ? 'chat' : 'sessions');
               toFull();
             }}
           >
-            {view === 'sessions' ? 'Chat' : 'Sessions'}
+            <span class="lbl">{view === 'sessions' ? 'Chat' : 'Sessions'}</span>
+            <span class="ico">{view === 'sessions' ? <IconChat size={18} /> : <IconList size={18} />}</span>
           </button>
         </div>
       </div>
