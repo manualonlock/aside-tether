@@ -11,14 +11,73 @@ test('"Show FPS" is off unless stored as on', () => {
   assert.equal(parseShowFps('true'), false);
 });
 
-test('the video rows show only when the bridge lists H.264', () => {
-  assert.equal(videoSetting(undefined, true, 'jpeg'), null, 'older bridge');
-  assert.equal(videoSetting(['jpeg'], true, 'jpeg'), null, 'bridge without H.264');
-  assert.deepEqual(videoSetting(['jpeg', 'h264'], true, 'h264'), { codec: 'h264', supported: true });
-  assert.deepEqual(videoSetting(['jpeg', 'h264'], false, 'jpeg'), { codec: 'jpeg', supported: false }, 'browser without a decoder: the note');
-  assert.deepEqual(videoSetting(['jpeg', 'h264'], true, 'h264', 'rtc'), { codec: 'h264', supported: true, transport: 'rtc' }, 'WebRTC offered and on');
-  assert.deepEqual(videoSetting(['jpeg', 'h264'], true, 'jpeg', 'ws'), { codec: 'jpeg', supported: true, transport: 'ws' }, 'WebRTC offered, WebSocket chosen');
-  assert.deepEqual(videoSetting(['jpeg', 'h264'], true, 'h264', null), { codec: 'h264', supported: true }, 'WebRTC not offered here: no Transport row');
+test('M8: locks H.264 and WebRTC with an ffmpeg hint when bridge omits H.264', () => {
+  for (const codecs of [undefined, ['jpeg'] as const]) {
+    const v = videoSetting(codecs, true, 'h264', false, true, 'rtc');
+    assert.equal(v.codec, 'jpeg');
+    assert.equal(v.transport, 'ws');
+    assert.equal(v.h264Enabled, false);
+    assert.equal(v.h264LockReason, 'missing-ffmpeg');
+    assert.equal(v.rtcEnabled, false);
+    assert.equal(v.rtcLockReason, 'missing-ffmpeg');
+    assert.match(v.lockHint ?? '', /ffmpeg/i);
+  }
+});
+
+test('M8: locks H.264 and WebRTC when browser lacks WebCodecs H.264 decoder', () => {
+  const v = videoSetting(['jpeg', 'h264'], false, 'jpeg', true, true, 'rtc');
+  assert.equal(v.codec, 'jpeg');
+  assert.equal(v.transport, 'ws');
+  assert.equal(v.h264Enabled, false);
+  assert.equal(v.h264LockReason, 'browser-unsupported');
+  assert.equal(v.rtcEnabled, false);
+  assert.equal(v.rtcLockReason, 'browser-unsupported');
+  assert.match(v.lockHint ?? '', /WebCodecs H\.264 decoder/);
+});
+
+test('M8: enables H.264 and locks WebRTC when bridge has H.264 without WebRTC', () => {
+  const v = videoSetting(['jpeg', 'h264'], true, 'h264', false, true, 'rtc');
+  assert.equal(v.codec, 'h264');
+  assert.equal(v.transport, 'ws');
+  assert.equal(v.h264Enabled, true);
+  assert.equal(v.h264LockReason, null);
+  assert.equal(v.rtcEnabled, false);
+  assert.equal(v.rtcLockReason, 'bridge-disabled');
+  assert.match(v.lockHint ?? '', /WebRTC.*--rtc/i);
+});
+
+test('M8: enables H.264 and locks WebRTC when browser lacks WebRTC frame callback', () => {
+  const v = videoSetting(['jpeg', 'h264'], true, 'jpeg', true, false, 'rtc');
+  assert.equal(v.codec, 'jpeg');
+  assert.equal(v.transport, 'ws');
+  assert.equal(v.h264Enabled, true);
+  assert.equal(v.rtcEnabled, false);
+  assert.equal(v.rtcLockReason, 'browser-unsupported');
+  assert.match(v.lockHint ?? '', /WebRTC isn't available in this browser/);
+});
+
+test('M8: enables both H.264 and WebRTC with no lock hint when fully supported', () => {
+  const rtcOn = videoSetting(['jpeg', 'h264'], true, 'jpeg', true, true, 'rtc');
+  assert.deepEqual(rtcOn, {
+    codec: 'h264',
+    h264Enabled: true,
+    h264LockReason: null,
+    transport: 'rtc',
+    rtcEnabled: true,
+    rtcLockReason: null,
+    lockHint: null,
+  });
+
+  const wsOn = videoSetting(['jpeg', 'h264'], true, 'jpeg', true, true, 'ws');
+  assert.deepEqual(wsOn, {
+    codec: 'jpeg',
+    h264Enabled: true,
+    h264LockReason: null,
+    transport: 'ws',
+    rtcEnabled: true,
+    rtcLockReason: null,
+    lockHint: null,
+  });
 });
 
 test('stats show only while a tab streams', () => {
@@ -33,7 +92,7 @@ test('the FPS overlay needs the setting on', () => {
   assert.equal(fpsOverlay(true, true, null, s), null);
 });
 
-test('sharpness: sharp is the laptop\'s 2x (less on a low-density phone), fast is 1.3x', () => {
+test("sharpness: sharp is the laptop's 2x (less on a low-density phone), fast is 1.3x", () => {
   assert.equal(parseSharpness(null), 'sharp');
   assert.equal(parseSharpness('fast'), 'fast');
   assert.equal(parseSharpness('junk'), 'sharp');

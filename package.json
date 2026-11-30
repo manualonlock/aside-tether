@@ -1,8 +1,27 @@
 {
   "name": "aside-tether",
-  "private": true,
+  "version": "0.2.1",
   "type": "module",
   "description": "Pocket remote control for the Aside browser over Tailscale",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/manualonlock/aside-tether.git"
+  },
+  "publishConfig": {
+    "access": "public"
+  },
+  "bin": {
+    "aside-tether": "bin/aside-tether.mjs"
+  },
+  "files": [
+    "bin/",
+    "apps/bridge/dist/",
+    "apps/client/dist/",
+    "packages/protocol/dist/",
+    "patches/",
+    "README.md"
+  ],
   "workspaces": [
     "packages/*",
     "apps/*"
@@ -10,11 +29,20 @@
   "engines": {
     "node": ">=24"
   },
+  "dependencies": {
+    "qrcode": "1.5.4",
+    "ws": "8.18.3"
+  },
+  "optionalDependencies": {
+    "werift": "0.27.0"
+  },
   "scripts": {
     "dev": "npm run dev -w @aside-tether/bridge & npm run dev -w @aside-tether/client & wait",
     "dev:bridge": "npm run dev -w @aside-tether/bridge --",
     "dev:client": "npm run dev -w @aside-tether/client",
-    "build": "npm run build -w @aside-tether/client",
+    "build": "npm run build -w @aside-tether/protocol && npm run build -w @aside-tether/bridge && npm run build -w @aside-tether/client",
+    "prepublishOnly": "npm run build && npm test",
+    "setup": "node bin/aside-tether.mjs setup",
     "start": "npm run start -w @aside-tether/bridge --",
     "start:repl": "npm run start -w @aside-tether/bridge -- --frames=repl",
     "start:cdp": "npm run start -w @aside-tether/bridge -- --frames=cdp",

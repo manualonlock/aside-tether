@@ -1,0 +1,241 @@
+import { execFile } from 'node:child_process';
+import { existsSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
+import { homedir } from 'node:os';
+import { dirname, join } from 'node:path';
+import { promisify } from 'node:util';
+import type { ExecFn } from './pairing.ts';
+
+export const LAUNCHD_LABEL = 'com.aside-tether.bridge';
+
+const defaultExec: ExecFn = promisify(execFile);
+
+export interface LaunchdPlistOptions {
+  label?: string;
+  nodePath: string;
+  entryScript: string;
+  args?: string[];
+  workingDirectory: string;
+  stdoutPath: string;
+  stderrPath: string;
+  homeDir?: string;
+  stateDir?: string;
+  extraPathDirs?: string[];
+}
+
+export interface LaunchdInstallOptions extends LaunchdPlistOptions {
+  launchAgentsDir?: string;
+  platform?: NodeJS.Platform;
+  uid?: number;
+  exec?: ExecFn;
+}
+
+export interface LaunchdUninstallOptions {
+  label?: string;
+  homeDir?: string;
+  launchAgentsDir?: string;
+  platform?: NodeJS.Platform;
+  uid?: number;
+  exec?: ExecFn;
+}
+
+export function launchdPlistPath(opts: { label?: string; homeDir?: string; launchAgentsDir?: string } = {}): string {
+  const label = opts.label ?? LAUNCHD_LABEL;
+  const dir = opts.launchAgentsDir ?? join(opts.homeDir ?? homedir(), 'Library', 'LaunchAgents');
+  return join(dir, `${label}.plist`);
+}
+
+export function isLaunchdInstalled(opts: { label?: string; homeDir?: string; launchAgentsDir?: string } = {}): boolean {
+  return existsSync(launchdPlistPath(opts));
+}
+
+export function escapeXml(s: string): string {
+  return s
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&apos;');
+}
+
+export function buildLaunchdPath(nodePath: string, extraDirs: string[] = [], homeDir: string = homedir()): string {
+  const seen = new Set<string>();
+  const dirs = [
+    dirname(nodePath),
+    ...extraDirs,
+    join(homeDir, '.local', 'bin'),
+    '/opt/homebrew/bin',
+    '/usr/local/bin',
+    '/usr/bin',
+    '/bin',
+    '/usr/sbin',
+    '/sbin',
+  ];
+  const out: string[] = [];
+  for (const d of dirs) {
+    if (!d || seen.has(d)) continue;
+    seen.add(d);
+    out.push(d);
+  }
+  return out.join(':');
+}
+
+export function buildLaunchdPlist(opts: LaunchdPlistOptions): string {
+  const label = opts.label ?? LAUNCHD_LABEL;
+  const home = opts.homeDir ?? homedir();
+  const programArgs = [opts.nodePath, opts.entryScript, ...(opts.args ?? ['start'])];
+  const envVars: Record<string, string> = {
+    HOME: home,
+    PATH: buildLaunchdPath(opts.nodePath, opts.extraPathDirs, home),
+  };
+  if (opts.stateDir && opts.stateDir !== join(home, '.aside-tether')) {
+    envVars.TETHER_HOME = opts.stateDir;
+  }
+
+  const argsXml = programArgs.map((a) => `    <string>${escapeXml(a)}</string>`).join('\n');
+  const envXml = Object.entries(envVars)
+    .map(([k, v]) => `    <key>${escapeXml(k)}</key>\n    <string>${escapeXml(v)}</string>`)
+    .join('\n');
+
+  return `<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>${escapeXml(label)}</string>
+  <key>ProgramArguments</key>
+  <array>
+${argsXml}
+  </array>
+  <key>WorkingDirectory</key>
+  <string>${escapeXml(opts.workingDirectory)}</string>
+  <key>EnvironmentVariables</key>
+  <dict>
+${envXml}
+  </dict>
+  <key>RunAtLoad</key>
+  <true/>
+  <key>KeepAlive</key>
+  <true/>
+  <key>ThrottleInterval</key>
+  <integer>5</integer>
+  <key>StandardOutPath</key>
+  <string>${escapeXml(opts.stdoutPath)}</string>
+  <key>StandardErrorPath</key>
+  <string>${escapeXml(opts.stderrPath)}</string>
+</dict>
+</plist>
+`;
+}
+
+export async function installLaunchdAgent(
+  opts: LaunchdInstallOptions,
+): Promise<{ plistPath: string; loaded: boolean; warning?: string }> {
+  const label = opts.label ?? LAUNCHD_LABEL;
+  const platform = opts.platform ?? process.platform;
+  const file = launchdPlistPath(opts);
+
+  if (platform !== 'darwin') {
+    return { plistPath: file, loaded: false, warning: 'launchd autostart is only supported on macOS.' };
+  }
+
+  mkdirSync(dirname(file), { recursive: true });
+  mkdirSync(dirname(opts.stdoutPath), { recursive: true });
+  mkdirSync(dirname(opts.stderrPath), { recursive: true });
+  writeFileSync(file, buildLaunchdPlist(opts), 'utf8');
+
+  const exec = opts.exec ?? defaultExec;
+  const uid = opts.uid ?? process.getuid?.() ?? 501;
+  const domain = `gui/${uid}`;
+
+  // Unload any previous instance (ignore errors if not currently loaded).
+  try {
+    await exec('launchctl', ['bootout', `${domain}/${label}`], { timeout: 10_000 });
+  } catch {
+    // Not loaded yet.
+  }
+
+  try {
+    await exec('launchctl', ['bootstrap', domain, file], { timeout: 10_000 });
+    return { plistPath: file, loaded: true };
+  } catch (err) {
+    const e = err as { stderr?: string; message?: string };
+    return {
+      plistPath: file,
+      loaded: false,
+      warning: `Could not load launchd agent: ${(e.stderr || e.message || String(err)).trim()}`,
+    };
+  }
+}
+
+export async function stopLaunchdAgent(
+  opts: LaunchdUninstallOptions = {},
+): Promise<{ plistPath: string; stopped: boolean; plistExists: boolean }> {
+  const label = opts.label ?? LAUNCHD_LABEL;
+  const platform = opts.platform ?? process.platform;
+  const file = launchdPlistPath(opts);
+  const plistExists = existsSync(file);
+  let stopped = false;
+
+  if (platform === 'darwin') {
+    const exec = opts.exec ?? defaultExec;
+    const uid = opts.uid ?? process.getuid?.() ?? 501;
+    try {
+      await exec('launchctl', ['bootout', `gui/${uid}/${label}`], { timeout: 10_000 });
+      stopped = true;
+    } catch {
+      // Service was not running.
+    }
+  }
+
+  return { plistPath: file, stopped, plistExists };
+}
+
+export async function uninstallLaunchdAgent(
+  opts: LaunchdUninstallOptions = {},
+): Promise<{ plistPath: string; removed: boolean; unloaded: boolean }> {
+  const label = opts.label ?? LAUNCHD_LABEL;
+  const platform = opts.platform ?? process.platform;
+  const file = launchdPlistPath(opts);
+  let unloaded = false;
+
+  if (platform === 'darwin') {
+    const exec = opts.exec ?? defaultExec;
+    const uid = opts.uid ?? process.getuid?.() ?? 501;
+    try {
+      await exec('launchctl', ['bootout', `gui/${uid}/${label}`], { timeout: 10_000 });
+      unloaded = true;
+    } catch {
+      // Service was not running.
+    }
+  }
+
+  const existed = existsSync(file);
+  if (existed) rmSync(file, { force: true });
+  return { plistPath: file, removed: existed, unloaded };
+}
+
+export async function restartLaunchdAgent(
+  opts: LaunchdUninstallOptions = {},
+): Promise<{ restarted: boolean; warning?: string }> {
+  const label = opts.label ?? LAUNCHD_LABEL;
+  const platform = opts.platform ?? process.platform;
+  const file = launchdPlistPath(opts);
+  if (platform !== 'darwin' || !existsSync(file)) return { restarted: false };
+
+  const exec = opts.exec ?? defaultExec;
+  const uid = opts.uid ?? process.getuid?.() ?? 501;
+  const domain = `gui/${uid}`;
+  try {
+    await exec('launchctl', ['kickstart', '-k', `${domain}/${label}`], { timeout: 10_000 });
+    return { restarted: true };
+  } catch {
+    try {
+      await exec('launchctl', ['bootout', `${domain}/${label}`], { timeout: 10_000 }).catch(() => {});
+      await exec('launchctl', ['bootstrap', domain, file], { timeout: 10_000 });
+      return { restarted: true };
+    } catch (err) {
+      const e = err as { stderr?: string; message?: string };
+      return { restarted: false, warning: (e.stderr || e.message || String(err)).trim() };
+    }
+  }
+}

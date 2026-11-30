@@ -1,23 +1,27 @@
 /**
- * Startup flags of the bridge (`npm start -- --frames=cdp`). Each flag overrides one TETHER_* env
- * variable, so the precedence is flag > env (.env) > default and loadConfig stays the one place
- * that reads settings.
+ * CLI argument parsing for both the `aside-tether` CLI (`setup`, `start`, `pair`, `config`,
+ * `update`, `uninstall`) and direct bridge runs (`npm start -- --frames=cdp`).
+ * Each bridge flag overrides one TETHER_* env variable, so precedence is:
+ *   flag > env (.env) > ~/.aside-tether/config.json > default.
  */
 import { parseArgs } from 'node:util';
-import type { Config } from './config.ts';
+import type { Config, FrameSource } from './config.ts';
 
-export const USAGE = `Usage: npm start -- [flags]        (or: node src/main.ts [flags])
+export const USAGE = `Usage: aside-tether start [flags]  (or: npm start -- [flags])
 
-Flags override the TETHER_* variables in .env:
+Flags override the TETHER_* variables in .env and ~/.aside-tether/config.json:
   --frames=repl|cdp    where frames come from                          TETHER_FRAMES (default repl)
                          repl  screenshots through \`aside mcp\` (~15 fps), nothing to set up
                          cdp   CDP screencast of the same tab (up to ~45-60 fps); needs
                                "Allow remote debugging for this browser instance" in
                                aside://inspect/#remote-debugging and an Allow in Aside on every
                                bridge start (REPL screenshots until then)
-  --h264, --no-h264    offer H.264 next to JPEG (needs ffmpeg with libx264)  TETHER_H264
-  --rtc, --no-rtc      experimental: H.264 over a WebRTC track (needs --h264; UDP on the
-                       tailnet IP must reach this Mac)                 TETHER_RTC
+  --profile=ID         default Aside browser profile                   TETHER_ASIDE_PROFILE
+  --port=N             loopback HTTP/WS port, 1-65535                  TETHER_PORT (default 8787)
+  --h264, --no-h264    offer H.264 next to JPEG when ffmpeg+libx264    TETHER_H264 (default auto)
+                       is found (use --no-h264 to force JPEG only)
+  --rtc, --no-rtc      experimental: H.264 over a WebRTC track (needs  TETHER_RTC
+                       H.264; UDP on the tailnet IP must reach this Mac)
   --rtc-host=IPv4      address the WebRTC peers bind to                TETHER_RTC_HOST (default: tailnet IP)
   --rtc-ports=MIN-MAX  UDP port range for WebRTC                       TETHER_RTC_PORTS (default: any)
   --max-fps=N          frame rate cap, 1-60                            TETHER_MAX_FPS (default 24)
@@ -26,15 +30,71 @@ Flags override the TETHER_* variables in .env:
                          repl  \`aside mcp\` for tabs, input and navigation (use this with Aside)
                          cdp   raw CDP only, for a Chromium started with --remote-debugging-port
                          auto  deprecated: try raw CDP at TETHER_CDP_URL first, then repl
-  --ts                 also start \`tailscale serve\` and print the tailnet pairing link
+  --ts, --no-ts        start \`tailscale serve\` and print the tailnet pairing link
   -h, --help           print this and exit`;
+
+export const CLI_USAGE = `Usage: aside-tether <command> [options]
+
+Commands:
+  setup       Interactive installer & configuration wizard (supports --yes)
+  start       Start the bridge in the foreground
+  stop        Stop the running bridge (launchd background service or process)
+  pair        Show the phone pairing QR code and URL (--copy to copy URL)
+  config      View or change profile, capture mode, Tailscale, or autostart
+  update      Update aside-tether to the latest version (keeps config & token)
+  uninstall   Stop background service and remove installed files & token
+
+Options:
+  -h, --help     Show help
+  -v, --version  Show version
+
+Run \`aside-tether <command> --help\` for command-specific options.`;
 
 export interface Cli {
   /** TETHER_* values set by flags; they win over the environment. */
   env: Record<string, string>;
   tailscale: boolean;
+  /** True when --ts or --no-ts was explicitly passed on the command line. */
+  tailscaleSet: boolean;
   help: boolean;
 }
+
+export interface SetupCommand {
+  command: 'setup';
+  yes: boolean;
+  profile?: string;
+  frames?: FrameSource;
+  tailscale?: boolean;
+  autostart?: boolean;
+  port?: number;
+  maxFps?: number;
+  installFfmpeg?: boolean;
+  help: boolean;
+}
+
+export interface ConfigCommand {
+  command: 'config';
+  show: boolean;
+  yes: boolean;
+  profile?: string;
+  frames?: FrameSource;
+  tailscale?: boolean;
+  autostart?: boolean;
+  port?: number;
+  maxFps?: number;
+  help: boolean;
+}
+
+export type ParsedCommand =
+  | SetupCommand
+  | { command: 'start'; cli: Cli }
+  | { command: 'stop'; help: boolean }
+  | { command: 'pair'; copy: boolean; help: boolean }
+  | ConfigCommand
+  | { command: 'update'; yes: boolean; help: boolean }
+  | { command: 'uninstall'; yes: boolean; help: boolean }
+  | { command: 'help' }
+  | { command: 'version' };
 
 export class CliError extends Error {}
 
@@ -52,6 +112,8 @@ export function parseCli(argv: string[]): Cli {
       options: {
         frames: { type: 'string' },
         driver: { type: 'string' },
+        profile: { type: 'string' },
+        port: { type: 'string' },
         h264: { type: 'boolean' },
         rtc: { type: 'boolean' },
         'rtc-host': { type: 'string' },
@@ -67,22 +129,186 @@ export function parseCli(argv: string[]): Cli {
   const env: Record<string, string> = {};
   if (values.frames !== undefined) env.TETHER_FRAMES = oneOf('--frames', values.frames, FRAMES);
   if (values.driver !== undefined) env.TETHER_DRIVER = oneOf('--driver', values.driver, DRIVERS);
+  if (values.profile !== undefined) env.TETHER_ASIDE_PROFILE = values.profile;
+  if (values.port !== undefined) env.TETHER_PORT = String(parseIntRange('--port', values.port, 1, 65535));
   if (values.h264 !== undefined) env.TETHER_H264 = values.h264 ? '1' : '0';
   if (values.rtc !== undefined) env.TETHER_RTC = values.rtc ? '1' : '0';
   if (values['rtc-host'] !== undefined) env.TETHER_RTC_HOST = values['rtc-host'];
   if (values['rtc-ports'] !== undefined) env.TETHER_RTC_PORTS = values['rtc-ports'];
-  if (values['max-fps'] !== undefined) {
-    const v = values['max-fps'];
-    const n = Number(v);
-    if (!/^\d+$/.test(v) || n < 1 || n > 60) throw new CliError(`--max-fps must be a whole number from 1 to 60, got "${v}"`);
-    env.TETHER_MAX_FPS = String(n);
+  if (values['max-fps'] !== undefined) env.TETHER_MAX_FPS = String(parseIntRange('--max-fps', values['max-fps'], 1, 60));
+  return { env, tailscale: !!values.ts, tailscaleSet: values.ts !== undefined, help: !!values.help };
+}
+
+export function parseCommand(argv: string[]): ParsedCommand {
+  if (argv.length === 0) return { command: 'help' };
+  const [first, ...rest] = argv;
+  if (first === '-h' || first === '--help' || first === 'help') return { command: 'help' };
+  if (first === '-v' || first === '--version' || first === 'version') return { command: 'version' };
+
+  // Flag-only invocations default to `start` (e.g. `aside-tether --frames=cdp --ts`).
+  if (first!.startsWith('-')) return { command: 'start', cli: parseCli(argv) };
+
+  switch (first) {
+    case 'start':
+      return { command: 'start', cli: parseCli(rest) };
+    case 'stop':
+      return parseStopArgs(rest);
+    case 'setup':
+      return parseSetupArgs(rest);
+    case 'config':
+      return parseConfigArgs(rest);
+    case 'pair':
+      return parsePairArgs(rest);
+    case 'update':
+      return parseSimpleYesArgs('update', rest);
+    case 'uninstall':
+      return parseSimpleYesArgs('uninstall', rest);
+    default:
+      throw new CliError(`Unknown command: "${first}"`);
   }
-  return { env, tailscale: !!values.ts, help: !!values.help };
+}
+
+function parseStopArgs(argv: string[]): { command: 'stop'; help: boolean } {
+  let values;
+  try {
+    ({ values } = parseArgs({
+      args: argv,
+      strict: true,
+      allowPositionals: false,
+      options: {
+        help: { type: 'boolean', short: 'h' },
+      },
+    }));
+  } catch (e) {
+    throw new CliError((e as Error).message);
+  }
+  return { command: 'stop', help: !!values.help };
+}
+
+function parseSetupArgs(argv: string[]): SetupCommand {
+  let values;
+  try {
+    ({ values } = parseArgs({
+      args: argv,
+      strict: true,
+      allowPositionals: false,
+      allowNegative: true,
+      options: {
+        yes: { type: 'boolean', short: 'y' },
+        profile: { type: 'string' },
+        frames: { type: 'string' },
+        ts: { type: 'boolean' },
+        autostart: { type: 'boolean' },
+        port: { type: 'string' },
+        'max-fps': { type: 'string' },
+        'install-ffmpeg': { type: 'boolean' },
+        help: { type: 'boolean', short: 'h' },
+      },
+    }));
+  } catch (e) {
+    throw new CliError((e as Error).message);
+  }
+  return {
+    command: 'setup',
+    yes: !!values.yes,
+    ...(values.profile !== undefined ? { profile: values.profile } : {}),
+    ...(values.frames !== undefined ? { frames: oneOf('--frames', values.frames, FRAMES) as FrameSource } : {}),
+    ...(values.ts !== undefined ? { tailscale: values.ts } : {}),
+    ...(values.autostart !== undefined ? { autostart: values.autostart } : {}),
+    ...(values.port !== undefined ? { port: parseIntRange('--port', values.port, 1, 65535) } : {}),
+    ...(values['max-fps'] !== undefined ? { maxFps: parseIntRange('--max-fps', values['max-fps'], 1, 60) } : {}),
+    ...(values['install-ffmpeg'] !== undefined ? { installFfmpeg: values['install-ffmpeg'] } : {}),
+    help: !!values.help,
+  };
+}
+
+function parseConfigArgs(argv: string[]): ConfigCommand {
+  let values;
+  try {
+    ({ values } = parseArgs({
+      args: argv,
+      strict: true,
+      allowPositionals: false,
+      allowNegative: true,
+      options: {
+        show: { type: 'boolean' },
+        yes: { type: 'boolean', short: 'y' },
+        profile: { type: 'string' },
+        frames: { type: 'string' },
+        ts: { type: 'boolean' },
+        autostart: { type: 'boolean' },
+        port: { type: 'string' },
+        'max-fps': { type: 'string' },
+        help: { type: 'boolean', short: 'h' },
+      },
+    }));
+  } catch (e) {
+    throw new CliError((e as Error).message);
+  }
+  return {
+    command: 'config',
+    show: !!values.show,
+    yes: !!values.yes,
+    ...(values.profile !== undefined ? { profile: values.profile } : {}),
+    ...(values.frames !== undefined ? { frames: oneOf('--frames', values.frames, FRAMES) as FrameSource } : {}),
+    ...(values.ts !== undefined ? { tailscale: values.ts } : {}),
+    ...(values.autostart !== undefined ? { autostart: values.autostart } : {}),
+    ...(values.port !== undefined ? { port: parseIntRange('--port', values.port, 1, 65535) } : {}),
+    ...(values['max-fps'] !== undefined ? { maxFps: parseIntRange('--max-fps', values['max-fps'], 1, 60) } : {}),
+    help: !!values.help,
+  };
+}
+
+function parsePairArgs(argv: string[]): { command: 'pair'; copy: boolean; help: boolean } {
+  let values;
+  try {
+    ({ values } = parseArgs({
+      args: argv,
+      strict: true,
+      allowPositionals: false,
+      options: {
+        copy: { type: 'boolean' },
+        help: { type: 'boolean', short: 'h' },
+      },
+    }));
+  } catch (e) {
+    throw new CliError((e as Error).message);
+  }
+  return { command: 'pair', copy: !!values.copy, help: !!values.help };
+}
+
+function parseSimpleYesArgs<T extends 'update' | 'uninstall'>(
+  command: T,
+  argv: string[],
+): { command: T; yes: boolean; help: boolean } {
+  let values;
+  try {
+    ({ values } = parseArgs({
+      args: argv,
+      strict: true,
+      allowPositionals: false,
+      options: {
+        yes: { type: 'boolean', short: 'y' },
+        help: { type: 'boolean', short: 'h' },
+      },
+    }));
+  } catch (e) {
+    throw new CliError((e as Error).message);
+  }
+  return { command, yes: !!values.yes, help: !!values.help };
 }
 
 function oneOf(flag: string, v: string, allowed: string[]): string {
   if (!allowed.includes(v)) throw new CliError(`${flag} must be ${allowed.join('|')}, got "${v}"`);
   return v;
+}
+
+function parseIntRange(flag: string, v: string, min: number, max: number): number {
+  const n = Number(v);
+  if (!/^\d+$/.test(v) || n < min || n > max) {
+    throw new CliError(`${flag} must be a whole number from ${min} to ${max}, got "${v}"`);
+  }
+  return n;
 }
 
 /** Where a setting came from, for the startup log. */
@@ -112,7 +338,9 @@ export function describeVideo(cfg: Config, cli: Cli, env: NodeJS.ProcessEnv): st
   } else {
     lines.push(`video: frames=repl (${src('TETHER_FRAMES')}): screenshots through \`${cfg.asideBin} mcp\`, ${driver}`);
   }
-  lines.push(`video: max ${cfg.maxFps} fps (${src('TETHER_MAX_FPS')}), h264 ${cfg.h264 ? 'on' : 'off'} (${src('TETHER_H264')})`);
+  const h264Src = src('TETHER_H264');
+  const h264Label = h264Src === 'default' ? 'auto (default)' : `${cfg.h264 ? 'on' : 'off'} (${h264Src})`;
+  lines.push(`video: max ${cfg.maxFps} fps (${src('TETHER_MAX_FPS')}), h264 ${h264Label}`);
   if (cfg.rtc) {
     const ports = cfg.rtcPorts ? `UDP ${cfg.rtcPorts[0]}-${cfg.rtcPorts[1]}` : 'any UDP port';
     lines.push(`video: rtc on (${src('TETHER_RTC')}), experimental: WebRTC on ${cfg.rtcHost ?? 'the tailnet IP'}, ${ports}`);

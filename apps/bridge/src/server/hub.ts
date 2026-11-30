@@ -37,6 +37,8 @@ type EncoderFactory = (onUnit: (unit: EncodedUnit<FrameMeta>) => void) => FrameE
 export interface HubDeps {
   /** H.264 encoder to use instead of looking for ffmpeg (tests). */
   h264Encoder?: EncoderFactory;
+  /** Override ffmpeg libx264 availability probe (tests). */
+  ffmpegHasH264?: (bin: string) => boolean;
   /** WebRTC peers to use instead of werift (tests). Only used with cfg.rtc. */
   rtc?: RtcFactory;
 }
@@ -107,8 +109,9 @@ export class Hub {
   private keyboardStreamId = 0;
   private keyboardReady = false;
   private demandTimer: NodeJS.Timeout | undefined;
-  /** Set when H.264 is available (TETHER_H264=1 and ffmpeg with libx264, or a test encoder). */
+  /** Set when H.264 is available (ffmpeg with libx264 unless disabled via --no-h264, or a test encoder). */
   private makeEncoder: EncoderFactory | null;
+  private checkFfmpeg: (bin: string) => boolean;
   private encoder: FrameEncoder<FrameMeta> | null = null;
   /**
    * Newest frame held back from the encoder because an H.264 viewer had no room: a delta that does
@@ -137,6 +140,7 @@ export class Hub {
     this.cfg = cfg;
     this.log = log;
     this.makeEncoder = deps.h264Encoder ?? null;
+    this.checkFfmpeg = deps.ffmpegHasH264 ?? ffmpegHasH264;
     if (cfg.rtc) this.rtcFactory = deps.rtc ?? null;
     this.agent = new AsideAgent({ asideBin: cfg.asideBin, profile: cfg.asideProfile, asideHome: cfg.asideHome });
     this.agent.on('event', (event) => {
@@ -155,11 +159,11 @@ export class Hub {
 
   start(): void {
     if (this.cfg.h264 && !this.makeEncoder) {
-      if (ffmpegHasH264(this.cfg.ffmpegBin)) {
+      if (this.checkFfmpeg(this.cfg.ffmpegBin)) {
         const ffmpeg = this.cfg.ffmpegBin;
         this.makeEncoder = (onUnit) => new H264Encoder({ onUnit, ffmpeg, log: this.log });
         this.log('h264: available (ffmpeg with libx264)');
-      } else this.log(`h264: TETHER_H264=1 but ${this.cfg.ffmpegBin} with libx264 was not found; JPEG only`);
+      } else this.log(`h264: ${this.cfg.ffmpegBin} with libx264 was not found; JPEG only`);
     }
     if (this.cfg.rtc && !this.rtcFactory) void this.initRtc();
     this.skills.start();
@@ -347,7 +351,7 @@ export class Hub {
     },
     'view.codec': async (s, p) => {
       if (p.codec !== 'jpeg' && p.codec !== 'h264') throw new RequestError('bad_request', 'codec must be jpeg or h264');
-      if (p.codec === 'h264' && !this.makeEncoder) throw new RequestError('unsupported', 'This bridge cannot send H.264 (TETHER_H264=1 and ffmpeg with libx264 are needed).');
+      if (p.codec === 'h264' && !this.makeEncoder) throw new RequestError('unsupported', 'This bridge cannot send H.264 (ffmpeg with libx264 is required).');
       if ((s.codec ?? 'jpeg') !== p.codec) {
         // Only this socket changes: the shared stream, its id and the other viewers stay as they are.
         this.setCodec(s, p.codec);

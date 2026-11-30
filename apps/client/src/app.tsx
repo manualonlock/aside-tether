@@ -565,7 +565,7 @@ function Remote({ token, onUnauthorized }: { token: string; onUnauthorized: (rea
       )}
       {showSettings && (
         <SettingsSheet
-          video={videoSetting(driver.codecs, deviceH264, codec, rtcOk ? videoPref.transport : null)}
+          video={videoSetting(driver.codecs, deviceH264, codec, driver.rtc, deviceDoesRtc(), videoPref.transport)}
           stats={streamStats(conState === 'open', streamTab, stats)}
           showFps={showFps}
           onVideoCodec={chooseVideoCodec}

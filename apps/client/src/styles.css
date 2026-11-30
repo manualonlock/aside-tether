@@ -295,7 +295,7 @@ svg { display: block; flex: none; }
 .toggle { display: inline-flex; align-items: center; gap: 6px; font-size: 14px; }
 .toggle input { accent-color: var(--accent); }
 .segmented { display: flex; gap: 2px; padding: 3px; border-radius: 13px; background: var(--panel-2); }
-.segmented button { flex: 1; height: 32px; border-radius: 10px; font-size: 14px; color: var(--muted); transition: background 120ms, color 120ms; }
+.segmented button { flex: 1; height: 32px; border-radius: 10px; font-size: 14px; color: var(--muted); display: inline-flex; align-items: center; justify-content: center; gap: 5px; transition: background 120ms, color 120ms; }
 .segmented button.on { background: var(--raised); color: var(--text); font-weight: 500; box-shadow: var(--shadow); }
 .tabsheet .segmented { margin: 0 4px 10px; }
 .tabsheet .agent-tab { margin: 0 4px 10px; }

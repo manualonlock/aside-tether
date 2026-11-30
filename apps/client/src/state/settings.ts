@@ -1,5 +1,5 @@
 import type { VideoCodec } from '@aside-tether/protocol';
-import { h264Offered, statsLine, type Transport, type VideoStats } from './video.ts';
+import { h264Offered, rtcOffered, statsLine, type Transport, type VideoStats } from './video.ts';
 
 /**
  * The Settings sheet (pure logic plus its storage; no preact, no DOM imports).
@@ -67,19 +67,85 @@ export function streamDpr(v: Sharpness, deviceDpr: number): number {
   return v === 'sharp' ? sharp : Math.min(sharp, FAST_DPR);
 }
 
-/** The video rows: null when the bridge has no H.264; `supported: false` when this browser cannot decode it. */
+export type H264LockReason = 'missing-ffmpeg' | 'browser-unsupported';
+export type RtcLockReason = 'missing-ffmpeg' | 'bridge-disabled' | 'browser-unsupported';
+
+/**
+ * The video rows (Transport + Codec) in Settings.
+ * Options that the bridge or browser does not support stay visible but locked/disabled with a hint
+ * explaining what is required (e.g. `ffmpeg` on the Mac).
+ */
 export interface VideoSetting {
   /** The codec in use now. */
   codec: VideoCodec;
-  supported: boolean;
-  /** The experimental Transport row (WebSocket | WebRTC), only while WebRTC is offered. */
-  transport?: Transport;
+  /** Whether the user can select H.264. */
+  h264Enabled: boolean;
+  /** Why H.264 is disabled, or null when available. */
+  h264LockReason: H264LockReason | null;
+  /** Active transport ('ws' when WebRTC is unavailable or not selected). */
+  transport: Transport;
+  /** Whether the user can select WebRTC. */
+  rtcEnabled: boolean;
+  /** Why WebRTC is disabled, or null when available. */
+  rtcLockReason: RtcLockReason | null;
+  /** Clear user-facing hint when H.264 or WebRTC is locked; null when everything is available. */
+  lockHint: string | null;
 }
 
-/** `codec`: what the socket uses now; `transport`: the stored choice, or null when WebRTC is not offered. */
-export function videoSetting(bridgeCodecs: readonly VideoCodec[] | undefined, deviceOk: boolean, codec: VideoCodec, transport: Transport | null = null): VideoSetting | null {
-  if (!bridgeCodecs?.includes('h264')) return null;
-  return { codec, supported: h264Offered(bridgeCodecs, deviceOk), ...(transport ? { transport } : {}) };
+/**
+ * Build the Settings sheet video controls state from bridge capabilities, device support,
+ * active codec, and stored transport preference.
+ */
+export function videoSetting(
+  bridgeCodecs: readonly VideoCodec[] | undefined,
+  deviceH264: boolean,
+  codec: VideoCodec,
+  bridgeRtc: boolean | undefined = false,
+  deviceRtc = true,
+  transportPref: Transport = 'ws',
+): VideoSetting {
+  const bridgeH264 = !!bridgeCodecs?.includes('h264');
+  const h264Enabled = h264Offered(bridgeCodecs, deviceH264);
+  const h264LockReason: H264LockReason | null = !bridgeH264
+    ? 'missing-ffmpeg'
+    : !deviceH264
+      ? 'browser-unsupported'
+      : null;
+
+  const rtcEnabled = rtcOffered(bridgeRtc, h264Enabled, deviceRtc);
+  const rtcLockReason: RtcLockReason | null = !bridgeH264
+    ? 'missing-ffmpeg'
+    : !deviceH264
+      ? 'browser-unsupported'
+      : !bridgeRtc
+        ? 'bridge-disabled'
+        : !deviceRtc
+          ? 'browser-unsupported'
+          : null;
+
+  const transport: Transport = rtcEnabled ? transportPref : 'ws';
+  const activeCodec: VideoCodec = h264Enabled ? (transport === 'rtc' ? 'h264' : codec) : 'jpeg';
+
+  let lockHint: string | null = null;
+  if (!bridgeH264) {
+    lockHint = 'H.264 and WebRTC require ffmpeg on your Mac (brew install ffmpeg).';
+  } else if (!deviceH264) {
+    lockHint = "H.264 and WebRTC aren't available in this browser (no WebCodecs H.264 decoder).";
+  } else if (!bridgeRtc) {
+    lockHint = 'WebRTC requires ffmpeg and starting the bridge with --rtc.';
+  } else if (!deviceRtc) {
+    lockHint = "WebRTC isn't available in this browser.";
+  }
+
+  return {
+    codec: activeCodec,
+    h264Enabled,
+    h264LockReason,
+    transport,
+    rtcEnabled,
+    rtcLockReason,
+    lockHint,
+  };
 }
 
 /** The live stats line, or null when nothing streams (offline, no tab). */

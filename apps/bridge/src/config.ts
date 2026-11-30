@@ -1,8 +1,13 @@
-import { randomBytes } from 'node:crypto';
-import { chmodSync, existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { existsSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import {
+  mergeEnvWithSaved,
+  readSavedConfig,
+  resolveOrCreateToken,
+  type SavedConfig,
+} from './saved-config.ts';
 
 export type DriverChoice = 'auto' | 'cdp' | 'repl';
 /** Where the REPL driver's frames come from: its own screenshots, or a CDP screencast of the same tab. */
@@ -28,10 +33,10 @@ export interface Config {
   clientDist: string;
   jpegQuality: number;
   maxFps: number;
-  /** TETHER_H264=1: offer H.264 (needs ffmpeg with libx264). */
+  /** Auto-enabled when ffmpeg with libx264 is available; set TETHER_H264=0 (--no-h264) to disable. */
   h264: boolean;
   ffmpegBin: string;
-  /** TETHER_RTC=1: experimental WebRTC track for H.264 sockets (needs TETHER_H264=1 and werift). */
+  /** TETHER_RTC=1: experimental WebRTC track for H.264 sockets (needs ffmpeg with libx264 and werift). */
   rtc: boolean;
   /** IPv4 the WebRTC peers bind to (TETHER_RTC_HOST); null: the first tailnet address (100.64.0.0/10). */
   rtcHost: string | null;
@@ -41,55 +46,88 @@ export interface Config {
   sitePatchesDir: string | null;
 }
 
-const here = dirname(fileURLToPath(import.meta.url));
-const TOKEN_FILE = join(homedir(), '.aside-tether', 'token');
-
-export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
-  const { token, tokenSource } = resolveToken(env.TETHER_TOKEN);
-  // repl by default: Aside serves no /json/version, and `auto` would drive any Chromium on TETHER_CDP_URL.
-  const driver = (env.TETHER_DRIVER || 'repl') as DriverChoice;
-  if (!['auto', 'cdp', 'repl'].includes(driver)) throw new Error(`TETHER_DRIVER must be auto|cdp|repl, got ${driver}`);
-  const h264 = env.TETHER_H264 === '1';
-  const rtc = env.TETHER_RTC === '1';
-  if (rtc && !h264) throw new Error('TETHER_RTC=1 needs TETHER_H264=1: H.264 over the WebSocket is the fallback when WebRTC fails');
-  const asideUserData = env.TETHER_ASIDE_USER_DATA || join(homedir(), 'Library', 'Application Support', 'Aside');
-  return {
-    host: env.TETHER_HOST || '127.0.0.1',
-    port: int(env.TETHER_PORT, 8787),
-    token,
-    tokenSource,
-    allowedTailscaleUsers: list(env.TETHER_TAILSCALE_USERS),
-    driver,
-    cdpUrl: env.TETHER_CDP_URL || 'http://127.0.0.1:9222',
-    cdpPortFile: env.TETHER_CDP_PORT_FILE || join(asideUserData, 'DevToolsActivePort'),
-    frames: frameSource(env.TETHER_FRAMES),
-    asideBin: env.TETHER_ASIDE_BIN || 'aside',
-    asideProfile: env.TETHER_ASIDE_PROFILE || null,
-    asideHome: env.TETHER_ASIDE_HOME || join(homedir(), '.aside', 'u', '0'),
-    asideUserData,
-    clientDist: resolve(here, '../../client/dist'),
-    jpegQuality: clamp(int(env.TETHER_JPEG_QUALITY, 60), 30, 90),
-    maxFps: clamp(int(env.TETHER_MAX_FPS, 24), 1, 60),
-    h264,
-    ffmpegBin: env.TETHER_FFMPEG || 'ffmpeg',
-    rtc,
-    rtcHost: rtcHost(env.TETHER_RTC_HOST),
-    rtcPorts: portRange(env.TETHER_RTC_PORTS),
-    sitePatchesDir: env.TETHER_SITE_PATCHES === 'off' ? null : resolve(env.TETHER_SITE_PATCHES || resolve(here, '../../../patches')),
-  };
+export interface LoadConfigOptions {
+  /** Read saved ~/.aside-tether/config.json as base defaults under env. */
+  readSaved?: boolean;
+  /** Explicit saved config override (takes precedence over readSaved; pass null to disable). */
+  savedConfig?: SavedConfig | null;
+  /** Override state dir for token & saved config (tests). */
+  stateDir?: string;
+  /** Override home dir for token & saved config (tests). */
+  homeDir?: string;
 }
 
-function resolveToken(fromEnv: string | undefined): { token: string; tokenSource: Config['tokenSource'] } {
-  if (fromEnv) return { token: fromEnv, tokenSource: 'env' };
-  if (existsSync(TOKEN_FILE)) {
-    const t = readFileSync(TOKEN_FILE, 'utf8').trim();
-    if (t) return { token: t, tokenSource: 'file' };
+const here = dirname(fileURLToPath(import.meta.url));
+
+/** Resolve the prebuilt PWA static directory both in-repo and when installed as a package. */
+export function resolveClientDist(fromDir: string = here, env: NodeJS.ProcessEnv = process.env): string {
+  if (env.TETHER_CLIENT_DIST) return resolve(env.TETHER_CLIENT_DIST);
+  const candidates = [
+    resolve(fromDir, '../../client/dist'),
+    resolve(fromDir, '../client/dist'),
+    resolve(fromDir, '../../dist/client'),
+  ];
+  for (const dir of candidates) {
+    if (existsSync(join(dir, 'index.html'))) return dir;
   }
-  const t = randomBytes(24).toString('base64url');
-  mkdirSync(dirname(TOKEN_FILE), { recursive: true, mode: 0o700 });
-  writeFileSync(TOKEN_FILE, t + '\n', { mode: 0o600 });
-  chmodSync(TOKEN_FILE, 0o600);
-  return { token: t, tokenSource: 'generated' };
+  return candidates[0]!;
+}
+
+/** Resolve the site patches directory both in-repo and when installed as a package. */
+export function resolveSitePatchesDir(fromDir: string = here, env: NodeJS.ProcessEnv = process.env): string | null {
+  if (env.TETHER_SITE_PATCHES === 'off') return null;
+  if (env.TETHER_SITE_PATCHES) return resolve(env.TETHER_SITE_PATCHES);
+  const candidates = [
+    resolve(fromDir, '../../../patches'),
+    resolve(fromDir, '../patches'),
+  ];
+  for (const dir of candidates) {
+    if (existsSync(dir)) return dir;
+  }
+  return candidates[0]!;
+}
+
+export function loadConfig(env: NodeJS.ProcessEnv = process.env, opts: LoadConfigOptions = {}): Config {
+  const stateOpts = { env, homeDir: opts.homeDir, stateDir: opts.stateDir };
+  const saved = opts.savedConfig !== undefined ? opts.savedConfig : opts.readSaved ? readSavedConfig(stateOpts) : null;
+  const effectiveEnv = saved ? mergeEnvWithSaved(saved, env) : env;
+
+  const { token, tokenSource } = resolveOrCreateToken(effectiveEnv.TETHER_TOKEN, stateOpts);
+  // repl by default: Aside serves no /json/version, and `auto` would drive any Chromium on TETHER_CDP_URL.
+  const driver = (effectiveEnv.TETHER_DRIVER || 'repl') as DriverChoice;
+  if (!['auto', 'cdp', 'repl'].includes(driver)) throw new Error(`TETHER_DRIVER must be auto|cdp|repl, got ${driver}`);
+  // Auto-enable H.264 offering when ffmpeg with libx264 is found unless explicitly disabled (--no-h264 / TETHER_H264=0).
+  const h264 = effectiveEnv.TETHER_H264 !== '0';
+  const rtc = effectiveEnv.TETHER_RTC === '1';
+  if (rtc && !h264) {
+    throw new Error('TETHER_RTC=1 requires H.264 (cannot be used with TETHER_H264=0 / --no-h264): H.264 over the WebSocket is the fallback when WebRTC fails');
+  }
+  const home = opts.homeDir ?? homedir();
+  const asideUserData = effectiveEnv.TETHER_ASIDE_USER_DATA || join(home, 'Library', 'Application Support', 'Aside');
+  return {
+    host: effectiveEnv.TETHER_HOST || '127.0.0.1',
+    port: int(effectiveEnv.TETHER_PORT, 8787),
+    token,
+    tokenSource,
+    allowedTailscaleUsers: list(effectiveEnv.TETHER_TAILSCALE_USERS),
+    driver,
+    cdpUrl: effectiveEnv.TETHER_CDP_URL || 'http://127.0.0.1:9222',
+    cdpPortFile: effectiveEnv.TETHER_CDP_PORT_FILE || join(asideUserData, 'DevToolsActivePort'),
+    frames: frameSource(effectiveEnv.TETHER_FRAMES),
+    asideBin: effectiveEnv.TETHER_ASIDE_BIN || 'aside',
+    asideProfile: effectiveEnv.TETHER_ASIDE_PROFILE || null,
+    asideHome: effectiveEnv.TETHER_ASIDE_HOME || join(home, '.aside', 'u', '0'),
+    asideUserData,
+    clientDist: resolveClientDist(here, effectiveEnv),
+    jpegQuality: clamp(int(effectiveEnv.TETHER_JPEG_QUALITY, 60), 30, 90),
+    maxFps: clamp(int(effectiveEnv.TETHER_MAX_FPS, 24), 1, 60),
+    h264,
+    ffmpegBin: effectiveEnv.TETHER_FFMPEG || 'ffmpeg',
+    rtc,
+    rtcHost: rtcHost(effectiveEnv.TETHER_RTC_HOST),
+    rtcPorts: portRange(effectiveEnv.TETHER_RTC_PORTS),
+    sitePatchesDir: resolveSitePatchesDir(here, effectiveEnv),
+  };
 }
 
 function frameSource(v: string | undefined): FrameSource {

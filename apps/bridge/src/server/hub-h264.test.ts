@@ -104,6 +104,52 @@ test('capabilities list h264 only when the bridge can encode it', (t) => {
   assert.deepEqual(testHub(t).hub.capabilities.codecs, ['jpeg', 'h264']);
 });
 
+test('M8: Hub.start auto-enables H.264 when ffmpeg+libx264 is available unless disabled with --no-h264', async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'tether-test-h264-auto-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const baseCfg = {
+    asideBin: join(dir, 'unused'),
+    asideHome: dir,
+    asideUserData: dir,
+    asideProfile: null,
+    driver: 'repl',
+    frames: 'repl',
+    cdpUrl: 'http://127.0.0.1:9',
+    cdpPortFile: join(dir, 'no-port'),
+    jpegQuality: 60,
+    maxFps: 24,
+    ffmpegBin: 'ffmpeg',
+    rtc: false,
+    rtcHost: null,
+    rtcPorts: null,
+    sitePatchesDir: null,
+  } as Config;
+
+  const logs: string[] = [];
+  const hubWithFfmpeg = new Hub({ ...baseCfg, h264: true }, (m) => logs.push(m), { ffmpegHasH264: () => true });
+  t.after(() => hubWithFfmpeg.shutdown());
+  hubWithFfmpeg.start();
+  assert.deepEqual(hubWithFfmpeg.capabilities.codecs, ['jpeg', 'h264']);
+  assert.ok(logs.some((l) => /h264: available/.test(l)));
+
+  const hubWithoutFfmpeg = new Hub({ ...baseCfg, h264: true }, () => {}, { ffmpegHasH264: () => false });
+  t.after(() => hubWithoutFfmpeg.shutdown());
+  hubWithoutFfmpeg.start();
+  assert.deepEqual(hubWithoutFfmpeg.capabilities.codecs, ['jpeg']);
+
+  let probed = false;
+  const hubDisabled = new Hub({ ...baseCfg, h264: false }, () => {}, {
+    ffmpegHasH264: () => {
+      probed = true;
+      return true;
+    },
+  });
+  t.after(() => hubDisabled.shutdown());
+  hubDisabled.start();
+  assert.equal(probed, false, '--no-h264 skips ffmpeg probe');
+  assert.deepEqual(hubDisabled.capabilities.codecs, ['jpeg']);
+});
+
 test('a JPEG and an H.264 viewer together: same stream, seq and viewport; JPEG bytes unchanged', async (t) => {
   const { hub, phone, frame, encoder } = testHub(t);
   const a = phone();

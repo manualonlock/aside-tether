@@ -3,11 +3,11 @@ import { useEffect, useRef, useState } from 'preact/hooks';
 import { closesOnRelease, pullOffset, shadeLeft } from '../state/dismiss-sheet.ts';
 import type { Sharpness, VideoSetting } from '../state/settings.ts';
 import type { Transport } from '../state/video.ts';
-import { IconClose } from './icons.tsx';
+import { IconClose, IconLock } from './icons.tsx';
 
 interface Props {
-  /** The Transport and Codec rows; null when the bridge has no H.264. */
-  video: VideoSetting | null;
+  /** The Transport and Codec rows (unavailable options are disabled/locked with a hint). */
+  video: VideoSetting;
   /** Live numbers of the stream ("H.264 · 15 fps · 55 ms · 714 kbit/s"); null when nothing streams. */
   stats: string | null;
   showFps: boolean;
@@ -94,48 +94,59 @@ export function SettingsSheet({ video, stats, showFps, onVideoCodec, onVideoTran
             </button>
           </div>
         </div>
-        {video && (
-          <div class="setting">
-            {video.transport && (
-              <>
-                <span class="setting-label" id="set-transport">
-                  Transport
-                </span>
-                <div class="segmented" role="radiogroup" aria-labelledby="set-transport">
-                  {(['ws', 'rtc'] as const).map((t) => (
-                    <button key={t} role="radio" aria-checked={video.transport === t} class={video.transport === t ? 'on' : ''} onClick={() => onVideoTransport(t)}>
-                      {t === 'ws' ? 'WebSocket' : 'WebRTC'}
-                    </button>
-                  ))}
-                </div>
-              </>
-            )}
-            <span class="setting-label" id="set-video">
-              {video.transport ? 'Codec' : 'Video'}
-            </span>
-            {video.supported ? (
-              <div class="segmented" role="radiogroup" aria-labelledby="set-video">
-                {(['jpeg', 'h264'] as const).map((c) => (
-                  <button
-                    key={c}
-                    role="radio"
-                    aria-checked={video.codec === c}
-                    class={video.codec === c ? 'on' : ''}
-                    // A WebRTC track cannot carry JPEG (browsers take H.264/VP8/VP9/AV1 only).
-                    disabled={video.transport === 'rtc' && c !== 'h264'}
-                    onClick={() => onVideoCodec(c)}
-                  >
-                    {c === 'jpeg' ? 'JPEG' : 'H.264'}
-                  </button>
-                ))}
-              </div>
-            ) : (
-              <p class="muted setting-note">H.264 isn't available in this browser (no WebCodecs H.264 decoder).</p>
-            )}
-            {video.transport === 'rtc' && <p class="muted setting-note">WebRTC carries H.264 only. If the track doesn't connect, H.264 goes over the WebSocket.</p>}
-            {stats && <p class="muted video-stats">{stats}</p>}
+        <div class="setting">
+          <span class="setting-label" id="set-transport">
+            Transport
+          </span>
+          <div class="segmented" role="radiogroup" aria-labelledby="set-transport">
+            {(['ws', 'rtc'] as const).map((t) => {
+              const locked = t === 'rtc' && !video.rtcEnabled;
+              return (
+                <button
+                  key={t}
+                  role="radio"
+                  aria-checked={video.transport === t}
+                  aria-disabled={locked || undefined}
+                  class={video.transport === t ? 'on' : ''}
+                  disabled={locked}
+                  title={locked ? (video.lockHint ?? undefined) : undefined}
+                  onClick={() => !locked && onVideoTransport(t)}
+                >
+                  {locked && <IconLock size={13} />}
+                  {t === 'ws' ? 'WebSocket' : 'WebRTC'}
+                </button>
+              );
+            })}
           </div>
-        )}
+          <span class="setting-label" id="set-video">
+            Codec
+          </span>
+          <div class="segmented" role="radiogroup" aria-labelledby="set-video">
+            {(['jpeg', 'h264'] as const).map((c) => {
+              const locked = c === 'h264' && !video.h264Enabled;
+              // A WebRTC track cannot carry JPEG (browsers take H.264/VP8/VP9/AV1 only).
+              const disabled = locked || (video.transport === 'rtc' && c !== 'h264');
+              return (
+                <button
+                  key={c}
+                  role="radio"
+                  aria-checked={video.codec === c}
+                  aria-disabled={disabled || undefined}
+                  class={video.codec === c ? 'on' : ''}
+                  disabled={disabled}
+                  title={locked ? (video.lockHint ?? undefined) : undefined}
+                  onClick={() => !disabled && onVideoCodec(c)}
+                >
+                  {locked && <IconLock size={13} />}
+                  {c === 'jpeg' ? 'JPEG' : 'H.264'}
+                </button>
+              );
+            })}
+          </div>
+          {video.lockHint && <p class="muted setting-note">{video.lockHint}</p>}
+          {video.transport === 'rtc' && <p class="muted setting-note">WebRTC carries H.264 only. If the track doesn't connect, H.264 goes over the WebSocket.</p>}
+          {stats && <p class="muted video-stats">{stats}</p>}
+        </div>
         <div class="setting">
           <span class="setting-label" id="set-sharpness">
             Picture

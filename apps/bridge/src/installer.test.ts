@@ -1,0 +1,780 @@
+import assert from 'node:assert/strict';
+import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readlinkSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { test, type TestContext } from 'node:test';
+import { parseCommand } from './cli.ts';
+import { runConfig, runSetup, runStop, runUninstall, runUpdate, type CommandDeps } from './commands.ts';
+import { loadConfig, resolveClientDist } from './config.ts';
+import {
+  installStableApp,
+  isDirOnPath,
+  isEphemeralPath,
+  isGlobalNpmPath,
+  syncUpdatedApp,
+} from './install.ts';
+import {
+  buildLaunchdPlist,
+  installLaunchdAgent,
+  isLaunchdInstalled,
+  LAUNCHD_LABEL,
+  launchdPlistPath,
+  uninstallLaunchdAgent,
+} from './launchd.ts';
+import type { ExecFn } from './pairing.ts';
+import { checkAside, checkFfmpeg, checkNode, checkTailscale, runPreflight } from './preflight.ts';
+import type { PromptIO } from './prompt-ui.ts';
+import {
+  configFilePath,
+  pidFilePath,
+  readSavedConfig,
+  resolveOrCreateToken,
+  tokenFilePath,
+  writePidFile,
+  writeSavedConfig,
+} from './saved-config.ts';
+
+function makeTempEnv(t: TestContext) {
+  const root = mkdtempSync(join(tmpdir(), 'tether-m8-test-'));
+  const homeDir = join(root, 'home');
+  const stateDir = join(homeDir, '.aside-tether');
+  const localBinDir = join(homeDir, '.local', 'bin');
+  const launchAgentsDir = join(homeDir, 'Library', 'LaunchAgents');
+  mkdirSync(homeDir, { recursive: true });
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  return { root, homeDir, stateDir, localBinDir, launchAgentsDir };
+}
+
+function createFakePackage(dir: string) {
+  mkdirSync(join(dir, 'bin'), { recursive: true });
+  mkdirSync(join(dir, 'apps', 'bridge', 'dist'), { recursive: true });
+  mkdirSync(join(dir, 'apps', 'client', 'dist'), { recursive: true });
+  mkdirSync(join(dir, 'packages', 'protocol', 'dist'), { recursive: true });
+  mkdirSync(join(dir, 'patches'), { recursive: true });
+  mkdirSync(join(dir, 'node_modules', 'ws'), { recursive: true });
+  writeFileSync(join(dir, 'package.json'), JSON.stringify({ name: 'aside-tether', version: '0.2.0', type: 'module', dependencies: { ws: '8.18.3' } }));
+  writeFileSync(join(dir, 'bin', 'aside-tether.mjs'), '#!/usr/bin/env node\nconsole.log("ok");\n');
+  writeFileSync(join(dir, 'apps', 'bridge', 'dist', 'bin.js'), 'export async function runCli() { return 0; }\n');
+  writeFileSync(join(dir, 'apps', 'client', 'dist', 'index.html'), '<!doctype html><title>Aside Tether</title>\n');
+  writeFileSync(join(dir, 'packages', 'protocol', 'dist', 'index.js'), 'export const PROTOCOL_VERSION = 1;\n');
+  writeFileSync(join(dir, 'node_modules', 'ws', 'package.json'), '{"name":"ws"}');
+}
+
+// ---------------------------------------------------------------------------
+// Pre-flight checks
+// ---------------------------------------------------------------------------
+
+test('preflight: Node >= 24 passes, older Node fails with fix command', () => {
+  assert.equal(checkNode('24.10.1').ok, true);
+  assert.equal(checkNode('v26.0.0').ok, true);
+  const old = checkNode('22.14.0');
+  assert.equal(old.ok, false);
+  assert.equal(old.major, 22);
+  assert.match(old.fix ?? '', /brew install node@24/);
+});
+
+test('preflight: Aside CLI checks missing binary, signed-out state, and profiles JSON', async () => {
+  const missing = await checkAside('aside', async () => {
+    const err = Object.assign(new Error('spawn aside ENOENT'), { code: 'ENOENT' });
+    throw err;
+  });
+  assert.equal(missing.ok, false);
+  assert.equal(missing.reason, 'missing');
+  assert.match(missing.fix ?? '', /aside login/);
+
+  const loggedOut = await checkAside('aside', async () => {
+    const err = Object.assign(new Error('Command failed'), { stderr: 'Not logged in. Run aside login.' });
+    throw err;
+  });
+  assert.equal(loggedOut.ok, false);
+  assert.equal(loggedOut.reason, 'not_signed_in');
+  assert.match(loggedOut.fix ?? '', /aside login/);
+
+  const ok = await checkAside('aside', async () => ({
+    stdout: JSON.stringify({
+      profiles: [
+        { profileId: 'p1', label: 'Home', connected: false },
+        { profileId: 'p2', label: 'nShift', connected: true },
+      ],
+    }),
+    stderr: '',
+  }));
+  assert.equal(ok.ok, true);
+  assert.deepEqual(ok.profiles, [
+    { id: 'p1', label: 'Home', connected: false },
+    { id: 'p2', label: 'nShift', connected: true },
+  ]);
+});
+
+test('preflight: Tailscale auto-detects running state vs stopped/absent', async () => {
+  const running = await checkTailscale(async () => ({
+    stdout: JSON.stringify({ BackendState: 'Running', Self: { DNSName: 'macbook.tail1234.ts.net.' } }),
+    stderr: '',
+  }));
+  assert.deepEqual(running, { running: true, dnsName: 'macbook.tail1234.ts.net' });
+
+  const stopped = await checkTailscale(async () => ({
+    stdout: JSON.stringify({ BackendState: 'Stopped', Self: { DNSName: 'macbook.tail1234.ts.net.' } }),
+    stderr: '',
+  }));
+  assert.deepEqual(stopped, { running: false, dnsName: null });
+
+  const missing = await checkTailscale(async () => {
+    throw new Error('ENOENT');
+  });
+  assert.deepEqual(missing, { running: false, dnsName: null });
+});
+
+test('preflight: ffmpeg checks libx264 and only probes brew when missing', async () => {
+  let brewChecked = false;
+  const present = await checkFfmpeg('ffmpeg', {
+    ffmpegHasH264: () => true,
+    hasBrew: async () => {
+      brewChecked = true;
+      return true;
+    },
+  });
+  assert.deepEqual(present, { available: true, hasBrew: false });
+  assert.equal(brewChecked, false);
+
+  const missingWithBrew = await checkFfmpeg('ffmpeg', {
+    ffmpegHasH264: () => false,
+    hasBrew: async () => true,
+  });
+  assert.deepEqual(missingWithBrew, { available: false, hasBrew: true });
+
+  const missingNoBrew = await checkFfmpeg('ffmpeg', {
+    ffmpegHasH264: () => false,
+    hasBrew: async () => false,
+  });
+  assert.deepEqual(missingNoBrew, { available: false, hasBrew: false });
+});
+
+test('preflight: runPreflight aggregates all checks', async () => {
+  const exec: ExecFn = async (file) => {
+    if (file === 'aside') return { stdout: JSON.stringify({ profiles: [{ profileId: 'p1', label: 'Main', connected: true }] }), stderr: '' };
+    if (file === 'tailscale') return { stdout: JSON.stringify({ BackendState: 'Running', Self: { DNSName: 'mac.ts.net.' } }), stderr: '' };
+    throw new Error(`unexpected ${file}`);
+  };
+  const res = await runPreflight({ nodeVersion: '24.10.1', exec, ffmpegHasH264: () => true });
+  assert.equal(res.node.ok, true);
+  assert.equal(res.aside.ok, true);
+  assert.equal(res.tailscale.running, true);
+  assert.equal(res.ffmpeg.available, true);
+});
+
+// ---------------------------------------------------------------------------
+// Saved config persistence & backwards compatibility
+// ---------------------------------------------------------------------------
+
+test('saved-config: writes config.json and token with 0600 permissions and merges precedence cleanly', (t) => {
+  const { homeDir, stateDir } = makeTempEnv(t);
+
+  const file = writeSavedConfig(
+    { version: 1, asideProfile: 'prof-1', frames: 'cdp', tailscale: true, autostart: true, maxFps: 60, port: 8999 },
+    { stateDir },
+  );
+  assert.equal(file, configFilePath({ stateDir }));
+  assert.equal(statSync(file).mode & 0o777, 0o600);
+
+  const loaded = readSavedConfig({ stateDir });
+  assert.deepEqual(loaded, {
+    version: 1,
+    asideProfile: 'prof-1',
+    frames: 'cdp',
+    tailscale: true,
+    autostart: true,
+    maxFps: 60,
+    port: 8999,
+  });
+
+  const tok = resolveOrCreateToken(undefined, { stateDir });
+  assert.equal(tok.tokenSource, 'generated');
+  assert.equal(statSync(tokenFilePath({ stateDir })).mode & 0o777, 0o600);
+  const tok2 = resolveOrCreateToken(undefined, { stateDir });
+  assert.equal(tok2.tokenSource, 'file');
+  assert.equal(tok2.token, tok.token);
+
+  // Precedence: env overrides saved config, empty env placeholder does not erase saved config.
+  const cfgFromSaved = loadConfig({ TETHER_ASIDE_PROFILE: '' }, { readSaved: true, stateDir, homeDir });
+  assert.equal(cfgFromSaved.asideProfile, 'prof-1');
+  assert.equal(cfgFromSaved.frames, 'cdp');
+  assert.equal(cfgFromSaved.maxFps, 60);
+  assert.equal(cfgFromSaved.port, 8999);
+  assert.equal(cfgFromSaved.token, tok.token);
+
+  const cfgFromEnv = loadConfig({ TETHER_FRAMES: 'repl', TETHER_PORT: '8788' }, { readSaved: true, stateDir, homeDir });
+  assert.equal(cfgFromEnv.frames, 'repl');
+  assert.equal(cfgFromEnv.port, 8788);
+  assert.equal(cfgFromEnv.asideProfile, 'prof-1');
+});
+
+test('saved-config: backwards-compatible read fallback from legacy ~/.aside-remote/', (t) => {
+  const { homeDir } = makeTempEnv(t);
+  const legacyDir = join(homeDir, '.aside-remote');
+  mkdirSync(legacyDir, { recursive: true });
+  writeFileSync(join(legacyDir, 'config.json'), JSON.stringify({ version: 1, frames: 'cdp', asideProfile: 'legacy-p' }));
+  writeFileSync(join(legacyDir, 'token'), 'legacy-secret-token\n');
+
+  const cfg = readSavedConfig({ homeDir });
+  assert.equal(cfg?.frames, 'cdp');
+  assert.equal(cfg?.asideProfile, 'legacy-p');
+
+  const tok = resolveOrCreateToken(undefined, { homeDir });
+  assert.equal(tok.token, 'legacy-secret-token');
+  assert.equal(tok.tokenSource, 'file');
+
+  // New writes go to canonical ~/.aside-tether/
+  const written = writeSavedConfig({ version: 1, frames: 'repl' }, { homeDir });
+  assert.equal(written, join(homeDir, '.aside-tether', 'config.json'));
+  assert.equal(readSavedConfig({ homeDir })?.frames, 'repl');
+});
+
+test('resolveClientDist locates prebuilt PWA both in-repo and in packaged install', (t) => {
+  const { root } = makeTempEnv(t);
+  const pkg = join(root, 'pkg');
+  createFakePackage(pkg);
+  const fromDist = join(pkg, 'apps', 'bridge', 'dist');
+  assert.equal(resolveClientDist(fromDist, {}), join(pkg, 'apps', 'client', 'dist'));
+
+  const override = join(root, 'custom-dist');
+  assert.equal(resolveClientDist(fromDist, { TETHER_CLIENT_DIST: override }), override);
+});
+
+// ---------------------------------------------------------------------------
+// launchd plist generation & lifecycle
+// ---------------------------------------------------------------------------
+
+test('launchd: buildLaunchdPlist emits valid XML with permanent paths, env, and XML escaping', () => {
+  const xml = buildLaunchdPlist({
+    nodePath: '/opt/homebrew/bin/node',
+    entryScript: '/Users/alice/.aside-tether/app/bin/aside-tether.mjs',
+    workingDirectory: '/Users/alice/.aside-tether/app',
+    stdoutPath: '/Users/alice/.aside-tether/logs/bridge.log',
+    stderrPath: '/Users/alice/.aside-tether/logs/bridge.err.log',
+    homeDir: '/Users/alice & co',
+    stateDir: '/Users/alice & co/.aside-tether-custom',
+  });
+  assert.match(xml, /<key>Label<\/key>\s*<string>com\.aside-tether\.bridge<\/string>/);
+  assert.match(xml, /<string>\/opt\/homebrew\/bin\/node<\/string>/);
+  assert.match(xml, /<string>\/Users\/alice\/\.aside-tether\/app\/bin\/aside-tether\.mjs<\/string>/);
+  assert.match(xml, /<string>start<\/string>/);
+  assert.match(xml, /<key>RunAtLoad<\/key>\s*<true\/>/);
+  assert.match(xml, /<key>KeepAlive<\/key>\s*<true\/>/);
+  assert.match(xml, /<key>HOME<\/key>\s*<string>\/Users\/alice &amp; co<\/string>/);
+  assert.match(xml, /<key>TETHER_HOME<\/key>\s*<string>\/Users\/alice &amp; co\/\.aside-tether-custom<\/string>/);
+  assert.match(xml, /\/opt\/homebrew\/bin/);
+});
+
+test('launchd: installLaunchdAgent and uninstallLaunchdAgent manage plist in temp dir via mocked launchctl', async (t) => {
+  const { homeDir, stateDir, launchAgentsDir } = makeTempEnv(t);
+  const calls: string[][] = [];
+  const exec: ExecFn = async (file, args) => {
+    assert.equal(file, 'launchctl');
+    calls.push(args);
+    return { stdout: '', stderr: '' };
+  };
+
+  const res = await installLaunchdAgent({
+    nodePath: '/opt/homebrew/bin/node',
+    entryScript: join(stateDir, 'app', 'bin', 'aside-tether.mjs'),
+    workingDirectory: join(stateDir, 'app'),
+    stdoutPath: join(stateDir, 'logs', 'bridge.log'),
+    stderrPath: join(stateDir, 'logs', 'bridge.err.log'),
+    homeDir,
+    stateDir,
+    launchAgentsDir,
+    platform: 'darwin',
+    uid: 501,
+    exec,
+  });
+  assert.equal(res.loaded, true);
+  assert.equal(res.plistPath, launchdPlistPath({ launchAgentsDir }));
+  assert.equal(existsSync(res.plistPath), true);
+  assert.equal(isLaunchdInstalled({ launchAgentsDir }), true);
+  assert.deepEqual(calls, [
+    ['bootout', `gui/501/${LAUNCHD_LABEL}`],
+    ['bootstrap', 'gui/501', res.plistPath],
+  ]);
+
+  const un = await uninstallLaunchdAgent({ launchAgentsDir, platform: 'darwin', uid: 501, exec });
+  assert.equal(un.removed, true);
+  assert.equal(un.unloaded, true);
+  assert.equal(existsSync(res.plistPath), false);
+
+  const nonMac = await installLaunchdAgent({
+    nodePath: '/usr/bin/node',
+    entryScript: '/app/bin.mjs',
+    workingDirectory: '/app',
+    stdoutPath: join(stateDir, 'logs', 'bridge.log'),
+    stderrPath: join(stateDir, 'logs', 'bridge.err.log'),
+    launchAgentsDir,
+    platform: 'linux',
+    exec,
+  });
+  assert.equal(nonMac.loaded, false);
+  assert.match(nonMac.warning ?? '', /macOS/);
+});
+
+// ---------------------------------------------------------------------------
+// Stable install & PATH linking
+// ---------------------------------------------------------------------------
+
+test('install: detects ephemeral npx paths vs global npm installs and PATH membership', () => {
+  assert.equal(isEphemeralPath('/Users/a/.npm/_npx/1234/node_modules/aside-tether'), true);
+  assert.equal(isEphemeralPath('/opt/homebrew/lib/node_modules/aside-tether', '/var/tmp'), false);
+  assert.equal(isGlobalNpmPath('/opt/homebrew/lib/node_modules/aside-tether', '/var/tmp'), true);
+  assert.equal(isGlobalNpmPath('/Users/a/.npm/_npx/1234/node_modules/aside-tether'), false);
+  assert.equal(isDirOnPath('/Users/a/.local/bin', '/usr/bin:~/.local/bin:/opt/homebrew/bin', '/Users/a'), true);
+  assert.equal(isDirOnPath('/Users/a/.local/bin', '/usr/bin:/opt/homebrew/bin', '/Users/a'), false);
+});
+
+test('install: ephemeral npx package is copied to <stateDir>/app and symlinked into ~/.local/bin with conditional PATH hint', async (t) => {
+  const { root, homeDir, stateDir, localBinDir } = makeTempEnv(t);
+  const npxPkg = join(root, '.npm', '_npx', 'deadbeef', 'node_modules', 'aside-tether');
+  createFakePackage(npxPkg);
+
+  const offPath = await installStableApp({
+    packageRoot: npxPkg,
+    stateDir,
+    homeDir,
+    localBinDir,
+    envPath: '/usr/bin:/bin',
+  });
+  assert.equal(offPath.method, 'local-app');
+  assert.equal(offPath.installDir, join(stateDir, 'app'));
+  assert.equal(offPath.entryScript, join(stateDir, 'app', 'bin', 'aside-tether.mjs'));
+  assert.equal(existsSync(join(stateDir, 'app', 'apps', 'client', 'dist', 'index.html')), true);
+  assert.equal(lstatSync(join(localBinDir, 'aside-tether')).isSymbolicLink(), true);
+  assert.equal(readlinkSync(join(localBinDir, 'aside-tether')), offPath.entryScript);
+  assert.equal(offPath.inPath, false);
+  assert.match(offPath.pathHint ?? '', /export PATH="\$HOME\/\.local\/bin:\$PATH"/);
+
+  const onPath = await installStableApp({
+    packageRoot: npxPkg,
+    stateDir,
+    homeDir,
+    localBinDir,
+    envPath: `${localBinDir}:/usr/bin`,
+  });
+  assert.equal(onPath.inPath, true);
+  assert.equal(onPath.pathHint, null);
+
+  // Global npm install keeps its stable path without copying.
+  const globalPkg = join(root, 'homebrew', 'lib', 'node_modules', 'aside-tether');
+  createFakePackage(globalPkg);
+  const globalRes = await installStableApp({
+    packageRoot: globalPkg,
+    stateDir,
+    homeDir,
+    localBinDir,
+    tmpDir: '/nonexistent-tmp',
+  });
+  assert.equal(globalRes.method, 'global-npm');
+  assert.equal(globalRes.installDir, globalPkg);
+  assert.equal(globalRes.symlinkPath, null);
+  assert.equal(globalRes.pathHint, null);
+});
+
+// ---------------------------------------------------------------------------
+// Interactive & non-interactive CLI commands (setup, config, update, uninstall)
+// ---------------------------------------------------------------------------
+
+function mockIO(answers: { confirms?: boolean[]; selects?: unknown[] } = {}) {
+  const output: string[] = [];
+  const prompts: string[] = [];
+  const confirms = [...(answers.confirms ?? [])];
+  const selects = [...(answers.selects ?? [])];
+  const io: PromptIO = {
+    write: (s) => output.push(s),
+    confirm: async (opts) => {
+      prompts.push(`confirm:${opts.message}`);
+      return confirms.length ? confirms.shift()! : opts.defaultValue;
+    },
+    select: async (opts) => {
+      prompts.push(`select:${opts.message}`);
+      return (selects.length ? selects.shift() : opts.options[opts.defaultIndex ?? 0]!.value) as never;
+    },
+  };
+  return { io, text: () => output.join(''), prompts };
+}
+
+test('setup: exits 1 with fix instructions when Node < 24 or Aside CLI is not signed in', async (t) => {
+  const env = makeTempEnv(t);
+  const io1 = mockIO();
+  const code1 = await runSetup(
+    { command: 'setup', yes: true, help: false },
+    {
+      ...env,
+      io: io1.io,
+      preflight: {
+        nodeVersion: '20.11.0',
+        exec: async () => {
+          throw new Error('unused');
+        },
+        ffmpegHasH264: () => true,
+      },
+    },
+  );
+  assert.equal(code1, 1);
+  assert.match(io1.text(), /requires Node\.js >= 24/);
+  assert.match(io1.text(), /brew install node@24/);
+
+  const io2 = mockIO();
+  const code2 = await runSetup(
+    { command: 'setup', yes: true, help: false },
+    {
+      ...env,
+      io: io2.io,
+      preflight: {
+        nodeVersion: '24.10.1',
+        exec: async (file) => {
+          if (file === 'aside') throw Object.assign(new Error('not logged in'), { stderr: 'Please login' });
+          throw new Error('missing');
+        },
+        ffmpegHasH264: () => true,
+      },
+    },
+  );
+  assert.equal(code2, 1);
+  assert.match(io2.text(), /Aside CLI not signed in/);
+  assert.match(io2.text(), /aside login/);
+});
+
+test('setup: interactive flow matches M8 spec (ffmpeg+brew prompt, no codec prompt, multi-profile, launchd, QR)', async (t) => {
+  const env = makeTempEnv(t);
+  const pkg = join(env.root, 'repo');
+  createFakePackage(pkg);
+  const ui = mockIO({
+    confirms: [false, true], // 1) install ffmpeg -> No; 2) autostart -> Yes
+    selects: ['p-nshift', 'cdp'], // 1) profile -> nShift; 2) capture mode -> CDP
+  });
+  const launchctlCalls: string[][] = [];
+  const exec: ExecFn = async (file, args) => {
+    if (file === 'aside') {
+      return {
+        stdout: JSON.stringify({
+          profiles: [
+            { profileId: 'p-home', label: 'Home', connected: false },
+            { profileId: 'p-nshift', label: 'nShift', connected: true },
+          ],
+        }),
+        stderr: '',
+      };
+    }
+    if (file === 'tailscale' && args[0] === 'status') {
+      return { stdout: JSON.stringify({ BackendState: 'Running', Self: { DNSName: 'macbook.tail1234.ts.net.' } }), stderr: '' };
+    }
+    if (file === 'tailscale' && args[0] === 'serve' && args[1] === 'status') {
+      return {
+        stdout: JSON.stringify({ Web: { 'macbook.tail1234.ts.net:443': { Handlers: { '/': { Proxy: 'http://127.0.0.1:8787' } } } } }),
+        stderr: '',
+      };
+    }
+    if (file === 'launchctl') {
+      launchctlCalls.push(args);
+      return { stdout: '', stderr: '' };
+    }
+    throw new Error(`unexpected exec: ${file} ${args.join(' ')}`);
+  };
+
+  const deps: CommandDeps = {
+    ...env,
+    packageRoot: pkg,
+    env: { PATH: `${env.localBinDir}:/usr/bin` },
+    nodePath: '/opt/homebrew/bin/node',
+    platform: 'darwin',
+    uid: 501,
+    io: ui.io,
+    exec,
+    preflight: { nodeVersion: '24.10.1', exec, ffmpegHasH264: () => false, hasBrew: async () => true },
+    waitForBridge: async () => true,
+    renderQr: async () => '[QR-BLOCK]',
+  };
+
+  const code = await runSetup({ command: 'setup', yes: false, help: false }, deps);
+  assert.equal(code, 0);
+
+  const out = ui.text();
+  assert.match(out, /ffmpeg not found — Slower JPEG streaming works without ffmpeg\.\n.*Faster H\.264 & WebRTC require it\./);
+  assert.deepEqual(ui.prompts, [
+    'confirm:Do you want to install ffmpeg? (runs `brew install ffmpeg`)',
+    'select:Default Aside profile',
+    'select:Frame capture mode',
+    'confirm:Start automatically on macOS login?',
+  ]);
+  // Never asks a video codec question!
+  assert.ok(!ui.prompts.some((p) => /codec|h\.264/i.test(p)));
+  assert.match(out, /aside:\/\/inspect\/#remote-debugging/);
+  assert.match(out, /Bridge is up on https:\/\/macbook\.tail1234\.ts\.net\//);
+  assert.match(out, /\[QR-BLOCK\]/);
+  assert.match(out, /URL: https:\/\/macbook\.tail1234\.ts\.net\/#token=••••••/);
+  assert.match(out, /aside-tether pair/);
+  assert.match(out, /aside-tether config/);
+  assert.match(out, /aside-tether update/);
+  assert.match(out, /aside-tether uninstall/);
+
+  // Saved config & token + launchd plist in temp dir only.
+  const saved = readSavedConfig({ stateDir: env.stateDir });
+  assert.equal(saved?.asideProfile, 'p-nshift');
+  assert.equal(saved?.frames, 'cdp');
+  assert.equal(saved?.tailscale, true);
+  assert.equal(saved?.autostart, true);
+  assert.equal(saved?.maxFps, 60);
+  assert.equal(existsSync(tokenFilePath({ stateDir: env.stateDir })), true);
+  assert.equal(existsSync(launchdPlistPath({ launchAgentsDir: env.launchAgentsDir })), true);
+  assert.equal(launchctlCalls.some((c) => c[0] === 'bootstrap'), true);
+});
+
+test('setup: skips profile prompt when 1 profile exists, and skips brew prompt when brew is absent', async (t) => {
+  const env = makeTempEnv(t);
+  const pkg = join(env.root, 'repo');
+  createFakePackage(pkg);
+  const ui = mockIO({ confirms: [false], selects: ['repl'] });
+  const exec: ExecFn = async (file) => {
+    if (file === 'aside') {
+      return { stdout: JSON.stringify({ profiles: [{ profileId: 'only-one', label: 'Solo', connected: true }] }), stderr: '' };
+    }
+    throw new Error('not available');
+  };
+
+  const code = await runSetup(
+    { command: 'setup', yes: false, help: false },
+    {
+      ...env,
+      packageRoot: pkg,
+      env: { PATH: '/usr/bin' },
+      nodePath: '/opt/homebrew/bin/node',
+      platform: 'darwin',
+      uid: 501,
+      io: ui.io,
+      exec,
+      preflight: { nodeVersion: '24.10.1', exec, ffmpegHasH264: () => false, hasBrew: async () => false },
+      waitForBridge: async () => false,
+      renderQr: async () => '[QR]',
+    },
+  );
+  assert.equal(code, 0);
+  assert.deepEqual(ui.prompts, [
+    'select:Frame capture mode',
+    'confirm:Start automatically on macOS login?',
+  ]);
+  assert.match(ui.text(), /ffmpeg not found — Slower JPEG streaming works without ffmpeg/);
+  const saved = readSavedConfig({ stateDir: env.stateDir });
+  assert.equal(saved?.asideProfile, 'only-one');
+  assert.equal(saved?.tailscale, false);
+  assert.equal(saved?.autostart, false);
+});
+
+test('setup --yes runs non-interactively with zero prompts', async (t) => {
+  const env = makeTempEnv(t);
+  const pkg = join(env.root, 'repo');
+  createFakePackage(pkg);
+  const ui = mockIO();
+  const exec: ExecFn = async (file) => {
+    if (file === 'aside') {
+      return {
+        stdout: JSON.stringify({
+          profiles: [
+            { profileId: 'p1', label: 'A', connected: false },
+            { profileId: 'p2', label: 'B', connected: true },
+          ],
+        }),
+        stderr: '',
+      };
+    }
+    if (file === 'launchctl') return { stdout: '', stderr: '' };
+    throw new Error('not available');
+  };
+
+  const code = await runSetup(
+    { command: 'setup', yes: true, help: false },
+    {
+      ...env,
+      packageRoot: pkg,
+      env: { PATH: `${env.localBinDir}:/usr/bin` },
+      nodePath: '/opt/homebrew/bin/node',
+      platform: 'darwin',
+      uid: 501,
+      io: ui.io,
+      exec,
+      preflight: { nodeVersion: '24.10.1', exec, ffmpegHasH264: () => false, hasBrew: async () => true },
+      waitForBridge: async () => true,
+      renderQr: async () => '[QR]',
+    },
+  );
+  assert.equal(code, 0);
+  assert.deepEqual(ui.prompts, []);
+  const saved = readSavedConfig({ stateDir: env.stateDir });
+  assert.equal(saved?.asideProfile, 'p2', 'connected profile chosen by default');
+  assert.equal(saved?.frames, 'repl');
+  assert.equal(saved?.autostart, true);
+});
+
+test('config, update, and uninstall lifecycle preserves config on update and cleans everything on uninstall', async (t) => {
+  const env = makeTempEnv(t);
+  const appDir = join(env.stateDir, 'app');
+  createFakePackage(appDir);
+  writeSavedConfig({ version: 1, asideProfile: 'p1', frames: 'repl', tailscale: false, autostart: true, port: 8787 }, { stateDir: env.stateDir });
+  const { token } = resolveOrCreateToken(undefined, { stateDir: env.stateDir });
+
+  // Install plist & symlink in temp dir.
+  const launchctlCalls: string[][] = [];
+  const exec: ExecFn = async (file, args) => {
+    if (file === 'launchctl') {
+      launchctlCalls.push(args);
+      return { stdout: '', stderr: '' };
+    }
+    throw new Error(`unexpected ${file}`);
+  };
+  await installLaunchdAgent({
+    nodePath: '/opt/homebrew/bin/node',
+    entryScript: join(appDir, 'bin', 'aside-tether.mjs'),
+    workingDirectory: appDir,
+    stdoutPath: join(env.stateDir, 'logs', 'bridge.log'),
+    stderrPath: join(env.stateDir, 'logs', 'bridge.err.log'),
+    homeDir: env.homeDir,
+    stateDir: env.stateDir,
+    launchAgentsDir: env.launchAgentsDir,
+    platform: 'darwin',
+    uid: 501,
+    exec,
+  });
+
+  // 1) config --show
+  const showUi = mockIO();
+  assert.equal(await runConfig({ command: 'config', show: true, yes: false, help: false }, { ...env, io: showUi.io }), 0);
+  assert.match(showUi.text(), /Profile:\s+p1/);
+  assert.match(showUi.text(), /Frames:\s+repl/);
+
+  // 2) config update via flags
+  const cfgUi = mockIO();
+  assert.equal(
+    await runConfig(
+      { command: 'config', show: false, yes: true, frames: 'cdp', autostart: true, help: false },
+      { ...env, packageRoot: appDir, platform: 'darwin', uid: 501, io: cfgUi.io, exec },
+    ),
+    0,
+  );
+  assert.equal(readSavedConfig({ stateDir: env.stateDir })?.frames, 'cdp');
+
+  // 3) update preserves config.json and token, syncs updated files, and restarts launchd
+  const updateUi = mockIO();
+  const updateCmds: string[][] = [];
+  assert.equal(
+    await runUpdate(
+      { yes: true, help: false },
+      {
+        ...env,
+        packageRoot: appDir,
+        platform: 'darwin',
+        uid: 501,
+        io: updateUi.io,
+        exec,
+        runUpdateCmd: async (cmd, args) => {
+          updateCmds.push([cmd, ...args]);
+          const updatedPkg = join(appDir, 'node_modules', 'aside-tether');
+          createFakePackage(updatedPkg);
+          writeFileSync(join(updatedPkg, 'apps', 'client', 'dist', 'index.html'), '<!doctype html><title>Updated</title>');
+        },
+      },
+    ),
+    0,
+  );
+  assert.equal(updateCmds.length, 1);
+  assert.match(readFileSync(join(appDir, 'apps', 'client', 'dist', 'index.html'), 'utf8'), /Updated/);
+  assert.equal(readSavedConfig({ stateDir: env.stateDir })?.frames, 'cdp');
+  assert.equal(resolveOrCreateToken(undefined, { stateDir: env.stateDir }).token, token);
+  assert.ok(launchctlCalls.some((c) => c[0] === 'kickstart'));
+
+  // syncUpdatedApp returns false when no nested package exists
+  assert.equal(syncUpdatedApp(join(env.root, 'empty')), false);
+
+  // 4) uninstall --yes unloads launchd, removes plist, removes stateDir
+  const unUi = mockIO();
+  assert.equal(
+    await runUninstall(
+      { yes: true, help: false },
+      { ...env, packageRoot: appDir, platform: 'darwin', uid: 501, io: unUi.io, exec },
+    ),
+    0,
+  );
+  assert.equal(existsSync(launchdPlistPath({ launchAgentsDir: env.launchAgentsDir })), false);
+  assert.equal(existsSync(env.stateDir), false);
+});
+
+test('stop command parses flags and stops launchd service + PID file without deleting plist', async (t) => {
+  assert.deepEqual(parseCommand(['stop']), { command: 'stop', help: false });
+  assert.deepEqual(parseCommand(['stop', '--help']), { command: 'stop', help: true });
+
+  const env = makeTempEnv(t);
+  const appDir = join(env.stateDir, 'app');
+  createFakePackage(appDir);
+
+  const launchctlCalls: string[][] = [];
+  let launchdRunning = true;
+  const exec: ExecFn = async (file, args) => {
+    if (file === 'launchctl') {
+      launchctlCalls.push(args);
+      if (args[0] === 'bootout') {
+        if (!launchdRunning) throw new Error('not loaded');
+        launchdRunning = false;
+      }
+      return { stdout: '', stderr: '' };
+    }
+    throw new Error(`unexpected ${file}`);
+  };
+
+  await installLaunchdAgent({
+    nodePath: '/opt/homebrew/bin/node',
+    entryScript: join(appDir, 'bin', 'aside-tether.mjs'),
+    workingDirectory: appDir,
+    stdoutPath: join(env.stateDir, 'logs', 'bridge.log'),
+    stderrPath: join(env.stateDir, 'logs', 'bridge.err.log'),
+    homeDir: env.homeDir,
+    stateDir: env.stateDir,
+    launchAgentsDir: env.launchAgentsDir,
+    platform: 'darwin',
+    uid: 501,
+    exec,
+  });
+  launchdRunning = true;
+  writePidFile(424242, { stateDir: env.stateDir });
+
+  let pidAlive = true;
+  const signals: Array<[number, NodeJS.Signals | 0 | undefined]> = [];
+  const killPid = (pid: number, sig?: NodeJS.Signals | 0) => {
+    signals.push([pid, sig]);
+    if (sig === 0) {
+      if (!pidAlive) {
+        const err = new Error('ESRCH') as NodeJS.ErrnoException;
+        err.code = 'ESRCH';
+        throw err;
+      }
+      return;
+    }
+    if (sig === 'SIGTERM') pidAlive = false;
+  };
+
+  const ui1 = mockIO();
+  const code1 = await runStop(
+    { help: false },
+    { ...env, platform: 'darwin', uid: 501, io: ui1.io, exec, killPid },
+  );
+  assert.equal(code1, 0);
+  assert.ok(launchctlCalls.some((c) => c[0] === 'bootout' && c[1] === `gui/501/${LAUNCHD_LABEL}`));
+  assert.equal(existsSync(launchdPlistPath({ launchAgentsDir: env.launchAgentsDir })), true);
+  assert.equal(existsSync(pidFilePath({ stateDir: env.stateDir })), false);
+  assert.ok(signals.some(([p, s]) => p === 424242 && s === 'SIGTERM'));
+  assert.match(ui1.text(), /Stopped background service/);
+  assert.match(ui1.text(), /Stopped bridge process \(PID 424242\)/);
+
+  // Calling stop again when nothing is running prints a friendly status and exits 0.
+  const ui2 = mockIO();
+  const code2 = await runStop(
+    { help: false },
+    { ...env, platform: 'darwin', uid: 501, io: ui2.io, exec, killPid },
+  );
+  assert.equal(code2, 0);
+  assert.match(ui2.text(), /Aside Tether is not running/);
+});

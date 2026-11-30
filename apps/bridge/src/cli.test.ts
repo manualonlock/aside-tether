@@ -3,7 +3,7 @@ import { spawn } from 'node:child_process';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { fakeRepl, waitFor } from './browser/fake-repl-testkit.ts';
-import { CliError, describeVideo, parseCli } from './cli.ts';
+import { CliError, describeVideo, parseCli, parseCommand } from './cli.ts';
 import { loadConfig } from './config.ts';
 
 const base = { TETHER_TOKEN: 'test-token' };
@@ -12,12 +12,13 @@ const configFor = (argv: string[], env: NodeJS.ProcessEnv = {}) => {
   return { cli, cfg: loadConfig({ ...base, ...env, ...cli.env }) };
 };
 
-test('defaults: REPL frames and the REPL driver, no H.264', () => {
+test('defaults: REPL frames and the REPL driver, H.264 auto-enabled unless --no-h264', () => {
   const { cfg, cli } = configFor([]);
   assert.equal(cfg.frames, 'repl');
   assert.equal(cfg.driver, 'repl');
-  assert.equal(cfg.h264, false);
+  assert.equal(cfg.h264, true);
   assert.equal(cli.tailscale, false);
+  assert.equal(cli.tailscaleSet, false);
   assert.deepEqual(cli.env, {});
 });
 
@@ -29,10 +30,16 @@ test('flags win over the environment, which wins over defaults', () => {
   assert.equal(cfg.h264, false);
   assert.equal(cfg.maxFps, 30);
   assert.equal(cfg.driver, 'repl');
-  const on = configFor(['--frames', 'cdp', '--h264', '--ts']);
+  const on = configFor(['--frames', 'cdp', '--h264', '--ts', '--profile=p1', '--port=9000']);
   assert.equal(on.cfg.frames, 'cdp');
   assert.equal(on.cfg.h264, true);
+  assert.equal(on.cfg.asideProfile, 'p1');
+  assert.equal(on.cfg.port, 9000);
   assert.equal(on.cli.tailscale, true);
+  assert.equal(on.cli.tailscaleSet, true);
+  const noTs = configFor(['--no-ts']);
+  assert.equal(noTs.cli.tailscale, false);
+  assert.equal(noTs.cli.tailscaleSet, true);
 });
 
 test('an empty TETHER_DRIVER means the default', () => {
@@ -44,6 +51,8 @@ test('bad flags fail with the flag name', () => {
   assert.throws(() => parseCli(['--driver=chrome']), /--driver must be repl\|cdp\|auto/);
   assert.throws(() => parseCli(['--max-fps=0']), /--max-fps must be a whole number from 1 to 60/);
   assert.throws(() => parseCli(['--max-fps=24.5']), /--max-fps/);
+  assert.throws(() => parseCli(['--port=0']), /--port must be a whole number from 1 to 65535/);
+  assert.throws(() => parseCli(['--port=70000']), /--port/);
   assert.throws(() => parseCli(['--frame=cdp']), (e: Error) => e instanceof CliError && /--frame/.test(e.message));
   assert.throws(() => parseCli(['--frames']), CliError);
   assert.throws(() => parseCli(['cdp']), CliError);
@@ -54,7 +63,7 @@ test('bad env values still fail in loadConfig', () => {
   assert.throws(() => loadConfig({ ...base, TETHER_FRAMES: 'x' }), /TETHER_FRAMES must be repl\|cdp/);
 });
 
-test('--rtc: off by default, needs --h264, validates host and ports', () => {
+test('--rtc: off by default, incompatible with --no-h264, validates host and ports', () => {
   const off = configFor([]);
   assert.equal(off.cfg.rtc, false);
   assert.equal(off.cfg.rtcHost, null);
@@ -66,10 +75,11 @@ test('--rtc: off by default, needs --h264, validates host and ports', () => {
   assert.equal(on.cfg.rtcHost, '100.101.102.103');
   assert.deepEqual(on.cfg.rtcPorts, [41000, 41015]);
   assert.ok(describeVideo(on.cfg, on.cli, {}).some((l) => l.startsWith('video: rtc on (flag)')));
+  assert.equal(configFor(['--rtc']).cfg.rtc, true, 'auto h264 allows --rtc without explicit --h264');
   assert.equal(configFor([], { TETHER_H264: '1', TETHER_RTC: '1' }).cfg.rtc, true);
   assert.equal(configFor(['--no-rtc'], { TETHER_H264: '1', TETHER_RTC: '1' }).cfg.rtc, false);
 
-  assert.throws(() => configFor(['--rtc']), /TETHER_RTC=1 needs TETHER_H264=1/);
+  assert.throws(() => configFor(['--no-h264', '--rtc']), /TETHER_RTC=1 requires H\.264/);
   for (const host of ['0.0.0.0', '100.1.2', '300.1.2.3', 'tailnet']) assert.throws(() => configFor(['--h264', '--rtc', `--rtc-host=${host}`]), /TETHER_RTC_HOST/);
   for (const ports of ['41000-41000', '80-90', '41000', 'a-b', '60000-70000']) assert.throws(() => configFor(['--h264', '--rtc', `--rtc-ports=${ports}`]), /TETHER_RTC_PORTS/);
 });
@@ -84,6 +94,12 @@ test('the startup lines name the frame source and where each choice came from', 
   assert.match(lines, /max 45 fps \(flag\), h264 on \(env\)/);
   assert.doesNotMatch(lines, /deprecated/);
 
+  const def = configFor([]);
+  assert.match(describeVideo(def.cfg, def.cli, {}).join('\n'), /h264 auto \(default\)/);
+
+  const disabled = configFor(['--no-h264']);
+  assert.match(describeVideo(disabled.cfg, disabled.cli, {}).join('\n'), /h264 off \(flag\)/);
+
   const repl = configFor(['--frames=repl'], env);
   assert.match(describeVideo(repl.cfg, repl.cli, env).join('\n'), /frames=repl \(flag\): screenshots through `aside mcp`/);
 
@@ -94,6 +110,46 @@ test('the startup lines name the frame source and where each choice came from', 
   const rawLines = describeVideo(raw.cfg, raw.cli, {}).join('\n');
   assert.match(rawLines, /driver=cdp \(flag\): raw CDP/);
   assert.match(rawLines, /--frames only applies to the repl driver/);
+});
+
+test('parseCommand routes all aside-tether subcommands and flags', () => {
+  assert.deepEqual(parseCommand([]), { command: 'help' });
+  assert.deepEqual(parseCommand(['--help']), { command: 'help' });
+  assert.deepEqual(parseCommand(['-v']), { command: 'version' });
+
+  const setup = parseCommand(['setup', '--yes', '--profile=p1', '--frames=cdp', '--no-ts', '--no-autostart', '--port=8888', '--max-fps=60', '--install-ffmpeg']);
+  assert.deepEqual(setup, {
+    command: 'setup',
+    yes: true,
+    profile: 'p1',
+    frames: 'cdp',
+    tailscale: false,
+    autostart: false,
+    port: 8888,
+    maxFps: 60,
+    installFfmpeg: true,
+    help: false,
+  });
+
+  const start = parseCommand(['start', '--frames=cdp', '--ts']);
+  assert.equal(start.command, 'start');
+  assert.equal(start.cli.env.TETHER_FRAMES, 'cdp');
+  assert.equal(start.cli.tailscale, true);
+
+  // Flag-only invocation maps to `start`.
+  const implicitStart = parseCommand(['--frames=repl', '--no-h264']);
+  assert.equal(implicitStart.command, 'start');
+  assert.equal(implicitStart.cli.env.TETHER_H264, '0');
+
+  assert.deepEqual(parseCommand(['pair', '--copy']), { command: 'pair', copy: true, help: false });
+  assert.deepEqual(parseCommand(['config', '--show']), { command: 'config', show: true, yes: false, help: false });
+  assert.deepEqual(parseCommand(['config', '--frames=cdp', '-y']), { command: 'config', show: false, yes: true, frames: 'cdp', help: false });
+  assert.deepEqual(parseCommand(['update', '--yes']), { command: 'update', yes: true, help: false });
+  assert.deepEqual(parseCommand(['uninstall', '-y']), { command: 'uninstall', yes: true, help: false });
+
+  assert.throws(() => parseCommand(['bogus']), (e: Error) => e instanceof CliError && /Unknown command: "bogus"/.test(e.message));
+  assert.throws(() => parseCommand(['setup', '--frames=invalid']), CliError);
+  assert.throws(() => parseCommand(['pair', '--bogus']), CliError);
 });
 
 const main = join(import.meta.dirname, 'main.ts');
@@ -111,7 +167,7 @@ test('main: a bad flag exits 2 with the reason and the usage', async () => {
   const run = runMain(['--frames=gpu'], { TETHER_TOKEN: 'test-token' });
   assert.equal(await run.exited, 2);
   assert.match(run.output(), /--frames must be repl\|cdp, got "gpu"/);
-  assert.match(run.output(), /Usage: npm start/);
+  assert.match(run.output(), /Usage: aside-tether start/);
 });
 
 test('main: --help prints the usage and exits 0', async () => {
@@ -124,6 +180,7 @@ test('main: --frames=cdp logs the frame source and why CDP is not connected, REP
   const fake = fakeRepl();
   t.after(() => fake.cleanup());
   const run = runMain(['--frames=cdp', '--max-fps=30'], {
+    TETHER_HOME: fake.dir,
     TETHER_TOKEN: 'test-token',
     TETHER_HOST: '127.0.0.1',
     TETHER_PORT: String(18900 + Math.floor(Math.random() * 90)),
@@ -138,7 +195,7 @@ test('main: --frames=cdp logs the frame source and why CDP is not connected, REP
   await waitFor(t, () => /remote debugging looks off/.test(run.output()) && /driver: repl/.test(run.output()), `startup log:\n${run.output()}`, 10_000);
   const out = run.output();
   assert.match(out, /video: frames=cdp \(flag\): CDP screencast/);
-  assert.match(out, /video: max 30 fps \(flag\), h264 off \(default\)/);
+  assert.match(out, /video: max 30 fps \(flag\), h264 auto \(default\)/);
   assert.match(out, /no DevToolsActivePort at .*no-DevToolsActivePort/);
   assert.match(out, /Allow remote debugging for this browser instance/);
   assert.match(out, /REPL screenshots, next try in 10 s/);
