@@ -221,7 +221,8 @@ export class ReplDriver extends EventEmitter<DriverEvents> implements BrowserDri
   private sitePatchesDir: string | null;
   private mcp: McpStdioClient | null = null;
   private queue = new ReplQueue();
-  private stream: { tabId: string; url: string; viewport: Viewport; quality: number; maxFps: number } | null = null;
+  /** `stage`: the phone's own stage size; in desktop mode `viewport` holds the laptop size instead. */
+  private stream: { tabId: string; url: string; viewport: Viewport; stage: { width: number; height: number }; quality: number; maxFps: number } | null = null;
   private demand = false;
   private loopRunning = false;
   private tabTimer: NodeJS.Timeout | null = null;
@@ -348,7 +349,7 @@ export class ReplDriver extends EventEmitter<DriverEvents> implements BrowserDri
       this.attachCode(opts),
       'Attach tab for Aside Tether',
     ));
-    this.stream = { tabId: id, url: page.url, viewport: resolvedViewport(opts.viewport, vp), quality: opts.quality, maxFps: Math.min(opts.maxFps, this.capabilities.maxFps) };
+    this.stream = { tabId: id, url: page.url, viewport: resolvedViewport(opts.viewport, vp), stage: { width: opts.viewport.width, height: opts.viewport.height }, quality: opts.quality, maxFps: Math.min(opts.maxFps, this.capabilities.maxFps) };
     this.mouseAt = null;
     this.followCast();
     // Show the new tab's address right away, before its first frame arrives.
@@ -412,6 +413,7 @@ export class ReplDriver extends EventEmitter<DriverEvents> implements BrowserDri
     const s = this.stream;
     if (!s) return;
     const wasDesktop = !!s.viewport.desktop;
+    s.stage = { width: viewport.width, height: viewport.height };
     if (!viewport.desktop) s.viewport = viewport;
     // Desktop mode: the phone's stage does not size the tab; the laptop window does. The size is
     // known once the REPL has looked (the stream keeps its old one until then).
@@ -605,8 +607,9 @@ export class ReplDriver extends EventEmitter<DriverEvents> implements BrowserDri
     const sameTab = this.stream?.tabId === targetId;
     const streamVp = this.stream ? { width: this.stream.viewport.width, height: this.stream.viewport.height } : null;
     const streamDesktop = !!this.stream?.viewport.desktop;
-    // A phone shot while the stream is in desktop mode has no phone size to go by: a common one.
-    const phoneVp = streamVp && !streamDesktop ? streamVp : { width: 390, height: 844 };
+    // A phone shot is the phone's stage size, also in desktop mode, so it matches how the phone is
+    // held (landscape included); 390x844 only when nothing streams.
+    const phoneVp = this.stream?.stage ?? { width: 390, height: 844 };
     const wantDesktop = opts.viewport === 'desktop';
     const fullPage = !!opts.fullPage;
     const normClip = opts.clip ?? null;
