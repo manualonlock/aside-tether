@@ -50,7 +50,7 @@ export function toRequestError(e: unknown): RequestError {
   if (/NO_BROWSER_WINDOW|No active browser tab is available|No browser window/i.test(msg)) {
     return new RequestError('driver_unavailable', 'No Aside window is open in this profile. Open Aside on the laptop or switch profile.');
   }
-  if (/TAB_NOT_CLOSABLE/.test(msg)) return new RequestError('unsupported', 'Aside Tether can only close tabs it opened. Close it on the laptop.');
+  if (/TAB_NOT_CLOSABLE/.test(msg)) return new RequestError('unsupported', 'Chrome kept this tab open (it has back history or is asleep). Close it on the laptop.');
   const timeout = /MCP (\S+) timed out after (\d+)ms/.exec(msg);
   if (timeout) return new RequestError('timeout', `Aside didn't respond within ${Math.round(Number(timeout[2]) / 1000)} s. Try again.`);
   if (/aside mcp (is not running|not connected|exited)/.test(msg)) return new RequestError('driver_unavailable', 'The browser connection is restarting. Try again in a moment.');

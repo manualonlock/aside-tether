@@ -74,6 +74,8 @@ Aside Tether reads Aside's own files instead of making N CLI calls. All of these
 
 **Sleeping tabs.** Chrome unloads background tabs to save memory (`discarded`, `status: unloaded`). Attaching to one hangs on `Page.enable` for 30 s or more and blocks the REPL. The REPL driver reads sleep state from `chrome.tabs.query()`, never attaches to a sleeping tab, and puts a 10 s timeout on every attach. Streaming a sleeping tab "wakes" it by reopening its URL with `openTab()`, because `chrome.tabs.reload/update/create` are blocked in the REPL. Tabs opened this way, and "+ New" tabs (which open `google.com`, since `about:blank` takes 5–30 s to count as loaded), belong to the bridge's `aside mcp` session and close when the bridge restarts.
 
+**Closing tabs (REPL).** `closeTab()` closes only tabs the bridge's own session opened, and `chrome.tabs.remove` is blocked. Any other awake tab is attached and asked to close itself with `window.close()`. Chrome honours that only for a tab with one history entry (or one a script opened); a tab with back history stays open and `tabs.close` fails with `unsupported`. Sleeping tabs are listed `closeable: false`, since attaching to them would hang.
+
 CLI-started sessions, including Aside Tether's own, are `ephemeral` while `aside settings save-sessions` is off. Aside Tether still lists them, with a "CLI" chip. Incognito REPL sessions, such as the bridge's own driver, are hidden from the list.
 
 ## Security

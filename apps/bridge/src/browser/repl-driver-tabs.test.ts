@@ -20,8 +20,17 @@ const CLOSED = 'Target page, context or browser has been closed';
 /** Playwright-shaped page of the fake browser below. */
 class FakePage {
   closed = false;
+  asleep = false;
   /** Like a tab another session opened under the real REPL: closeTab() only detaches it. */
   foreign = false;
+  /** Entries in the tab's history: Chrome honours window.close() only with one. */
+  historyLength = 1;
+  /** window.close() in the page; anything else this fake page cannot run. */
+  async evaluate(fn: () => unknown): Promise<void> {
+    this.alive();
+    if (!String(fn).includes('window.close')) throw new Error('page.evaluate: not supported by the fake');
+    if (this.historyLength === 1) this.closed = true;
+  }
   targetId: string;
   private onDialog: ((d: object) => void)[] = [];
   constructor(targetId: string) {
@@ -65,8 +74,9 @@ async function replDriver(t: TestContext): Promise<{ driver: ReplDriver; pages: 
     Buffer,
     setTimeout,
     clearTimeout,
+    sleep: (ms: number) => new Promise((r) => setTimeout(r, ms)),
     console: { log: (line: string) => out.push(line) },
-    chrome: { tabs: { query: async () => [] } },
+    chrome: { tabs: { query: async () => [...pages.values()].filter((p) => !p.closed).map((p) => ({ url: p.url(), windowId: 1, status: p.asleep ? 'unloaded' : 'complete', discarded: p.asleep })) } },
     listBrowserTabs: async () =>
       [...pages.values()].filter((p) => !p.closed).map((p) => ({ targetId: p.targetId, title: p.targetId, url: p.url(), active: p.targetId === 'A', windowId: 1 })),
     attachBrowserTab: async (id: string) => pages.get(id),
@@ -206,19 +216,35 @@ test('B-013 REPL: a tab with an open dialog is closed while another tab is strea
   assert.equal(phone.viewing, true, 'tab B is still streamed');
 });
 
-test('G-011 REPL: tabs Aside Tether did not open are listed as not closeable, and closing one that stays open is an error', async (t) => {
+test('G-011 REPL: any awake tab can be closed; one Chrome keeps open (back history) or a sleeping one is an error', async (t) => {
   const { driver, pages } = await replDriver(t);
   const own = await driver.createTab('https://example.com/new');
+  pages.get('B')!.asleep = true;
   const tabs = await driver.listTabs();
   assert.equal(tabs.find((x) => x.id === own.id)?.closeable, undefined, 'a tab Aside Tether opened can be closed');
-  assert.equal(tabs.find((x) => x.id === 'A')?.closeable, false, 'a tab the laptop or the agent opened cannot');
+  assert.equal(tabs.find((x) => x.id === 'A')?.closeable, undefined, 'an awake tab the laptop opened is worth a try');
+  assert.equal(tabs.find((x) => x.id === 'B')?.closeable, false, 'a sleeping tab cannot be attached, so not closed');
 
-  pages.get('B')!.foreign = true;
-  const err = await driver.closeTab('B').then(() => null, (e: unknown) => e);
+  // A tab another session opened, with one history entry: window.close() closes it.
+  pages.get('A')!.foreign = true;
+  await driver.closeTab('A');
+  assert.equal(pages.get('A')!.closed, true);
+
+  // With back history Chrome ignores window.close(): the tab stays and the phone is told.
+  const c = new FakePage('C');
+  c.foreign = true;
+  c.historyLength = 3;
+  pages.set('C', c);
+  const err = await driver.closeTab('C').then(() => null, (e: unknown) => e);
   assert.ok(err, 'closing a tab that stays open must not report ok');
   const re = toRequestError(err);
   assert.equal(re.code, 'unsupported');
   assert.match(re.message, /close it on the laptop/i);
+  assert.equal(c.closed, false);
+
+  // A sleeping tab is never attached (it would hang the REPL).
+  pages.get('B')!.foreign = true;
+  await assert.rejects(driver.closeTab('B'), /TAB_NOT_CLOSABLE/);
   assert.equal(pages.get('B')!.closed, false);
 
   await driver.closeTab(own.id); // own tabs still close quietly

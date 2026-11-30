@@ -5,7 +5,7 @@ import type { AgentSessionSummary, TabInfo } from '@aside-tether/protocol';
  */
 
 /** Shown when ✕ is tapped on a tab the bridge cannot close. */
-export const CLOSE_HINT = 'Aside Tether can only close tabs it opened. Close this one on the laptop.';
+export const CLOSE_HINT = 'This tab is asleep, so Aside Tether cannot close it. Close it on the laptop.';
 
 /** ✕ on a row: send `tabs.close`, or only explain (the bridge would leave the tab open). */
 export function closeAction(tab: Pick<TabInfo, 'closeable'>): 'close' | 'hint' {
