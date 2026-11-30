@@ -1,6 +1,6 @@
 import { test, type TestContext } from 'node:test';
 import assert from 'node:assert/strict';
-import { CloseCode, type ServerMessage } from '@aside-tether/protocol';
+import { BinKind, CloseCode, encodeFrame, type ServerMessage } from '@aside-tether/protocol';
 
 /** Browser stand-ins: connection.ts only touches window timers/events, document visibility, WebSocket and performance.now. */
 let clock = 0;
@@ -174,4 +174,17 @@ test('M7: unauthorized close records the reason and names the token source file'
   assert.match(unauthorizedMessage('bad token; source: ~/.aside-tether/token'), /~\/\.aside-tether\/token/);
   assert.match(unauthorizedMessage('bad token'), /~\/\.aside-tether\/token.*TETHER_TOKEN/);
   assert.match(unauthorizedMessage(), /~\/\.aside-tether\/token/);
+});
+
+test('M16 binary frames go by kind: pictures to onFrame, DOM batches to onDom', (t) => {
+  const { conn } = connected(t);
+  const got: string[] = [];
+  conn.onFrame = (h) => got.push(`frame ${h.seq}`);
+  conn.onDom = (h) => got.push(`dom ${h.kind} ${h.seq}`);
+  const header = { codec: 1 as const, streamId: 1, viewportWidth: 390, viewportHeight: 700, flags: 0, captureTs: 0 };
+  for (const [kind, seq] of [[BinKind.VideoFrame, 1], [BinKind.DomSnapshot, 2], [BinKind.DomPatch, 3], [9, 4]] as const) {
+    const bytes = encodeFrame({ ...header, kind: kind as BinKind, seq }, new Uint8Array([1, 2]));
+    sockets[0]!.onmessage?.({ data: bytes.buffer });
+  }
+  assert.deepEqual(got, ['frame 1', `dom ${BinKind.DomSnapshot} 2`, `dom ${BinKind.DomPatch} 3`], 'an unknown kind is ignored');
 });

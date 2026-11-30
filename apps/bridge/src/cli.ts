@@ -25,6 +25,8 @@ Flags override the TETHER_* variables in .env and ~/.aside-tether/config.json:
   --rtc-host=IPv4      address the WebRTC peers bind to                TETHER_RTC_HOST (default: tailnet IP)
   --rtc-ports=MIN-MAX  UDP port range for WebRTC                       TETHER_RTC_PORTS (default: any)
   --max-fps=N          frame rate cap, 1-60                            TETHER_MAX_FPS (default 24)
+  --dom, --no-dom      HTML mode: the phone can mirror the tab's DOM   TETHER_DOM (default off)
+                       instead of pictures (read-only; REPL driver)
   --driver=repl|cdp|auto
                        browser driver                                  TETHER_DRIVER (default repl)
                          repl  \`aside mcp\` for tabs, input and navigation (use this with Aside)
@@ -123,6 +125,7 @@ export function parseCli(argv: string[]): Cli {
         'rtc-host': { type: 'string' },
         'rtc-ports': { type: 'string' },
         'max-fps': { type: 'string' },
+        dom: { type: 'boolean' },
         ts: { type: 'boolean' },
         interactive: { type: 'boolean', short: 'i' },
         help: { type: 'boolean', short: 'h' },
@@ -141,6 +144,7 @@ export function parseCli(argv: string[]): Cli {
   if (values['rtc-host'] !== undefined) env.TETHER_RTC_HOST = values['rtc-host'];
   if (values['rtc-ports'] !== undefined) env.TETHER_RTC_PORTS = values['rtc-ports'];
   if (values['max-fps'] !== undefined) env.TETHER_MAX_FPS = String(parseIntRange('--max-fps', values['max-fps'], 1, 60));
+  if (values.dom !== undefined) env.TETHER_DOM = values.dom ? '1' : '0';
   return {
     env,
     tailscale: !!values.ts,
@@ -355,6 +359,11 @@ export function describeVideo(cfg: Config, cli: Cli, env: NodeJS.ProcessEnv): st
   if (cfg.rtc) {
     const ports = cfg.rtcPorts ? `UDP ${cfg.rtcPorts[0]}-${cfg.rtcPorts[1]}` : 'any UDP port';
     lines.push(`video: rtc on (${src('TETHER_RTC')}): WebRTC on ${cfg.rtcHost ?? 'the tailnet IP'}, ${ports}`);
+  }
+  if (cfg.dom) {
+    lines.push(cfg.driver === 'cdp'
+      ? `html: --dom (${src('TETHER_DOM')}) needs the repl driver; the cdp driver shows pictures only`
+      : `html: on (${src('TETHER_DOM')}): phones can mirror the tab's DOM (Settings → View: HTML), read-only`);
   }
   if (cfg.driver === 'auto') {
     lines.push(

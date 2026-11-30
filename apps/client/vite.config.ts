@@ -13,6 +13,7 @@ export default defineConfig({
       '/ws': { target: bridge, ws: true },
       '/media': { target: bridge },
       '/screenshots': { target: bridge },
+      '/res': { target: bridge },
     },
   },
   build: { target: 'es2022', sourcemap: true },

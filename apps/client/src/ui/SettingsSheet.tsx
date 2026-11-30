@@ -1,7 +1,7 @@
 import type { ScreenshotViewport, VideoCodec } from '@aside-tether/protocol';
 import { useEffect, useRef, useState } from 'preact/hooks';
 import { closesOnRelease, pullOffset, shadeLeft } from '../state/dismiss-sheet.ts';
-import type { Display, Sharpness, VideoSetting } from '../state/settings.ts';
+import type { Display, Sharpness, VideoSetting, ViewPref, ViewSetting } from '../state/settings.ts';
 import type { Transport } from '../state/video.ts';
 import { IconClose, IconDesktop, IconLock, IconPhone } from './icons.tsx';
 
@@ -24,6 +24,9 @@ interface Props {
   /** Phone layout (tab resized to this screen) or the laptop's desktop layout. */
   display: Display;
   onDisplay: (v: Display) => void;
+  /** Picture or HTML (M16); HTML is locked with a hint when the bridge or display cannot do it. */
+  view: ViewSetting;
+  onView: (v: ViewPref) => void;
   /** Called once the sheet has slid away. */
   onDismiss: () => void;
 }
@@ -32,7 +35,7 @@ interface Props {
 const CLOSE_MS = 220;
 const reducedMotion = () => typeof matchMedia === 'function' && matchMedia('(prefers-reduced-motion: reduce)').matches;
 
-export function SettingsSheet({ canScreenshot, onScreenshot, video, stats, showFps, onVideoCodec, onVideoTransport, onShowFps, sharpness, dpr, onSharpness, display, onDisplay, onDismiss }: Props) {
+export function SettingsSheet({ canScreenshot, onScreenshot, video, stats, showFps, onVideoCodec, onVideoTransport, onShowFps, sharpness, dpr, onSharpness, display, onDisplay, view, onView, onDismiss }: Props) {
   const sheetRef = useRef<HTMLElement>(null);
   const [closing, setClosing] = useState(false);
   /** Pulled down by this many px while the finger is on the handle; null = not dragging. */
@@ -131,6 +134,37 @@ export function SettingsSheet({ canScreenshot, onScreenshot, video, stats, showF
             {display === 'phone'
               ? 'The laptop tab is resized to this screen and gets its mobile layout.'
               : 'The laptop tab keeps its size and desktop layout, scaled down here. Turn the phone sideways for a bigger picture.'}
+          </p>
+        </div>
+        <div class="setting">
+          <span class="setting-label" id="set-view">
+            View
+          </span>
+          <div class="segmented" role="radiogroup" aria-labelledby="set-view">
+            {(['picture', 'html'] as const).map((v) => {
+              const locked = v === 'html' && !view.htmlEnabled;
+              return (
+                <button
+                  key={v}
+                  role="radio"
+                  aria-checked={view.value === v}
+                  aria-disabled={locked || undefined}
+                  class={view.value === v ? 'on' : ''}
+                  disabled={locked}
+                  title={locked ? (view.lockHint ?? undefined) : undefined}
+                  onClick={() => !locked && onView(v)}
+                >
+                  {locked && <IconLock size={13} />}
+                  {v === 'picture' ? 'Picture' : 'HTML'}
+                </button>
+              );
+            })}
+          </div>
+          <p class="muted setting-note">
+            {view.lockHint ??
+              (view.value === 'html'
+                ? 'The page is rebuilt here from its HTML: crisp text, scrolling and zoom on the phone. Read-only: taps do not reach the laptop yet.'
+                : 'A live picture of the laptop tab. Taps and scrolling go to the laptop.')}
           </p>
         </div>
         <div class="setting">

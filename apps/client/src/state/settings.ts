@@ -1,4 +1,4 @@
-import type { VideoCodec } from '@aside-tether/protocol';
+import type { VideoCodec, ViewMode } from '@aside-tether/protocol';
 import { h264Offered, rtcOffered, statsLine, type Transport, type VideoStats } from './video.ts';
 
 /**
@@ -55,6 +55,60 @@ export function saveDisplay(v: Display): void {
   } catch {
     /* private mode: the choice lasts for this page only */
   }
+}
+
+const VIEW_KEY = 'tether.view.v1';
+
+/**
+ * How the tab is shown (M16). `picture`: frames of the tab (JPEG/H.264). `html`: a read-only mirror
+ * of the tab's DOM, rendered by this phone (crisp text, local scrolling and zoom).
+ */
+export type ViewPref = 'picture' | 'html';
+
+export function parseView(raw: string | null): ViewPref {
+  return raw === 'html' ? 'html' : 'picture';
+}
+
+export function loadView(): ViewPref {
+  try {
+    return parseView(localStorage.getItem(VIEW_KEY));
+  } catch {
+    return 'picture';
+  }
+}
+
+export function saveView(v: ViewPref): void {
+  try {
+    localStorage.setItem(VIEW_KEY, v);
+  } catch {
+    /* private mode: the choice lasts for this page only */
+  }
+}
+
+/** The View row in Settings: HTML is locked, with a hint, when this bridge or display cannot do it. */
+export interface ViewSetting {
+  /** What is shown now. */
+  value: ViewPref;
+  htmlEnabled: boolean;
+  lockHint: string | null;
+}
+
+export function viewSetting(pref: ViewPref, bridgeDom: boolean | undefined, display: Display): ViewSetting {
+  const lockHint = !bridgeDom
+    ? 'HTML needs the bridge started with --dom (REPL driver).'
+    : display === 'desktop'
+      ? 'HTML works with Display: Phone for now.'
+      : null;
+  const htmlEnabled = lockHint === null;
+  return { value: htmlEnabled ? pref : 'picture', htmlEnabled, lockHint };
+}
+
+/**
+ * What this socket should receive. `blocked`: the bridge said the current tab cannot be mirrored
+ * (too large, changing too fast, not answering): pictures for it, the choice stays.
+ */
+export function viewMode(pref: ViewPref, bridgeDom: boolean | undefined, display: Display, blocked: boolean): ViewMode {
+  return viewSetting(pref, bridgeDom, display).value === 'html' && !blocked ? 'dom' : 'frames';
 }
 
 const SHARP_KEY = 'tether.sharpness.v1';

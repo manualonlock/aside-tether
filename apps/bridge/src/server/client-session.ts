@@ -1,4 +1,4 @@
-import { CloseCode, PROTOCOL_VERSION, isRequestType, type ClientEvent, type ErrorCode, type RequestMessage, type ServerMessage, type VideoCodec, type Viewport } from '@aside-tether/protocol';
+import { CloseCode, PROTOCOL_VERSION, isRequestType, type ClientEvent, type ErrorCode, type RequestMessage, type ServerMessage, type VideoCodec, type ViewMode, type Viewport } from '@aside-tether/protocol';
 import WebSocket from 'ws';
 import type { Config } from '../config.ts';
 import { tokenMatches } from './auth.ts';
@@ -33,6 +33,9 @@ const HELLO_TIMEOUT_MS = 5000;
 /** Unacked frames per socket: ~2 per round trip is ~30 fps at 60 ms; H.264 frames are small enough for 3. */
 const JPEG_WINDOW = 2;
 const H264_WINDOW = 3;
+/** HTML mode: patches are small and arrive in bursts; a snapshot can be up to 512 KiB. */
+const DOM_WINDOW = 4;
+const DOM_BUFFER = 1024 * 1024;
 
 /** Close reason for a rejected token, naming where the bridge read its token from. */
 export function unauthorizedCloseReason(source: Config['tokenSource'] | undefined): string {
@@ -66,6 +69,14 @@ export class ClientSession {
   /** What this socket receives: JPEG frames, or H.264 access units (its pump then drops until a keyframe). */
   codec: VideoCodec = 'jpeg';
   rtc: RtcSlot | null = null;
+  /** Pictures (`frames`, any codec) or the DOM mirror (`dom`, HTML mode). */
+  mode: ViewMode = 'frames';
+  /** HTML mode: DomSnapshot/DomPatch flow control, keyed like H.264 (a dropped patch waits for a snapshot). */
+  readonly domPump: FramePump;
+  /** HTML mode: `dom.state unavailable` was sent; no more takes for this socket until it picks a mode again. */
+  domBlocked = false;
+  /** HTML mode: `dom.state live` was sent for the current stream. */
+  domLive = false;
   private ws: WebSocket;
   private hub: Hub;
   private helloTimer: NodeJS.Timeout;
@@ -74,7 +85,10 @@ export class ClientSession {
     this.ws = ws;
     this.hub = hub;
     this.user = user;
-    this.pump = new FramePump({ send: (b) => ws.send(b, { binary: true }), bufferedAmount: () => ws.bufferedAmount }, { maxInFlight: JPEG_WINDOW, keyedMaxInFlight: H264_WINDOW });
+    const sink = { send: (b: Uint8Array) => ws.send(b, { binary: true }), bufferedAmount: () => ws.bufferedAmount };
+    this.pump = new FramePump(sink, { maxInFlight: JPEG_WINDOW, keyedMaxInFlight: H264_WINDOW });
+    this.domPump = new FramePump(sink, { maxInFlight: DOM_WINDOW, maxBuffered: DOM_BUFFER, ackTimeoutMs: 3000 });
+    this.domPump.setKeyed(true);
     this.helloTimer = setTimeout(() => ws.close(CloseCode.HelloTimeout, 'hello timeout'), HELLO_TIMEOUT_MS);
     // ws closes the connection on protocol errors; the close listener handles cleanup.
     ws.on('error', () => {});

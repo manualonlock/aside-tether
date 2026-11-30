@@ -587,3 +587,6 @@ a.pill { text-decoration: none; }
   .topbar:not(.editing) > .icon, .topbar:not(.editing) .url { height: 36px; }
 }
 @keyframes nav-progress-v { from { top: -35%; } to { top: 100%; } }
+
+/* M16 HTML mode: the mirror of the tab's DOM, at the tab's viewport size (Phone display: the stage). */
+.dom-frame { position: absolute; left: 0; top: 0; width: 100%; height: 100%; border: 0; display: block; background: #fff; }

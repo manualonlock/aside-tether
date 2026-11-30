@@ -1,5 +1,5 @@
 import type { EventEmitter } from 'node:events';
-import type { Capabilities, Codec, DialogInfo, DriverKind, KeyName, Modifiers, NavAction, PageState, ScreenshotClip, ScreenshotViewport, TabInfo, Viewport } from '@aside-tether/protocol';
+import type { Capabilities, Codec, DialogInfo, DomNode, DomOp, DriverKind, KeyName, Modifiers, NavAction, PageState, ScreenshotClip, ScreenshotViewport, TabInfo, Viewport } from '@aside-tether/protocol';
 
 /** A captured frame, already decoded from base64. */
 export interface RawFrame {
@@ -8,6 +8,22 @@ export interface RawFrame {
   /** CSS viewport the frame represents (for input mapping on the phone). */
   viewport: { width: number; height: number };
   ts: number;
+}
+
+/**
+ * HTML mode (M16): one DOM take of the streamed tab. `snap` is the whole document (a keyframe);
+ * `patch` applies on top of the take before it. URLs are still the page's own (the hub rewrites them).
+ */
+export type RawDom =
+  | { kind: 'snap'; doc: number; url: string; base: string; root: DomNode; styles: string[]; scroll: { x: number; y: number }; viewport: { width: number; height: number }; ts: number }
+  | { kind: 'patch'; doc: number; ops: DomOp[]; viewport: { width: number; height: number }; ts: number };
+
+/** A resource fetched by the browser itself (its cookies), for /res (server/resources.ts). */
+export interface BrowserResource {
+  status: number;
+  type: string;
+  body: Buffer;
+  url: string;
 }
 
 export interface ScreenshotOptions {
@@ -72,6 +88,10 @@ export interface DriverEvents {
   stalled: [tabId: string, reloaded: boolean];
   /** The underlying connection died; the hub reconnects with backoff. */
   down: [Error];
+  /** HTML mode: a DOM take (only while DOM demand is set). */
+  dom: [RawDom];
+  /** HTML mode: takes of this tab keep failing (`timeout`: the page does not answer them). */
+  domFail: ['timeout'];
 }
 
 /**
@@ -99,6 +119,15 @@ export interface BrowserDriver extends EventEmitter<DriverEvents> {
    * Pull drivers (REPL) only capture while true; push drivers (CDP) may ignore it.
    */
   setFrameDemand(wanted: boolean): void;
+  /**
+   * HTML mode (REPL only; `capabilities.dom`): true while at least one DOM viewer can take a batch.
+   * DOM takes ride on the frame loop's REPL call; with only DOM demand no screenshot is taken.
+   */
+  setDomDemand?(wanted: boolean): void;
+  /** HTML mode: the next take is a full snapshot (a viewer joined or had to drop a patch). */
+  requestDomSnapshot?(): void;
+  /** HTML mode: fetch a page resource with the browser profile's cookies (low priority). */
+  fetchResource?(url: string): Promise<BrowserResource | null>;
 
   input(ev: DriverInput): Promise<void>;
   navigate(action: NavAction, url?: string): Promise<PageState | null>;

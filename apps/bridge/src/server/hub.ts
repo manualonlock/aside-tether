@@ -14,19 +14,24 @@ import {
   type ServerMessage,
   type TabInfo,
   type VideoCodec,
+  type ViewMode,
   type Viewport,
 } from '@aside-tether/protocol';
+import { promisify } from 'node:util';
+import { gzip } from 'node:zlib';
 import { AsideAgent } from '../agent/aside-agent.ts';
 import { ModelCatalog, ProfileCatalog, SkillWatcher, readDefaultModel } from '../agent/catalog.ts';
 import { SessionHistory } from '../agent/history.ts';
 import { MAX_QUERY, UrlSuggester } from '../browser/suggest.ts';
 import { OptionError, buildPrompt, validateRunOptions } from '../agent/prompt.ts';
 import type { Config } from '../config.ts';
-import type { BrowserDriver, RawFrame } from '../browser/driver.ts';
+import type { BrowserDriver, RawDom, RawFrame } from '../browser/driver.ts';
 import { connectDriver } from '../browser/select.ts';
 import { RequestError, type ClientSession, type RtcSlot } from './client-session.ts';
+import { rewriteCss, rewriteNode, rewriteOps, type RewriteCtx } from './dom-rewrite.ts';
 import { H264Encoder, ffmpegHasH264, type EncodedUnit, type FrameEncoder } from './h264-encoder.ts';
 import { isTailnetIPv4, loadWeriftFactory, tailnetIPv4, type RtcFactory, type RtcPeerState } from './rtc-peer.ts';
+import { ResourceStore } from './resources.ts';
 import { RtpClock, packetizeH264 } from './rtp-packetizer.ts';
 import { ScreenshotStore } from './screenshots.ts';
 
@@ -56,6 +61,16 @@ const AGENT_STATE_FRESH_MS = 2 * AGENT_STATE_POLL_MS;
 const NOT_RUNNING_MSG = 'Session is not running — send it as a follow-up';
 const STATS_EVERY_MS = 5_000;
 
+const gzipAsync = promisify(gzip);
+/** HTML mode caps (gzip): a bigger snapshot means `dom.state unavailable too_large`; a bigger patch is replaced by a snapshot. */
+const MAX_DOM_SNAPSHOT = 512 * 1024;
+const MAX_DOM_PATCH = 128 * 1024;
+/** Patches over the cap this often in CHURN_WINDOW_MS: the page changes too much to mirror. */
+const CHURN_LIMIT = 3;
+const CHURN_WINDOW_MS = 10_000;
+/** A DOM viewer that had to drop a patch gets a snapshot, at most this often. */
+const DOM_RESYNC_MS = 1000;
+
 /**
  * Process-wide state: one browser driver, one agent wrapper, many phone sockets.
  * All viewers share the single stream. An explicit view.start moves it; an automatic one (`join`)
@@ -71,6 +86,8 @@ export class Hub {
   readonly history: SessionHistory;
   readonly suggester: UrlSuggester;
   readonly screenshots = new ScreenshotStore();
+  /** HTML mode: capability URLs (`/res/<runKey>/<id>`) for the mirror's images, fonts and CSS. */
+  readonly resources: ResourceStore;
   private log: (m: string) => void;
   private driver: BrowserDriver | null = null;
   private driverStatus: 'connecting' | 'ready' | 'down' = 'connecting';
@@ -130,6 +147,12 @@ export class Hub {
   private rtcFactory: RtcFactory | null = null;
   private rtpClock = new RtpClock();
   private trackKeyAt = 0;
+  /** HTML mode: seq of the last DOM batch of this stream, the document it belongs to, and the encode chain. */
+  private domSeq = 0;
+  private domDoc: { doc: number; base: string; url: string; tags: Map<number, string> } | null = null;
+  private domChain: Promise<void> = Promise.resolve();
+  private domOverCap: number[] = [];
+  private domResyncAt = 0;
 
   private tabs: TabInfo[] = [];
   private page: PageState | null = null;
@@ -157,6 +180,7 @@ export class Hub {
     this.skills = new SkillWatcher(cfg.asideHome);
     this.history = new SessionHistory(cfg.asideHome);
     this.suggester = new UrlSuggester(cfg.asideUserData);
+    this.resources = new ResourceStore({ browserFetch: (url) => this.driver?.fetchResource?.(url) ?? Promise.resolve(null) });
     this.skills.on('change', (skills) => this.broadcast({ t: 'agent.skills', skills }));
   }
 
@@ -201,6 +225,13 @@ export class Hub {
         const sec = periodMs / 1000;
         this.log(`video phone ${n}: h264 over rtc · ${(rtc.sent.frames / sec).toFixed(1)} fps sent · ${Math.round((rtc.sent.bytes * 8) / sec / 1000)} kbit/s`);
         rtc.sent = { frames: 0, bytes: 0 };
+      }
+      if (s.mode === 'dom') {
+        const st = s.domPump.takeStats();
+        if (!s.viewing || st.frames === 0) continue;
+        const sec = periodMs / 1000;
+        this.log(`html phone ${n}: ${(st.frames / sec).toFixed(1)} batches/s · ${Math.round((st.bytes * 8) / sec / 1000)} kbit/s · ${st.dropped} dropped`);
+        continue;
       }
       const st = s.pump.takeStats();
       if (!s.viewing || st.frames === 0) continue;
@@ -304,7 +335,8 @@ export class Hub {
     'view.start': async (s, p) => {
       const d = this.mustDriver();
       const codec = this.pickCodec(p.codec ?? s.codec);
-      const codecReply = p.codec !== undefined ? { codec } : {};
+      const mode = p.mode === undefined ? s.mode : this.pickMode(p.mode, false);
+      const codecReply = { ...(p.codec !== undefined ? { codec } : {}), ...(p.mode !== undefined ? { mode } : {}) };
       const viewport = sanitizeViewport(p.viewport);
       s.viewport = viewport;
       this.wantsView.add(s);
@@ -314,9 +346,11 @@ export class Hub {
         s.viewing = true;
         this.lostView.delete(s);
         this.setCodec(s, codec);
+        this.enterMode(s, mode);
         s.pump.reset(this.streamId);
         s.send({ t: 'view.started', streamId: this.streamId, tabId: this.streamTabId, viewport: this.viewport });
-        if (codec === 'h264') this.kickEncoder('viewer joined');
+        if (mode === 'dom') this.driver?.requestDomSnapshot?.();
+        else if (codec === 'h264') this.kickEncoder('viewer joined');
         else if (this.lastFrame) s.pump.offer(this.streamId, this.seq, this.lastFrame);
         this.refreshDemand();
         this.syncEncoder();
@@ -349,6 +383,7 @@ export class Hub {
       this.lostView.delete(s);
       this.viewportOwner = s;
       this.setCodec(s, codec);
+      this.enterMode(s, mode);
       this.beginStream(tabId, s);
       this.syncEncoder();
       return { streamId: this.streamId, tabId, ...codecReply };
@@ -360,18 +395,28 @@ export class Hub {
         // Only this socket changes: the shared stream, its id and the other viewers stay as they are.
         this.setCodec(s, p.codec);
         s.pump.reset(this.streamId);
-        if (s.viewing && p.codec === 'h264') this.kickEncoder('viewer switched to h264');
-        else if (s.viewing && this.lastFrame) s.pump.offer(this.streamId, this.seq, this.lastFrame);
+        if (s.viewing && s.mode !== 'dom' && p.codec === 'h264') this.kickEncoder('viewer switched to h264');
+        else if (s.viewing && s.mode !== 'dom' && this.lastFrame) s.pump.offer(this.streamId, this.seq, this.lastFrame);
         this.refreshDemand();
         this.syncEncoder();
         this.feedHeld();
       }
       return { streamId: this.streamId, codec: p.codec };
     },
+    'view.mode': async (s, p) => {
+      const mode = this.pickMode(p.mode, true);
+      if (s.mode !== mode || s.domBlocked) this.switchMode(s, mode);
+      else if (mode === 'dom' && s.viewing) {
+        // Already mirroring: the phone's chain broke (a gap, a patch that did not fit). A new snapshot.
+        s.domPump.requireKey();
+        this.driver?.requestDomSnapshot?.();
+      }
+      return { streamId: this.streamId, mode };
+    },
     'rtc.start': async (s) => {
       const make = this.rtcFactory;
       if (!make || !this.makeEncoder) throw new RequestError('unsupported', 'This bridge has no WebRTC (start it with --h264 --rtc).');
-      if (!s.viewing || s.codec !== 'h264') throw new RequestError('bad_request', 'rtc.start needs a socket that views with codec h264');
+      if (!s.viewing || s.codec !== 'h264' || s.mode === 'dom') throw new RequestError('bad_request', 'rtc.start needs a socket that views with codec h264');
       this.closeRtc(s, 'replaced');
       const peers = [...this.sessions].filter((x) => x.rtc).length;
       if (peers >= MAX_RTC_PEERS) throw new RequestError('unsupported', `At most ${MAX_RTC_PEERS} WebRTC peers per bridge.`);
@@ -707,6 +752,11 @@ export class Hub {
         if (s.codec === 'h264') this.feedEncoder();
         this.refreshDemand();
         return;
+      case 'dom.ack':
+        if (s.mode !== 'dom') return;
+        s.domPump.ack(msg.streamId, msg.seq);
+        this.refreshDemand();
+        return;
       case 'input.touch':
         if (!d || !this.acceptsInput(s, msg.streamId)) return;
         await d.input({ type: 'touch', phase: msg.phase, points: msg.points.map((p) => ({ id: p.id, ...this.toCss(p.x, p.y) })) });
@@ -827,6 +877,8 @@ export class Hub {
 
   private wire(d: BrowserDriver): void {
     d.on('frame', (f) => this.onFrame(f));
+    d.on('dom', (dom) => this.onDom(dom));
+    d.on('domFail', (reason) => this.domUnavailable(reason));
     d.on('tabs', (tabs) => {
       this.tabs = tabs;
       this.broadcast({ t: 'tabs.state', tabs });
@@ -883,11 +935,21 @@ export class Hub {
     this.h264Held = null;
     // A new stream may need its own track keyframe at once, even right after the last one's.
     this.trackKeyAt = 0;
+    // HTML mode: the mirror of the new stream starts at a snapshot (the driver forgets its takes too).
+    this.domSeq = 0;
+    this.domDoc = null;
+    let domViewer = false;
     for (const s of this.sessions) {
       if (!s.viewing) continue;
       s.pump.reset(this.streamId);
+      if (s.mode === 'dom') {
+        s.domPump.reset(this.streamId);
+        s.domLive = false;
+        domViewer = true;
+      }
       s.send({ t: 'view.started', streamId: this.streamId, tabId, viewport: this.viewport!, ...(byOther && s !== by ? { byOther: true as const } : {}) });
     }
+    if (domViewer) this.driver?.requestDomSnapshot?.();
     // H.264 viewers decode the new stream from its first frame on.
     this.encoder?.requestKeyframe(false, 'new stream');
     this.refreshDemand();
@@ -959,7 +1021,7 @@ export class Hub {
     }
     let h264 = false;
     for (const s of this.sessions) {
-      if (!s.viewing) continue;
+      if (!frameViewer(s)) continue;
       if (s.codec === 'h264') h264 = true;
       else s.pump.offer(this.streamId, this.seq, bytes);
     }
@@ -979,7 +1041,7 @@ export class Hub {
     const held = this.h264Held;
     if (!held || !this.makeEncoder) return;
     // Nothing to encode for: the stream ended, or no H.264 viewer is left (a late ack must not start ffmpeg).
-    if (held.meta.streamId !== this.streamId || this.streamTabId === null || ![...this.sessions].some((s) => s.viewing && s.codec === 'h264')) return void (this.h264Held = null);
+    if (held.meta.streamId !== this.streamId || this.streamTabId === null || ![...this.sessions].some((s) => frameViewer(s) && s.codec === 'h264')) return void (this.h264Held = null);
     this.encoder ??= this.makeEncoder((unit) => this.onUnit(unit));
     const inside = this.encoder.inside;
     const now = Date.now();
@@ -988,7 +1050,7 @@ export class Hub {
     // drops deltas until a keyframe, as it would after any loss.
     const onTrack = [...this.sessions].some((s) => s.viewing && s.rtc?.live);
     for (const s of this.sessions) {
-      if (!onTrack && s.viewing && s.codec === 'h264' && s.pump.slots(now) <= inside) return;
+      if (!onTrack && frameViewer(s) && s.codec === 'h264' && s.pump.slots(now) <= inside) return;
     }
     this.h264Held = null;
     this.encoder.push(held.jpeg, held.meta);
@@ -1020,7 +1082,7 @@ export class Hub {
 
   /** A viewer that left may have been the one without room: the held frame goes in if the rest have it. */
   private feedHeld(): void {
-    if ([...this.sessions].some((s) => s.viewing && s.codec === 'h264')) this.feedEncoder();
+    if ([...this.sessions].some((s) => frameViewer(s) && s.codec === 'h264')) this.feedEncoder();
     else this.h264Held = null;
   }
 
@@ -1029,7 +1091,7 @@ export class Hub {
     const m = u.meta;
     // Encoded from a stream that has ended since (tab switch, resize): its viewers moved on.
     if (this.closing || m.streamId !== this.streamId || this.streamTabId === null) return;
-    const all = [...this.sessions].filter((s) => s.viewing && s.codec === 'h264');
+    const all = [...this.sessions].filter((s) => frameViewer(s) && s.codec === 'h264');
     const onTrack = all.filter((s) => s.rtc?.live);
     if (onTrack.length) this.sendOnTrack(onTrack, u);
     const viewers = all.filter((s) => !s.rtc?.live);
@@ -1162,10 +1224,146 @@ export class Hub {
     s.pump.setKeyed(codec === 'h264');
   }
 
+  /** For view.start (`strict` false: `dom` without the capability falls back) and view.mode (`strict`: it fails). */
+  private pickMode(requested: unknown, strict: boolean): ViewMode {
+    if (requested === 'frames') return 'frames';
+    if (requested !== 'dom') throw new RequestError('bad_request', 'mode must be frames or dom');
+    if (this.capabilities.dom) return 'dom';
+    if (strict) throw new RequestError('unsupported', 'HTML mode needs the bridge started with --dom and the REPL driver.');
+    return 'frames';
+  }
+
+  /** Set a socket's mode before its stream (re)starts; a DOM socket starts over at a snapshot. */
+  private enterMode(s: ClientSession, mode: ViewMode): void {
+    if (mode === 'dom') this.closeRtc(s, 'html mode');
+    if (mode === 'dom' && (s.mode !== 'dom' || s.domBlocked)) s.domPump.reset(this.streamId);
+    s.mode = mode;
+    s.domBlocked = false;
+    s.domLive = false;
+  }
+
+  /**
+   * view.mode: only this socket changes. A viewing socket gets `view.started` again (same stream),
+   * then what the new mode needs to paint: a snapshot, or the latest picture.
+   */
+  private switchMode(s: ClientSession, mode: ViewMode): void {
+    this.enterMode(s, mode);
+    s.pump.reset(this.streamId);
+    if (mode === 'dom') s.domPump.reset(this.streamId);
+    if (s.viewing && this.streamTabId !== null && this.viewport) {
+      this.log(`a phone switched to ${mode === 'dom' ? 'HTML' : 'pictures'}`);
+      s.send({ t: 'view.started', streamId: this.streamId, tabId: this.streamTabId, viewport: this.viewport });
+      if (mode === 'dom') this.driver?.requestDomSnapshot?.();
+      else if (s.codec === 'h264') this.kickEncoder('viewer switched to pictures');
+      else if (this.lastFrame) s.pump.offer(this.streamId, this.seq, this.lastFrame);
+    }
+    this.refreshDemand();
+    this.syncEncoder();
+    this.feedHeld();
+  }
+
+  /**
+   * HTML mode: a DOM take of the streamed tab. Like a first frame it opens input; then its URLs are
+   * rewritten to capability URLs and it is sent, in take order, to the DOM viewers.
+   */
+  private onDom(d: RawDom): void {
+    if (this.streamTabId === null || this.closing) return;
+    this.frameViewport = d.viewport;
+    this.freshStream = false;
+    this.keyboardReady = true;
+    const streamId = this.streamId;
+    this.domChain = this.domChain.then(() => this.sendDom(d, streamId)).catch((e) => this.log(`html: batch failed: ${(e as Error).message}`));
+  }
+
+  private async sendDom(d: RawDom, streamId: number): Promise<void> {
+    if (streamId !== this.streamId || ![...this.sessions].some((s) => domViewer(s))) return;
+    if (d.kind === 'snap') this.domDoc = { doc: d.doc, base: d.base || d.url, url: d.url, tags: new Map() };
+    const doc = this.domDoc;
+    if (!doc || doc.doc !== d.doc) return this.resyncDom(false); // a patch of a document the phones never got
+    const ctx: RewriteCtx = {
+      base: doc.base,
+      register: (url, kind) => this.resources.register(url, kind, doc.url),
+      tagOf: (id) => doc.tags.get(id),
+      noteTag: (id, tag) => void doc.tags.set(id, tag),
+    };
+    let json: string;
+    if (d.kind === 'snap') {
+      rewriteNode(d.root, ctx);
+      json = JSON.stringify({ doc: d.doc, url: d.url, root: d.root, styles: d.styles.map((css) => rewriteCss(css, doc.base, ctx)), scroll: d.scroll });
+    } else {
+      rewriteOps(d.ops, ctx);
+      json = JSON.stringify({ doc: d.doc, ops: d.ops });
+    }
+    const gz = await gzipAsync(json);
+    if (streamId !== this.streamId || this.closing) return;
+    if (d.kind === 'snap' && gz.length > MAX_DOM_SNAPSHOT) {
+      this.log(`html: snapshot is ${Math.round(gz.length / 1024)} KB gzip (cap ${MAX_DOM_SNAPSHOT / 1024} KB)`);
+      return this.domUnavailable('too_large');
+    }
+    if (d.kind === 'patch' && gz.length > MAX_DOM_PATCH) {
+      const now = Date.now();
+      this.domOverCap = [...this.domOverCap.filter((t) => now - t < CHURN_WINDOW_MS), now];
+      if (this.domOverCap.length >= CHURN_LIMIT) return this.domUnavailable('churn');
+      return this.resyncDom(false);
+    }
+    const seq = ++this.domSeq;
+    const key = d.kind === 'snap';
+    const bytes = encodeFrame(
+      {
+        kind: key ? BinKind.DomSnapshot : BinKind.DomPatch,
+        codec: 0 as Codec,
+        streamId,
+        seq,
+        viewportWidth: d.viewport.width,
+        viewportHeight: d.viewport.height,
+        flags: key ? FrameFlags.KeyFrame : 0,
+        captureTs: d.ts,
+      },
+      gz,
+    );
+    let starved = false;
+    for (const s of this.sessions) {
+      if (!domViewer(s)) continue;
+      if (key && !s.domLive) {
+        s.domLive = true;
+        s.send({ t: 'dom.state', streamId, status: 'live' });
+      }
+      s.domPump.offer(streamId, seq, bytes, key);
+      if (s.domPump.needKey) starved = true;
+    }
+    // A viewer had to drop a patch (or still waits for its first snapshot): a new snapshot, at most once a second.
+    if (starved) this.resyncDom(true);
+    this.refreshDemand();
+  }
+
+  /** The DOM chain is broken: every DOM viewer waits for the next snapshot, which is asked for now. */
+  private resyncDom(throttled: boolean): void {
+    const now = Date.now();
+    if (!throttled) for (const s of this.sessions) if (domViewer(s)) s.domPump.requireKey();
+    if (throttled && now - this.domResyncAt < DOM_RESYNC_MS) return;
+    this.domResyncAt = now;
+    this.driver?.requestDomSnapshot?.();
+  }
+
+  /** This page cannot be mirrored: the DOM viewers are told (they switch to pictures) and get no more takes. */
+  private domUnavailable(reason: 'too_large' | 'churn' | 'timeout'): void {
+    let n = 0;
+    for (const s of this.sessions) {
+      if (!domViewer(s)) continue;
+      n++;
+      s.domBlocked = true;
+      s.domPump.reset(this.streamId);
+      s.send({ t: 'dom.state', streamId: this.streamId, status: 'unavailable', reason });
+    }
+    if (n) this.log(`html: this page cannot be mirrored (${reason}); ${n} phone${n === 1 ? '' : 's'} told to show pictures`);
+    this.domOverCap = [];
+    this.refreshDemand();
+  }
+
   /** ffmpeg runs only while at least one H.264 socket views. */
   private syncEncoder(): void {
     if (!this.encoder?.running) return;
-    if (this.closing || ![...this.sessions].some((s) => s.viewing && s.codec === 'h264')) void this.encoder.stop();
+    if (this.closing || ![...this.sessions].some((s) => frameViewer(s) && s.codec === 'h264')) void this.encoder.stop();
   }
 
   private refreshDemand(): void {
@@ -1173,15 +1371,20 @@ export class Hub {
     this.demandTimer = undefined;
     const d = this.driver;
     if (!d || this.closing) return;
-    const viewers = [...this.sessions].filter((s) => s.viewing);
+    // HTML mode: a DOM viewer asks for takes, not screenshots (and a page with only DOM viewers is never shot).
+    const viewers = [...this.sessions].filter((s) => frameViewer(s));
+    const domViewers = [...this.sessions].filter((s) => domViewer(s));
     const now = Date.now();
     const wanted = viewers.some((s) => s.pump.hasCapacity(now));
+    const domWanted = domViewers.some((s) => s.domPump.hasCapacity(now));
     d.setFrameDemand(wanted);
-    if (wanted || d.kind !== 'repl' || !this.streamTabId || viewers.length === 0) return;
+    d.setDomDemand?.(domWanted);
+    if (d.kind !== 'repl' || !this.streamTabId) return;
 
     // A paused pull driver gets no further frames to trigger an ACK-window or socket check.
-    const wait = Math.min(...viewers.map((s) => s.pump.capacityRetryMs(now)));
-    this.demandTimer = setTimeout(() => this.refreshDemand(), wait).unref();
+    const waits = [...(wanted ? [] : viewers.map((s) => s.pump.capacityRetryMs(now))), ...(domWanted ? [] : domViewers.map((s) => s.domPump.capacityRetryMs(now)))];
+    if (!waits.length) return;
+    this.demandTimer = setTimeout(() => this.refreshDemand(), Math.min(...waits)).unref();
   }
 
   private toCss(nx: number, ny: number): { x: number; y: number } {
@@ -1238,6 +1441,11 @@ export class Hub {
     return this.driver;
   }
 }
+
+/** Gets pictures (any codec). */
+const frameViewer = (s: ClientSession) => s.viewing && s.mode !== 'dom';
+/** Gets the DOM mirror (HTML mode) and has not been told it is unavailable. */
+const domViewer = (s: ClientSession) => s.viewing && s.mode === 'dom' && !s.domBlocked;
 
 const agentStateKey = (s: { runningSessionIds: string[]; activeRunIds: string[]; pendingApprovals?: unknown[] }) =>
   JSON.stringify([s.runningSessionIds, s.activeRunIds, s.pendingApprovals ?? []]);

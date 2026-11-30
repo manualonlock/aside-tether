@@ -1,4 +1,4 @@
-import type { AgentEvent, AgentSessionSummary, DialogInfo, DriverKind, PageState, ScreenshotViewport, TabInfo, VideoCodec, Viewport } from '@aside-tether/protocol';
+import type { AgentEvent, AgentSessionSummary, DialogInfo, DriverKind, PageState, ScreenshotViewport, TabInfo, VideoCodec, ViewMode, Viewport } from '@aside-tether/protocol';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'preact/hooks';
 import { BridgeConnection, connMessage, unauthorizedMessage, type ConnState } from './net/connection.ts';
 import { appendAgentEvent, applyAgentState, approvalBanner, approvalKey, type RunState } from './state/agent-events.ts';
@@ -7,7 +7,7 @@ import { caughtUp, noSwitch, passingThrough, sessionProfilePlan, switchTo, type 
 import { BookmarkMemory, type TabSheetMode } from './state/bookmarks.ts';
 import { agentTab } from './state/tab-sheet.ts';
 import { tokenFromHash } from './state/token.ts';
-import { fpsOverlay, loadDisplay, loadSharpness, loadShowFps, saveDisplay, saveSharpness, saveShowFps, streamDpr, streamStats, videoSetting, type Display, type Sharpness } from './state/settings.ts';
+import { fpsOverlay, loadDisplay, loadSharpness, loadShowFps, loadView, saveDisplay, saveSharpness, saveShowFps, saveView, streamDpr, streamStats, videoSetting, viewMode, viewSetting, type Display, type Sharpness, type ViewPref } from './state/settings.ts';
 import { chooseCodec, chooseTransport, deviceDecodesH264, deviceDoesRtc, effectiveCodec, h264Offered, loadVideoPref, noStats, rtcOffered, saveVideoPref, startCodec, statsLine, type Transport, type VideoPref, type VideoStats } from './state/video.ts';
 import { afterActivate, applied, asking, autoStart, bump, choose, failed, initialView, profileSeen, reduceDialogs, retryAfterClose, sessionAnchor, startFor, started, stopped, switchRefused, unasked, type StartKind, type ViewIntent } from './state/view.ts';
 import { ChatSheet } from './ui/ChatSheet.tsx';
@@ -17,6 +17,7 @@ import { ScreenshotOverlay } from './ui/ScreenshotOverlay.tsx';
 import { SettingsSheet } from './ui/SettingsSheet.tsx';
 import { TabSheet } from './ui/TabSheet.tsx';
 import { TopBar } from './ui/TopBar.tsx';
+import { DomView } from './domview/DomView.tsx';
 import { FrameCanvas } from './viewport/FrameCanvas.tsx';
 import { KeyboardProxy } from './viewport/KeyboardProxy.tsx';
 
@@ -62,7 +63,7 @@ export function App() {
 function Remote({ token, onUnauthorized }: { token: string; onUnauthorized: (reason: string) => void }) {
   const conn = useMemo(() => new BridgeConnection(token), [token]);
   const [conState, setConState] = useState<ConnState>('connecting');
-  const [driver, setDriver] = useState<{ kind: DriverKind | null; status: string; detail?: string; touch: boolean; profileId: string | null; codecs?: VideoCodec[]; rtc?: boolean }>({
+  const [driver, setDriver] = useState<{ kind: DriverKind | null; status: string; detail?: string; touch: boolean; profileId: string | null; codecs?: VideoCodec[]; rtc?: boolean; dom?: boolean }>({
     kind: null,
     status: 'connecting',
     touch: false,
@@ -126,6 +127,16 @@ function Remote({ token, onUnauthorized }: { token: string; onUnauthorized: (rea
   const [display, setDisplay] = useState(loadDisplay);
   const displayRef = useRef(display);
   displayRef.current = display;
+  // HTML mode (M16): Picture or HTML. A tab the bridge cannot mirror shows pictures; the choice stays.
+  const [viewPref, setViewPref] = useState<ViewPref>(loadView);
+  const [htmlBlocked, setHtmlBlocked] = useState<string | null>(null);
+  const streamTabRef = useRef(streamTab);
+  streamTabRef.current = streamTab;
+  const mode = viewMode(viewPref, driver.dom, display, htmlBlocked !== null && htmlBlocked === (streamTab ?? ''));
+  const modeRef = useRef<ViewMode>(mode);
+  modeRef.current = mode;
+  /** What the bridge sends this socket now (a new socket starts with pictures). */
+  const bridgeMode = useRef<ViewMode>('frames');
   // Tab switch in progress: the old picture is cleared and an overlay waits for the first frame.
   const [switching, setSwitching] = useState<{ tabId: string; streamId: number | null } | null>(null);
   const [kbd, setKbd] = useState(false);
@@ -171,6 +182,28 @@ function Remote({ token, onUnauthorized }: { token: string; onUnauthorized: (rea
     displayRef.current = v;
     // Phone: the bridge resizes the tab to the stage. Desktop: it gives the tab its laptop size back.
     if (conn.state === 'open' && stageRef.current) conn.send({ t: 'view.resize', viewport: viewport() });
+  };
+
+  const chooseView = (v: ViewPref) => {
+    saveView(v);
+    setViewPref(v);
+    setHtmlBlocked(null);
+  };
+
+  /** Tell the bridge when this socket's mode differs from the one wanted (setting, fallback, reconnect). */
+  const syncMode = () => {
+    if (conn.state !== 'open') return;
+    const want = modeRef.current;
+    if (bridgeMode.current === want || (want === 'dom' && !conn.capabilities?.dom)) return;
+    bridgeMode.current = want;
+    conn.request('view.mode', { mode: want }).catch((e: Error) => {
+      if (conn.state !== 'open') return; // a new socket starts over with view.start
+      bridgeMode.current = 'frames';
+      if (want === 'dom') {
+        setHtmlBlocked(streamTabRef.current ?? '');
+        notify(`HTML mode is not available (${e.message}). Showing pictures.`);
+      }
+    });
   };
 
   // H.264 did not work on this phone: back to JPEG (the picture on screen stays until JPEG paints).
@@ -237,10 +270,13 @@ function Remote({ token, onUnauthorized }: { token: string; onUnauthorized: (rea
       try {
         setView(asking(view.current, gen));
         // Not sent at all once the user chose something else (a New tab that opened too late).
-        const result = await startFor((t, p) => conn.request(t, p), () => view.current.gen, gen, tabId, viewport, kind, startCodec(codecRef.current, conn.capabilities?.codecs));
+        const startMode = conn.capabilities?.dom ? modeRef.current : undefined;
+        const result = await startFor((t, p) => conn.request(t, p), () => view.current.gen, gen, tabId, viewport, kind, startCodec(codecRef.current, conn.capabilities?.codecs), startMode);
         if (result === null) return; // the user chose something else meanwhile
         if (result.codec) bridgeCodec.current = result.codec;
+        if (result.mode) bridgeMode.current = result.mode;
         syncCodec(); // the setting changed while the start was on its way
+        syncMode();
         if (result.showJoinedTabNotice) notify('Another device is using the browser. Showing its tab.');
         setView(applied(view.current, gen, result.tabId, profileRef.current));
         setStreamTab(result.tabId);
@@ -264,6 +300,7 @@ function Remote({ token, onUnauthorized }: { token: string; onUnauthorized: (rea
         if (s === 'open') {
           firstState.current = true;
           bridgeCodec.current = 'jpeg';
+          bridgeMode.current = 'frames';
           setDialogs((d) => reduceDialogs(d, { type: 'connected' }));
         } else setView(stopped(view.current));
         if (s === 'unauthorized') onUnauthorized(conn.closeReason);
@@ -279,7 +316,7 @@ function Remote({ token, onUnauthorized }: { token: string; onUnauthorized: (rea
         driverReady.current = m.status === 'ready';
         setView(seen.view);
         if (seen.effect !== 'none') askPick(seen.effect);
-        setDriver({ kind: m.driver, status: m.status, detail: m.detail, touch: m.capabilities.touch, profileId: m.profileId, codecs: m.capabilities.codecs, rtc: m.capabilities.rtc });
+        setDriver({ kind: m.driver, status: m.status, detail: m.detail, touch: m.capabilities.touch, profileId: m.profileId, codecs: m.capabilities.codecs, rtc: m.capabilities.rtc, dom: m.capabilities.dom });
       }),
       conn.on('tabs.state', (m) => setTabs(m.tabs)),
       conn.on('page.state', (m) => setPage(m.page)),
@@ -305,6 +342,13 @@ function Remote({ token, onUnauthorized }: { token: string; onUnauthorized: (rea
       conn.on('agent.event', (m) => setEvents((eventsRef.current = appendAgentEvent(eventsRef.current, m.event)))),
       conn.on('agent.state', (m) => setRunState((runStateRef.current = applyAgentState(runStateRef.current, eventsRef.current, m, Date.now())))),
       conn.on('error', (m) => notify(m.error.message)),
+      conn.on('dom.state', (m) => {
+        if (m.status !== 'unavailable') return;
+        // This tab cannot be mirrored: pictures for it (the bridge already stopped its takes).
+        setHtmlBlocked(streamTabRef.current ?? '');
+        const why = m.reason === 'too_large' ? 'the page is too large' : m.reason === 'churn' ? 'the page changes too fast' : 'the page does not answer';
+        notify(`HTML mode can't show this tab (${why}). Showing pictures.`);
+      }),
       // Only input that reached the page counts for "Hand back" (not a bare tap or the keyboard
       // opening and closing). Throttled: a drag or scroll does not re-render on every message.
       conn.onInput(() => {
@@ -330,6 +374,12 @@ function Remote({ token, onUnauthorized }: { token: string; onUnauthorized: (rea
   useEffect(() => {
     if (conState === 'open') syncCodec();
   }, [codec, conState]);
+
+  // The wanted mode changed (View setting, Display, a tab that cannot be mirrored): this socket only.
+  // Runs after the DomView/FrameCanvas swap, so the new view is listening when view.started comes.
+  useEffect(() => {
+    if (conState === 'open') syncMode();
+  }, [mode, conState]);
 
   // (Re)start the stream whenever we are connected and the browser driver is ready.
   useEffect(() => {
@@ -503,16 +553,28 @@ function Remote({ token, onUnauthorized }: { token: string; onUnauthorized: (rea
         onSwitchTab={activateTab}
       />
       <div class="stage" ref={stageRef}>
-        <FrameCanvas
-          conn={conn}
-          touch={driver.touch}
-          codec={codec}
-          onVideoError={videoFailed}
-          rtc={rtcOn}
-          onRtcClosed={rtcClosed}
-          onStats={setStats}
-          onFirstFrame={(id) => setSwitching((w) => (w && (w.streamId === null || id === w.streamId) ? null : w))}
-        />
+        {mode === 'dom' ? (
+          <DomView
+            conn={conn}
+            onStats={setStats}
+            onFirstFrame={(id) => setSwitching((w) => (w && (w.streamId === null || id === w.streamId) ? null : w))}
+            onShowPicture={() => {
+              chooseView('picture');
+              notify('Showing pictures. Switch back in Menu → View.');
+            }}
+          />
+        ) : (
+          <FrameCanvas
+            conn={conn}
+            touch={driver.touch}
+            codec={codec}
+            onVideoError={videoFailed}
+            rtc={rtcOn}
+            onRtcClosed={rtcClosed}
+            onStats={setStats}
+            onFirstFrame={(id) => setSwitching((w) => (w && (w.streamId === null || id === w.streamId) ? null : w))}
+          />
+        )}
         {overlayStats && (
           <div class="fps-overlay" aria-hidden="true">
             {overlayStats}
@@ -598,6 +660,8 @@ function Remote({ token, onUnauthorized }: { token: string; onUnauthorized: (rea
           onSharpness={chooseSharpness}
           display={display}
           onDisplay={chooseDisplay}
+          view={viewSetting(viewPref, driver.dom, display)}
+          onView={chooseView}
           onDismiss={() => setShowSettings(false)}
         />
       )}

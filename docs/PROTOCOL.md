@@ -3,7 +3,7 @@
 There is one WebSocket at `wss://<laptop>.<tailnet>.ts.net/ws` with compression off. Types live in `packages/protocol` and are the source of truth. This document explains them.
 
 - **Text frames** carry JSON objects with a `t` discriminator.
-- **Binary frames** (bridge to phone only) carry video: a 24-byte header followed by the image bytes (or one H.264 access unit).
+- **Binary frames** (bridge to phone only) carry video: a 24-byte header followed by the image bytes (or one H.264 access unit). In HTML mode (M16) they carry DOM batches instead, with the same header.
 
 ## 1. Session lifecycle
 
@@ -36,8 +36,8 @@ Little-endian.
 
 | Offset | Type | Field | Notes |
 |---:|---|---|---|
-| 0 | u8 | `kind` | `1` = video frame |
-| 1 | u8 | `codec` | `1` jpeg, `2` webp, `3` png, `4` h264 |
+| 0 | u8 | `kind` | `1` video frame, `2` DOM snapshot, `3` DOM patch |
+| 1 | u8 | `codec` | `1` jpeg, `2` webp, `3` png, `4` h264; `0` for DOM kinds |
 | 2 | u16 | `streamId` | Changes on every `view.start`, tab switch or resize. Drop frames from older streams. |
 | 4 | u32 | `seq` | Per-stream counter, echoed in `frame.ack` |
 | 8 | u16 | `viewportWidth` | Remote CSS viewport the frame shows |
@@ -51,17 +51,22 @@ Little-endian.
 
 **Flow control.** The bridge keeps at most 2 unacked frames per socket (3 for a socket on H.264, whose frames are much smaller). While the window is full, only the newest frame is kept and older ones are dropped. `frame.ack {streamId, seq}` acknowledges every seq up to and including `seq`. Send it after the frame is painted.
 
+**HTML mode (M16)** (`capabilities.dom`; bridge started with `--dom`, REPL driver only). A socket in mode `dom` receives no pictures. It receives DOM batches: the payload is `gzip(JSON)` of a `DomSnapshot` (kind `2`, `KeyFrame` flag set, the whole document) or a `DomPatch` (kind `3`, `{doc, ops}`, applies on top of the batch just before it). `seq` counts every batch of the stream; `viewportWidth`/`viewportHeight` are the tab viewport the mirror must be laid out at. Batches are keyed like H.264: at most 4 unacked per socket, and a patch that does not fit drops the chain until the next snapshot (the bridge asks for one at once, at most once a second). Ack with `dom.ack {streamId, seq}` after applying. A patch whose `doc` is not the snapshot's, or whose seq is not the last one + 1, means the chain is broken: send `view.mode {mode:'dom'}` to get a fresh snapshot.
+
+Node shapes (`DomNode`, `DomSnapshot`, `DomOp`, `DomPatch` in `packages/protocol`): `{i, n, a?, v?, c?, box?, p?}`, where `n` is the tag (`svg:`/`math:` prefix for those namespaces), `#t` for text, or `#shadow` for an open shadow root (the first entry of its host's `c`). `box: [w, h]` replaces canvas, video, audio, iframe, object and embed with a placeholder. Ops: `kids` (the parent's children are now exactly `ids`; `add` holds subtrees the phone does not have yet), `attr`, `text`, `css` (a `style` element or a `#shadow`'s adopted CSS), `styles` (the document's adopted stylesheets) and `scroll` (`i: 0` = window). Scripts, `on*` attributes, `<noscript>`, hidden inputs and password values are never sent, and every URL is a `/res/…` capability URL (§7), a `data:` URL or a `#fragment`. The phone still sanitises everything and renders it in a `sandbox="allow-same-origin"` frame without scripts and with a deny-by-default CSP.
+
 ## 3. Requests (phone to bridge, answered by `result`)
 
 Every request has a string `id` and gets exactly one `{t:'result', id, ok:true, data}` or `{t:'result', id, ok:false, error:{code, message}}` back.
 
 | `t` | Params | `data` |
 |---|---|---|
-| `view.start` | `{tabId?, viewport:{width,height,dpr,mobile}, quality?, maxFps?, join?, codec?}` | `{streamId, tabId, joined?, codec?}`. `codec` (`'jpeg'`\|`'h264'`) is what this socket receives; missing keeps the socket's current codec (`jpeg` on a new socket). `h264` on a bridge without it falls back to `jpeg`; the reply has `codec` when the request did. With `tabId` exactly that tab is streamed; if it is gone the request fails with `not_found` and no other tab is attached. Without `tabId` the laptop's active tab is streamed: the client does that only while it has no remembered tab (first pairing without `?tab=`, right after a profile switch). `join: true` marks an automatic start (reconnect, wake, driver ready, retry): while another device views a stream, this one joins it unchanged (same tab and viewport, nothing re-attached) and the reply is `joined: true` with that stream's `tabId`. Without `join` (a tab the user chose) the shared stream moves for every viewer. The viewport belongs to the device that last started the stream without `join`; when it stops viewing or disconnects, a remaining viewer's last reported size takes over. |
+| `view.start` | `{tabId?, viewport:{width,height,dpr,mobile}, quality?, maxFps?, join?, codec?, mode?}` | `{streamId, tabId, joined?, codec?, mode?}`. `mode` (`'frames'`\|`'dom'`) picks pictures or the DOM mirror (missing: the socket's current mode, `frames` on a new socket); `dom` without `capabilities.dom` falls back to `frames`, and the reply has `mode` when the request did. `codec` (`'jpeg'`\|`'h264'`) is what this socket receives; missing keeps the socket's current codec (`jpeg` on a new socket). `h264` on a bridge without it falls back to `jpeg`; the reply has `codec` when the request did. With `tabId` exactly that tab is streamed; if it is gone the request fails with `not_found` and no other tab is attached. Without `tabId` the laptop's active tab is streamed: the client does that only while it has no remembered tab (first pairing without `?tab=`, right after a profile switch). `join: true` marks an automatic start (reconnect, wake, driver ready, retry): while another device views a stream, this one joins it unchanged (same tab and viewport, nothing re-attached) and the reply is `joined: true` with that stream's `tabId`. Without `join` (a tab the user chose) the shared stream moves for every viewer. The viewport belongs to the device that last started the stream without `join`; when it stops viewing or disconnects, a remaining viewer's last reported size takes over. |
 | `rtc.start` | `{}` | `{pcId, sdp}` (`capabilities.rtc`). Needs a viewing socket with codec `h264`. The bridge offers a send-only H.264 video track on its tailnet IPv4 only, with no STUN. H.264 over the WebSocket continues until `rtc.state live`. A second `rtc.start` replaces the peer; at most 4 per bridge. |
 | `rtc.answer` | `{pcId, sdp}` | `{}`. The answer's candidates are ignored: the bridge never dials the phone, it answers the phone's own checks (peer-reflexive). Not connected 6 s later: `rtc.state closed`. |
 | `rtc.stop` | `{pcId?}` | `{}`. Closes the peer; H.264 over the WebSocket resumes from a keyframe. |
 | `view.codec` | `{codec:'jpeg'\|'h264'}` | `{streamId, codec}`. Switches this socket only: the shared stream keeps its `streamId`, tab and viewport, no `view.started` is sent, and the other viewers are unaffected. The next frames carry the new codec byte (H.264 starts with a `KeyFrame`; back to JPEG, the latest frame is sent at once). `h264` without bridge support fails with `unsupported`. |
+| `view.mode` | `{mode:'frames'\|'dom'}` | `{streamId, mode}`. Switches this socket only. A viewing socket gets `view.started` again (same `streamId`), then the latest picture or a `DomSnapshot`. `dom` on a socket that mirrors already asks for a fresh snapshot. `dom` without `capabilities.dom` fails with `unsupported`. |
 | `nav` | `{action:'back'\|'forward'\|'reload'\|'stop'\|'goto', url?}` | `PageState \| null` |
 | `bookmarks.list` | `{profileId?}` | `{profileId \| null, roots: BookmarkNode[]}`. Read-only: the bridge reads the profile's Chromium `Bookmarks` file and never adds, edits or removes a bookmark. Without `profileId`, the streamed profile (CDP: the last used one, `profileId: null`). `roots` are Chromium's non-empty root folders ("Bookmarks bar", "Other bookmarks", "Mobile bookmarks"); a node is `{id, title, url}` (a link) or `{id, title, children}` (a folder). Only `http(s)`/`file` links are listed, empty folders are dropped, and an unknown profile or unreadable file gives `roots: []`. |
 | `tabs.list` | `{}` | `TabInfo[]` |
@@ -89,6 +94,7 @@ Error codes: `bad_request`, `unauthorized`, `not_found`, `unsupported`, `driver_
 | `view.resize` | `viewport` | Debounced 300 ms on the client. Starts a new `streamId`. Applied only from the device that owns the viewport; another viewer's size is kept for when the viewport is handed to it. |
 | `view.stop` | | Sent when the app goes to the background |
 | `frame.ack` | `streamId, seq` | |
+| `dom.ack` | `streamId, seq` | HTML mode: after a DOM batch was applied; cumulative |
 | `input.touch` | `streamId, phase:'start'\|'move'\|'end'\|'cancel', points:[{id,x,y}]` | x and y are **normalised 0..1 to the painted frame**. Moves are throttled to 33 ms. |
 | `input.scroll` | `streamId, x, y, dx, dy` | dx and dy are fractions of the frame size. Coalesced every 50 ms. |
 | `input.text` | `streamId?, text` | Committed IME text (Cyrillic, emoji), up to 10 KB |
@@ -114,6 +120,7 @@ When `capabilities.touch` is `false` (REPL driver), the client sends a tap as `s
 | `agent.event` | `event: {runId, sessionId?, seq, ts, kind:'started'\|'session'\|'log'\|'answer'\|'done'\|'error', text?, exitCode?, stopped?, meta?}`. On `started`, `text` is the prompt as the user typed it and `meta` holds the run options. On `done`, `stopped: true` marks a user-stopped or interrupted run. |
 | `agent.state` | `runningSessionIds: string[], activeRunIds: string[]`. `runningSessionIds` is the union of Aside sessions with `status = 'running'` and live runs in this bridge that already have a `sessionId`; `activeRunIds` are run ids whose CLI child is alive in this bridge. Sent in the connect snapshot (after replayed `agent.event`s) and whenever either set changes. |
 | `error` | `error: {code, message}` (not fatal) |
+| `dom.state` | `streamId, status:'live'\|'unavailable', reason?:'too_large'\|'churn'\|'timeout'`. HTML mode. `live`: the first snapshot of this stream follows. `unavailable`: this tab cannot be mirrored (a snapshot over 512 KiB gzip, patches over 128 KiB three times in 10 s, or three takes in a row that timed out); the bridge stops its DOM batches for the socket, and the phone switches to pictures with `view.mode {mode:'frames'}`. |
 | `rtc.ice` | `pcId, candidate: {candidate, sdpMid?, sdpMLineIndex?}`: a bridge candidate found after the offer. There is no message the other way. |
 | `rtc.state` | `pcId, state:'live'\|'closed', reason?`. `live`: video goes over the track only (no binary frames for this socket). `closed`: back on the WebSocket, from a keyframe; sent for failures, timeouts, `view.stop`, a codec change and socket close. |
 | `rtc.stream` | `pcId, streamId, rtpTs, captureTs`: sent before the first track frame of each stream. Frames whose `rtpTimestamp` (from `requestVideoFrameCallback`, 32-bit wrap) is at or after `rtpTs` belong to `streamId`; the client gates input on it like the frame header's `streamId`. `captureTs` is the capture time of the frame at `rtpTs`; the clock runs at 90 kHz. |
@@ -124,6 +131,12 @@ The REPL driver reports `capabilities.dialogs: false` because Aside handles page
 
 `GET /media/<sessionId>/<tmp|artifacts>/<file>` with the header `Authorization: Bearer <token>`. The token goes in the header, never in the URL. The bridge serves only files inside that session's folders whose first bytes show they are PNG, JPEG, WebP or GIF, up to 15 MB. Anything else returns 401 or 404. The client turns the response into a `blob:` URL. Answers that embed `![alt](/…/sessions/<date>_<id>/tmp/x.png)` render those images inline through the same route.
 
-## 7. Versioning
+## 7. Mirror resources over HTTP (HTML mode)
 
-`PROTOCOL_VERSION` is increased for any breaking change. New optional fields and new message types are allowed within the same version. Unknown `t` values must be ignored. The `rtc.*` messages (bridge started with `--rtc`) were added within v1.
+`GET /res/<runKey>/<id>`: an image, font or stylesheet of the mirrored page. The bridge mints these paths when it rewrites a DOM batch: every absolute URL (attributes, `srcset`, CSS `url()` and `@import`, resolved against the document or the stylesheet) is registered and replaced. Only registered ids are served, so this is not an open proxy. The `runKey` is random per bridge run and only ever sent to authenticated sockets; it replaces the Bearer token, which an `<img>` cannot send. Tailnet identity (`Tailscale-User-Login` allowlist, Origin) is still checked.
+
+The bridge fetches with Node first (the page's Referer, http(s) only, private, loopback, link-local and tailnet addresses refused when connecting and after every redirect, at most 6 at a time per host). After a 401, 403, 429 or a redirect to a login page it asks the browser's own `fetch()` (the profile's cookies). Only images, fonts and CSS are served (generic types are sniffed); stylesheets are rewritten against their own URL. Responses carry `Content-Security-Policy: sandbox` and `X-Content-Type-Options: nosniff`. Unknown or forgotten ids and wrong keys answer 404, refused destinations 403, other types 415 and upstream failures 502.
+
+## 8. Versioning
+
+`PROTOCOL_VERSION` is increased for any breaking change. New optional fields and new message types are allowed within the same version. Unknown `t` values must be ignored, and so must binary frames of an unknown `kind`. The `rtc.*` messages (bridge started with `--rtc`) and HTML mode (`view.mode`, `dom.*`, binary kinds 2 and 3, `/res`; bridge started with `--dom`) were added within v1.

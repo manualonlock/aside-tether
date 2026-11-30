@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 import { EventEmitter } from 'node:events';
 import { appendFileSync, existsSync, readFileSync, unlinkSync, writeFileSync } from 'node:fs';
+import { randomBytes } from 'node:crypto';
 import { createInterface } from 'node:readline';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { createContext, runInContext, runInNewContext } from 'node:vm';
@@ -10,6 +11,7 @@ if (process.argv[2] === 'host') {
   writeFileSync(1, readFileSync(new URL('./profiles.json', import.meta.url)));
   process.exit(0);
 }
+let docSeq = 0;
 const profile = process.argv[4];
 if (profile) trace('mcp ' + profile);
 const control = new URL('./control', import.meta.url);
@@ -21,7 +23,38 @@ const tabs = ['a', 'b'].map((targetId) => ({
   active: targetId === 'a',
   // 'a' is a fresh tab (one history entry); 'b' sits on the second of three same-origin entries.
   history: targetId === 'a' ? { length: 1, index: 0 } : { length: 3, index: 1 },
+  // HTML mode: the page's DOM helper state (dom-helper.ts), scripted. It lives in the page, so it
+  // survives a REPL reset; a navigation starts a new document.
+  dom: newDocument(),
 }));
+
+function newDocument(big = false) {
+  return { doc: ++docSeq, rev: 0, fresh: true, pending: 0, changes: 0, big };
+}
+
+/** What tetherDomTake would answer for this tab (see dom-helper.ts for the shapes). */
+function domTake(tab, arg) {
+  const d = tab.dom;
+  if (arg?.snap || arg?.ack !== d.rev || d.fresh) {
+    d.fresh = false;
+    d.pending = 0;
+    d.rev++;
+    trace(`dom snap ${tab.targetId} doc ${d.doc} rev ${d.rev}`);
+    const body = [{ i: 4, n: '#t', v: `hello ${tab.targetId}` }, { i: 5, n: 'img', a: { src: '/logo.png', srcset: 'logo-2x.png 2x' } }];
+    // Incompressible text: far over the 512 KiB gzip cap for a snapshot.
+    if (d.big) body.push({ i: 6, n: '#t', v: randomBytes(900 * 1024).toString('base64') });
+    const root = { i: 1, n: 'html', c: [{ i: 2, n: 'head', c: [{ i: 7, n: 'link', a: { rel: 'stylesheet', href: 'https://cdn.test/site.css' } }] }, { i: 3, n: 'body', c: body }] };
+    return JSON.stringify({ k: 'snap', doc: d.doc, rev: d.rev, url: tab.url, base: tab.url + '/', root, styles: [], scroll: { x: 0, y: 0 } });
+  }
+  if (d.pending) {
+    d.pending = 0;
+    d.rev++;
+    trace(`dom patch ${tab.targetId} doc ${d.doc} rev ${d.rev}`);
+    return JSON.stringify({ k: 'patch', doc: d.doc, rev: d.rev, ops: [{ o: 'text', i: 4, v: `changed ${++d.changes}` }] });
+  }
+  trace(`dom none ${tab.targetId}`);
+  return JSON.stringify({ k: 'none', doc: d.doc, rev: d.rev });
+}
 let output = [];
 let context = newIsolate();
 let broken = false;
@@ -72,7 +105,12 @@ function newIsolate() {
       trace('picture ' + this.targetId);
       return Buffer.from(`${this.targetId} ${size}`);
     },
-    async evaluate(fn) {
+    async evaluate(fn, arg) {
+      if (typeof fn === 'function' && String(fn).includes('__tetherDom')) {
+        if (tab.hang || tab.domHang) return new Promise(() => {});
+        if (this.pending) throw new Error('page.evaluate timed out');
+        return domTake(tab, arg);
+      }
       if (String(fn).includes('navigation')) trace('history ' + this.targetId);
       if (tab.hang) return new Promise(() => {});
       if (this.pending) throw new Error('page.evaluate timed out');
@@ -83,6 +121,8 @@ function newIsolate() {
       // Unemulated, the page is the laptop window's content area (1520x1008).
       return runInNewContext(`(${fn})()`, { history: { length }, navigation, window: {}, innerWidth: this.size?.width ?? 1520, innerHeight: this.size?.height ?? 1008 });
     },
+    keyboard: { press: async (key) => trace('key ' + key), insertText: async (text) => trace('text ' + text) },
+    mouse: { move: async () => {}, down: async () => {}, up: async () => {}, wheel: async () => trace('wheel') },
     async reload() {
       trace('reload ' + this.targetId);
       if (this.pending) throw new Error('page.reload timed out');
@@ -145,6 +185,12 @@ for await (const line of createInterface({ input: process.stdin })) {
       // The streamed tab moves to another document and history reads fail there.
       if (command === 'navigate-eval-fails') Object.assign(current, { url: current.url + '/next', evalFails: true });
       if (command === 'hang') current.hang = true;
+      // HTML mode: the streamed page changes, loads another document, loads a document too big to
+      // mirror, or stops answering DOM takes.
+      if (command === 'dom-mutate') current.dom.pending++;
+      if (command === 'dom-navigate') current.dom = newDocument();
+      if (command === 'dom-big') current.dom = newDocument(true);
+      if (command === 'dom-hang') current.domHang = true;
     }
     output = [];
     try {

@@ -1,12 +1,15 @@
 import { EventEmitter } from 'node:events';
-import { Codec, type Capabilities, type DialogInfo, type NavAction, type PageState, type TabInfo, type Viewport } from '@aside-tether/protocol';
+import { Codec, type Capabilities, type DialogInfo, type DomNode, type DomOp, type NavAction, type PageState, type TabInfo, type Viewport } from '@aside-tether/protocol';
 import type { CastFrame, CdpFrames } from './cdp-frames.ts';
-import { KEY_CODES, clipToCssRect, normalizeUrl, pngDimensions, type BrowserDriver, type CapturedScreenshot, type DriverEvents, type DriverInput, type ScreenshotOptions, type StreamOptions } from './driver.ts';
+import { tetherDomTake } from './dom-helper.ts';
+import { KEY_CODES, clipToCssRect, normalizeUrl, pngDimensions, type BrowserDriver, type BrowserResource, type CapturedScreenshot, type DriverEvents, type DriverInput, type RawDom, type ScreenshotOptions, type StreamOptions } from './driver.ts';
 import { McpStdioClient } from './mcp-stdio.ts';
 import { needsMobileUa } from './mobile-ua.ts';
 import { loadSitePatches, matchSitePatch } from './site-patches.ts';
 
 const MARK = '@@TETHER@@';
+/** HTML mode: the DOM take's line in the frame call's output (not a MARK line: those are positional). */
+const DOM_MARK = '@@TETHER-DOM@@';
 const HELPER_MISSING = /^(?:MCP error:\s*)?(?:Error:\s*)?(?:ReferenceError:\s*)?['"`]?__tether['"`]?\s+is not defined\b/im;
 const TAB_POLL_MS = 3000;
 /**
@@ -37,6 +40,19 @@ const KEEPALIVE_SHOT_MS = 1000;
  * restarted, at most this often. Chromium can stop casting a tab after it navigates.
  */
 const REARM_CAST_MS = 2000;
+/**
+ * HTML mode pacing (start to start): a page that changes is taken every 120 ms, one that stayed the
+ * same for five takes every 400 ms, and input makes the next take run at once.
+ */
+const DOM_BUSY_MS = 120;
+const DOM_IDLE_MS = 400;
+const DOM_IDLE_AFTER = 5;
+/** A take that does not answer in this time is given up (the page may still be busy with it). */
+const DOM_TAKE_MS = 4000;
+/** Takes that timed out in a row before the hub is told the page cannot be mirrored. */
+const DOM_FAIL_AFTER = 3;
+/** Largest resource the browser fetches for /res. */
+const MAX_RESOURCE_BYTES = 8 * 1024 * 1024;
 
 /** What `__tether.pageState()` reports; history flags are missing when unknown (Back/Forward stay enabled). */
 type ReplPageState = { url: string; title: string; canGoBack?: boolean; canGoForward?: boolean };
@@ -204,6 +220,21 @@ __tether.refreshPatch = async (pg) => {
   __tether.patchStale.delete(pg);
   await __tether.applyPatch(pg);
 };
+// HTML mode (dom-helper.ts): the in-page helper keeps its state per document, so a new document
+// starts over with a snapshot by itself. A take that does not answer in time is given up, never
+// waited for (a dialog opening during it would hang evaluate()).
+__tether.domHelper = ${tetherDomTake.toString()};
+__tether.domTake = async (pg, arg, ms) => {
+  if (__tether.hasDialog(pg)) return undefined;
+  let timer;
+  try {
+    const bound = new Promise((resolve) => { timer = setTimeout(() => resolve('{"k":"err","why":"timeout"}'), ms); });
+    const take = pg.evaluate(__tether.domHelper, arg).then(
+      (r) => typeof r === 'string' ? r : '{"k":"err","why":"no result"}',
+      (e) => JSON.stringify({ k: 'err', why: String(e?.message ?? e).slice(0, 200) }));
+    return await Promise.race([take, bound]);
+  } finally { clearTimeout(timer); }
+};
 'ready'
 `;
 
@@ -251,14 +282,28 @@ export class ReplDriver extends EventEmitter<DriverEvents> implements BrowserDri
   /** URL the screencast was last (re)started for. */
   private castUrl: string | null = null;
 
-  constructor(opts: { asideBin: string; profile: string | null; maxFps: number; frames?: CdpFrames | null; sitePatchesDir?: string | null }) {
+  /** HTML mode: DOM viewers want takes; `domAck` is the helper rev the last take returned (-1: none, so a snapshot). */
+  private domDemand = false;
+  private domAck = -1;
+  private domSnapWanted = false;
+  private domIdle = 0;
+  private domNextAt = 0;
+  private domTimeouts = 0;
+  /** Times the REPL helper had to be installed again; a take that straddles one is not trusted. */
+  private helperRestarts = 0;
+  private domTakeMs: number;
+  /** Wakes the frame loop from its pause (DOM demand, a snapshot request, input). */
+  private wakeLoop: (() => void) | null = null;
+
+  constructor(opts: { asideBin: string; profile: string | null; maxFps: number; frames?: CdpFrames | null; sitePatchesDir?: string | null; dom?: boolean; domTakeMs?: number }) {
     super();
+    this.domTakeMs = opts.domTakeMs ?? DOM_TAKE_MS;
     this.sitePatchesDir = opts.sitePatchesDir ?? null;
     this.bin = opts.asideBin;
     this.profile = opts.profile;
     this.frames = opts.frames ?? null;
     // Screenshots top out at ~15 fps; a screencast goes as fast as the page paints.
-    this.capabilities = { driver: 'repl', touch: false, dialogs: false, mobileEmulation: false, maxFps: Math.min(opts.maxFps, this.frames ? 60 : 15), agent: true };
+    this.capabilities = { driver: 'repl', touch: false, dialogs: false, mobileEmulation: false, maxFps: Math.min(opts.maxFps, this.frames ? 60 : 15), agent: true, ...(opts.dom ? { dom: true } : {}) };
   }
 
   async connect(): Promise<void> {
@@ -287,6 +332,7 @@ export class ReplDriver extends EventEmitter<DriverEvents> implements BrowserDri
     this.mcp = null;
     this.stream = null;
     this.demand = false;
+    this.domDemand = false;
     this.offFrames?.();
     this.offFrames = null;
     void this.frames?.stop();
@@ -351,6 +397,7 @@ export class ReplDriver extends EventEmitter<DriverEvents> implements BrowserDri
     ));
     this.stream = { tabId: id, url: page.url, viewport: resolvedViewport(opts.viewport, vp), stage: { width: opts.viewport.width, height: opts.viewport.height }, quality: opts.quality, maxFps: Math.min(opts.maxFps, this.capabilities.maxFps) };
     this.mouseAt = null;
+    this.resetDom();
     this.followCast();
     // Show the new tab's address right away, before its first frame arrives.
     this.publishPage(toPageState(id, page));
@@ -428,6 +475,7 @@ export class ReplDriver extends EventEmitter<DriverEvents> implements BrowserDri
     ));
     if (viewport.desktop && this.stream === s) s.viewport = resolvedViewport(viewport, vp);
     this.followCast();
+    this.pokeDom();
   }
 
   async stopStream(): Promise<void> {
@@ -445,8 +493,64 @@ export class ReplDriver extends EventEmitter<DriverEvents> implements BrowserDri
     if (wanted) this.kickLoop();
   }
 
+  setDomDemand(wanted: boolean): void {
+    if (!this.capabilities.dom) return;
+    const was = this.domDemand;
+    this.domDemand = wanted;
+    if (wanted && !was) this.pokeDom();
+    if (wanted) this.kickLoop();
+  }
+
+  requestDomSnapshot(): void {
+    this.domSnapWanted = true;
+    this.pokeDom();
+  }
+
+  /** The next take runs now (input, a new size, a snapshot request) and the loop wakes for it. */
+  private pokeDom(): void {
+    this.domIdle = 0;
+    this.domNextAt = 0;
+    this.wakeLoop?.();
+  }
+
+  /** A new stream: whatever the helper has is not what the phones have. */
+  private resetDom(): void {
+    this.domAck = -1;
+    this.domTimeouts = 0;
+    this.pokeDom();
+  }
+
+  /** The browser's own fetch() (profile cookies, no CORS) for a resource Node could not get. Low lane. */
+  async fetchResource(url: string): Promise<BrowserResource | null> {
+    if (!this.mcp || !/^https?:\/\//i.test(url)) return null;
+    // No AbortController in the REPL: a timer bounds the wait instead (the request may finish later).
+    const code = `{
+      let timer;
+      try {
+        const r = await Promise.race([
+          fetch(${JSON.stringify(url)}, { credentials: 'include' }),
+          new Promise((_, reject) => { timer = setTimeout(() => reject(new Error('resource fetch timed out')), 15000); }),
+        ]);
+        const u8 = new Uint8Array(await r.arrayBuffer());
+        if (u8.length > ${MAX_RESOURCE_BYTES}) throw new Error('resource too large');
+        let b64;
+        if (typeof Buffer !== 'undefined') b64 = Buffer.from(u8).toString('base64');
+        else { let s = ''; for (let i = 0; i < u8.length; i += 0x8000) s += String.fromCharCode.apply(null, u8.subarray(i, i + 0x8000)); b64 = btoa(s); }
+        console.log('${MARK}' + JSON.stringify({ status: r.status, type: r.headers.get('content-type') || '', url: r.url || ${JSON.stringify(url)} }));
+        console.log('${MARK}' + b64);
+      } finally { clearTimeout(timer); }
+    }`;
+    const out = await this.queue.frame(() => this.exec(code, 'Fetch page resource', 20_000));
+    const parts = marked(out);
+    const meta = JSON.parse(parts[0] ?? 'null') as { status: number; type: string; url: string } | null;
+    if (!meta) return null;
+    return { ...meta, body: Buffer.from(parts[1] ?? '', 'base64') };
+  }
+
   async input(ev: DriverInput): Promise<void> {
     if (!this.stream) return;
+    // The page reacts to input: look at its DOM right after it rather than at the idle pace.
+    if (this.domDemand) this.pokeDom();
     if (await this.inputViaCdp(this.stream.tabId, ev)) return;
     switch (ev.type) {
       case 'touch': {
@@ -709,7 +813,7 @@ export class ReplDriver extends EventEmitter<DriverEvents> implements BrowserDri
   // -------------------------------------------------------------------------
 
   private kickLoop(): void {
-    if (this.loopRunning || !this.stream || !this.demand || !this.mcp) return;
+    if (this.loopRunning || !this.stream || !(this.demand || this.domDemand) || !this.mcp) return;
     this.loopRunning = true;
     void this.frameLoop().finally(() => {
       this.loopRunning = false;
@@ -718,9 +822,19 @@ export class ReplDriver extends EventEmitter<DriverEvents> implements BrowserDri
   }
 
   private async frameLoop(): Promise<void> {
-    while (this.stream && this.demand && this.mcp) {
+    while (this.stream && (this.demand || this.domDemand) && this.mcp) {
       const s = this.stream;
       const started = Date.now();
+      const frames = this.demand;
+      // HTML mode: a DOM take rides on this call when it is due. With only DOM demand there is no
+      // screenshot, and the loop waits for the next take (or a poke) instead of the frame rate.
+      const takeDom = this.domDemand && (this.domSnapWanted || started >= this.domNextAt);
+      if (!frames && !takeDom) {
+        await this.pause(this.domNextAt - started);
+        continue;
+      }
+      const domArg = takeDom ? { ack: this.domSnapWanted ? -1 : this.domAck, snap: this.domSnapWanted } : null;
+      if (takeDom) this.domSnapWanted = false;
       if (this.failed.stream !== s) this.failed = { stream: s, count: 0, told: false, reloaded: false };
       const failed = this.failed;
       // The size this capture is taken at, read when it runs: updateViewport replaces
@@ -731,8 +845,9 @@ export class ReplDriver extends EventEmitter<DriverEvents> implements BrowserDri
       // Chromium reports hidden (focus emulation did not take) is shot at the full rate instead.
       const cast = this.frames?.showing(s.tabId) ?? false;
       const castStuck = this.lastCastAt === 0 || (this.lastRearmAt > this.lastCastAt && started - this.lastRearmAt > KEEPALIVE_SHOT_MS);
-      const shoot = !cast || (castStuck && started - this.lastShotAt >= KEEPALIVE_SHOT_MS);
+      const shoot = frames && (!cast || (castStuck && started - this.lastShotAt >= KEEPALIVE_SHOT_MS));
       if (shoot) this.lastShotAt = started;
+      const restarts = this.helperRestarts;
       try {
         // One round trip returns the frame plus page state and pending dialogs.
         const out = await this.queue.frame(() => {
@@ -746,11 +861,13 @@ export class ReplDriver extends EventEmitter<DriverEvents> implements BrowserDri
                  try { b = await pg.screenshot({ type: 'jpeg', quality: ${s.quality}, timeout: ${SHOT_TIMEOUT_MS} }); }
                  catch (e) { if (!__tether.hasDialog(pg)) throw e; }
                }
+               const dom = ${domArg ? `await __tether.domTake(pg, ${JSON.stringify(domArg)}, ${this.domTakeMs})` : 'undefined'};
                // A dialog of a tab that is closed cannot be answered any more: never announce it (again).
                __tether.dialogs = __tether.dialogs.filter((x) => !x.pg?.isClosed?.());
                const meta = { ...await __tether.pageState(pg), dialogs: __tether.dialogs.map(({ d, pg, ...rest }) => rest) };
                console.log('${MARK}' + JSON.stringify(meta));
-               if (b) console.log('${MARK}' + b.toString('base64')); }`,
+               if (b) console.log('${MARK}' + b.toString('base64'));
+               if (dom !== undefined) console.log('${DOM_MARK}' + dom); }`,
             'Frame',
             15_000,
           );
@@ -765,6 +882,11 @@ export class ReplDriver extends EventEmitter<DriverEvents> implements BrowserDri
         if (b64 && this.stream === s && current) {
           this.emit('frame', { data: Buffer.from(b64, 'base64'), codec: Codec.Jpeg, viewport: { width: vp.width, height: vp.height }, ts: started });
         }
+        if (domArg && restarts !== this.helperRestarts) {
+          // The REPL lost its helper during this call: start the mirror over from a snapshot.
+          this.domAck = -1;
+          this.requestDomSnapshot();
+        } else if (domArg) this.onDomTake(out, this.stream === s && current, { width: vp.width, height: vp.height }, started);
         // A frame in flight during a tab switch reads the new page: drop its state, not just its picture.
         if (this.stream === s) {
           this.publishPage(toPageState(s.tabId, meta));
@@ -787,6 +909,8 @@ export class ReplDriver extends EventEmitter<DriverEvents> implements BrowserDri
         }
       } catch (err) {
         if (!this.mcp) return;
+        // The take's result is lost with the call: the helper may have moved on, so start over.
+        if (domArg) this.domAck = -1;
         if (/closed|detached|not found|null/i.test(String(err))) {
           const id = s.tabId;
           this.stream = null;
@@ -795,7 +919,8 @@ export class ReplDriver extends EventEmitter<DriverEvents> implements BrowserDri
         }
         // A tab that does not draw. Chrome sometimes stops compositing a background tab, and
         // only a reload brings it back (resize/repaint do not). Reload once, then just say so.
-        if (/time(d)? ?out/i.test(String(err)) && this.stream === s) {
+        // Only a screenshot counts: a slow DOM take never reloads the page.
+        if (shoot && /time(d)? ?out/i.test(String(err)) && this.stream === s) {
           failed.count++;
           if (!failed.reloaded) {
             failed.reloaded = true;
@@ -812,9 +937,66 @@ export class ReplDriver extends EventEmitter<DriverEvents> implements BrowserDri
           await sleep(1500);
         } else await sleep(250);
       }
-      const minGap = cast ? META_POLL_MS : 1000 / s.maxFps;
+      const frameGap = cast ? META_POLL_MS : 1000 / s.maxFps;
       const elapsed = Date.now() - started;
-      if (elapsed < minGap) await sleep(minGap - elapsed);
+      if (!frames) await this.pause(this.domNextAt - Date.now());
+      else if (elapsed < frameGap) await this.pause(Math.min(frameGap - elapsed, this.domDemand ? this.domNextAt - Date.now() : Infinity));
+    }
+  }
+
+  /** Sleep that a DOM poke (input, demand, snapshot request) cuts short. */
+  private pause(ms: number): Promise<void> {
+    if (ms <= 0) return Promise.resolve();
+    return new Promise((resolve) => {
+      const done = () => {
+        clearTimeout(timer);
+        if (this.wakeLoop === done) this.wakeLoop = null;
+        resolve();
+      };
+      const timer = setTimeout(done, ms);
+      this.wakeLoop = done;
+    });
+  }
+
+  /** HTML mode: the take's line of a frame call. `current`: still the stream (and size) it was taken for. */
+  private onDomTake(out: string, current: boolean, viewport: { width: number; height: number }, ts: number): void {
+    const line = out.split('\n').find((l) => l.startsWith(DOM_MARK));
+    if (!line) {
+      // Skipped: a dialog is open. Look again at the idle pace, not in a tight loop.
+      this.domNextAt = ts + DOM_IDLE_MS;
+      return;
+    }
+    let r: { k: string; doc: number; rev: number; why?: string; url?: string; base?: string; root?: DomNode; styles?: string[]; scroll?: { x: number; y: number }; ops?: DomOp[] };
+    try {
+      r = JSON.parse(line.slice(DOM_MARK.length));
+    } catch {
+      this.domAck = -1;
+      return;
+    }
+    if (r.k === 'err') {
+      this.domAck = -1;
+      this.domNextAt = ts + DOM_BUSY_MS;
+      if (r.why === 'timeout' && ++this.domTimeouts === DOM_FAIL_AFTER) this.emit('domFail', 'timeout');
+      return;
+    }
+    this.domTimeouts = 0;
+    if (r.k === 'none') {
+      this.domIdle++;
+      this.domNextAt = ts + (this.domIdle >= DOM_IDLE_AFTER ? DOM_IDLE_MS : DOM_BUSY_MS);
+      return;
+    }
+    this.domIdle = 0;
+    this.domNextAt = ts + DOM_BUSY_MS;
+    if (!current) {
+      // Taken for a stream that has ended: the hub has asked the new one for a snapshot already.
+      this.domAck = -1;
+      return;
+    }
+    this.domAck = r.rev;
+    if (r.k === 'snap') {
+      this.emit('dom', { kind: 'snap', doc: r.doc, url: r.url ?? '', base: r.base ?? r.url ?? '', root: r.root!, styles: r.styles ?? [], scroll: r.scroll ?? { x: 0, y: 0 }, viewport, ts });
+    } else if (r.k === 'patch') {
+      this.emit('dom', { kind: 'patch', doc: r.doc, ops: r.ops ?? [], viewport, ts });
     }
   }
 
@@ -913,6 +1095,7 @@ export class ReplDriver extends EventEmitter<DriverEvents> implements BrowserDri
       if (!HELPER_MISSING.test((err as Error).message)) throw err;
     }
     // Recovery stays inside the current queue job so no other snippet sees a half-restored helper.
+    this.helperRestarts++;
     try {
       await this.rawExec(mcp, BOOTSTRAP, 'Aside Tether bridge setup');
       this.clearAnnouncedDialogs();

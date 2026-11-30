@@ -9,7 +9,7 @@ Status as of 2026-11-30. M1–M8 are implemented. Planned and idea milestones li
 | M9 | Persistent CDP connection (no Allow on every bridge restart) | optional, insecure | planned | [M9-persistent-cdp.md](features/M9-persistent-cdp.md) |
 | M13 | CSS overrides: master and per-domain toggles in Settings | idea | planned | [M13-css-override-toggles.md](features/M13-css-override-toggles.md) |
 | M14 | Profile allowlist: choose which Aside profiles are exposed to the phone | low | idea | [M14-profile-allowlist.md](features/M14-profile-allowlist.md) |
-| M16 | HTML mode: mirror the tab's DOM to the phone instead of pixels (REPL, `--dom`) | idea | planned | [M16-html-mode.md](features/M16-html-mode.md) |
+| M16 | HTML mode: mirror the tab's DOM to the phone instead of pixels (REPL, `--dom`) | idea | Phase 1 (read-only mirror) built 2026-11-30 | [M16-html-mode.md](features/M16-html-mode.md) |
 
 ## Done (archived)
 

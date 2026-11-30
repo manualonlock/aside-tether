@@ -1,0 +1,319 @@
+import assert from 'node:assert/strict';
+import { EventEmitter } from 'node:events';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { test, type TestContext } from 'node:test';
+import { randomBytes } from 'node:crypto';
+import { gunzipSync } from 'node:zlib';
+import { BinKind, Codec, FrameFlags, decodeFrame, encodeFrame, type DomSnapshot, type ServerMessage, type Viewport } from '@aside-tether/protocol';
+import type { BrowserDriver, DriverEvents, DriverInput, RawDom, StreamOptions } from '../browser/driver.ts';
+import type { Config } from '../config.ts';
+import type { ClientSession } from './client-session.ts';
+import { FramePump } from './frame-pump.ts';
+import { Hub } from './hub.ts';
+
+const viewport: Viewport = { width: 390, height: 700, dpr: 2, mobile: true };
+
+class FakeDriver extends EventEmitter<DriverEvents> {
+  kind = 'repl' as const;
+  capabilities: { driver: 'repl'; touch: boolean; dialogs: boolean; mobileEmulation: boolean; maxFps: number; agent: boolean; dom?: boolean } = { driver: 'repl', touch: false, dialogs: false, mobileEmulation: false, maxFps: 15, agent: true, dom: true };
+  frameDemand = false;
+  domDemand = false;
+  snapshots = 0;
+  inputs: DriverInput[] = [];
+  async startStream(opts: StreamOptions): Promise<{ tabId: string }> {
+    return { tabId: opts.tabId ?? 'A' };
+  }
+  async updateViewport(): Promise<void> {}
+  async stopStream(): Promise<void> {}
+  async close(): Promise<void> {}
+  async input(ev: DriverInput): Promise<void> {
+    this.inputs.push(ev);
+  }
+  setFrameDemand(w: boolean): void {
+    this.frameDemand = w;
+  }
+  setDomDemand(w: boolean): void {
+    this.domDemand = w;
+  }
+  requestDomSnapshot(): void {
+    this.snapshots++;
+  }
+}
+
+type Phone = ClientSession & { sent: ServerMessage[]; bins: Uint8Array[]; doms: Uint8Array[] };
+
+function testHub(t: TestContext, dom = true) {
+  const asideHome = mkdtempSync(join(tmpdir(), 'tether-test-hub-dom-'));
+  const hub = new Hub({ asideBin: join(asideHome, 'unused'), asideHome, asideProfile: null, jpegQuality: 60, maxFps: 24 } as Config, () => {});
+  const driver = new FakeDriver();
+  if (!dom) delete driver.capabilities.dom;
+  const internals = hub as unknown as { driver: BrowserDriver; driverStatus: string; wire(d: BrowserDriver): void };
+  internals.wire(driver as unknown as BrowserDriver);
+  internals.driver = driver as unknown as BrowserDriver;
+  internals.driverStatus = 'ready';
+  t.after(async () => {
+    await hub.shutdown();
+    rmSync(asideHome, { recursive: true, force: true });
+  });
+  const phone = (): Phone => {
+    const sent: ServerMessage[] = [];
+    const bins: Uint8Array[] = [];
+    const doms: Uint8Array[] = [];
+    const domPump = new FramePump({ send: (b) => doms.push(b), bufferedAmount: () => 0 }, { maxInFlight: 4 });
+    domPump.setKeyed(true);
+    const s = {
+      authed: true,
+      viewing: false,
+      viewport: null,
+      codec: 'jpeg',
+      mode: 'frames',
+      domBlocked: false,
+      domLive: false,
+      rtc: null,
+      sent,
+      bins,
+      doms,
+      pump: new FramePump({ send: (b) => bins.push(b), bufferedAmount: () => 0 }),
+      domPump,
+      send: (m: ServerMessage) => sent.push(m),
+      close: () => {},
+    };
+    hub.add(s as unknown as ClientSession);
+    return s as unknown as Phone;
+  };
+  /** DOM batches are rewritten and gzipped in order, off the event loop: wait for them. */
+  const flush = () => (hub as unknown as { domChain: Promise<void> }).domChain;
+  return { hub, driver, phone, flush };
+}
+
+const snap = (doc = 7, extra: Partial<Extract<RawDom, { kind: 'snap' }>> = {}): RawDom => ({
+  kind: 'snap',
+  doc,
+  url: 'https://site.test/a/page',
+  base: 'https://site.test/a/page',
+  root: {
+    i: 1,
+    n: 'html',
+    c: [
+      { i: 2, n: 'head', c: [{ i: 3, n: 'link', a: { rel: 'stylesheet', href: '/s.css', integrity: 'sha-x' } }] },
+      { i: 4, n: 'body', c: [{ i: 5, n: 'img', a: { src: 'img/x.png', onerror: 'alert(1)' } }, { i: 6, n: 'a', a: { href: 'javascript:alert(1)' }, c: [{ i: 7, n: '#t', v: 'link' }] }] },
+    ],
+  },
+  styles: ['.x { background: url(bg.png) }'],
+  scroll: { x: 0, y: 40 },
+  viewport: { width: 390, height: 700 },
+  ts: 1000,
+  ...extra,
+});
+const patch = (doc = 7, v = 'x'): RawDom => ({ kind: 'patch', doc, ops: [{ o: 'text', i: 7, v }], viewport: { width: 390, height: 700 }, ts: 2000 });
+const types = (p: Phone) => p.sent.map((m) => m.t);
+const payload = <T>(bytes: Uint8Array): T => JSON.parse(gunzipSync(decodeFrame(bytes).payload).toString()) as T;
+
+test('M16 a DOM viewer asks for takes, never for screenshots, and starts at a snapshot', async (t) => {
+  const { hub, driver, phone } = testHub(t);
+  const p = phone();
+  const r = await hub.handlers['view.start'](p, { tabId: 'A', viewport, mode: 'dom' });
+  assert.equal(r.mode, 'dom');
+  assert.equal(driver.frameDemand, false);
+  assert.equal(driver.domDemand, true);
+  assert.equal(driver.snapshots, 1);
+});
+
+test('M16 a snapshot goes out as a keyframe with every URL rewritten to /res and the page base left out', async (t) => {
+  const { hub, driver, phone, flush } = testHub(t);
+  const p = phone();
+  const { streamId } = await hub.handlers['view.start'](p, { tabId: 'A', viewport, mode: 'dom' });
+  driver.emit('dom', snap());
+  await flush();
+  assert.equal(p.doms.length, 1);
+  assert.equal(p.bins.length, 0, 'no picture for a DOM viewer');
+  const { header } = decodeFrame(p.doms[0]!);
+  assert.equal(header.kind, BinKind.DomSnapshot);
+  assert.equal(header.streamId, streamId);
+  assert.equal(header.seq, 1);
+  assert.ok(header.flags & FrameFlags.KeyFrame);
+  assert.deepEqual([header.viewportWidth, header.viewportHeight], [390, 700]);
+  const s = payload<DomSnapshot & { base?: string }>(p.doms[0]!);
+  assert.equal(s.base, undefined);
+  assert.deepEqual(s.scroll, { x: 0, y: 40 });
+  const key = hub.resources.runKey;
+  const link = s.root.c![0]!.c![0]!;
+  assert.match(link.a!.href!, new RegExp(`^/res/${key}/\\w+$`));
+  assert.equal(link.a!.integrity, undefined, 'integrity cannot hold for rewritten CSS');
+  const img = s.root.c![1]!.c![0]!;
+  assert.match(img.a!.src!, new RegExp(`^/res/${key}/\\w+$`));
+  assert.equal(img.a!.onerror, undefined);
+  assert.equal(s.root.c![1]!.c![1]!.a, undefined, 'links are inert');
+  assert.match(s.styles[0]!, new RegExp(`url\\("/res/${key}/\\w+"\\)`));
+  assert.equal(hub.resources.lookup(key, img.a!.src!.split('/')[3]!)?.url, 'https://site.test/a/img/x.png');
+  assert.equal(hub.resources.lookup(key, link.a!.href!.split('/')[3]!)?.kind, 'css');
+  assert.ok(types(p).includes('dom.state'));
+  assert.deepEqual(p.sent.find((m) => m.t === 'dom.state'), { t: 'dom.state', streamId, status: 'live' });
+});
+
+test('M16 a patch the window has no room for breaks the chain: the viewer waits for a new snapshot', async (t) => {
+  const { hub, driver, phone, flush } = testHub(t);
+  const p = phone();
+  const { streamId } = await hub.handlers['view.start'](p, { tabId: 'A', viewport, mode: 'dom' });
+  driver.emit('dom', snap());
+  for (let k = 0; k < 3; k++) driver.emit('dom', patch(7, `v${k}`));
+  await flush();
+  assert.equal(p.doms.length, 4, 'snapshot and three patches fill the window of 4');
+  const asked = driver.snapshots;
+  driver.emit('dom', patch(7, 'dropped'));
+  driver.emit('dom', patch(7, 'more'));
+  await flush();
+  assert.equal(driver.snapshots, asked + 1, 'a dropped patch asks for one snapshot (not one per patch)');
+  hub.onEvent(p, { t: 'dom.ack', streamId, seq: 4 });
+  driver.emit('dom', patch(7, 'after'));
+  await flush();
+  assert.equal(p.doms.length, 4, 'deltas after a drop are not sent');
+  driver.emit('dom', snap());
+  await flush();
+  assert.equal(p.doms.length, 5);
+  assert.equal(decodeFrame(p.doms[4]!).header.kind, BinKind.DomSnapshot);
+  assert.equal(decodeFrame(p.doms[4]!).header.seq, 8, 'seq counts every batch of the stream, sent or dropped');
+});
+
+test('M16 a patch of a document the phones never got asks for a snapshot instead', async (t) => {
+  const { hub, driver, phone, flush } = testHub(t);
+  const p = phone();
+  await hub.handlers['view.start'](p, { tabId: 'A', viewport, mode: 'dom' });
+  driver.emit('dom', snap(7));
+  driver.emit('dom', patch(8));
+  await flush();
+  assert.equal(p.doms.length, 1);
+  assert.equal(driver.snapshots, 2);
+});
+
+test('M16 view.mode switches one socket and sends view.started again; pictures resume from the latest frame', async (t) => {
+  const { hub, driver, phone, flush } = testHub(t);
+  const p = phone();
+  const { streamId } = await hub.handlers['view.start'](p, { tabId: 'A', viewport });
+  driver.emit('frame', { data: Buffer.from('jpeg'), codec: Codec.Jpeg, viewport: { width: 390, height: 700 }, ts: 1 });
+  assert.equal(p.bins.length, 1);
+  assert.equal(driver.domDemand, false);
+
+  assert.deepEqual(await hub.handlers['view.mode'](p, { mode: 'dom' }), { streamId, mode: 'dom' });
+  assert.deepEqual(p.sent.filter((m) => m.t === 'view.started').length, 2);
+  assert.equal(driver.snapshots, 1);
+  assert.equal(driver.domDemand, true);
+  assert.equal(driver.frameDemand, false);
+  driver.emit('dom', snap());
+  await flush();
+  assert.equal(p.doms.length, 1);
+
+  assert.deepEqual(await hub.handlers['view.mode'](p, { mode: 'frames' }), { streamId, mode: 'frames' });
+  assert.deepEqual(p.sent.filter((m) => m.t === 'view.started').length, 3);
+  assert.equal(p.bins.length, 2, 'the latest picture at once');
+  assert.equal(driver.frameDemand, true);
+  assert.equal(driver.domDemand, false);
+});
+
+test('M16 input is accepted once the first snapshot of the stream is taken', async (t) => {
+  const { hub, driver, phone, flush } = testHub(t);
+  const p = phone();
+  const { streamId } = await hub.handlers['view.start'](p, { tabId: 'A', viewport, mode: 'dom' });
+  await hub.onEvent(p, { t: 'input.key', streamId, key: 'Tab' });
+  await hub.onEvent(p, { t: 'input.touch', streamId, phase: 'start', points: [{ id: 1, x: 0.5, y: 0.5 }] });
+  assert.equal(driver.inputs.length, 0, 'nothing on screen yet');
+  driver.emit('dom', snap());
+  await flush();
+  await hub.onEvent(p, { t: 'input.key', streamId, key: 'Tab' });
+  await hub.onEvent(p, { t: 'input.touch', streamId, phase: 'start', points: [{ id: 1, x: 0.5, y: 0.5 }] });
+  assert.deepEqual(driver.inputs.map((i) => i.type), ['key', 'touch']);
+  assert.deepEqual(driver.inputs[1], { type: 'touch', phase: 'start', points: [{ id: 1, x: 195, y: 350 }] });
+});
+
+test('M16 a second viewer on pictures still gets frames, byte for byte as before', async (t) => {
+  const { hub, driver, phone, flush } = testHub(t);
+  const html = phone();
+  const pics = phone();
+  await hub.handlers['view.start'](html, { tabId: 'A', viewport, mode: 'dom' });
+  const { streamId } = await hub.handlers['view.start'](pics, { tabId: 'A', viewport, join: true });
+  assert.equal(driver.frameDemand, true);
+  assert.equal(driver.domDemand, true);
+  driver.emit('frame', { data: Buffer.from('jpeg-bytes'), codec: Codec.Jpeg, viewport: { width: 390, height: 700 }, ts: 123 });
+  driver.emit('dom', snap());
+  await flush();
+  assert.equal(html.bins.length, 0);
+  assert.equal(pics.doms.length, 0);
+  assert.equal(html.doms.length, 1);
+  const expected = encodeFrame({ kind: BinKind.VideoFrame, codec: Codec.Jpeg, streamId, seq: 1, viewportWidth: 390, viewportHeight: 700, flags: FrameFlags.StreamStart, captureTs: 123 }, Buffer.from('jpeg-bytes'));
+  assert.deepEqual(pics.bins, [expected]);
+});
+
+test('M16 a snapshot over the cap: dom.state unavailable too_large, and no more takes for that phone', async (t) => {
+  const { hub, driver, phone, flush } = testHub(t);
+  const p = phone();
+  const { streamId } = await hub.handlers['view.start'](p, { tabId: 'A', viewport, mode: 'dom' });
+  const noise = [{ i: 100, n: '#t', v: randomBytes(700 * 1024).toString('base64') }];
+  driver.emit('dom', snap(7, { root: { i: 1, n: 'html', c: [{ i: 2, n: 'body', c: noise }] } }));
+  await flush();
+  assert.equal(p.doms.length, 0);
+  assert.deepEqual(p.sent.find((m) => m.t === 'dom.state'), { t: 'dom.state', streamId, status: 'unavailable', reason: 'too_large' });
+  assert.equal(driver.domDemand, false);
+  // The phone answers with view.mode frames: pictures from then on.
+  await hub.handlers['view.mode'](p, { mode: 'frames' });
+  assert.equal(driver.frameDemand, true);
+});
+
+test('M16 takes that time out are reported to DOM viewers as unavailable', async (t) => {
+  const { hub, driver, phone } = testHub(t);
+  const p = phone();
+  const { streamId } = await hub.handlers['view.start'](p, { tabId: 'A', viewport, mode: 'dom' });
+  driver.emit('domFail', 'timeout');
+  assert.deepEqual(p.sent.find((m) => m.t === 'dom.state'), { t: 'dom.state', streamId, status: 'unavailable', reason: 'timeout' });
+});
+
+test('M16 without the capability: view.start falls back to pictures, view.mode dom is unsupported', async (t) => {
+  const { hub, driver, phone } = testHub(t, false);
+  const p = phone();
+  const r = await hub.handlers['view.start'](p, { tabId: 'A', viewport, mode: 'dom' });
+  assert.equal(r.mode, 'frames');
+  assert.equal(driver.frameDemand, true);
+  await assert.rejects(hub.handlers['view.mode'](p, { mode: 'dom' }), { code: 'unsupported' });
+  await assert.rejects(hub.handlers['view.mode'](p, { mode: 'html' as never }), { code: 'bad_request' });
+  assert.equal(hub.capabilities.dom, undefined);
+});
+
+test('M16 a resize starts a new stream: DOM viewers get view.started and a fresh snapshot is asked for', async (t) => {
+  const { hub, driver, phone, flush } = testHub(t);
+  const p = phone();
+  await hub.handlers['view.start'](p, { tabId: 'A', viewport, mode: 'dom' });
+  driver.emit('dom', snap());
+  await flush();
+  const asked = driver.snapshots;
+  await hub.onEvent(p, { t: 'view.resize', viewport: { ...viewport, height: 600 } });
+  assert.equal(driver.snapshots, asked + 1);
+  const started = p.sent.filter((m): m is Extract<ServerMessage, { t: 'view.started' }> => m.t === 'view.started');
+  assert.equal(started.length, 2);
+  driver.emit('dom', patch());
+  await flush();
+  assert.equal(p.doms.length, 1, 'no patch of the old stream on the new one');
+  driver.emit('dom', snap());
+  await flush();
+  assert.equal(decodeFrame(p.doms[1]!).header.streamId, started[1]!.streamId);
+  assert.equal(decodeFrame(p.doms[1]!).header.seq, 1);
+});
+
+test('M16 view.mode dom on a socket that mirrors already asks for a fresh snapshot (the phone lost its chain)', async (t) => {
+  const { hub, driver, phone, flush } = testHub(t);
+  const p = phone();
+  const { streamId } = await hub.handlers['view.start'](p, { tabId: 'A', viewport, mode: 'dom' });
+  driver.emit('dom', snap());
+  await flush();
+  const asked = driver.snapshots;
+  assert.deepEqual(await hub.handlers['view.mode'](p, { mode: 'dom' }), { streamId, mode: 'dom' });
+  assert.equal(driver.snapshots, asked + 1);
+  assert.equal(p.sent.filter((m) => m.t === 'view.started').length, 1, 'same stream, no new view.started');
+  hub.onEvent(p, { t: 'dom.ack', streamId, seq: 1 });
+  driver.emit('dom', patch());
+  await flush();
+  assert.equal(p.doms.length, 1, 'no patch until the snapshot');
+  driver.emit('dom', snap());
+  await flush();
+  assert.equal(p.doms.length, 2);
+});
