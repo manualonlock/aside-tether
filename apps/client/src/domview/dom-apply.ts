@@ -19,10 +19,15 @@ export const BASE_CSS = `
 [data-tether-box]::after{content:attr(data-tether-box) " — tap for picture";padding:4px 8px}
 img[data-tether-placeholder]{background:#e3e6eb}
 [data-tether-hidden]{display:none!important}
-[data-tether-focus]{outline:2px solid #1a73e8!important;outline-offset:1px!important}
+textarea[data-tether-focus],input[data-tether-focus]:not([type=checkbox],[type=radio],[type=button],[type=submit],[type=reset],[type=range],[type=color],[type=file],[type=image]),
+[data-tether-editable][data-tether-focus]:not([data-tether-editable=false]){outline:2px solid #1a73e8!important;outline-offset:1px!important}
 select{pointer-events:none!important}
 `;
-/** The element that has focus on the laptop (prop focus). */
+/**
+ * The element that has focus on the laptop (prop focus). Only fields get the outline (where typing
+ * goes): a tapped button or link keeps focus on the laptop, and an outline there looks like a press
+ * that never ended.
+ */
 export const FOCUS_ATTR = 'data-tether-focus';
 
 export interface ApplyResult {
