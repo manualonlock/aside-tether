@@ -332,6 +332,68 @@ test('M16 view.mode dom on a socket that mirrors already asks for a fresh snapsh
   assert.equal(p.doms.length, 2);
 });
 
+test('B-031 a patch taken after the page base changed (pushState, <base>) resolves its URLs against the new base', async (t) => {
+  const { hub, driver, phone, flush } = testHub(t);
+  const p = phone();
+  const { streamId } = await hub.handlers['view.start'](p, { tabId: 'A', viewport, mode: 'dom' });
+  driver.emit('dom', snap());
+  await flush();
+  const key = hub.resources.runKey;
+  const entry = (path: string) => hub.resources.lookup(key, path.split('/')[3]!);
+  const s = payload<DomSnapshot>(p.doms[0]!);
+  const oldImg = s.root.c![1]!.c![0]!.a!.src!;
+  assert.equal(entry(oldImg)?.url, 'https://site.test/a/img/x.png');
+  const added = (i: number): RawDom => ({
+    kind: 'patch',
+    doc: 7,
+    ops: [
+      { o: 'kids', i: 4, ids: [5, 6, i, i + 1], add: [{ i, n: 'img', a: { src: 'img/x.png', srcset: 'img/x2.png 2x', style: 'background: url(tile.png)' } }, { i: i + 1, n: 'link', a: { rel: 'stylesheet', href: 's.css' } }] },
+      { o: 'attr', i: 5, k: 'src', v: 'pic.svg' },
+      { o: 'css', i: 3, v: 'a { background: url(bg.png) }' },
+      { o: 'styles', v: ['b { background: url(adopted.png) }'] },
+    ],
+    viewport: { width: 390, height: 700 },
+    ts: 2000,
+  });
+  type Ops = { ops: [{ add: { a: Record<string, string> }[] }, { v: string }, { v: string }, { v: string[] }] };
+  const cssUrl = (css: string) => entry(/url\("([^"]+)"\)/.exec(css)![1]!)?.url;
+  const urls = (bytes: Uint8Array) => {
+    const [kids, attr, css, styles] = payload<Ops>(bytes).ops;
+    const img = kids.add[0]!.a;
+    return [entry(img.src!)?.url, entry(img.srcset!.split(' ')[0]!)?.url, cssUrl(img.style!), entry(kids.add[1]!.a.href!)?.url, entry(attr.v)?.url, cssUrl(css.v), cssUrl(styles.v[0]!)];
+  };
+  const under = (dir: string) => ['img/x.png', 'img/x2.png', 'tile.png', 's.css', 'pic.svg', 'bg.png', 'adopted.png'].map((f) => `https://site.test/${dir}/${f}`);
+
+  // The page went to /two/page with history.pushState: same document, no snapshot, a new base.
+  driver.emit('dom', { ...added(9), base: 'https://site.test/two/page', url: 'https://site.test/two/page' } as RawDom);
+  await flush();
+  assert.equal(p.doms.length, 2);
+  assert.equal(decodeFrame(p.doms[1]!).header.kind, BinKind.DomPatch);
+  assert.deepEqual(urls(p.doms[1]!), under('two'));
+  const newImg = payload<Ops>(p.doms[1]!).ops[0].add[0]!.a.src!;
+  assert.notEqual(newImg, oldImg, 'not the image of the old directory');
+  assert.equal(entry(newImg)?.referer, 'https://site.test/two/page', 'fetched as the page it is now');
+  const sent = payload<{ base?: string; url?: string }>(p.doms[1]!);
+  assert.equal(sent.base, undefined, 'the phone gets no page base');
+  assert.equal(sent.url, undefined);
+
+  // A patch that names no base (an older helper still in the page) keeps the last one known.
+  driver.emit('dom', added(11));
+  await flush();
+  assert.deepEqual(urls(p.doms[2]!), under('two'));
+  hub.onEvent(p, { t: 'dom.ack', streamId, seq: 3 });
+
+  // A snapshot brings its own base, as before, and patches without one resolve against it.
+  driver.emit('dom', snap(7, { url: 'https://site.test/three/page', base: 'https://site.test/three/page' }));
+  await flush();
+  const again = payload<DomSnapshot>(p.doms[3]!);
+  assert.equal(entry(again.root.c![1]!.c![0]!.a!.src!)?.url, 'https://site.test/three/img/x.png');
+  driver.emit('dom', added(13));
+  await flush();
+  assert.deepEqual(urls(p.doms[4]!), under('three'));
+  assert.equal(driver.snapshots, 1, 'a changed base asks for no snapshot');
+});
+
 // ---------------------------------------------------------------- Phase 2: interaction
 
 const tapped = (p: Phone) => p.sent.filter((m): m is Extract<ServerMessage, { t: 'dom.tapped' }> => m.t === 'dom.tapped');

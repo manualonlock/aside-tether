@@ -15,9 +15,11 @@
  *
  * Returns a JSON string, one of:
  *   {k:'snap', doc, rev, url, base, root, styles, scroll}   keyframe (DomSnapshot + `base`)
- *   {k:'patch', doc, rev, ops}                             delta on top of rev - 1 (DomPatch)
+ *   {k:'patch', doc, rev, url, base, ops}                  delta on top of rev - 1 (DomPatch + `url`, `base`)
  *   {k:'none', doc, rev}                                   nothing changed
  * Any doubt (no state, another document, `snap`, `ack` that is not the last rev) gives a snapshot.
+ * A patch names `url` and `base` as they are now: history.pushState and a new `<base href>` change
+ * what the URLs in its ops resolve against, in the same document and so without a snapshot.
  *
  * Browser extensions change pages in ways the page cannot see: their UI (a host whose shadow root
  * loads `chrome-extension://` styles, or any element pointing at an extension URL) is left out, and
@@ -578,7 +580,7 @@ export function tetherDomTake(arg: DomTakeArg): string {
   }
   if (!ops.length) return JSON.stringify({ k: 'none', doc: S.doc, rev: S.rev });
   S.rev++;
-  return JSON.stringify({ k: 'patch', doc: S.doc, rev: S.rev, ops, ms: Math.round(performance.now() - t0) });
+  return JSON.stringify({ k: 'patch', doc: S.doc, rev: S.rev, url: location.href, base: document.baseURI, ops, ms: Math.round(performance.now() - t0) });
 }
 
 export interface DomTapArg {

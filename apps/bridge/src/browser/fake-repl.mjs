@@ -50,7 +50,7 @@ function domTake(tab, arg) {
     d.pending = 0;
     d.rev++;
     trace(`dom patch ${tab.targetId} doc ${d.doc} rev ${d.rev}`);
-    return JSON.stringify({ k: 'patch', doc: d.doc, rev: d.rev, ops: [{ o: 'text', i: 4, v: `changed ${++d.changes}` }] });
+    return JSON.stringify({ k: 'patch', doc: d.doc, rev: d.rev, base: tab.url + '/pushed/', url: `${tab.url}/pushed/${d.changes + 1}`, ops: [{ o: 'text', i: 4, v: `changed ${++d.changes}` }] });
   }
   trace(`dom none ${tab.targetId}`);
   return JSON.stringify({ k: 'none', doc: d.doc, rev: d.rev });

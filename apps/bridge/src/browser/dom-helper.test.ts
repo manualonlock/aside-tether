@@ -58,6 +58,33 @@ test('M16 helper snapshot: no scripts, handlers, hidden inputs or passwords; box
   }
 });
 
+test('B-031 helper: a patch names the base and URL the document has now (pushState, <base>), a snapshot as before', () => {
+  const p = page('<!doctype html><html><head></head><body><p id="x" class="a">hi</p></body></html>');
+  let base = 'https://site.test/one/';
+  Object.defineProperty(p.doc, 'baseURI', { get: () => base, configurable: true });
+  const loc = (globalThis as unknown as { location: { href: string } }).location;
+  try {
+    const s = p.take({ ack: -1 });
+    assert.equal(s.k, 'snap');
+    assert.equal(s.base, 'https://site.test/one/');
+    // history.pushState or a new <base href>: same document, so no snapshot follows.
+    base = 'https://site.test/two/';
+    loc.href = 'https://site.test/two/x';
+    assert.deepEqual(p.take({ ack: s.rev }), { k: 'none', doc: s.doc, rev: s.rev }, 'a new base alone is no change');
+    p.doc.getElementById('x')!.setAttribute('class', 'b');
+    const patch = p.take({ ack: s.rev });
+    assert.equal(patch.k, 'patch');
+    assert.equal(patch.base, 'https://site.test/two/');
+    assert.equal(patch.url, 'https://site.test/two/x');
+    const again = p.take({ ack: patch.rev, snap: true });
+    assert.equal(again.k, 'snap');
+    assert.equal(again.base, 'https://site.test/two/');
+    assert.equal(again.url, 'https://site.test/two/x');
+  } finally {
+    p.restore();
+  }
+});
+
 test('M16 helper: nothing changed is "none"; an attribute change is a patch; a stale ack or a new document is a snapshot', () => {
   const p = page('<!doctype html><html><head></head><body><p id="x" class="a">hi</p></body></html>');
   try {

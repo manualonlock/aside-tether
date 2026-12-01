@@ -1195,7 +1195,7 @@ export class ReplDriver extends EventEmitter<DriverEvents> implements BrowserDri
     if (r.k === 'snap') {
       this.emit('dom', { kind: 'snap', doc: r.doc, url: r.url ?? '', base: r.base ?? r.url ?? '', root: r.root!, styles: r.styles ?? [], scroll: r.scroll ?? { x: 0, y: 0 }, ...(r.scrolls?.length ? { scrolls: r.scrolls } : {}), viewport, ts });
     } else if (r.k === 'patch') {
-      this.emit('dom', { kind: 'patch', doc: r.doc, ops: r.ops ?? [], viewport, ts });
+      this.emit('dom', { kind: 'patch', doc: r.doc, ...(r.base ? { base: r.base } : {}), ...(r.url ? { url: r.url } : {}), ops: r.ops ?? [], viewport, ts });
     }
   }
 

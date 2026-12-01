@@ -42,6 +42,8 @@ test('M16 DOM-only demand: one REPL call per take, no screenshots, snapshot firs
   await waitFor(t, () => doms.length === 2, 'a change becomes a patch', 2000);
   assert.equal(doms[1]!.kind, 'patch');
   assert.deepEqual(doms[1]!.kind === 'patch' && doms[1]!.ops, [{ o: 'text', i: 4, v: 'changed 1' }]);
+  // B-031: the base and URL the page has at the patch travel with it (pushState changes both).
+  assert.deepEqual(doms[1]!.kind === 'patch' && [doms[1]!.base, doms[1]!.url], ['https://a.test/pushed/', 'https://a.test/pushed/1']);
   driver.setDomDemand(false);
   await sleep(150);
   // Every Frame call carried exactly one take, and none took a picture.

@@ -1356,6 +1356,11 @@ export class Hub {
     if (d.kind === 'snap') this.domDoc = { doc: d.doc, base: d.base || d.url, url: d.url, tags: new Map() };
     const doc = this.domDoc;
     if (!doc || doc.doc !== d.doc) return this.resyncDom(false); // a patch of a document the phones never got
+    if (d.kind === 'patch') {
+      // pushState or a new <base> since the last take: this patch's URLs resolve against the page as it is now.
+      if (d.base) doc.base = d.base;
+      if (d.url) doc.url = d.url;
+    }
     const ctx: RewriteCtx = {
       base: doc.base,
       register: (url, kind) => this.resources.register(url, kind, doc.url),

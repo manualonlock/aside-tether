@@ -13,6 +13,8 @@ export interface RawFrame {
 /**
  * HTML mode (M16): one DOM take of the streamed tab. `snap` is the whole document (a keyframe);
  * `patch` applies on top of the take before it. URLs are still the page's own (the hub rewrites them).
+ * A patch's `base` and `url` are the page's at that take (pushState or a new `<base>` changed them
+ * since the snapshot); missing: as in the take before.
  */
 export type RawDom =
   | {
@@ -27,7 +29,7 @@ export type RawDom =
       viewport: { width: number; height: number };
       ts: number;
     }
-  | { kind: 'patch'; doc: number; ops: DomOp[]; viewport: { width: number; height: number }; ts: number };
+  | { kind: 'patch'; doc: number; base?: string; url?: string; ops: DomOp[]; viewport: { width: number; height: number }; ts: number };
 
 /** HTML mode: a phone tap on mirrored node `node` of document `doc` in tab `tabId` (see `dom.tap`). */
 export interface DomTap {
