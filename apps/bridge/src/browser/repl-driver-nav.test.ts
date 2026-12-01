@@ -80,16 +80,17 @@ test('T2 B-043 a navigation the server has not answered does not hold the lane: 
   const page = await Promise.race([driver.navigate('goto', 'https://silent.test/'), sleep(2500).then(() => 'late' as const)]);
   assert.notEqual(page, 'late', 'nav is answered although the server has not');
   assert.equal((page as PageState).loading, true, 'the page is reported as loading');
-  for (let i = 0; i < 3; i++) {
+  // The capture hangs too (in the fake as on a live emulated tab): one frame call gives it up after
+  // a second, the following ones do not try again until the page commits.
+  for (let i = 0; i < 4; i++) {
     const listMs = await timed(() => driver.listTabs());
-    assert.ok(listMs < 2000, `tabs.list #${i + 1} took ${listMs} ms`);
+    assert.ok(listMs < (i === 0 ? 2000 : 700), `tabs.list #${i + 1} took ${listMs} ms`);
   }
   await driver.input({ type: 'key', key: 'Enter', modifiers: 0 });
   assert.equal(fake.count('key Enter'), 1);
   // The mouse does not answer before the page commits: the tap is given up, not waited for.
   const tapMs = await timed(() => tap(driver, 10, 20));
   assert.ok(tapMs < 3000, `a tap on the page that has not committed took ${tapMs} ms`);
-  // The capture hangs too (in the fake): each frame call gives it up after a second instead of holding the lane.
   const calls = fake.count('call Frame');
   await waitFor(t, () => fake.count('call Frame') >= calls + 2, 'frame calls keep running', 3000);
   assert.equal(fake.count('reload a'), 0, 'a navigating tab is not "a tab that stopped drawing"');

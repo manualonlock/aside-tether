@@ -166,11 +166,15 @@ __tether.orSkip = async (run, ms) => {
 // timeout is not always honoured): during a navigation it is given up without a picture; otherwise
 // it fails as a timeout, which is what the stalled-tab check of the frame loop looks for.
 __tether.shot = async (pg, opts) => {
-  const busy = __tether.navBusy(pg, ${NAV_PENDING_MS});
+  const nav = __tether.navBusy(pg, ${NAV_PENDING_MS}) ? __tether.nav : null;
+  // Seen live: a tab with an emulated viewport answers no screenshot until its navigation commits.
+  // One miss is enough: the following frame calls only read the page state (the picture is the old
+  // page, standing still) until the page commits.
+  if (nav?.noShot) return undefined;
   let timer;
   try {
     return await Promise.race([pg.screenshot(opts), new Promise((resolve, reject) => {
-      timer = setTimeout(() => { if (busy) resolve(undefined); else reject(new Error('page.screenshot timed out')); }, busy ? ${NAV_BUSY_SHOT_MS} : opts.timeout + 500);
+      timer = setTimeout(() => { if (nav) { nav.noShot = true; resolve(undefined); } else reject(new Error('page.screenshot timed out')); }, nav ? ${NAV_BUSY_SHOT_MS} : opts.timeout + 500);
     })]);
   } finally { clearTimeout(timer); }
 };
@@ -981,9 +985,16 @@ export class ReplDriver extends EventEmitter<DriverEvents> implements BrowserDri
       // The call returns after NAV_GRACE_MS at the latest; the page goes on loading and the frame
       // loop reports its URL and state (as it does for Back and Forward).
       const start = action === 'goto' ? `(pg) => pg.goto(${JSON.stringify(targetUrl)})` : `(pg) => pg.reload()`;
-      const fromUrl = this.stream.url;
+      const s = this.stream;
+      const fromUrl = s.url;
+      // The page state comes with the same call: a frame call in between could cost another second.
       const r = await this.queue.input(() =>
-        this.json<{ done: boolean; err: string | null }>(`console.log('${MARK}' + JSON.stringify(await __tether.go(__tether.pg, ${start}, ${NAV_GRACE_MS})))`, 'Navigate', NAV_GRACE_MS + 10_000),
+        this.json<{ done: boolean; err: string | null; page: ReplPageState }>(
+          `{ const r = await __tether.go(__tether.pg, ${start}, ${NAV_GRACE_MS});
+             console.log('${MARK}' + JSON.stringify({ ...r, page: await __tether.pageState(__tether.pg, true) })); }`,
+          'Navigate',
+          NAV_GRACE_MS + 10_000,
+        ),
       );
       // Only a failure inside the grace is reported, in plain words. A later one shows as Chrome's
       // own error page in the picture.
@@ -993,7 +1004,10 @@ export class ReplDriver extends EventEmitter<DriverEvents> implements BrowserDri
         this.log?.(`nav: ${action} failed: ${r.err}`);
         throw new Error(`NAV_FAILED: ${failure}`);
       }
-      return this.readPageState();
+      if (this.stream !== s) return null;
+      const page = toPageState(s.tabId, r.page);
+      this.publishPage(page);
+      return page;
     }
     const fn = {
       // goBack()/goForward() wait for a load event and time out on bfcache/same-document
