@@ -309,3 +309,40 @@ test('T2 B-075 a Display switch during such a navigation is not waited for eithe
   await waitFor(t, () => fake.count('patch on a') === 2, 'the new document gets the phone patch', 2000);
   assert.equal(fake.count('reload a'), 0);
 });
+
+test('T3 B-076 Stop on a navigation that cannot be stopped ends the spinner at once; the guards stay until the page commits', { timeout: 20000 }, async (t) => {
+  const { fake, driver, pages, arm } = await setup(t);
+  driver.setFrameDemand(true);
+  await waitFor(t, () => fake.count('picture a') > 0, 'first picture', 2000);
+  await arm('nav-uncommitted');
+  const going = await driver.navigate('goto', 'https://silent.test/');
+  assert.equal(going?.loading, true);
+  let stopped: PageState | null = null;
+  const stopMs = await timed(async () => { stopped = await driver.navigate('stop'); });
+  assert.ok(stopMs < 2500, `stop took ${stopMs} ms`);
+  assert.equal(stopped!.loading, false, 'Stop answers with loading: false');
+  assert.equal(stopped!.url, 'https://a.test', 'the page is still the old one');
+  // The frame calls say the same from now on.
+  await sleep(300);
+  assert.equal(pages.at(-1)?.loading, false);
+  // Still guarded: a tap is given up (not waited for), a screenshot refused, tabs answered, no reload.
+  const tapMs = await timed(() => tap(driver, 10, 20));
+  assert.ok(tapMs < 3000, `a tap after the Stop took ${tapMs} ms`);
+  assert.equal(fake.count('click a 10,20'), 0);
+  const shot = await within(driver.captureScreenshot({ viewport: 'phone' }), 5000);
+  assert.match((shot as { error?: Error }).error?.message ?? 'no error', /still loading/);
+  for (let i = 0; i < 3; i++) {
+    const listMs = await timed(() => driver.listTabs());
+    assert.ok(listMs < 700, `tabs.list #${i + 1} after the Stop took ${listMs} ms`);
+  }
+  assert.equal(fake.count('reload a'), 0);
+  assert.equal(pages.at(-1)?.loading, false);
+  // A new goto is a new navigation: it loads again.
+  await arm('nav-commit');
+  await waitFor(t, () => pages.at(-1)?.url === 'https://silent.test/', 'the page commits after all', 2000);
+  await arm('nav-hang');
+  const next = await driver.navigate('goto', 'https://slow.test/');
+  assert.equal(next?.url, 'https://slow.test/');
+  await tap(driver, 30, 40);
+  assert.equal(fake.count('click a 30,40'), 1, 'the committed page takes taps again');
+});

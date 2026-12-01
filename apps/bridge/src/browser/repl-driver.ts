@@ -93,7 +93,7 @@ const RESOURCE_RETRY_MS = 60_000;
 const RESOURCE_FAILS_MAX = 256;
 
 /** What `__tether.pageState()` reports; history flags are missing when unknown (Back/Forward stay enabled). */
-type ReplPageState = { url: string; title: string; loading?: boolean; canGoBack?: boolean; canGoForward?: boolean };
+type ReplPageState = { url: string; title: string; loading?: boolean; pending?: boolean; canGoBack?: boolean; canGoForward?: boolean };
 
 function toPageState(tabId: string, meta: ReplPageState): PageState {
   return { tabId, url: meta.url, title: meta.title, loading: meta.loading ?? false, canGoBack: meta.canGoBack ?? true, canGoForward: meta.canGoForward ?? true };
@@ -204,7 +204,10 @@ __tether.pageState = async (pg, force = false) => {
   }
   const h = __tether.history.get(pg);
   const known = h?.url === url;
-  return { url, title: __tether.titles.get(pg) ?? '', loading: __tether.navBusy(pg, ${NAV_PENDING_MS}), canGoBack: known ? h.back : true, canGoForward: known ? h.forward : true };
+  // A navigation the phone stopped but the page could not (nav.stopped) is not shown as loading; it
+  // is still \`pending\`: the page answers nothing until it commits, so every guard stays.
+  const busy = __tether.navBusy(pg, ${NAV_PENDING_MS});
+  return { url, title: __tether.titles.get(pg) ?? '', loading: busy && !__tether.nav.stopped, ...(busy ? { pending: true } : {}), canGoBack: known ? h.back : true, canGoForward: known ? h.forward : true };
 };
 __tether.prepareViewport = async (pg, viewport) => {
   // A page that has not committed a navigation may not answer the resize: it waits for the commit.
@@ -1032,12 +1035,14 @@ export class ReplDriver extends EventEmitter<DriverEvents> implements BrowserDri
       stop: `() => window.stop()`,
     }[action];
     // A Stop that ran ends the phone's navigation: nothing is loading any more, and the ERR_ABORTED
-    // it leaves in the goto's wait is nobody's error (that wait is handled in __tether.go).
+    // it leaves in the goto's wait is nobody's error (that wait is handled in __tether.go). One that
+    // could not run (the page has not committed) only ends what the phone is told: the navigation
+    // goes on in the browser, so it still counts as busy for everything that needs the page.
     await this.queue.input(() =>
       this.exec(
         `{ const pg = __tether.pg;
            const ran = await __tether.orSkip(async () => { await pg.evaluate(${fn}); return true; }, ${NAV_ACT_MS});
-           if (ran && ${action === 'stop'} && __tether.nav?.pg === pg) __tether.nav.over = true; }`,
+           if (${action === 'stop'} && __tether.nav?.pg === pg) { if (ran) __tether.nav.over = true; else __tether.nav.stopped = true; } }`,
         'Navigate',
         NAV_ACT_MS + 10_000,
       ),
@@ -1256,7 +1261,7 @@ export class ReplDriver extends EventEmitter<DriverEvents> implements BrowserDri
         } else if (domArg) this.onDomTake(out, this.stream === s && current, { width: vp.width, height: vp.height }, started);
         // A frame in flight during a tab switch reads the new page: drop its state, not just its picture.
         if (this.stream === s) {
-          if (!meta.loading) this.navPendingUntil = 0;
+          if (!meta.loading && !meta.pending) this.navPendingUntil = 0;
           this.publishPage(toPageState(s.tabId, meta));
           if (cast) this.keepCastAlive(s.tabId, meta.url);
         }
