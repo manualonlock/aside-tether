@@ -1539,7 +1539,8 @@ const agentStateKey = (s: { runningSessionIds: string[]; activeRunIds: string[];
 /** A driver error that means "this tab id does not exist (any more)" becomes `not_found`; others pass through. */
 function tabGone(e: unknown): unknown {
   // "has been closed": the REPL still held the page object of a tab that was closed on the laptop.
-  return /No open browser tab found|No target with given id|No tab with (given )?id|(Tab|Target) not found|not found for targetId|Target page, context or browser has been closed/i.test((e as Error)?.message ?? '')
+  // "Session with given id not found": the same for a tab closed outside the REPL session.
+  return /No open browser tab found|No target with given id|No tab with (given )?id|(Tab|Target) not found|not found for targetId|Target page, context or browser has been closed|Session with given id not found/i.test((e as Error)?.message ?? '')
     ? new RequestError('not_found', 'That tab is no longer open.')
     : e;
 }

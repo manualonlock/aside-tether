@@ -164,6 +164,19 @@ __tether.tabs = async () => {
       faviconUrl: t.faviconUrl, asleep: !!c && (c.status === 'unloaded' || !!c.discarded), own: __tether.open.has(t.targetId) };
   });
 };
+// The cached page of a tab Aside Tether opened, only while the tab is still open. A tab closed
+// outside this session (another session, the page's own window.close()) leaves a page that still
+// says isClosed() === false and fails every call: the live tab list tells. A dead one is dropped.
+__tether.cached = async (tid) => {
+  const pg = tid ? __tether.open.get(tid) : null;
+  if (!pg) return null;
+  // An entry keyed by URL (no targetId) cannot be looked up in the list.
+  const listed = !pg.targetId || (await listBrowserTabs()).some((t) => t.targetId === pg.targetId);
+  if (listed && !pg.isClosed?.()) return pg;
+  __tether.open.delete(tid);
+  if (!listed) throw new Error('No open browser tab found for targetId ' + tid);
+  return null;
+};
 // Every attach races a timeout: a hung attach must not lock the REPL.
 __tether.attach = async (tid, ms = 10000) => {
   let timer;
@@ -472,7 +485,8 @@ export class ReplDriver extends EventEmitter<DriverEvents> implements BrowserDri
         `{ const id = ${id};
            const isOpen = async () => (await listBrowserTabs()).some((t) => t.targetId === id);
            const own = __tether.open.get(id);
-           if (own) { await closeTab(own); __tether.open.delete(id); }
+           // An own tab that is already gone (closed outside this session) counts as closed.
+           if (own) { try { await closeTab(own); } catch (e) { if (await isOpen()) throw e; } __tether.open.delete(id); }
            else {
              const t = (await __tether.tabs()).find((t) => t.targetId === id);
              if (t && !t.asleep) {
@@ -530,9 +544,8 @@ export class ReplDriver extends EventEmitter<DriverEvents> implements BrowserDri
     return `{
         const id = ${target};
         let tid = id;
-        let pg = tid ? __tether.open.get(tid) : null;
-        // A tab Aside Tether opened and the laptop closed: the cached page is dead, look the tab up again.
-        if (pg?.isClosed?.()) { __tether.open.delete(tid); pg = null; }
+        // A tab Aside Tether opened and something else closed: the cached page is dead, the tab is gone.
+        let pg = ${restoring} ? null : await __tether.cached(tid);
         if (${restoring}) pg = await __tether.attach(tid);
         else if (!pg) {
           const all = await __tether.tabs();
@@ -548,7 +561,6 @@ export class ReplDriver extends EventEmitter<DriverEvents> implements BrowserDri
             catch (e) { if (String(e).includes('ATTACH_TIMEOUT')) ({ pg, id: tid } = await __tether.wake(want.url)); else throw e; }
           }
         }
-        __tether.pg = pg;
         if (!__tetherHookedPages.has(pg)) {
           __tetherHookedPages.add(pg);
           pg.on('dialog', (d) => {
@@ -570,7 +582,11 @@ export class ReplDriver extends EventEmitter<DriverEvents> implements BrowserDri
         __tether.sitePatches = ${JSON.stringify(loadSitePatches(this.sitePatchesDir))};
         // Site patches are phone CSS: a desktop view gets the site as the laptop has it.
         await __tether.setPatchTarget(${desktop} ? null : pg);
-        console.log('${MARK}' + JSON.stringify({ id: tid ?? pg.targetId ?? pg.url(), vp, ...await __tether.pageState(pg, true) }));
+        const out = { id: tid ?? pg.targetId ?? pg.url(), vp, ...await __tether.pageState(pg, true) };
+        // Only now is it the streamed page: an attach that failed above leaves the running stream
+        // (frames, input) on the tab it had.
+        __tether.pg = pg;
+        console.log('${MARK}' + JSON.stringify(out));
       }`;
   }
 
@@ -905,8 +921,7 @@ export class ReplDriver extends EventEmitter<DriverEvents> implements BrowserDri
       const asIs = sameTab && wantDesktop === ${streamDesktop};
       const fullPage = ${fullPage};
       const normClip = ${JSON.stringify(normClip)};
-      let pg = sameTab && __tether.pg && !__tether.pg.isClosed?.() ? __tether.pg : __tether.open.get(tid);
-      if (pg?.isClosed?.()) { __tether.open.delete(tid); pg = null; }
+      let pg = sameTab && __tether.pg && !__tether.pg.isClosed?.() ? __tether.pg : await __tether.cached(tid);
       if (!pg) pg = await __tether.attach(tid);
       if (__tether.hasDialog(pg)) throw new Error('Cannot take a screenshot while a browser dialog is open');
       if (sameTab) {

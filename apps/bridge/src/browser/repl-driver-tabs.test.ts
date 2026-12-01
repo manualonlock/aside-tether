@@ -16,6 +16,8 @@ import { toRequestError } from '../server/client-session.ts';
 
 const viewport: Viewport = { width: 390, height: 700, dpr: 2, mobile: true };
 const CLOSED = 'Target page, context or browser has been closed';
+/** What the real REPL says for a page handle whose tab was closed outside its session. */
+const STALE = 'Session with given id not found.';
 
 /** Playwright-shaped page of the fake browser below. */
 class FakePage {
@@ -23,6 +25,16 @@ class FakePage {
   asleep = false;
   /** Like a tab another session opened under the real REPL: closeTab() only detaches it. */
   foreign = false;
+  /**
+   * Closed outside this REPL session (another session, or the page's own window.close()): the tab
+   * is gone from the browser, but the handle still says it is open and every call on it fails.
+   */
+  ghost = false;
+  /** setViewportSize fails once with this (a live tab whose attach goes wrong). */
+  viewportError: string | null = null;
+  /** The REPL's closeTab() fails with this although the tab is still open. */
+  closeError: string | null = null;
+  shots = 0;
   /** Entries in the tab's history: Chrome honours window.close() only with one. */
   historyLength = 1;
   /** window.close() in the page; anything else this fake page cannot run. */
@@ -51,13 +63,18 @@ class FakePage {
   }
   async setViewportSize(): Promise<void> {
     this.alive();
+    const failed = this.viewportError;
+    this.viewportError = null;
+    if (failed) throw new Error(failed);
   }
   async bringToFront(): Promise<void> {}
   async screenshot(): Promise<Buffer> {
     this.alive();
+    this.shots++;
     return Buffer.from('jpeg');
   }
   private alive(): void {
+    if (this.ghost) throw new Error(STALE);
     if (this.closed) throw new Error(`page: ${CLOSED}`);
   }
 }
@@ -76,9 +93,9 @@ async function replDriver(t: TestContext): Promise<{ driver: ReplDriver; pages: 
     clearTimeout,
     sleep: (ms: number) => new Promise((r) => setTimeout(r, ms)),
     console: { log: (line: string) => out.push(line) },
-    chrome: { tabs: { query: async () => [...pages.values()].filter((p) => !p.closed).map((p) => ({ url: p.url(), windowId: 1, status: p.asleep ? 'unloaded' : 'complete', discarded: p.asleep })) } },
+    chrome: { tabs: { query: async () => [...pages.values()].filter((p) => !p.closed && !p.ghost).map((p) => ({ url: p.url(), windowId: 1, status: p.asleep ? 'unloaded' : 'complete', discarded: p.asleep })) } },
     listBrowserTabs: async () =>
-      [...pages.values()].filter((p) => !p.closed).map((p) => ({ targetId: p.targetId, title: p.targetId, url: p.url(), active: p.targetId === 'A', windowId: 1 })),
+      [...pages.values()].filter((p) => !p.closed && !p.ghost).map((p) => ({ targetId: p.targetId, title: p.targetId, url: p.url(), active: p.targetId === 'A', windowId: 1 })),
     attachBrowserTab: async (id: string) => pages.get(id),
     getTabByTargetId: (id: string) => pages.get(id),
     openTab: async () => {
@@ -87,6 +104,8 @@ async function replDriver(t: TestContext): Promise<{ driver: ReplDriver; pages: 
       return p;
     },
     closeTab: async (p: FakePage) => {
+      if (p.ghost) throw new Error(`Tab ${p.targetId} is not tracked in this session.`);
+      if (p.closeError) throw new Error(p.closeError);
       if (!p.foreign) p.closed = true;
     },
   });
@@ -264,4 +283,75 @@ test('M7 REPL: createTab does not stall when the new page title() hangs', { time
   assert.equal(tab.id, 'new-1');
   assert.equal(tab.title, '');
   assert.ok(pages.has(tab.id));
+});
+
+/** Frames of a driver no hub drives: ask for them the way an ack would. */
+function frameCounter(driver: ReplDriver): { lost: string[]; nextFrame(): Promise<void> } {
+  let frames = 0;
+  const lost: string[] = [];
+  driver.on('frame', () => frames++);
+  driver.on('streamLost', (id) => lost.push(id));
+  return {
+    lost,
+    nextFrame: async () => {
+      const seen = frames;
+      await until('a frame', () => frames > seen, () => driver.setFrameDemand(true));
+    },
+  };
+}
+
+test('B-018 REPL: a cached tab closed outside this session is reported as gone and the running stream of another tab goes on', async (t) => {
+  const { driver, pages } = await replDriver(t);
+  const x = await driver.createTab('https://example.com/x');
+  const y = await driver.createTab('https://example.com/y'); // both cached in __tether.open
+  await driver.startStream({ tabId: x.id, viewport, quality: 60, maxFps: 15 });
+  const { lost, nextFrame } = frameCounter(driver);
+  await nextFrame();
+  pages.get(y.id)!.ghost = true; // closed elsewhere: isClosed() still says open
+
+  await assert.rejects(driver.startStream({ tabId: y.id, viewport, quality: 60, maxFps: 15 }), /No open browser tab found for targetId new-2/);
+  const shots = pages.get(x.id)!.shots;
+  await nextFrame();
+  await nextFrame();
+  assert.ok(pages.get(x.id)!.shots > shots, 'tab X is still the streamed page');
+  assert.deepEqual(lost, [], 'the stream of tab X was not ended');
+  // Stable on retry.
+  await assert.rejects(driver.startStream({ tabId: y.id, viewport, quality: 60, maxFps: 15 }), /No open browser tab found for targetId new-2/);
+  assert.deepEqual(lost, []);
+});
+
+test('B-018 REPL: a screenshot of a cached tab closed outside this session says the tab is gone', async (t) => {
+  const { driver, pages } = await replDriver(t);
+  const y = await driver.createTab('https://example.com/y');
+  pages.get(y.id)!.ghost = true;
+  await assert.rejects(driver.captureScreenshot({ targetId: y.id, viewport: 'phone' }), /No open browser tab found for targetId new-1/);
+});
+
+test('B-018 REPL: an attach that fails half way leaves the streamed page as it was', async (t) => {
+  const { driver, pages } = await replDriver(t);
+  await driver.startStream({ tabId: 'A', viewport, quality: 60, maxFps: 15 });
+  const { lost, nextFrame } = frameCounter(driver);
+  await nextFrame();
+  pages.get('B')!.viewportError = 'page.setViewportSize: Timeout 30000ms exceeded.'; // a live tab
+
+  await assert.rejects(driver.startStream({ tabId: 'B', viewport, quality: 60, maxFps: 15 }), /setViewportSize: Timeout/);
+  const shotsA = pages.get('A')!.shots;
+  await nextFrame();
+  await nextFrame();
+  assert.equal(pages.get('B')!.shots, 0, 'no frame of tab B under the stream of tab A');
+  assert.ok(pages.get('A')!.shots > shotsA, 'tab A is still the streamed page');
+  assert.deepEqual(lost, []);
+});
+
+test('B-017 REPL: closing an own tab that is already gone succeeds, also on retry; a real close failure is still reported', async (t) => {
+  const { driver, pages } = await replDriver(t);
+  const z = await driver.createTab('https://example.com/z');
+  pages.get(z.id)!.ghost = true;
+  await driver.closeTab(z.id);
+  await driver.closeTab(z.id);
+
+  const w = await driver.createTab('https://example.com/w');
+  pages.get(w.id)!.closeError = 'closeTab: browser is busy';
+  await assert.rejects(driver.closeTab(w.id), /browser is busy/);
+  assert.equal(pages.get(w.id)!.closed, false);
 });

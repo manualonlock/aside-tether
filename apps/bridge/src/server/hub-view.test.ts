@@ -185,6 +185,22 @@ test('B-033 a cached tab that was closed on the laptop is "gone": not_found, not
   assert.equal(p.viewing, false);
 });
 
+test('B-018 a cached tab closed outside the REPL session is "gone": not_found, and the view of the other tab stays', async (t) => {
+  const { hub, driver, phone } = testHub(t);
+  const p = phone();
+  await hub.handlers['view.start'](p, { tabId: 'A', viewport });
+  // What the REPL says for the page handle of a tab another session (or the page itself) closed.
+  driver.startStream = async (opts) => {
+    driver.starts.push(opts.tabId);
+    throw new Error('Error: page.setViewportSize: Session with given id not found.');
+  };
+  const gone = { code: 'not_found', message: 'That tab is no longer open.' };
+  await assert.rejects(hub.handlers['tabs.activate'](p, { tabId: 'cached' }), gone);
+  assert.equal(p.viewing, true, 'tab A is still viewed');
+  assert.ok(!p.sent.some((m) => m.t === 'view.stopped'), 'the stream of tab A was not ended');
+  await assert.rejects(hub.handlers['view.start'](p, { tabId: 'cached', viewport }), gone);
+});
+
 /** A driver whose attaches finish when the test says so, in any order. */
 function deferStarts(driver: FakeDriver): Map<string, { resolve(): void; reject(e: Error): void }> {
   const held = new Map<string, { resolve(): void; reject(e: Error): void }>();
