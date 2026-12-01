@@ -96,20 +96,40 @@ export class CdpDriver extends EventEmitter<DriverEvents> implements BrowserDriv
   private async moveStream(opts: StreamOptions): Promise<{ tabId: string }> {
     const cdp = this.must();
     const targetId = opts.tabId ?? this.activeTargetId ?? (await this.createTab()).id;
-    if (this.session?.targetId !== targetId) {
+    const switching = this.session?.targetId !== targetId;
+    /** The tab whose stream this move stopped. */
+    let stopped: string | null = null;
+    if (switching) {
       // Attach first: a target that is gone must not cost the stream that is running.
       const { sessionId } = await cdp.send<{ sessionId: string }>('Target.attachToTarget', { targetId, flatten: true });
+      try {
+        // Nor must a session that cannot be set up: the running stream is stopped only after this.
+        await Promise.all([cdp.send('Page.enable', {}, sessionId), cdp.send('Runtime.enable', {}, sessionId)]);
+      } catch (err) {
+        await cdp.send('Target.detachFromTarget', { sessionId }).catch(() => {});
+        throw err;
+      }
+      stopped = this.session?.targetId ?? null;
       await this.stopStream();
       this.session = { targetId, sessionId, viewport: opts.viewport, stage: { width: opts.viewport.width, height: opts.viewport.height }, quality: opts.quality, maxFps: opts.maxFps, mobileUa: false };
-      await Promise.all([cdp.send('Page.enable', {}, sessionId), cdp.send('Runtime.enable', {}, sessionId)]);
     }
     const s = this.session!;
     Object.assign(s, { viewport: opts.viewport, stage: { width: opts.viewport.width, height: opts.viewport.height }, quality: opts.quality, maxFps: opts.maxFps });
-    // Background tabs do not paint, so the streamed tab must be the foreground one.
-    await cdp.send('Target.activateTarget', { targetId });
-    this.activeTargetId = targetId;
-    await this.applyEmulation();
-    await this.restartScreencast();
+    try {
+      // Background tabs do not paint, so the streamed tab must be the foreground one.
+      await cdp.send('Target.activateTarget', { targetId });
+      this.activeTargetId = targetId;
+      await this.applyEmulation();
+      await this.restartScreencast();
+    } catch (err) {
+      // The old stream is stopped and the new one did not start. Nothing stays half switched: the new
+      // session goes too, and the hub hears that its stream ended (it still shows the old tab).
+      if (switching && this.session === s) {
+        await this.stopStream();
+        if (stopped) this.emit('streamLost', stopped);
+      }
+      throw err;
+    }
     void this.emitPageState();
     this.emit('tabs', await this.listTabs());
     return { tabId: targetId };

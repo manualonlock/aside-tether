@@ -236,3 +236,106 @@ test('B-039 CDP: two tab picks that overlap: the later pick is the stream and th
   await driver.input({ type: 'text', text: 'x' });
   assert.deepEqual(calls, [{ method: 'Input.insertText', sessionId: 'S-T3' }], 'input goes to T3');
 });
+
+type ScriptedCall = { method: string; params: { targetId?: string; sessionId?: string }; sessionId?: string };
+
+/**
+ * CDP-shaped fake with scripted failures: tabs A and B exist (sessions S-A, S-B). `reject` fails a
+ * call with its message, `wait` holds one until its promise settles (never: a renderer blocked by a
+ * dialog). Driver events are recorded as `<name>:<args>`.
+ */
+function scriptedCdp(cfg: { reject?: (c: ScriptedCall) => string | null; wait?: (c: ScriptedCall) => Promise<unknown> | null; urls?: Record<string, string> } = {}) {
+  const calls: ScriptedCall[] = [];
+  const events: string[] = [];
+  const fake = {
+    async send(method: string, params: ScriptedCall['params'] = {}, sessionId?: string) {
+      const call = { method, params, sessionId };
+      calls.push(call);
+      const failure = cfg.reject?.(call);
+      if (failure) throw new Error(failure);
+      await cfg.wait?.(call);
+      if (method === 'Target.attachToTarget') return { sessionId: `S-${params.targetId}` };
+      if (method === 'Page.getNavigationHistory') return { currentIndex: 0, entries: [{ url: 'https://example.com/', title: 'Example' }] };
+      if (method === 'Page.captureScreenshot') return { data: '' };
+      return {};
+    },
+    close() {},
+  };
+  const driver = new CdpDriver({ cdpUrl: 'http://127.0.0.1:1', maxFps: 30 });
+  const internals = driver as unknown as {
+    cdp: CdpConnection;
+    targets: Map<string, object>;
+    onEvent(method: string, params: unknown, sessionId?: string): void;
+  };
+  internals.cdp = fake as unknown as CdpConnection;
+  for (const targetId of ['A', 'B']) internals.targets.set(targetId, { targetId, type: 'page', title: targetId, url: cfg.urls?.[targetId] ?? 'https://example.com/', attached: false });
+  for (const name of ['streamLost', 'stalled', 'down', 'dialog', 'dialogClosed'] as const) driver.on(name, (...args: unknown[]) => void events.push(`${name}:${args.join(',')}`));
+  let frames = 0;
+  driver.on('frame', () => frames++);
+  const event = internals.onEvent.bind(driver);
+  const frame = (sessionId: string) => event('Page.screencastFrame', { data: 'AAAA', sessionId: 1, metadata: { deviceWidth: 390, deviceHeight: 700 } }, sessionId);
+  const sent = (method: string, sessionId?: string) => calls.filter((c) => c.method === method && (sessionId === undefined || c.sessionId === sessionId)).length;
+  const detached = (sessionId: string) => calls.some((c) => c.method === 'Target.detachFromTarget' && c.params.sessionId === sessionId);
+  /** Let the driver's queued work (promise chains) run. */
+  const settle = () => new Promise<void>((r) => setImmediate(r));
+  return { driver, calls, events, event, frame, frames: () => frames, sent, detached, settle };
+}
+
+test('B-060 CDP: a new session that cannot be set up is detached and the running stream is not touched', async () => {
+  const { driver, calls, events, frame, frames, sent, detached } = scriptedCdp({
+    reject: (c) => (c.method === 'Page.enable' && c.sessionId === 'S-B' ? 'CDP Page.enable timed out after 15000ms' : null),
+  });
+  await driver.startStream({ ...start, tabId: 'A' });
+  driver.setFrameDemand(true);
+  calls.length = 0;
+
+  await assert.rejects(driver.startStream({ ...start, tabId: 'B' }), /Page\.enable timed out/);
+  assert.equal(detached('S-B'), true, 'the session that was just attached is not left behind');
+  assert.equal(detached('S-A'), false, 'the running stream keeps its session');
+  assert.equal(sent('Page.stopScreencast', 'S-A'), 0, 'the running screencast is not stopped');
+  assert.deepEqual(events, [], 'the hub still has A as the stream: nothing is announced lost');
+
+  frame('S-A');
+  assert.equal(frames(), 1, 'frames of A keep flowing');
+  calls.length = 0;
+  await driver.input({ type: 'text', text: 'x' });
+  assert.deepEqual(calls.map((c) => `${c.method} ${c.sessionId}`), ['Input.insertText S-A'], 'input goes to the tab the phone sees');
+});
+
+for (const failing of ['Target.activateTarget', 'Page.startScreencast']) {
+  test(`B-060 CDP: a switch that fails at ${failing} ends the stream instead of leaving it half switched`, async () => {
+    const { driver, calls, events, frame, frames, detached } = scriptedCdp({
+      reject: (c) => (c.method === failing && (c.sessionId === 'S-B' || c.params.targetId === 'B') ? `CDP ${failing}: failed` : null),
+    });
+    await driver.startStream({ ...start, tabId: 'A' });
+    driver.setFrameDemand(true);
+    calls.length = 0;
+
+    await assert.rejects(driver.startStream({ ...start, tabId: 'B' }), /failed/);
+    assert.equal(detached('S-A'), true, 'A was already stopped when the call failed');
+    assert.equal(detached('S-B'), true, 'the session of the tab that did not start is detached');
+    assert.deepEqual(events, ['streamLost:A'], 'the hub is told its stream ended (the phone must not keep a frozen frame of A)');
+
+    frame('S-B');
+    frame('S-A');
+    assert.equal(frames(), 0, 'no frame of either tab is the stream');
+    calls.length = 0;
+    await driver.input({ type: 'text', text: 'x' });
+    assert.deepEqual(calls, [], 'input is not sent to a tab the phone does not see');
+
+    // The driver is usable: the next pick starts a stream as usual.
+    assert.deepEqual(await driver.startStream({ ...start, tabId: 'A' }), { tabId: 'A' });
+  });
+}
+
+test('B-060 CDP: a first start that fails leaves no session attached and announces no lost stream', async () => {
+  const { driver, calls, events, detached } = scriptedCdp({
+    reject: (c) => (c.method === 'Page.startScreencast' ? 'CDP Page.startScreencast: failed' : null),
+  });
+  await assert.rejects(driver.startStream({ ...start, tabId: 'B' }), /failed/);
+  assert.equal(detached('S-B'), true);
+  assert.deepEqual(events, [], 'there was no stream to lose');
+  calls.length = 0;
+  await driver.input({ type: 'text', text: 'x' });
+  assert.deepEqual(calls, []);
+});
