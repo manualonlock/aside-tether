@@ -1,8 +1,11 @@
 import assert from 'node:assert/strict';
+import { execFile, spawn } from 'node:child_process';
+import { once } from 'node:events';
 import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readlinkSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test, type TestContext } from 'node:test';
+import { promisify } from 'node:util';
 import { parseCommand } from './cli.ts';
 import { claimPidFile, runConfig, runSetup, runStop, runUninstall, runUpdate, type CommandDeps } from './commands.ts';
 import { loadConfig, resolveClientDist } from './config.ts';
@@ -890,7 +893,7 @@ test('stop command parses flags and stops launchd service + PID file without del
       }
       return { stdout: '', stderr: '' };
     }
-    if (file === 'ps') return { stdout: '   00:10\n', stderr: '' };
+    if (file === 'ps') return { stdout: args.includes('command=') ? `/opt/homebrew/bin/node ${join(appDir, 'bin', 'aside-tether.mjs')}\n` : '   00:10\n', stderr: '' };
     throw new Error(`unexpected ${file}`);
   };
 
@@ -958,8 +961,17 @@ function errnoError(code: string): NodeJS.ErrnoException {
   return err;
 }
 
-/** exec double: records launchctl + ps calls; `bootout` succeeds only while `loaded` is true. */
-function makeLifecycleExec(ps: () => string = () => { throw new Error('ps not expected'); }) {
+/** A command line `ps` shows for a bridge started by the launchd service. */
+const BRIDGE_COMMAND = '/opt/homebrew/bin/node /Users/alice/.aside-tether/app/bin/aside-tether.mjs\n';
+
+/**
+ * exec double: records launchctl + ps calls; `bootout` succeeds only while `loaded` is true.
+ * `ps` answers `ps -o etime=`, `command` answers `ps -o command=` (a bridge unless told otherwise).
+ */
+function makeLifecycleExec(
+  ps: () => string = () => { throw new Error('ps not expected'); },
+  command: () => string = () => BRIDGE_COMMAND,
+) {
   const launchctlCalls: string[][] = [];
   const psCalls: string[][] = [];
   const state = { loaded: false };
@@ -974,7 +986,7 @@ function makeLifecycleExec(ps: () => string = () => { throw new Error('ps not ex
     }
     if (file === 'ps') {
       psCalls.push(args);
-      return { stdout: ps(), stderr: '' };
+      return { stdout: args.includes('command=') ? command() : ps(), stderr: '' };
     }
     throw new Error(`unexpected ${file}`);
   };
@@ -1152,6 +1164,123 @@ test('stop treats EPERM from the liveness probe as a stale PID file (another use
   assert.equal(code, 0);
 });
 
+test('stop does not signal a live PID whose command line is not an aside-tether bridge (B-050)', async (t) => {
+  // The PID file was written just now and PID 424242 started ten seconds ago: by start time alone it is
+  // the writer (a copied or restored state dir, or a PID reused within the slack). Its command line is not.
+  for (const command of ['sleep 300\n', '/usr/bin/python3 /Users/alice/src/main.py --serve\n', 'node /Users/alice/other/dist/server.js\n']) {
+    const env = makeTempEnv(t);
+    const file = writePidFile(424242, { stateDir: env.stateDir });
+    const { exec, psCalls } = makeLifecycleExec(() => '   00:10\n', () => command);
+    const kill = makeKillPid();
+    const ui = mockIO();
+
+    const code = await runStop({ help: false }, { ...env, platform: 'darwin', uid: 501, io: ui.io, exec, killPid: kill.killPid, stopWaitMs: 200 });
+
+    assert.deepEqual(kill.terms(), [], command);
+    assert.deepEqual(psCalls, [['-o', 'etime=', '-p', '424242'], ['-ww', '-o', 'command=', '-p', '424242']]);
+    assert.match(ui.text(), /Removed stale PID file \(PID 424242 is not the bridge\)/);
+    assert.doesNotMatch(ui.text(), /Stopped bridge process/);
+    assert.match(ui.text(), /Aside Tether is not running/);
+    assert.equal(existsSync(file), false);
+    assert.equal(code, 0);
+
+    // A starting bridge does not take such a process for the owner of the PID file either.
+    const claimEnv = makeTempEnv(t);
+    const claimFile = writePidFile(424242, { stateDir: claimEnv.stateDir });
+    const claimExec = makeLifecycleExec(() => '   00:10\n', () => command);
+    assert.deepEqual(
+      await claimPidFile(515151, { stateDir: claimEnv.stateDir }, { exec: claimExec.exec, killPid: makeKillPid().killPid }),
+      { file: claimFile, ownerPid: null },
+      command,
+    );
+  }
+});
+
+test('stop still signals every way a bridge is started, and refuses when the command line cannot be read (B-050)', async (t) => {
+  for (const command of [
+    '/opt/homebrew/bin/node /Users/alice/.aside-tether/app/bin/aside-tether.mjs\n',
+    'node /opt/homebrew/bin/aside-tether start --port=9000\n',
+    '/usr/local/bin/node /Users/alice/code/tether/apps/bridge/src/main.ts --frames=repl\n',
+    'node --env-file-if-exists=../../.env src/main.ts --frames=repl\n',
+    'node --env-file-if-exists=../../.env --watch src/main.ts\n',
+    'node /srv/app/apps/bridge/dist/main.js\n',
+  ]) {
+    const env = makeTempEnv(t);
+    const file = writePidFile(424242, { stateDir: env.stateDir });
+    const { exec } = makeLifecycleExec(() => '   00:10\n', () => command);
+    const kill: ReturnType<typeof makeKillPid> = makeKillPid(() => (kill.terms().length > 0 ? errnoError('ESRCH') : null));
+    const ui = mockIO();
+
+    const code = await runStop({ help: false }, { ...env, platform: 'darwin', uid: 501, io: ui.io, exec, killPid: kill.killPid, stopWaitMs: 200 });
+
+    assert.deepEqual(kill.terms(), [[424242, 'SIGTERM']], command);
+    assert.match(ui.text(), /Stopped bridge process \(PID 424242\)/, command);
+    assert.equal(existsSync(file), false);
+    assert.equal(code, 0);
+  }
+
+  for (const command of [() => '\n', () => { throw new Error('ps: operation not permitted'); }]) {
+    const env = makeTempEnv(t);
+    const file = writePidFile(424242, { stateDir: env.stateDir });
+    const { exec } = makeLifecycleExec(() => '   00:10\n', command);
+    const kill = makeKillPid();
+    const ui = mockIO();
+
+    const code = await runStop({ help: false }, { ...env, platform: 'darwin', uid: 501, io: ui.io, exec, killPid: kill.killPid, stopWaitMs: 200 });
+
+    assert.deepEqual(kill.terms(), []);
+    assert.match(ui.text(), /Could not verify that PID 424242 is the bridge; not signalling it/);
+    assert.equal(existsSync(file), true);
+    assert.equal(code, 1);
+  }
+});
+
+test('stop reads the real `ps` command line: it stops a bridge it started, never another process (B-050)', { timeout: 20_000 }, async (t) => {
+  const realPs: ExecFn = async (file, args, options) => {
+    if (file !== 'ps') throw new Error(`unexpected ${file}`);
+    return promisify(execFile)(file, args, options);
+  };
+  // Two dummy children of this test, both older than their PID file: one is started the way a dev
+  // bridge is (`node <dir>/apps/bridge/src/main.ts`), the other is some other program.
+  const scratch = makeTempEnv(t);
+  const fakeBridge = join(scratch.root, 'apps', 'bridge', 'src', 'main.ts');
+  mkdirSync(join(scratch.root, 'apps', 'bridge', 'src'), { recursive: true });
+  writeFileSync(fakeBridge, 'setInterval(() => {}, 1000);\n');
+  const other = join(scratch.root, 'other.mjs');
+  writeFileSync(other, 'setInterval(() => {}, 1000);\n');
+
+  for (const [script, isBridge] of [[other, false], [fakeBridge, true]] as const) {
+    const child = spawn(process.execPath, [script], { stdio: 'ignore' });
+    t.after(() => { child.kill('SIGKILL'); });
+    await once(child, 'spawn');
+    const pid = child.pid!;
+    const env = makeTempEnv(t);
+    const file = writePidFile(pid, { stateDir: env.stateDir });
+    const signals: Array<NodeJS.Signals | 0 | undefined> = [];
+    // Only ever signals the dummy child of this iteration.
+    const killPid = (target: number, sig?: NodeJS.Signals | 0) => {
+      assert.equal(target, pid);
+      signals.push(sig);
+      process.kill(pid, sig);
+    };
+    const ui = mockIO();
+
+    const code = await runStop({ help: false }, { ...env, platform: 'linux', io: ui.io, exec: realPs, killPid, stopWaitMs: 5000 });
+
+    assert.equal(code, 0, ui.text());
+    assert.equal(existsSync(file), false);
+    if (isBridge) {
+      assert.ok(signals.includes('SIGTERM'), ui.text());
+      assert.match(ui.text(), new RegExp(`Stopped bridge process \\(PID ${pid}\\)`));
+    } else {
+      assert.deepEqual(signals.filter((s) => s !== 0), [], ui.text());
+      assert.match(ui.text(), new RegExp(`Removed stale PID file \\(PID ${pid} is not the bridge\\)`));
+      assert.equal(child.exitCode, null);
+      assert.equal(child.signalCode, null);
+    }
+  }
+});
+
 test('claimPidFile keeps the PID file of another live bridge of the same state dir', async (t) => {
   const env = makeTempEnv(t);
   // PID 424242 has been running for ten minutes and the file was written just now: it is the writer.
@@ -1163,7 +1292,7 @@ test('claimPidFile keeps the PID file of another live bridge of the same state d
 
   assert.deepEqual(claim, { file, ownerPid: 424242 });
   assert.equal(readFileSync(file, 'utf8'), '424242\n');
-  assert.deepEqual(psCalls, [['-o', 'etime=', '-p', '424242']]);
+  assert.deepEqual(psCalls, [['-o', 'etime=', '-p', '424242'], ['-ww', '-o', 'command=', '-p', '424242']]);
   assert.deepEqual(kill.signals, [[424242, 0]]);
 });
 

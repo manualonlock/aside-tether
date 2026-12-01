@@ -108,13 +108,22 @@ export function parseEtime(out: string): number | null {
 const PID_START_SLACK_MS = 60_000;
 
 /**
+ * What `ps -o command=` shows for a running bridge: the launcher (`…/bin/aside-tether.mjs`, the
+ * `aside-tether` link of a global install) or the bridge entry run directly (`node src/main.ts` from
+ * `npm start`, `…/apps/bridge/src/main.ts`, `…/dist/main.js`).
+ */
+const BRIDGE_COMMAND_RE = /aside-tether|(?:^|[\s/])(?:src\/main\.ts|dist\/(?:bin|main)\.js)(?:\s|$)/;
+
+/**
  * Is the process that holds `pid` now the bridge that wrote `pidFile`? A PID cannot be reused while its
  * owner lives, so a process that started before the file was written is the writer; one that started
  * later got a recycled PID.
- *  - 'owned'   started at or before the file's mtime, give or take PID_START_SLACK_MS
- *  - 'stale'   started well after the file was written
+ * The start time alone is not proof (a copied or restored state dir, a PID reused within the slack), so
+ * the command line must look like a bridge as well.
+ *  - 'owned'   started at or before the file's mtime, give or take PID_START_SLACK_MS, and runs a bridge
+ *  - 'stale'   started well after the file was written, or runs something else
  *  - 'gone'    the PID file disappeared meanwhile (the bridge exited on its own)
- *  - 'unknown' the start time could not be read
+ *  - 'unknown' the start time or the command line could not be read
  */
 async function verifyBridgePid(pid: number, pidFile: string, exec: ExecFn): Promise<'owned' | 'stale' | 'gone' | 'unknown'> {
   // Read the clock before `ps` runs: its latency must not make the process look younger than it is.
@@ -133,7 +142,16 @@ async function verifyBridgePid(pid: number, pidFile: string, exec: ExecFn): Prom
     return 'gone';
   }
   if (etime === null) return 'unknown';
-  return now - etime * 1000 <= mtimeMs + PID_START_SLACK_MS ? 'owned' : 'stale';
+  if (now - etime * 1000 > mtimeMs + PID_START_SLACK_MS) return 'stale';
+  let command = '';
+  try {
+    // -ww: never cut the command line (a long node path would hide the script name).
+    command = (await exec('ps', ['-ww', '-o', 'command=', '-p', String(pid)], { timeout: 3000 })).stdout.trim();
+  } catch {
+    command = '';
+  }
+  if (!command) return 'unknown';
+  return BRIDGE_COMMAND_RE.test(command) ? 'owned' : 'stale';
 }
 
 export interface PidClaim {
