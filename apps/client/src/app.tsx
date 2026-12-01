@@ -164,9 +164,12 @@ function Remote({ token, onUnauthorized }: { token: string; onUnauthorized: (rea
   const [toast, setToast] = useState<string | null>(null);
   const stageRef = useRef<HTMLDivElement>(null);
 
+  /** The pending removal of the notice on screen: showing a notice again restarts its five seconds. */
+  const toastTimer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
   const notify = useCallback((msg: string) => {
     setToast(msg);
-    setTimeout(() => setToast((t) => (t === msg ? null : t)), 5000);
+    clearTimeout(toastTimer.current);
+    toastTimer.current = setTimeout(() => setToast((t) => (t === msg ? null : t)), 5000);
   }, []);
 
   const setVideo = (p: VideoPref) => {

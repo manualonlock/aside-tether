@@ -212,3 +212,43 @@ test('B-021 the retry after a closed tab waits while the page is hidden', (t) =>
   assert.equal(app.starts().length, 2);
   assert.deepEqual([app.starts()[1].tabId, app.starts()[1].join], ['example', true]);
 });
+
+test('B-033 a notice shown again restarts its five seconds, and a different notice gets its own', (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout', 'setInterval'] });
+  const app = mountApp(t, '#token=t');
+  const ws = app.sockets[0]!;
+  ws.accept();
+  const notice = (message: string) => ws.receive({ t: 'error', error: { code: 'internal', message } });
+  const shown = () => app.root.querySelector('.toast')?.textContent ?? null;
+  const wait = (ms: number) => act(() => t.mock.timers.tick(ms));
+
+  notice('X'); // t = 0
+  assert.equal(shown(), 'X');
+  wait(3_000);
+  notice('X'); // t = 3 s: the same notice again
+  wait(3_000);
+  assert.equal(shown(), 'X', 't = 6 s: the first timer does not remove the repeated notice');
+  wait(1_900);
+  assert.equal(shown(), 'X', 't = 7.9 s: still inside the second five seconds');
+  wait(200);
+  assert.equal(shown(), null, 't = 8.1 s: gone five seconds after it was last shown');
+
+  notice('X'); // t = 0
+  wait(3_000);
+  notice('Y'); // t = 3 s: a different notice replaces it
+  assert.equal(shown(), 'Y');
+  wait(4_900);
+  assert.equal(shown(), 'Y', 't = 7.9 s: the replacement has its own five seconds');
+  wait(200);
+  assert.equal(shown(), null);
+
+  notice('X'); // t = 0
+  wait(3_000);
+  notice('Y'); // t = 3 s
+  wait(1_000);
+  notice('X'); // t = 4 s: back to the first text while its first timer (due at 5 s) is pending
+  wait(4_900);
+  assert.equal(shown(), 'X', 't = 8.9 s: five seconds from the last time it was shown');
+  wait(200);
+  assert.equal(shown(), null);
+});
