@@ -477,3 +477,28 @@ test('B-062 CDP: a crashed renderer of the streamed tab is reported once as a ta
   event('Inspector.targetCrashed', {}, 'S-A');
   assert.deepEqual(events, ['stalled:A,false', 'stalled:A,false']);
 });
+
+test('B-063 CDP: a tab that was loaded with the desktop UA is reloaded once when its stream switches the mobile UA on', async () => {
+  const { driver, calls, sent } = scriptedCdp({ urls: { A: 'https://www.google.com/search?q=cats' } });
+  await driver.startStream({ ...start, tabId: 'A' });
+  assert.equal(sent('Emulation.setUserAgentOverride', 'S-A'), 1);
+  assert.equal(sent('Page.reload', 'S-A'), 1, 'the page stays desktop until its next navigation otherwise');
+  const order = calls.map((c) => c.method);
+  assert.ok(order.indexOf('Emulation.setUserAgentOverride') < order.indexOf('Page.reload'), 'the reload carries the mobile UA');
+
+  // The same tab again (resize, rotate): it is already mobile, never reloaded under the user.
+  await driver.startStream({ ...start, viewport: { ...viewport, width: 700, height: 390 }, tabId: 'A' });
+  await driver.updateViewport(viewport);
+  assert.equal(sent('Page.reload'), 1);
+});
+
+test('B-063 CDP: a tab that needs no mobile UA, or a desktop-mode stream, is not reloaded', async () => {
+  const plain = scriptedCdp();
+  await plain.driver.startStream({ ...start, tabId: 'A' });
+  assert.equal(plain.sent('Page.reload'), 0);
+
+  const desktop = scriptedCdp({ urls: { A: 'https://www.google.com/search?q=cats' } });
+  await desktop.driver.startStream({ ...start, viewport: { width: 1440, height: 900, dpr: 1, mobile: false, desktop: true }, tabId: 'A' });
+  assert.equal(desktop.sent('Emulation.setUserAgentOverride'), 0);
+  assert.equal(desktop.sent('Page.reload'), 0);
+});

@@ -140,6 +140,9 @@ export class CdpDriver extends EventEmitter<DriverEvents> implements BrowserDriv
       this.activeTargetId = targetId;
       await this.applyEmulation();
       await this.restartScreencast();
+      // The tab was loaded under the desktop UA before this session switched the mobile one on: reload
+      // it once so it renders mobile (as CdpFrames does). Never on a resize of the tab that is streamed.
+      if (switching && s.mobileUa) await cdp.send('Page.reload', {}, s.sessionId).catch(() => {});
     } catch (err) {
       // The old stream is stopped and the new one did not start. Nothing stays half switched: the new
       // session goes too, and the hub hears that its stream ended (it still shows the old tab).
