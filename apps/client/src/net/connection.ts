@@ -123,23 +123,27 @@ export class BridgeConnection {
     return () => this.inputListeners.delete(fn);
   }
 
-  /** Fire-and-forget (input, acks). Dropped silently while disconnected: stale input is worse than none. */
-  send(msg: ClientEvent): void {
-    if (this.ws?.readyState !== WebSocket.OPEN || this.state !== 'open') return;
-    this.ws.send(JSON.stringify(msg));
+  /**
+   * Fire-and-forget (input, acks). Dropped silently while disconnected: stale input is worse than none.
+   * A message over the bridge's size limit is not sent either (see `tooLong`): the returned text says
+   * so, for a caller that can show it. Otherwise null.
+   */
+  send(msg: ClientEvent): string | null {
+    if (this.ws?.readyState !== WebSocket.OPEN || this.state !== 'open') return null;
+    const frame = JSON.stringify(msg);
+    const refused = tooLong(frame);
+    if (refused) return refused;
+    this.ws.send(frame);
     if (isPageInput(msg)) this.inputListeners.forEach((fn) => fn());
+    return null;
   }
 
   request<T extends RequestType>(t: T, params: RequestParams<T>): Promise<RequestResult<T>> {
     if (this.state !== 'open' || !this.ws) return Promise.reject(new Error('not connected'));
     const id = String(this.nextId++);
     const frame = JSON.stringify({ ...params, t, id });
-    // The bridge closes the socket on a bigger message (1009) and cannot answer it: refuse it here,
-    // so the socket and every other request survive and the caller can say why.
-    const bytes = messageBytes(frame);
-    if (bytes > MAX_CLIENT_MESSAGE_BYTES) {
-      return Promise.reject(new Error(`Too long to send (${Math.ceil(bytes / 1024)} KB, max ${MAX_CLIENT_MESSAGE_BYTES / 1024} KB)`));
-    }
+    const refused = tooLong(frame);
+    if (refused) return Promise.reject(new Error(refused));
     return new Promise((resolve, reject) => {
       const timer = window.setTimeout(() => {
         this.pending.delete(id);
@@ -306,6 +310,15 @@ export class BridgeConnection {
     this.state = s;
     this.stateListeners.forEach((fn) => fn(s));
   }
+}
+
+/**
+ * The bridge closes the socket on a message over its limit (1009) and cannot answer it: such a frame
+ * is refused here, so the socket and everything else on it survive and the caller can say why.
+ */
+function tooLong(frame: string): string | null {
+  const bytes = messageBytes(frame);
+  return bytes > MAX_CLIENT_MESSAGE_BYTES ? `Too long to send (${Math.ceil(bytes / 1024)} KB, max ${MAX_CLIENT_MESSAGE_BYTES / 1024} KB)` : null;
 }
 
 /** UTF-8 size of a text frame. A UTF-16 unit is at most 3 bytes, so a short frame is under the limit without encoding it: its length stands in. */

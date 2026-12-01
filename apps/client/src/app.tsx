@@ -659,6 +659,7 @@ function Remote({ token, onUnauthorized }: { token: string; onUnauthorized: (rea
         open={kbd}
         focusKey={kbdFocus}
         onClose={() => setKbd(false)}
+        onError={notify}
       />
       {showTabs && (
         <TabSheet

@@ -2,6 +2,7 @@ import { test, type TestContext } from 'node:test';
 import assert from 'node:assert/strict';
 import { BinKind, CloseCode, MAX_CLIENT_MESSAGE_BYTES, encodeFrame, type ServerMessage } from '@aside-tether/protocol';
 import { createSender, settleSend, type Composer } from '../state/chat.ts';
+import { KEYBOARD_TEXT_CHUNK, chunkText, sendKeyboardText } from '../viewport/keyboard-text.ts';
 
 /** Browser stand-ins: connection.ts only touches window timers/events, document visibility, WebSocket and performance.now. */
 let clock = 0;
@@ -419,4 +420,84 @@ test('B-065 a slow but answered handshake is not cut: one socket, no reconnect',
   assert.equal(sockets.length, 1);
   assert.equal(conn.state, 'open');
   assert.deepEqual(states, ['connecting', 'open']);
+});
+
+test('B-066 send() refuses a message over the bridge limit: nothing sent, socket stays open', (t) => {
+  const { conn, states } = connected(t);
+  let inputs = 0;
+  conn.onInput(() => inputs++);
+  const refused = conn.send({ t: 'input.text', streamId: 1, text: 'x'.repeat(300 * 1024) });
+  assert.equal(sentOf('input.text').length, 0, 'the oversize message must not reach the socket (the bridge would close it with 1009)');
+  assert.equal(refused, 'Too long to send (301 KB, max 256 KB)');
+  assert.equal(inputs, 0, 'input that was not sent is not reported as sent');
+  assert.equal(conn.state, 'open');
+  assert.deepEqual(states, ['connecting', 'open']);
+  assert.equal(conn.send({ t: 'input.text', streamId: 1, text: 'ok' }), null);
+  assert.deepEqual(sentOf('input.text'), ['{"t":"input.text","streamId":1,"text":"ok"}']);
+  assert.equal(inputs, 1);
+  assert.equal(sockets.length, 1, 'no reconnect');
+});
+
+test('B-066 send() counts UTF-8 bytes: exactly the limit goes out, one byte more does not', (t) => {
+  const { conn } = connected(t);
+  const envelope = utf8(JSON.stringify({ t: 'input.text', streamId: 1, text: '' }));
+  const room = MAX_CLIENT_MESSAGE_BYTES - envelope;
+  const fits = 'я'.repeat(Math.floor(room / 2)) + 'x'.repeat(room % 2); // about half the limit in characters, exactly the limit in bytes
+  conn.send({ t: 'input.text', streamId: 1, text: fits });
+  assert.equal(utf8(sentOf('input.text')[0]!), MAX_CLIENT_MESSAGE_BYTES);
+  const refused = conn.send({ t: 'input.text', streamId: 1, text: fits + 'x' });
+  assert.equal(sentOf('input.text').length, 1);
+  assert.equal(refused, 'Too long to send (257 KB, max 256 KB)');
+});
+
+test('B-066 a 300 KiB paste into the keyboard goes out as ordered input.text chunks, nothing lost', (t) => {
+  const { conn, states } = connected(t);
+  const pasted = 'pasted line, кириллица, emoji 😀 and "quotes"\n'.repeat(6_000);
+  assert.ok(utf8(pasted) > 300 * 1024);
+  const notice = sendKeyboardText(conn, 7, pasted);
+  const frames = sentOf('input.text');
+  assert.ok(frames.length > 1, 'sent in several messages');
+  const parts = frames.map((f) => JSON.parse(f) as { t: string; streamId: number; text: string });
+  for (const [i, f] of frames.entries()) {
+    assert.ok(utf8(f) <= MAX_CLIENT_MESSAGE_BYTES, `chunk ${i} is under the bridge message limit`);
+    assert.ok(parts[i]!.text.length <= KEYBOARD_TEXT_CHUNK, `chunk ${i} is short enough for the bridge to type`);
+    assert.doesNotMatch(parts[i]!.text, /[\uD800-\uDBFF]$/, `chunk ${i} does not end inside a surrogate pair`);
+    assert.equal(parts[i]!.streamId, 7);
+  }
+  assert.equal(parts.map((p) => p.text).join(''), pasted, 'the whole text, in order');
+  assert.equal(notice, null);
+  assert.equal(conn.state, 'open');
+  assert.equal(sockets.length, 1, 'no reconnect');
+  assert.deepEqual(states, ['connecting', 'open']);
+});
+
+test('B-066 ordinary typing is one input.text as before', (t) => {
+  const { conn } = connected(t);
+  assert.equal(sendKeyboardText(conn, 3, 'ab'), null);
+  assert.deepEqual(sentOf('input.text'), ['{"t":"input.text","streamId":3,"text":"ab"}']);
+});
+
+test('B-066 chunks never split a surrogate pair and keep every character', () => {
+  assert.deepEqual(chunkText('', 4), []);
+  assert.deepEqual(chunkText('abcd', 4), ['abcd']);
+  assert.deepEqual(chunkText('abcde', 4), ['abcd', 'e']);
+  assert.deepEqual(chunkText('abc😀de', 4), ['abc', '😀de']);
+  assert.deepEqual(chunkText('😀😀😀', 3), ['😀', '😀', '😀']);
+  const lone = 'ab\uD83D';
+  assert.equal(chunkText(lone + lone, 3).join(''), lone + lone, 'a lone surrogate is passed on, not looped on');
+  assert.deepEqual(chunkText('😀', 1), ['😀'], 'a pair is never cut, even when the chunk is smaller');
+});
+
+test('B-066 a chunk the connection refuses stops the paste and returns its notice', () => {
+  const sent: string[] = [];
+  const conn = {
+    send(msg: { t: string; text?: string }) {
+      if (sent.length === 2) return 'Too long to send (300 KB, max 256 KB)';
+      sent.push(msg.text ?? '');
+      return null;
+    },
+  };
+  const text = 'x'.repeat(KEYBOARD_TEXT_CHUNK * 4);
+  assert.equal(sendKeyboardText(conn as never, 1, text), 'Too long to send (300 KB, max 256 KB)');
+  assert.equal(sent.length, 2, 'nothing after the refused chunk: no text with a hole in the middle');
 });
