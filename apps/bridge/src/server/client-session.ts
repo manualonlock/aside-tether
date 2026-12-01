@@ -29,6 +29,13 @@ export class RequestError extends Error {
 }
 
 const HELLO_TIMEOUT_MS = 5000;
+/**
+ * A phone that vanished without closing (out of range, battery, a proxy that keeps its own leg open)
+ * never produces a close event. The bridge sends a WebSocket ping frame at this interval; a socket
+ * that sent nothing at all (no pong, no message) for a whole interval is destroyed: gone in 20-40 s.
+ * The browser answers ping frames in its network stack, so a hidden or throttled page still answers.
+ */
+const LIVENESS_MS = 20_000;
 /** Unacked frames per socket: ~2 per round trip is ~30 fps at 60 ms; H.264 frames are small enough for 3. */
 const JPEG_WINDOW = 2;
 const H264_WINDOW = 3;
@@ -77,8 +84,11 @@ export class ClientSession {
   private ws: WebSocket;
   private hub: Hub;
   private helloTimer: NodeJS.Timeout;
+  private liveTimer: NodeJS.Timeout;
+  /** A pong or a message arrived since the last liveness tick. */
+  private heard = true;
 
-  constructor(ws: WebSocket, hub: Hub, user: string | null) {
+  constructor(ws: WebSocket, hub: Hub, user: string | null, livenessMs = LIVENESS_MS) {
     this.ws = ws;
     this.hub = hub;
     this.user = user;
@@ -87,14 +97,26 @@ export class ClientSession {
     this.domPump = new FramePump(sink, { maxInFlight: DOM_WINDOW, maxBuffered: DOM_BUFFER, ackTimeoutMs: 3000 });
     this.domPump.setKeyed(true);
     this.helloTimer = setTimeout(() => ws.close(CloseCode.HelloTimeout, 'hello timeout'), HELLO_TIMEOUT_MS);
+    this.liveTimer = setInterval(() => {
+      // terminate, not close: a close handshake with a peer that is gone would wait for its timeout.
+      if (!this.heard) return void ws.terminate();
+      this.heard = false;
+      if (ws.readyState === WebSocket.OPEN) ws.ping();
+    }, livenessMs);
+    this.liveTimer.unref();
+    ws.on('pong', () => {
+      this.heard = true;
+    });
     // ws closes the connection on protocol errors; the close listener handles cleanup.
     ws.on('error', () => {});
     ws.on('message', (data, isBinary) => {
+      this.heard = true;
       if (isBinary) return void ws.close(CloseCode.BadMessage, 'binary not accepted');
       void this.onText(data.toString());
     });
     ws.on('close', () => {
       clearTimeout(this.helloTimer);
+      clearInterval(this.liveTimer);
       hub.remove(this);
     });
     hub.add(this);
