@@ -11,6 +11,7 @@ import {
   isDirOnPath,
   isEphemeralPath,
   isGlobalNpmPath,
+  readPackageVersion,
   syncUpdatedApp,
 } from './install.ts';
 import {
@@ -377,6 +378,59 @@ test('install: ephemeral npx package is copied to <stateDir>/app and symlinked i
   assert.equal(globalRes.installDir, globalPkg);
   assert.equal(globalRes.symlinkPath, null);
   assert.equal(globalRes.pathHint, null);
+});
+
+test('install: syncUpdatedApp moves the stable app root package.json to the updated version (B-012)', async (t) => {
+  const { root, homeDir, stateDir, localBinDir } = makeTempEnv(t);
+  const npxPkg = join(root, '.npm', '_npx', 'deadbeef', 'node_modules', 'aside-tether');
+  createFakePackage(npxPkg);
+  writeFileSync(
+    join(npxPkg, 'package.json'),
+    JSON.stringify({ name: 'aside-tether', version: '0.4.0', type: 'module', workspaces: ['apps/*'], dependencies: { ws: '8.18.3' }, devDependencies: { vite: '7.0.0' } }),
+  );
+  const res = await installStableApp({ packageRoot: npxPkg, stateDir, homeDir, localBinDir, envPath: '/usr/bin:/bin' });
+  const appDir = res.installDir;
+  const rootPkgFile = join(appDir, 'package.json');
+  assert.equal(readPackageVersion(appDir), '0.4.0');
+
+  // What `npm install --prefix <appDir> aside-tether@latest` leaves behind: the new package nested
+  // under node_modules, and its own entry saved into the root dependencies.
+  const before = JSON.parse(readFileSync(rootPkgFile, 'utf8')) as Record<string, unknown>;
+  writeFileSync(
+    rootPkgFile,
+    JSON.stringify({ ...before, dependencies: { ...(before.dependencies as Record<string, string>), 'aside-tether': '^0.4.1' } }, null, 2) + '\n',
+  );
+  const updatedPkg = join(appDir, 'node_modules', 'aside-tether');
+  createFakePackage(updatedPkg);
+  writeFileSync(
+    join(updatedPkg, 'package.json'),
+    JSON.stringify({ name: 'aside-tether', version: '0.4.1', type: 'module', workspaces: ['apps/*'], dependencies: { ws: '8.19.0', qrcode: '1.5.4' }, devDependencies: { vite: '7.1.0' } }),
+  );
+
+  assert.equal(syncUpdatedApp(appDir), true);
+
+  // `--version` reads this file (bin.ts: findPackageRoot + readPackageVersion).
+  assert.equal(readPackageVersion(appDir), '0.4.1');
+  const after = JSON.parse(readFileSync(rootPkgFile, 'utf8')) as Record<string, unknown>;
+  assert.deepEqual(after.dependencies, { ws: '8.19.0', qrcode: '1.5.4', 'aside-tether': '^0.4.1' });
+  // Lean shape kept: same keys, nothing but version + dependencies changed.
+  assert.deepEqual(Object.keys(after), Object.keys(before));
+  assert.deepEqual({ ...after, version: before.version, dependencies: before.dependencies }, before);
+});
+
+test('install: syncUpdatedApp leaves the root package.json alone when the updated one is unreadable', async (t) => {
+  const { root, homeDir, stateDir, localBinDir } = makeTempEnv(t);
+  const npxPkg = join(root, '.npm', '_npx', 'deadbeef', 'node_modules', 'aside-tether');
+  createFakePackage(npxPkg);
+  const res = await installStableApp({ packageRoot: npxPkg, stateDir, homeDir, localBinDir, envPath: '/usr/bin:/bin' });
+  const appDir = res.installDir;
+  const before = readFileSync(join(appDir, 'package.json'), 'utf8');
+  const updatedPkg = join(appDir, 'node_modules', 'aside-tether');
+  createFakePackage(updatedPkg);
+  writeFileSync(join(updatedPkg, 'package.json'), '{ not json');
+
+  assert.equal(syncUpdatedApp(appDir), true);
+  assert.equal(readFileSync(join(appDir, 'package.json'), 'utf8'), before);
 });
 
 // ---------------------------------------------------------------------------
