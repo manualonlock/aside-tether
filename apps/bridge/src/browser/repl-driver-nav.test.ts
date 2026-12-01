@@ -23,7 +23,7 @@ async function setup(t: TestContext) {
   await driver.connect();
   await driver.startStream(stream);
   /** The streamed tab's next goto behaves as `mode` says (the fake reads it at its next call). */
-  const arm = async (mode: 'nav-hang' | 'nav-unready' | 'nav-fail' | 'nav-uncommitted') => {
+  const arm = async (mode: 'nav-hang' | 'nav-unready' | 'nav-fail' | 'nav-uncommitted' | 'nav-invalid' | 'nav-stuck' | 'nav-aged') => {
     fake.command(mode);
     await driver.listTabs();
   };
@@ -105,6 +105,7 @@ test('T3 B-045 a readiness timeout is not an error: the page did load', { timeou
   assert.equal(page?.loading, false);
   assert.equal(navFailure('NavigationReadinessTimeoutError: Timed out waiting for interactive page after 30000ms', 'https://empty.test/'), null);
   assert.equal(navFailure('CDP command timeout: Page.navigate', 'https://slow.test/'), null);
+  assert.equal(navFailure('page.goto: Protocol error (Page.navigate): Timed out after 30000ms', 'https://slow.test/'), null);
   // What the REPL says of a wait it let go of when the call returned.
   assert.equal(navFailure('Operation aborted', 'https://slow.test/'), null);
 });
@@ -120,6 +121,20 @@ test('T4 an early net::ERR_* failure reaches the phone as a plain message', { ti
   assert.equal(navFailure('net::ERR_CONNECTION_REFUSED', 'http://127.0.0.1:47109/'), "Couldn't open 127.0.0.1: connection refused");
   assert.equal(navFailure('page.goto: net::ERR_CERT_AUTHORITY_INVALID at https://self.test/', 'https://self.test/'), "Couldn't open self.test: cert authority invalid");
   assert.equal(navFailure('Cannot navigate to invalid URL', 'foo:bar'), "Couldn't open foo:bar");
+});
+
+test('T4 a Page.navigate error that is not a timeout reaches the phone as a failure', { timeout: 5000 }, async (t) => {
+  const { driver, arm } = await setup(t);
+  await arm('nav-invalid');
+  const err = await driver.navigate('goto', 'foo:bar').then(() => null, (e: Error) => e);
+  assert.equal(err?.message ?? 'no error', "NAV_FAILED: Couldn't open foo:bar");
+  assert.equal(toRequestError(err).message, "Couldn't open foo:bar");
+  // Aside's wording names the CDP method in every goto error, not only in the timeout.
+  assert.equal(navFailure('page.goto: Protocol error (Page.navigate): Cannot navigate to invalid URL', 'foo:bar'), "Couldn't open foo:bar");
+  assert.equal(navFailure('Protocol error (Page.navigate): Target closed', 'https://gone.test/x'), "Couldn't open gone.test");
+  assert.equal(navFailure('Protocol error (Page.navigate): net::ERR_NAME_NOT_RESOLVED', 'https://nope.test/'), "Couldn't open nope.test: name not resolved");
+  // A network error is a failure whatever else the text says.
+  assert.equal(navFailure('net::ERR_CONNECTION_TIMED_OUT (CDP command timeout: Page.navigate)', 'https://far.test/'), "Couldn't open far.test: connection timed out");
 });
 
 test('T5 nav stop during a pending goto is answered at once and its ERR_ABORTED is swallowed', { timeout: 8000 }, async (t) => {
@@ -166,4 +181,20 @@ test('T6 B-056 a /res fetch that never answers holds the lane for 3 s at most, o
   const ok = await driver.fetchResource('https://cdn.test/site.css');
   assert.equal(ok?.status, 200);
   assert.equal(ok?.body.toString(), 'body{}');
+});
+
+test('T7 a navigation that never commits gives the mouse back after a minute', { timeout: 15000 }, async (t) => {
+  const { fake, driver, arm } = await setup(t);
+  await arm('nav-stuck');
+  const page = await driver.navigate('goto', 'https://files.test/big.zip');
+  assert.equal(page?.loading, true);
+  // Inside the minute a mouse step slower than 600 ms is given up: the tap does not arrive.
+  const tapMs = await timed(() => tap(driver, 10, 20));
+  assert.ok(tapMs < 2000, `the tap that is given up took ${tapMs} ms`);
+  await sleep(500);
+  assert.equal(fake.count('click a 10,20'), 0);
+  // After it the navigation no longer counts as pending: the slow page gets its tap, as before the goto.
+  await arm('nav-aged');
+  await tap(driver, 30, 40);
+  assert.equal(fake.count('click a 30,40'), 1, 'the tap arrives once the navigation is a minute old');
 });

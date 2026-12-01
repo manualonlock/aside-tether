@@ -78,6 +78,10 @@ let resetAfterSetup = false;
 let dialogOnShot = false;
 let failShot = false;
 let slowShotMs = 0;
+// The tools/call being served (0 between calls). The real REPL lets go of whatever a call left
+// open when it returned; the slow mouse of nav-stuck does the same.
+let liveCall = 0;
+let callSeq = 0;
 
 function newIsolate() {
   const pages = tabs.map((tab) => Object.assign(new EventEmitter(), {
@@ -197,6 +201,11 @@ function newIsolate() {
       at: '',
       async move(x, y) {
         if (tab.nav?.uncommitted) return new Promise(() => {});
+        if (tab.nav?.stuck) {
+          const mine = liveCall;
+          await sleep(900);
+          if (liveCall !== mine) return new Promise(() => {});
+        }
         this.at = `${x},${y}`;
       },
       down: async () => {},
@@ -213,6 +222,10 @@ function newIsolate() {
       const mode = tab.navMode;
       tab.navMode = null;
       if (mode === 'fail') return Promise.reject(new Error('net::ERR_NAME_NOT_RESOLVED'));
+      if (mode === 'invalid') return Promise.reject(new Error('Protocol error (Page.navigate): Cannot navigate to invalid URL'));
+      // A download or a 204: the document never changes and the wait never ends, but the old page
+      // lives on (its mouse is slow: 900 ms a move).
+      if (mode === 'stuck') return new Promise((_, reject) => { tab.nav = { stuck: true, reject }; });
       const commit = () => {
         Object.assign(tab, { url, history: { length: tab.history.length + 1, index: tab.history.length }, dom: newDocument() });
         this.emit('domcontentloaded');
@@ -307,6 +320,11 @@ for await (const line of createInterface({ input: process.stdin })) {
       if (command === 'nav-unready') current.navMode = 'unready';
       if (command === 'nav-fail') current.navMode = 'fail';
       if (command === 'nav-uncommitted') current.navMode = 'uncommitted';
+      // ... is refused as an invalid URL, or never commits on a page that stays alive.
+      if (command === 'nav-invalid') current.navMode = 'invalid';
+      if (command === 'nav-stuck') current.navMode = 'stuck';
+      // A minute passes for the navigation the phone asked for (the helper's own clock reading).
+      if (command === 'nav-aged') runInContext('if (globalThis.__tether?.nav) __tether.nav.at -= 61_000', context);
       // HTML mode: the streamed page changes, loads another document, loads a document too big to
       // mirror, or stops answering DOM takes.
       if (command === 'dom-mutate') current.dom.pending++;
@@ -321,6 +339,7 @@ for await (const line of createInterface({ input: process.stdin })) {
       if (command === 'dom-cover') current.dom.covered = true;
     }
     output = [];
+    liveCall = ++callSeq;
     try {
       if (broken && title === 'Aside Tether bridge setup') throw new Error('setup failed');
       await runInContext(`(async () => { ${code}\n })()`, context);
@@ -330,6 +349,7 @@ for await (const line of createInterface({ input: process.stdin })) {
       const error = err.name === 'ReferenceError' ? `ReferenceError: '${err.message.split(' ')[0]}' is not defined` : `Error: ${err.message}`;
       result = { isError: true, content: [{ type: 'text', text: error }] };
     }
+    liveCall = 0;
   }
   process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id, result }) + '\n');
 }

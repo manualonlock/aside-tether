@@ -252,10 +252,13 @@ export function normalizeUrl(input: string): string {
  * Aside's goto also waits for an "interactive" page (NavigationReadinessTimeoutError) and for the
  * server's first answer (CDP command timeout: Page.navigate): the page is there, or still on its way,
  * when either gives up. "Operation aborted" is the REPL letting go of a wait when its call returns.
- * The raw text never goes to the phone.
+ * Only the timeout of Page.navigate is that: every goto error names the method ("Protocol error
+ * (Page.navigate): Cannot navigate to invalid URL", "... Target closed"), and a network error is a
+ * failure whatever else the text says. The raw text never goes to the phone.
  */
 export function navFailure(raw: string, url: string): string | null {
-  if (/NavigationReadinessTimeoutError|waiting for interactive page|Page\.navigate|operation (was )?aborted|interrupted by another navigation/i.test(raw)) return null;
+  const net = /net::ERR_([A-Z0-9_]+)/.exec(raw);
+  if (!net && /NavigationReadinessTimeoutError|waiting for interactive page|tim(?:e|ed) ?out[^\n]*Page\.navigate|Page\.navigate[^\n]*tim(?:e|ed) ?out|operation (was )?aborted|interrupted by another navigation/i.test(raw)) return null;
   let host = url;
   try {
     host = new URL(url).hostname || url;
@@ -263,7 +266,6 @@ export function navFailure(raw: string, url: string): string | null {
     /* not a URL: say it as typed */
   }
   const where = `Couldn't open ${host.slice(0, 80)}`;
-  const net = /net::ERR_([A-Z0-9_]+)/.exec(raw);
   return net ? `${where}: ${net[1]!.toLowerCase().replace(/_/g, ' ')}` : where;
 }
 

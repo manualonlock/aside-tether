@@ -66,7 +66,7 @@ const DOM_INPUT_MS = 3000;
  * fast, or fails fast, is still answered as before.
  */
 const NAV_GRACE_MS = 1200;
-/** A navigation not seen to commit counts as over after this long (loading flag, HTML mode takes). */
+/** A navigation not seen to commit counts as over after this long (loading flag, HTML mode takes, mouse input). */
 const NAV_PENDING_MS = 60_000;
 /**
  * Until a navigation commits, the page answers neither script nor the mouse (checked on a live
@@ -99,9 +99,12 @@ function toPageState(tabId: string, meta: ReplPageState): PageState {
   return { tabId, url: meta.url, title: meta.title, loading: meta.loading ?? false, canGoBack: meta.canGoBack ?? true, canGoForward: meta.canGoForward ?? true };
 }
 
-/** Mouse input: given up, not waited for, while the page has not committed a navigation. */
+/**
+ * Mouse input: given up, not waited for, while the page has not committed a navigation. One that
+ * never commits (a download, a 204) stops counting after NAV_PENDING_MS, as everywhere else.
+ */
 function mouseCode(body: string): string {
-  return `{ const run = async () => { ${body} }; if (__tether.navBusy(__tether.pg)) await __tether.orSkip(run, ${NAV_BUSY_INPUT_MS}); else await run(); }`;
+  return `{ const run = async () => { ${body} }; if (__tether.navBusy(__tether.pg, ${NAV_PENDING_MS})) await __tether.orSkip(run, ${NAV_BUSY_INPUT_MS}); else await run(); }`;
 }
 
 /**
