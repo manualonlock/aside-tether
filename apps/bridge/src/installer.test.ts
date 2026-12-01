@@ -850,7 +850,7 @@ async function installPlistFor(env: ReturnType<typeof makeTempEnv>, stateDir: st
 test('stop does not signal a PID that started after the PID file was written (stale file)', async (t) => {
   const env = makeTempEnv(t);
   const file = writePidFile(424242, { stateDir: env.stateDir });
-  const past = new Date(Date.now() - 60_000);
+  const past = new Date(Date.now() - 600_000);
   utimesSync(file, past, past);
   const { exec, psCalls } = makeLifecycleExec(() => '   00:05\n');
   const kill = makeKillPid();
@@ -865,6 +865,54 @@ test('stop does not signal a PID that started after the PID file was written (st
   assert.match(ui.text(), /Aside Tether is not running/);
   assert.equal(existsSync(file), false);
   assert.equal(code, 0);
+});
+
+test('stop still signals the real bridge when `ps` is slow or the clocks disagree by under a minute', async (t) => {
+  // The process dies on SIGTERM, so `stop` does not wait on the (mocked) clock.
+  const makeMortalKill = () => {
+    const kill: ReturnType<typeof makeKillPid> = makeKillPid(() => (kill.terms().length > 0 ? errnoError('ESRCH') : null));
+    return kill;
+  };
+  t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
+
+  // 1. `ps` takes 90 s to answer "started just now". The clock must be read before `ps` runs, else the
+  //    latency of `ps` is added to the start time and the bridge looks younger than its PID file.
+  const slow = makeTempEnv(t);
+  const slowFile = writePidFile(424242, { stateDir: slow.stateDir });
+  const slowExec = makeLifecycleExec(() => {
+    t.mock.timers.tick(90_000);
+    return '00:00\n';
+  });
+  const slowKill = makeMortalKill();
+  const slowUi = mockIO();
+  const slowCode = await runStop(
+    { help: false },
+    { ...slow, platform: 'darwin', uid: 501, io: slowUi.io, exec: slowExec.exec, killPid: slowKill.killPid, stopWaitMs: 200 },
+  );
+  assert.deepEqual(slowKill.terms(), [[424242, 'SIGTERM']], slowUi.text());
+  assert.doesNotMatch(slowUi.text(), /stale PID file/);
+  assert.match(slowUi.text(), /Stopped bridge process \(PID 424242\)/);
+  assert.equal(existsSync(slowFile), false);
+  assert.equal(slowCode, 0);
+
+  // 2. The start time computed from `ps` is 30 s after the PID file's mtime (etime truncation, 1 s mtime
+  //    resolution, a small wall-clock step on Linux). PID reuse is minutes away, so this is still the bridge.
+  const skew = makeTempEnv(t);
+  const skewFile = writePidFile(424242, { stateDir: skew.stateDir });
+  const earlier = new Date(Date.now() - 30_000);
+  utimesSync(skewFile, earlier, earlier);
+  const skewExec = makeLifecycleExec(() => '00:00\n');
+  const skewKill = makeMortalKill();
+  const skewUi = mockIO();
+  const skewCode = await runStop(
+    { help: false },
+    { ...skew, platform: 'linux', io: skewUi.io, exec: skewExec.exec, killPid: skewKill.killPid, stopWaitMs: 200 },
+  );
+  assert.deepEqual(skewKill.terms(), [[424242, 'SIGTERM']], skewUi.text());
+  assert.doesNotMatch(skewUi.text(), /stale PID file/);
+  assert.match(skewUi.text(), /Stopped bridge process \(PID 424242\)/);
+  assert.equal(existsSync(skewFile), false);
+  assert.equal(skewCode, 0);
 });
 
 test('stop reports a bridge that survives SIGTERM: exit 1, PID file kept', async (t) => {

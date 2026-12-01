@@ -141,3 +141,65 @@ test('bridge keeps its PID file until shutdown has finished, then removes it', {
   assert.match(out, /pidfile-at-server-close=true/, out);
   assert.equal(existsSync(pidFile), false);
 });
+
+test('a repeated SIGTERM during shutdown is ignored: the bridge finishes shutting down', { timeout: 20_000 }, async (t) => {
+  const home = mkdtempSync(join(tmpdir(), 'tether-start-'));
+  t.after(() => rmSync(home, { recursive: true, force: true }));
+  // Reserve an ephemeral port number (--port=0 is rejected by the CLI), then free it for the bridge.
+  const listener = createServer();
+  listener.listen(0, '127.0.0.1');
+  await once(listener, 'listening');
+  const address = listener.address();
+  assert(address && typeof address === 'object');
+  listener.close();
+  await once(listener, 'close');
+
+  const pidFile = join(home, 'bridge.pid');
+  // Preload: make hub.shutdown() slow, so that a second SIGTERM (what `aside-tether stop` sends after
+  // `launchctl bootout` already signalled the bridge) arrives while shutdown is still running.
+  const preload = `data:text/javascript,${encodeURIComponent(`
+    import { Hub } from ${JSON.stringify(new URL('./server/hub.ts', import.meta.url).href)};
+    const shutdown = Hub.prototype.shutdown;
+    Hub.prototype.shutdown = async function (...args) {
+      console.log('hub-shutdown-start');
+      await new Promise((resolve) => setTimeout(resolve, 500));
+      await shutdown.apply(this, args);
+      console.log('hub-shutdown-done');
+    };
+  `)}`;
+  const entry = fileURLToPath(new URL('./main.ts', import.meta.url));
+  const child = spawn(process.execPath, [
+    '--import', preload,
+    entry, `--port=${address.port}`, '--profile=fake', '--driver=repl', '--frames=repl', '--no-ts', '--no-h264',
+  ], {
+    env: {
+      TETHER_HOME: home,
+      TETHER_HOST: '127.0.0.1',
+      TETHER_TOKEN: 'test-token',
+      TETHER_ASIDE_BIN: join(home, 'fake-aside'),
+      TETHER_ASIDE_HOME: home,
+      TETHER_ASIDE_USER_DATA: home,
+    },
+    stdio: ['ignore', 'pipe', 'pipe'],
+  });
+  t.after(() => { child.kill('SIGKILL'); });
+  let out = '';
+  child.stdout.on('data', (d) => { out += d; });
+  child.stderr.on('data', (d) => { out += d; });
+  const exited = once(child, 'exit');
+
+  for (let i = 0; i < 100 && !existsSync(pidFile) && child.exitCode === null; i++) await sleep(50);
+  assert.equal(readFileSync(pidFile, 'utf8'), `${child.pid}\n`, out);
+
+  child.kill('SIGTERM');
+  for (let i = 0; i < 100 && !out.includes('hub-shutdown-start') && child.exitCode === null; i++) await sleep(20);
+  assert.match(out, /hub-shutdown-start/, out);
+  child.kill('SIGTERM');
+
+  const [code, signal] = await exited;
+  assert.equal(signal, null, out);
+  assert.equal(code, 0, out);
+  assert.match(out, /hub-shutdown-done/, out);
+  assert.equal(out.match(/SIGTERM: shutting down/g)?.length, 1, out);
+  assert.equal(existsSync(pidFile), false);
+});

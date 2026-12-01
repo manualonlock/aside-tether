@@ -58,16 +58,21 @@ export function startBridge(cli: Cli, env: NodeJS.ProcessEnv = process.env, log:
     hub.start();
   });
 
-  for (const sig of ['SIGINT', 'SIGTERM'] as const) {
-    process.once(sig, async () => {
-      log(`${sig}: shutting down`);
-      await hub.shutdown();
-      server.close();
-      // Only now: while shutdown is still running `aside-tether stop` must be able to find this process.
-      removePidFile(process.pid, { env });
-      process.exit(0);
-    });
-  }
+  // A repeated SIGTERM must not kill the bridge in the middle of shutdown (`aside-tether stop` signals the
+  // PID again after `launchctl bootout` already did). A second Ctrl-C still forces the exit.
+  let shuttingDown = false;
+  const shutdown = async (sig: 'SIGINT' | 'SIGTERM'): Promise<void> => {
+    if (shuttingDown) return;
+    shuttingDown = true;
+    log(`${sig}: shutting down`);
+    await hub.shutdown();
+    server.close();
+    // Only now: while shutdown is still running `aside-tether stop` must be able to find this process.
+    removePidFile(process.pid, { env });
+    process.exit(0);
+  };
+  process.once('SIGINT', () => void shutdown('SIGINT'));
+  process.on('SIGTERM', () => void shutdown('SIGTERM'));
 }
 
 async function printQr(url: string): Promise<void> {

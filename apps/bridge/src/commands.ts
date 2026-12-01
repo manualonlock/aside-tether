@@ -96,15 +96,25 @@ export function parseEtime(out: string): number | null {
 }
 
 /**
+ * How much later than the PID file's mtime a process may appear to have started and still count as its
+ * writer. Covers whole-second `etime`, coarse mtime and a wall-clock step (Linux `etime` counts from boot,
+ * mtime is wall clock). A wrong 'stale' deletes the PID file of a live bridge; a recycled PID starts
+ * minutes or a reboot later, so a minute costs nothing.
+ */
+const PID_START_SLACK_MS = 60_000;
+
+/**
  * Is the process that holds `pid` now the bridge that wrote `pidFile`? A PID cannot be reused while its
  * owner lives, so a process that started before the file was written is the writer; one that started
  * later got a recycled PID.
- *  - 'owned'   started at or before the file's mtime (2 s slack: etime is whole seconds)
- *  - 'stale'   started after the file was written
+ *  - 'owned'   started at or before the file's mtime, give or take PID_START_SLACK_MS
+ *  - 'stale'   started well after the file was written
  *  - 'gone'    the PID file disappeared meanwhile (the bridge exited on its own)
  *  - 'unknown' the start time could not be read
  */
 async function verifyBridgePid(pid: number, pidFile: string, exec: ExecFn): Promise<'owned' | 'stale' | 'gone' | 'unknown'> {
+  // Read the clock before `ps` runs: its latency must not make the process look younger than it is.
+  const now = Date.now();
   let etime: number | null = null;
   try {
     const { stdout } = await exec('ps', ['-o', 'etime=', '-p', String(pid)], { timeout: 3000 });
@@ -119,7 +129,7 @@ async function verifyBridgePid(pid: number, pidFile: string, exec: ExecFn): Prom
     return 'gone';
   }
   if (etime === null) return 'unknown';
-  return Date.now() - etime * 1000 <= mtimeMs + 2000 ? 'owned' : 'stale';
+  return now - etime * 1000 <= mtimeMs + PID_START_SLACK_MS ? 'owned' : 'stale';
 }
 
 function displayPath(p: string, homeDir: string): string {
