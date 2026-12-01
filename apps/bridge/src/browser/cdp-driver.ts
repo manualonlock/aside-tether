@@ -15,6 +15,9 @@ interface TargetInfo {
 
 /** Max captured pixel width; dpr 3 phones would otherwise ask for 1170px JPEGs. */
 const MAX_CAPTURE_WIDTH = 860;
+/** A screencast with no frame for this long is restarted, at most this often (as in repl-driver.ts). */
+const REARM_CAST_MS = 2000;
+const CAST_WATCH_MS = 500;
 
 /**
  * Preferred driver: needs Aside started with --remote-debugging-port (see docs/ARCHITECTURE.md).
@@ -38,6 +41,14 @@ export class CdpDriver extends EventEmitter<DriverEvents> implements BrowserDriv
   private openDialog: { id: string; sessionId: string } | null = null;
   /** The last stream move; the next one starts when it is over. */
   private moving: Promise<unknown> = Promise.resolve();
+  private lastFrameAt = 0;
+  /** The last start of the screencast (a restart included). */
+  private lastCastStartAt = 0;
+  private castWatch: NodeJS.Timeout | null = null;
+  /** Resizes and same-tab screenshots under way: they stop the screencast and start it again themselves. */
+  private castHolds = 0;
+  /** The session whose crash the phones were told about; a frame of it clears this. */
+  private crashTold: string | null = null;
 
   constructor(opts: { cdpUrl: string; maxFps: number }) {
     super();
@@ -147,8 +158,13 @@ export class CdpDriver extends EventEmitter<DriverEvents> implements BrowserDriv
     if (!this.session) return;
     this.session.viewport = viewport;
     this.session.stage = { width: viewport.width, height: viewport.height };
-    await this.applyEmulation();
-    await this.restartScreencast();
+    this.castHolds++;
+    try {
+      await this.applyEmulation();
+      await this.restartScreencast();
+    } finally {
+      this.castHolds--;
+    }
   }
 
   async stopStream(): Promise<void> {
@@ -263,6 +279,7 @@ export class CdpDriver extends EventEmitter<DriverEvents> implements BrowserDriv
     let toggledEmulation = false;
     let stoppedCast = false;
 
+    if (sameTab) this.castHolds++;
     try {
       let captureVp: { width: number; height: number };
       if (opts.viewport === 'desktop') {
@@ -355,6 +372,7 @@ export class CdpDriver extends EventEmitter<DriverEvents> implements BrowserDriv
         if (toggledEmulation) await cdp.send('Emulation.clearDeviceMetricsOverride', {}, sessionId).catch(() => {});
         await cdp.send('Target.detachFromTarget', { sessionId }).catch(() => {});
       }
+      if (sameTab) this.castHolds--;
     }
   }
 
@@ -390,31 +408,68 @@ export class CdpDriver extends EventEmitter<DriverEvents> implements BrowserDriv
 
   private async restartScreencast(): Promise<void> {
     const s = this.session!;
-    const { width, height, dpr } = s.viewport;
-    const scale = Math.min(dpr, MAX_CAPTURE_WIDTH / width);
     await this.cdp!.send('Page.stopScreencast', {}, s.sessionId).catch(() => {});
     // A static tab can send its first frame before the hub announces the new stream.
     const pending = { starting: true, latest: null };
     this.pendingCapture = pending;
     this.throttle.reset();
     try {
-      await this.cdp!.send(
-        'Page.startScreencast',
-        {
-          format: 'jpeg',
-          quality: s.quality,
-          maxWidth: Math.round(width * scale),
-          maxHeight: Math.round(height * scale),
-          // Every frame: maxFps is applied by the throttle, which never drops a still page's only frame.
-          everyNthFrame: 1,
-        },
-        s.sessionId,
-      );
+      await this.cdp!.send('Page.startScreencast', this.castParams(s), s.sessionId);
       pending.starting = false;
     } catch (err) {
       if (this.pendingCapture === pending) this.pendingCapture = null;
       throw err;
     }
+    this.lastCastStartAt = Date.now();
+    this.watchCast();
+  }
+
+  private castParams(s: NonNullable<CdpDriver['session']>): object {
+    const { width, height, dpr } = s.viewport;
+    const scale = Math.min(dpr, MAX_CAPTURE_WIDTH / width);
+    return {
+      format: 'jpeg',
+      quality: s.quality,
+      maxWidth: Math.round(width * scale),
+      maxHeight: Math.round(height * scale),
+      // Every frame: maxFps is applied by the throttle, which never drops a still page's only frame.
+      everyNthFrame: 1,
+    };
+  }
+
+  /**
+   * Stop + start the running screencast on its session. Chromium can stop sending frames after a
+   * cross-document navigation (the page gets a new renderer, and a frame still waiting for its ack
+   * goes away with the old one) and only a new startScreencast brings them back. It also sends one
+   * frame of a still page. The stream stays the same one for the hub, so no frame is held back.
+   * Queued behind stream moves: it never runs into a tab switch.
+   */
+  private rearmScreencast(): void {
+    this.lastCastStartAt = Date.now();
+    this.moving = this.moving
+      .then(async () => {
+        const s = this.session;
+        const cdp = this.cdp;
+        if (!s || !cdp || this.castHolds) return;
+        await cdp.send('Page.stopScreencast', {}, s.sessionId).catch(() => {});
+        if (this.session === s && !this.castHolds) await cdp.send('Page.startScreencast', this.castParams(s), s.sessionId);
+      })
+      .catch(() => {});
+  }
+
+  /** While a stream runs: restart a screencast that went silent (see rearmScreencast). */
+  private watchCast(): void {
+    if (this.castWatch) return;
+    this.castWatch = setInterval(() => {
+      if (!this.session || !this.cdp) {
+        clearInterval(this.castWatch!);
+        this.castWatch = null;
+        return;
+      }
+      const now = Date.now();
+      if (now - this.lastFrameAt > REARM_CAST_MS && now - this.lastCastStartAt >= REARM_CAST_MS) this.rearmScreencast();
+    }, CAST_WATCH_MS);
+    this.castWatch.unref();
   }
 
   private onEvent(method: string, params: any, sessionId: string | undefined): void {
@@ -424,6 +479,8 @@ export class CdpDriver extends EventEmitter<DriverEvents> implements BrowserDriv
         if (!s || sessionId !== s.sessionId) return;
         // Ack first, always: an unacked frame stops Chromium from producing the next one.
         void this.cdp?.send('Page.screencastFrameAck', { sessionId: params.sessionId }, sessionId).catch(() => {});
+        this.lastFrameAt = Date.now();
+        this.crashTold = null;
         const m = params.metadata as { deviceWidth: number; deviceHeight: number; timestamp?: number };
         const frame: RawFrame = {
           data: Buffer.from(params.data as string, 'base64'),
@@ -439,10 +496,13 @@ export class CdpDriver extends EventEmitter<DriverEvents> implements BrowserDriv
       case 'Target.targetInfoChanged': {
         const t = params.targetInfo as TargetInfo;
         if (!isTab(t)) return;
+        const before = this.targets.get(t.targetId)?.url;
         this.targets.set(t.targetId, t);
         if (s?.targetId === t.targetId && method === 'Target.targetInfoChanged') {
           void this.syncMobileUa(t.url);
           void this.emitPageState();
+          // The tab navigated: its screencast may have stopped for good.
+          if (before !== undefined && t.url !== before) this.rearmScreencast();
         }
         void this.listTabs().then((tabs) => this.emit('tabs', tabs));
         return;
@@ -467,6 +527,15 @@ export class CdpDriver extends EventEmitter<DriverEvents> implements BrowserDriv
           this.throttle.reset();
           this.emit('streamLost', s.targetId);
         }
+        return;
+      case 'Target.targetCrashed':
+      case 'Inspector.targetCrashed':
+        // A crashed renderer keeps its session attached, so nothing else says that the picture stopped.
+        // Chromium sends both events for one crash.
+        if (!s || this.crashTold === s.sessionId) return;
+        if (method === 'Target.targetCrashed' ? params.targetId !== s.targetId : sessionId !== s.sessionId) return;
+        this.crashTold = s.sessionId;
+        this.emit('stalled', s.targetId, false);
         return;
       case 'Page.frameStartedLoading':
       case 'Page.frameStoppedLoading':

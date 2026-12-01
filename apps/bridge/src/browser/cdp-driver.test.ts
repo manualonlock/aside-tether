@@ -376,3 +376,104 @@ test('B-061 CDP: connect() that succeeds keeps its socket open', async (t) => {
   assert.equal(closed, 0);
   assert.deepEqual((await driver.listTabs()).map((tab) => tab.id), ['T1']);
 });
+
+test('B-062 CDP: a URL change of the streamed tab restarts its screencast, and the frames keep flowing', async () => {
+  const { driver, calls, event, frame, frames, sent, settle } = scriptedCdp();
+  await driver.startStream({ ...start, tabId: 'A' });
+  driver.setFrameDemand(true);
+  assert.equal(sent('Page.startScreencast', 'S-A'), 1);
+
+  // Only the title changed: the same document, the screencast is left alone.
+  event('Target.targetInfoChanged', { targetInfo: { targetId: 'A', type: 'page', title: 'Loaded', url: 'https://example.com/', attached: true } });
+  // Another tab navigated: not the stream.
+  event('Target.targetInfoChanged', { targetInfo: { targetId: 'B', type: 'page', title: 'B', url: 'https://example.com/other', attached: false } });
+  await settle();
+  assert.equal(sent('Page.startScreencast'), 1);
+
+  // A cross-document navigation: Chromium may never send another frame of the old screencast.
+  calls.length = 0;
+  event('Target.targetInfoChanged', { targetInfo: { targetId: 'A', type: 'page', title: 'Next', url: 'https://example.org/next', attached: true } });
+  await settle();
+  assert.deepEqual(
+    calls.filter((c) => /Screencast$/.test(c.method)).map((c) => `${c.method} ${c.sessionId}`),
+    ['Page.stopScreencast S-A', 'Page.startScreencast S-A'],
+  );
+  // The stream is the same one for the hub: no frame waits for a new view.started.
+  frame('S-A');
+  assert.equal(frames(), 1);
+});
+
+test('B-062 CDP: a screencast that is silent for 2 s is restarted, one that sends frames is not', async (t) => {
+  t.mock.timers.enable({ apis: ['setInterval', 'Date'] });
+  const { driver, frame, sent, settle } = scriptedCdp();
+  await driver.startStream({ ...start, tabId: 'A' });
+  driver.setFrameDemand(true);
+
+  // Frames keep coming: no restart.
+  for (let i = 0; i < 12; i++) {
+    t.mock.timers.tick(500);
+    frame('S-A');
+  }
+  await settle();
+  assert.equal(sent('Page.startScreencast', 'S-A'), 1);
+
+  // Silence (the freeze after many cross-document navigations): restarted within 2.6 s.
+  t.mock.timers.tick(2600);
+  await settle();
+  assert.equal(sent('Page.startScreencast', 'S-A'), 2);
+
+  // Still silent: again, but at most every 2 s.
+  t.mock.timers.tick(1000);
+  await settle();
+  assert.equal(sent('Page.startScreencast', 'S-A'), 2);
+  t.mock.timers.tick(1600);
+  await settle();
+  assert.equal(sent('Page.startScreencast', 'S-A'), 3);
+
+  // No stream: nothing is restarted.
+  await driver.stopStream();
+  const before = sent('Page.startScreencast');
+  t.mock.timers.tick(10_000);
+  await settle();
+  assert.equal(sent('Page.startScreencast'), before);
+});
+
+test('B-062 CDP: a restart never cuts into a same-tab screenshot that stopped the screencast', async () => {
+  let release!: () => void;
+  const shooting = new Promise<void>((r) => (release = r));
+  const { driver, calls, event, sent, settle } = scriptedCdp({ wait: (c) => (c.method === 'Page.captureScreenshot' ? shooting : null) });
+  await driver.startStream({ ...start, tabId: 'A' });
+  driver.setFrameDemand(true);
+  calls.length = 0;
+
+  const shot = driver.captureScreenshot({ viewport: 'desktop' });
+  await settle();
+  assert.equal(sent('Page.captureScreenshot'), 1, 'the capture is under way at the desktop size');
+  event('Target.targetInfoChanged', { targetInfo: { targetId: 'A', type: 'page', title: 'Next', url: 'https://example.org/next', attached: true } });
+  await settle();
+  assert.equal(sent('Page.startScreencast'), 0, 'frames at the desktop size must not reach the phone stream');
+
+  release();
+  await shot;
+  assert.equal(sent('Page.startScreencast', 'S-A'), 1, 'the screenshot starts the screencast again itself');
+});
+
+test('B-062 CDP: a crashed renderer of the streamed tab is reported once as a tab that is not drawing', async () => {
+  const { driver, events, event, frame } = scriptedCdp();
+  await driver.startStream({ ...start, tabId: 'A' });
+  driver.setFrameDemand(true);
+
+  event('Target.targetCrashed', { targetId: 'B', status: 'crashed', errorCode: 11 });
+  event('Inspector.targetCrashed', {}, 'S-B');
+  assert.deepEqual(events, [], 'another tab is not the stream');
+
+  // Chromium sends both for one crash; the session stays attached, so nothing else would say it.
+  event('Target.targetCrashed', { targetId: 'A', status: 'crashed', errorCode: 11 });
+  event('Inspector.targetCrashed', {}, 'S-A');
+  assert.deepEqual(events, ['stalled:A,false']);
+
+  // Reloaded and drawing again; a later crash is a new one.
+  frame('S-A');
+  event('Inspector.targetCrashed', {}, 'S-A');
+  assert.deepEqual(events, ['stalled:A,false', 'stalled:A,false']);
+});
