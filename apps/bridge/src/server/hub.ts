@@ -50,7 +50,7 @@ export interface HubDeps {
   rtc?: RtcFactory;
 }
 
-/** WebRTC (--rtc): peers per bridge, time to connect after the answer, and grace for a `disconnected` peer. */
+/** WebRTC (--rtc): peers per bridge, time to connect after the offer and again after the answer, and grace for a `disconnected` peer. */
 const MAX_RTC_PEERS = 4;
 const RTC_CONNECT_MS = 6_000;
 const RTC_DISCONNECTED_MS = 2_000;
@@ -447,6 +447,10 @@ export class Hub {
         throw new RequestError('bad_request', 'WebRTC was stopped while it started');
       }
       slot.peer = peer;
+      // An offer that never gets its answer must not keep the peer's UDP socket and slot; rtc.answer re-arms this.
+      slot.timer = setTimeout(() => {
+        if (s.rtc === slot && !slot.live) this.closeRtc(s, 'not connected within 6 s');
+      }, RTC_CONNECT_MS);
       this.log(`rtc ${peer.pcId}: offer sent`);
       return { pcId: peer.pcId, sdp };
     },
