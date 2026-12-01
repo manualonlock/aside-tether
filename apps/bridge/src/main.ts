@@ -25,7 +25,7 @@ export function startBridge(cli: Cli, env: NodeJS.ProcessEnv = process.env, log:
 
   const onListenError = (error: NodeJS.ErrnoException): void => {
     const message = error.code === 'EADDRINUSE'
-      ? `port ${cfg.port} is already in use (another bridge running? use --port or \`aside-tether stop\`)`
+      ? `port ${cfg.port} is already in use (another bridge running? use --port=N and pair with \`aside-tether pair --port=N\`, or \`aside-tether stop\`)`
       : error.message.replace(/[\r\n]+/g, ' ');
     console.error(`aside-tether: ${message}`);
     process.exit(1);

@@ -2,7 +2,8 @@
  * `aside-tether pair` / `npm run pair`: print a QR code (and the link) that pairs the phone with
  * this bridge. Uses the same token & config resolution as the bridge (TETHER_TOKEN, else
  * ~/.aside-tether/token).
- *   --copy   also copy the link to the clipboard (macOS pbcopy)
+ *   --copy     also copy the link to the clipboard (macOS pbcopy)
+ *   --port=N   the bridge's port, when it was started with `start --port=N` (else TETHER_PORT / the saved port)
  */
 import { execFileSync } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
@@ -10,6 +11,7 @@ import { realpathSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { fileURLToPath } from 'node:url';
 import QRCode from 'qrcode';
+import { CliError, PAIR_USAGE, parseCommand } from './cli.ts';
 import { loadConfig } from './config.ts';
 import { localOrigin, pairingBase, pairingUrl, type ExecFn } from './pairing.ts';
 
@@ -18,6 +20,8 @@ export type TokenProbe = 'accepted' | 'rejected' | 'unknown';
 
 export interface PairOptions {
   copy?: boolean;
+  /** `--port=N`: the port of the running bridge; wins over TETHER_PORT and the saved port, as for `start`. */
+  port?: number;
   env?: NodeJS.ProcessEnv;
   stateDir?: string;
   homeDir?: string;
@@ -136,7 +140,9 @@ export async function tokenRejectedWarning(
 }
 
 export async function runPair(opts: PairOptions = {}): Promise<PairOutput> {
-  const env = opts.env ?? process.env;
+  const baseEnv = opts.env ?? process.env;
+  // --port goes in as TETHER_PORT, the way `start` applies its flags: flag > env > saved config.
+  const env = opts.port !== undefined ? { ...baseEnv, TETHER_PORT: String(opts.port) } : baseEnv;
   const write = opts.write ?? ((line: string) => console.log(line));
   const warn = opts.warn ?? ((line: string) => console.error(line));
   const cfg = loadConfig(env, { readSaved: true, stateDir: opts.stateDir, homeDir: opts.homeDir });
@@ -165,7 +171,7 @@ export async function runPair(opts: PairOptions = {}): Promise<PairOutput> {
   }
   let tokenRejected = false;
   if (!bridgeUp) {
-    write(`warning: the bridge is not running on ${cfg.host}:${cfg.port}. Start it with: aside-tether start`);
+    write(`warning: the bridge is not running on ${cfg.host}:${cfg.port}. Start it with: aside-tether start${opts.port !== undefined ? ` --port=${opts.port}` : ''}`);
   } else {
     // An injected health check stands in for the bridge: there is then no real bridge to ask.
     const probe = opts.probeToken ?? (opts.checkHealth ? null : probeBridgeToken);
@@ -208,5 +214,16 @@ function isDirectEntry(metaUrl: string): boolean {
 }
 
 if (isDirectEntry(import.meta.url)) {
-  await runPair({ copy: process.argv.includes('--copy') });
+  // `npm run pair -- [--copy] [--port=N]`: the same options as `aside-tether pair`.
+  try {
+    const parsed = parseCommand(['pair', ...process.argv.slice(2)]);
+    if (parsed.command === 'pair') {
+      if (parsed.help) console.log(PAIR_USAGE);
+      else await runPair({ copy: parsed.copy, port: parsed.port });
+    }
+  } catch (e) {
+    if (!(e instanceof CliError)) throw e;
+    console.error(`aside-tether: ${e.message}\n\n${PAIR_USAGE}`);
+    process.exit(2);
+  }
 }

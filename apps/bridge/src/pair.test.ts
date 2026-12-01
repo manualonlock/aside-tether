@@ -1,10 +1,12 @@
 import assert from 'node:assert/strict';
+import { spawn } from 'node:child_process';
 import { once } from 'node:events';
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test, type TestContext } from 'node:test';
+import { fileURLToPath } from 'node:url';
 import { probeBridgeToken, runPair } from './pair.ts';
 import type { ExecFn } from './pairing.ts';
 import { createBridgeServer } from './server/http.ts';
@@ -225,3 +227,162 @@ test('probeBridgeToken against the real bridge HTTP server: accepted, rejected, 
   assert.equal(await probeBridgeToken(allowlisted.origin, 'other-token'), 'unknown');
   assert.deepEqual(allowlisted.logs, []);
 });
+
+/** The fake bridge's requests with the random probe ids blanked. */
+const urls = (bridge: { seen: { requests: Array<{ url: string }> } }) =>
+  bridge.seen.requests.map((r) => r.url.replace(/[0-9a-f]{16}/g, '<id>'));
+
+test('pair --port=N prints the link for port N and asks that bridge, not the saved or TETHER_PORT one (G-013)', { timeout: 10_000 }, async (t) => {
+  const bridge = await fakeBridge(t, status(404)); // `aside-tether start --port=N`: takes the token
+  const other = await fakeBridge(t, refusing(404)); // whatever listens on the saved port: another bridge
+  const home = makeHome(t);
+  mkdirSync(home.stateDir, { recursive: true });
+  writeFileSync(join(home.stateDir, 'config.json'), JSON.stringify({ version: 1, port: other.port }));
+
+  const run = async (opts: { port?: number; env?: NodeJS.ProcessEnv }) => {
+    const out: string[] = [];
+    const err: string[] = [];
+    const result = await runPair({
+      ...(opts.port !== undefined ? { port: opts.port } : {}),
+      env: { TETHER_HOST: '127.0.0.1', TETHER_TOKEN: 'pair-token', ...opts.env },
+      ...home,
+      exec: noTailscale,
+      write: (line) => out.push(line),
+      warn: (line) => err.push(line),
+    });
+    return { result, out: out.slice(1).join('\n'), err: err.join('\n') };
+  };
+
+  // Control, as before: without --port the link and the checks go to the saved port.
+  const plain = await run({});
+  assert.equal(plain.result.url, `http://127.0.0.1:${other.port}/#token=pair-token`);
+  assert.equal(plain.result.tokenRejected, true);
+  assert.deepEqual(urls(bridge), []);
+  other.seen.requests.length = 0;
+
+  // --port wins over the saved port, and over TETHER_PORT (flag > env > config.json, as for `start`).
+  for (const env of [{}, { TETHER_PORT: String(other.port) }]) {
+    bridge.seen.requests.length = 0;
+    const { result, out, err } = await run({ port: bridge.port, env });
+    assert.equal(result.url, `http://127.0.0.1:${bridge.port}/#token=pair-token`);
+    assert.equal(result.base, `http://127.0.0.1:${bridge.port}`);
+    assert.match(out, new RegExp(`open: http://127\\.0\\.0\\.1:${bridge.port}/#token=pair-token`));
+    assert.equal(result.bridgeUp, true);
+    assert.equal(result.tokenRejected, false);
+    assert.equal(err, '');
+    assert.doesNotMatch(out, /not running/);
+    // Health check and token probe both went to port N, with the token of the link.
+    assert.deepEqual(urls(bridge), ['/healthz', '/screenshots/<id>']);
+    assert.equal(bridge.seen.requests[1]!.authorization, 'Bearer pair-token');
+    assert.deepEqual(urls(other), []);
+  }
+});
+
+test('pair --port=N passes N to the Tailscale lookup and names it in every port warning (G-013)', { timeout: 10_000 }, async (t) => {
+  const bridge = await fakeBridge(t, refusing(404));
+  const home = makeHome(t);
+  // Tailscale is there, with a serve entry for the saved port only.
+  const tailscale: ExecFn = async (_file, args) => {
+    if (args[0] === 'serve') {
+      return { stdout: JSON.stringify({ Web: { 'laptop.tail.ts.net:443': { Handlers: { '/': { Proxy: 'http://127.0.0.1:8787' } } } } }), stderr: '' };
+    }
+    return { stdout: JSON.stringify({ Self: { DNSName: 'laptop.tail.ts.net.' } }), stderr: '' };
+  };
+  const out: string[] = [];
+  const err: string[] = [];
+  const result = await runPair({
+    port: bridge.port,
+    env: { TETHER_HOST: '127.0.0.1', TETHER_TOKEN: 'pair-token' },
+    ...home,
+    exec: tailscale,
+    write: (line) => out.push(line),
+    warn: (line) => err.push(line),
+  });
+  // The serve entry for 8787 is not this bridge's: no `serve` link to another bridge.
+  assert.equal(result.via, 'tailnet');
+  assert.match(out.join('\n'), new RegExp(`no \`tailscale serve\` entry proxies to port ${bridge.port}\\. Run once: tailscale serve --bg ${bridge.port}$`, 'm'));
+  assert.match(err.join('\n'), new RegExp(`the bridge on 127\\.0\\.0\\.1:${bridge.port} rejects this token`));
+});
+
+test('pair --port=N for a port nothing listens on says to start the bridge with the same --port (G-013)', { timeout: 10_000 }, async (t) => {
+  const bridge = await fakeBridge(t, status(404));
+  const port = bridge.port;
+  await new Promise<void>((done) => bridge.close(done)); // a free port number
+
+  const out: string[] = [];
+  const result = await runPair({
+    port,
+    env: { TETHER_HOST: '127.0.0.1', TETHER_TOKEN: 'pair-token' },
+    ...makeHome(t),
+    exec: noTailscale,
+    write: (line) => out.push(line),
+    warn: () => {},
+  });
+  assert.equal(result.bridgeUp, false);
+  assert.ok(
+    out.includes(`warning: the bridge is not running on 127.0.0.1:${port}. Start it with: aside-tether start --port=${port}`),
+    out.slice(1).join('\n'),
+  );
+
+  // Without --port the hint stays as it was.
+  const plain: string[] = [];
+  await runPair({
+    env: { TETHER_HOST: '127.0.0.1', TETHER_PORT: String(port), TETHER_TOKEN: 'pair-token' },
+    ...makeHome(t),
+    exec: noTailscale,
+    write: (line) => plain.push(line),
+    warn: () => {},
+  });
+  assert.ok(plain.includes(`warning: the bridge is not running on 127.0.0.1:${port}. Start it with: aside-tether start`), plain.slice(1).join('\n'));
+});
+
+/** Run an entry script as the user would; no `tailscale` on PATH, state in a scratch TETHER_HOME. */
+function runEntry(t: TestContext, entry: string, args: string[], env: NodeJS.ProcessEnv = {}) {
+  const home = makeHome(t);
+  mkdirSync(home.stateDir, { recursive: true });
+  const child = spawn(process.execPath, [entry, ...args], {
+    env: { PATH: home.homeDir, HOME: home.homeDir, TETHER_HOME: home.stateDir, TETHER_HOST: '127.0.0.1', TETHER_TOKEN: 'pair-token', ...env },
+    stdio: ['ignore', 'pipe', 'pipe'],
+  });
+  t.after(() => child.kill('SIGKILL'));
+  let stdout = '';
+  let stderr = '';
+  child.stdout.on('data', (d) => (stdout += d));
+  child.stderr.on('data', (d) => (stderr += d));
+  return new Promise<{ code: number | null; stdout: string; stderr: string }>((resolve) =>
+    // The QR block is left out, so that a failed assertion stays readable.
+    child.on('close', (code) => resolve({ code, stdout: stdout.split('\n').filter((l) => !l.includes('\x1b')).join('\n'), stderr })));
+}
+
+const binEntry = fileURLToPath(new URL('../../../bin/aside-tether.mjs', import.meta.url));
+const pairEntry = fileURLToPath(new URL('./pair.ts', import.meta.url));
+
+for (const [name, entry, prefix] of [
+  ['aside-tether pair', binEntry, ['pair']],
+  ['npm run pair --', pairEntry, []],
+] as const) {
+  test(`${name} --port=N: link and checks for port N; a bad port or --help never prints a link (G-013)`, { timeout: 20_000 }, async (t) => {
+    const bridge = await fakeBridge(t, status(404));
+    const other = await fakeBridge(t, refusing(404));
+
+    const ok = await runEntry(t, entry, [...prefix, `--port=${bridge.port}`], { TETHER_PORT: String(other.port) });
+    assert.equal(ok.code, 0, ok.stderr);
+    assert.match(ok.stdout, new RegExp(`open: http://127\\.0\\.0\\.1:${bridge.port}/#token=pair-token`));
+    assert.doesNotMatch(ok.stdout, /not running/);
+    assert.equal(ok.stderr, '');
+    assert.deepEqual(urls(bridge), ['/healthz', '/screenshots/<id>']);
+    assert.deepEqual(urls(other), []);
+
+    const bad = await runEntry(t, entry, [...prefix, '--port=abc'], { TETHER_PORT: String(other.port) });
+    assert.equal(bad.code, 2, bad.stderr);
+    assert.match(bad.stderr, /^aside-tether: --port must be a whole number from 1 to 65535, got "abc"$/m);
+    assert.doesNotMatch(bad.stdout, /#token=/);
+
+    const help = await runEntry(t, entry, [...prefix, '--help'], { TETHER_PORT: String(other.port) });
+    assert.equal(help.code, 0, help.stderr);
+    assert.match(help.stdout, /^Usage: aside-tether pair \[--copy\] \[--port=N\]$/m);
+    assert.match(help.stdout, /^  --port=N /m);
+    assert.doesNotMatch(help.stdout, /#token=/);
+    assert.deepEqual(urls(other), []);
+  });
+}

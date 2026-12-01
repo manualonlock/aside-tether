@@ -46,7 +46,7 @@ test('bridge startup reports a busy port and preserves the existing PID file', {
   assert.equal(child.stdout, '');
   assert.doesNotMatch(child.stderr, /Unhandled 'error' event/);
   assert.equal(child.stderr,
-    `aside-tether: port ${address.port} is already in use (another bridge running? use --port or \`aside-tether stop\`)\n`);
+    `aside-tether: port ${address.port} is already in use (another bridge running? use --port=N and pair with \`aside-tether pair --port=N\`, or \`aside-tether stop\`)\n`);
 });
 
 test('bridge startup reports any other listen error in one line', { timeout: 10_000 }, async (t) => {

@@ -4,7 +4,7 @@ import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { fakeRepl, waitFor } from './browser/fake-repl-testkit.ts';
-import { CliError, describeVideo, parseCli, parseCommand } from './cli.ts';
+import { CLI_USAGE, CliError, describeVideo, PAIR_USAGE, parseCli, parseCommand } from './cli.ts';
 import { loadConfig } from './config.ts';
 
 const base = { TETHER_TOKEN: 'test-token' };
@@ -166,6 +166,27 @@ test('parseCommand routes all aside-tether subcommands and flags', () => {
   assert.throws(() => parseCommand(['bogus']), (e: Error) => e instanceof CliError && /Unknown command: "bogus"/.test(e.message));
   assert.throws(() => parseCommand(['setup', '--frames=invalid']), CliError);
   assert.throws(() => parseCommand(['pair', '--bogus']), CliError);
+});
+
+test('pair takes --port=N, validated like the --port of start (G-013)', () => {
+  assert.deepEqual(parseCommand(['pair', '--port=47141', '--copy']), { command: 'pair', copy: true, port: 47141, help: false });
+  assert.deepEqual(parseCommand(['pair', '--port', '47141']), { command: 'pair', copy: false, port: 47141, help: false });
+  // No --port: no `port` key, so the saved/TETHER_PORT port keeps applying.
+  assert.deepEqual(parseCommand(['pair']), { command: 'pair', copy: false, help: false });
+
+  for (const bad of ['0', '65536', 'abc', '8787.5', '']) {
+    const sameError = (e: Error) =>
+      e instanceof CliError && e.message === `--port must be a whole number from 1 to 65535, got "${bad}"`;
+    assert.throws(() => parseCommand(['pair', `--port=${bad}`]), sameError, `pair --port=${bad}`);
+    assert.throws(() => parseCommand(['start', `--port=${bad}`]), sameError, `start --port=${bad}`);
+  }
+});
+
+test('the help lists --port for pair (G-013)', () => {
+  assert.match(CLI_USAGE, /^  pair  .*--port=N/m);
+  assert.match(PAIR_USAGE, /^Usage: aside-tether pair \[--copy\] \[--port=N\]$/m);
+  assert.match(PAIR_USAGE, /^  --port=N .*start --port=N/m);
+  assert.match(PAIR_USAGE, /^  --copy /m);
 });
 
 const main = join(import.meta.dirname, 'main.ts');
