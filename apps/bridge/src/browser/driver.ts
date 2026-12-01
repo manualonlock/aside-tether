@@ -162,6 +162,11 @@ export interface BrowserDriver extends EventEmitter<DriverEvents> {
   setDomDemand?(wanted: boolean): void;
   /** HTML mode: the next take is a full snapshot (a viewer joined or had to drop a patch). */
   requestDomSnapshot?(): void;
+  /**
+   * HTML mode: no DOM viewer is left (not merely "no capacity"), so the mirrored page gets back
+   * what the helper put into it (observer, state, scrollbar sheet). A later take starts over.
+   */
+  releaseDom?(): Promise<void>;
   /** HTML mode: fetch a page resource with the browser profile's cookies (low priority). */
   fetchResource?(url: string): Promise<BrowserResource | null>;
   /**

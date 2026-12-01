@@ -130,6 +130,27 @@ function newIsolate() {
         trace(`domscroll ${tab.targetId} doc ${arg.doc} ${arg.items.map((it) => `${it.node}:${it.x},${it.y}`).join(' ')}`);
         return arg.doc === tab.dom.doc ? 'ok' : 'stale';
       }
+      // Leaving HTML mode: the helper state is dropped, so the next take starts over with another doc id.
+      if (typeof fn === 'function' && fn.name === 'tetherDomRelease') {
+        if (tab.hang || tab.domHang) return new Promise(() => {});
+        if (this.pending) throw new Error('page.evaluate timed out');
+        Object.assign(tab.dom, { doc: ++docSeq, rev: 0, fresh: true, pending: 0 });
+        trace('dom-release ' + tab.targetId);
+        return true;
+      }
+      // Site patches (applyPatch / removePatch in the REPL helper): what the page looks like afterwards.
+      if (typeof fn === 'string' && fn.includes('data-tether-phone')) {
+        if (tab.hang) return new Promise(() => {});
+        if (this.pending) throw new Error('page.evaluate timed out');
+        trace('patch on ' + tab.targetId);
+        return undefined;
+      }
+      if (typeof fn === 'function' && String(fn).includes('__tetherSheet')) {
+        if (tab.hang) return new Promise(() => {});
+        if (this.pending) throw new Error('page.evaluate timed out');
+        trace('patch off ' + tab.targetId);
+        return undefined;
+      }
       if (typeof fn === 'function' && String(fn).includes('__tetherDom')) {
         if (tab.hang || tab.domHang) return new Promise(() => {});
         if (tab.domError) throw new Error("TypeError: Cannot read properties of undefined (reading 'set')");
@@ -163,6 +184,8 @@ function newIsolate() {
     console: { log: (line) => output.push(String(line)) },
     setTimeout,
     clearTimeout,
+    // matchSitePatch (site-patches.ts) parses the tab's URL.
+    URL,
     listBrowserTabs: async () => tabs,
     attachBrowserTab: async (id) => {
       const pg = pages.find((page) => page.targetId === id);

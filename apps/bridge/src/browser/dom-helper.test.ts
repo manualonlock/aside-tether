@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { domTextKey, type DomNode } from '@aside-tether/protocol';
 import { parseHTML } from 'linkedom';
-import { tetherDomScroll, tetherDomTake, tetherDomTap } from './dom-helper.ts';
+import { tetherDomRelease, tetherDomScroll, tetherDomTake, tetherDomTap } from './dom-helper.ts';
 
 /**
  * The in-page helper against linkedom. Its MutationObserver reports childList records on the wrong
@@ -305,6 +305,63 @@ test('M16b helper: a row the laptop hides with CSS the page cannot read (an ad b
       { o: 'attr', i: byId('r2').i, k: 'data-x', v: '1' },
     ]);
     assert.equal(p.take({ ack: later.rev }).k, 'none', 'reported once');
+  } finally {
+    p.restore();
+  }
+});
+
+test('B-002 tetherDomRelease gives the page back: observer, scroll listeners, state and the scrollbar sheet are gone', () => {
+  const p = page('<!doctype html><html><head></head><body><p id="x" class="a">hi</p><div id="host"></div></body></html>');
+  try {
+    const g = globalThis as Record<string, any>;
+    const d = g.document;
+    // linkedom has no constructed stylesheets: a stub, next to a sheet the site adopted itself.
+    class Sheet { css = ''; replaceSync(css: string) { this.css = css; } }
+    p.win.CSSStyleSheet = Sheet;
+    const site = new Sheet();
+    d.adoptedStyleSheets = [site];
+    let disconnects = 0;
+    const Real = g.MutationObserver;
+    g.MutationObserver = class extends Real { disconnect() { disconnects++; super.disconnect(); } };
+    const listeners = (target: any) => {
+      const calls = { added: [] as unknown[], removed: [] as unknown[] };
+      const add = target.addEventListener.bind(target);
+      const remove = target.removeEventListener.bind(target);
+      target.addEventListener = (type: string, fn: unknown, o: unknown) => { if (type === 'scroll') calls.added.push(fn); return add(type, fn, o); };
+      target.removeEventListener = (type: string, fn: unknown, o: unknown) => { if (type === 'scroll' && o === true) calls.removed.push(fn); return remove(type, fn, o); };
+      return calls;
+    };
+    const onDoc = listeners(d);
+    const sr = d.getElementById('host').attachShadow({ mode: 'open' });
+    const onShadow = listeners(sr);
+
+    const s = p.take({ ack: -1 });
+    assert.equal(s.k, 'snap');
+    const old = p.win.__tetherDom as { attrs: Map<unknown, unknown>; onScroll: unknown; shadows: Set<unknown> };
+    assert.ok(old, 'the take installs its state');
+    assert.equal(d.adoptedStyleSheets.length, 2, 'the take hides the laptop scrollbars');
+    assert.equal(onDoc.added.length, 1);
+    assert.deepEqual(onShadow.added, [old.onScroll], 'the shadow root got the scroll listener');
+    const pid = find(s.root, (n) => n.n === 'p')!.i;
+
+    assert.equal(tetherDomRelease(), true);
+    assert.equal(p.win.__tetherDom, undefined, 'the state is dropped');
+    assert.deepEqual(d.adoptedStyleSheets, [site], 'only the helper sheet is taken out');
+    assert.equal(disconnects, 1, 'the observer is disconnected');
+    assert.deepEqual(onDoc.removed, [old.onScroll], 'document scroll listener removed');
+    assert.deepEqual(onShadow.removed, [old.onScroll], 'shadow root scroll listener removed');
+    assert.equal(old.shadows.size, 0);
+    p.doc.getElementById('x')!.setAttribute('class', 'b');
+    assert.equal(old.attrs.size, 0, 'the old state no longer collects mutations');
+    assert.deepEqual(tetherDomTap({ doc: s.doc, node: pid, fx: 0.5, fy: 0.5 }), { ok: false, why: 'stale' });
+    assert.equal(tetherDomRelease(), true, 'a second release is harmless');
+    assert.deepEqual(d.adoptedStyleSheets, [site]);
+    assert.equal(disconnects, 1);
+
+    const again = p.take({ ack: s.rev });
+    assert.equal(again.k, 'snap', 'the next take starts over');
+    assert.notEqual(again.doc, s.doc);
+    assert.equal(d.adoptedStyleSheets.length, 2);
   } finally {
     p.restore();
   }

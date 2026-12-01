@@ -30,7 +30,10 @@ class FakeDriver extends EventEmitter<DriverEvents> {
     this.emit('dialogClosed', id);
   }
   async stopStream(): Promise<void> {}
-  async close(): Promise<void> {}
+  closes = 0;
+  async close(): Promise<void> {
+    this.closes++;
+  }
   setFrameDemand(): void {}
 }
 
@@ -286,4 +289,12 @@ test('B-033 a stop during a pending view.start: other phones keep the shared str
   await Promise.all([first, second]);
   assert.equal(p.viewing, true);
   assert.deepEqual(p.sent.at(-1), { t: 'view.started', streamId: 4, tabId: 'B', viewport });
+});
+
+test('B-005 shutdown with a viewing phone closes the driver once (its close does the page cleanup) and resolves', async (t) => {
+  const { hub, driver, phone } = testHub(t);
+  const p = phone();
+  await hub.handlers['view.start'](p, { tabId: 'A', viewport });
+  await hub.shutdown();
+  assert.equal(driver.closes, 1);
 });

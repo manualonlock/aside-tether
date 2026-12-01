@@ -1,4 +1,6 @@
 import assert from 'node:assert/strict';
+import { mkdirSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
 import { test, type TestContext } from 'node:test';
 import type { DialogInfo } from '@aside-tether/protocol';
 import { fakeRepl, viewport, waitFor } from './fake-repl-testkit.ts';
@@ -322,4 +324,53 @@ test('resolvedViewport: desktop runs at the size found, at 1x; phone is unchange
   const { resolvedViewport } = await import('./repl-driver.ts');
   assert.deepEqual(resolvedViewport(viewport, { width: 1, height: 1 }), viewport);
   assert.deepEqual(resolvedViewport({ ...viewport, desktop: true }, { width: 1520, height: 1008 }), { width: 1520, height: 1008, dpr: 1, mobile: false, desktop: true });
+});
+
+test('B-005 close removes the site patch before the REPL goes away (no view.stop first)', { timeout: 5000 }, async (t) => {
+  const fake = fakeRepl();
+  const patches = join(fake.dir, 'patches');
+  mkdirSync(patches);
+  writeFileSync(join(patches, 'a.test.css'), 'body{zoom:2}');
+  const driver = new ReplDriver({ asideBin: fake.asideBin, profile: null, maxFps: 15, sitePatchesDir: patches });
+  t.after(async () => {
+    await driver.close();
+    fake.cleanup();
+  });
+  await driver.connect();
+  await driver.startStream(stream);
+  assert.equal(fake.count('patch on a'), 1, 'the phone patch is on the streamed tab');
+  await driver.close();
+  assert.equal(fake.count('call Remove site patch'), 1);
+  assert.equal(fake.count('patch off a'), 1, 'the page got its own look back');
+  const lines = fake.lines();
+  assert.ok(lines.indexOf('patch off a') > lines.indexOf('patch on a'));
+  await driver.close();
+  assert.equal(fake.count('call Remove site patch'), 1, 'a second close does nothing');
+});
+
+test('B-005 a driver that never streamed closes at once; a tab that hangs cannot hold the close', { timeout: 5000 }, async (t) => {
+  const fake = fakeRepl();
+  const patches = join(fake.dir, 'patches');
+  mkdirSync(patches);
+  writeFileSync(join(patches, 'a.test.css'), 'body{zoom:2}');
+  const opts = { asideBin: fake.asideBin, profile: null, maxFps: 15, sitePatchesDir: patches, closeCleanupMs: 50 };
+  const idle = new ReplDriver(opts);
+  const driver = new ReplDriver(opts);
+  t.after(async () => {
+    await idle.close();
+    await driver.close();
+    fake.cleanup();
+  });
+  await idle.connect();
+  await idle.close();
+  assert.equal(fake.count('call Remove site patch'), 0, 'nothing was streamed: nothing to clean');
+
+  await driver.connect();
+  await driver.startStream(stream);
+  fake.command('hang');
+  await driver.listTabs();
+  const t0 = performance.now();
+  await driver.close();
+  assert.ok(performance.now() - t0 < 500, `close is bounded (${Math.round(performance.now() - t0)} ms)`);
+  assert.equal(fake.count('patch off a'), 0, 'the hanging tab keeps its patch: best effort');
 });

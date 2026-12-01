@@ -1,7 +1,7 @@
 import { EventEmitter } from 'node:events';
 import { Codec, type Capabilities, type DialogInfo, type DomNode, type DomOp, type NavAction, type PageState, type TabInfo, type Viewport } from '@aside-tether/protocol';
 import type { CastFrame, CdpFrames } from './cdp-frames.ts';
-import { tetherDomScroll, tetherDomTake, tetherDomTap, type DomTapPlace } from './dom-helper.ts';
+import { tetherDomRelease, tetherDomScroll, tetherDomTake, tetherDomTap, type DomTapPlace } from './dom-helper.ts';
 import { KEY_CODES, clipToCssRect, normalizeUrl, pngDimensions, type BrowserDriver, type BrowserResource, type CapturedScreenshot, type DomScroll, type DomTap, type DomTapResult, type DriverEvents, type DriverInput, type RawDom, type ScreenshotOptions, type StreamOptions } from './driver.ts';
 import { McpStdioClient } from './mcp-stdio.ts';
 import { needsMobileUa } from './mobile-ua.ts';
@@ -51,6 +51,8 @@ const DOM_IDLE_AFTER = 5;
 const DOM_TAKE_MS = 4000;
 /** Takes that timed out in a row before the hub is told the page cannot be mirrored. */
 const DOM_FAIL_AFTER = 3;
+/** close() gives the streamed tab its page back first; after this long it drops the REPL anyway. */
+const CLOSE_CLEANUP_MS = 1500;
 /** A REPL call this slow holds up taps and tab switches: it is logged. */
 const SLOW_REPL_MS = 1500;
 /** An in-page DOM take this slow blocks the page's own main thread: it is logged. */
@@ -230,8 +232,18 @@ __tether.refreshPatch = async (pg) => {
 // starts over with a snapshot by itself. A take that does not answer in time is given up, never
 // waited for (a dialog opening during it would hang evaluate()).
 __tether.domHelper = ${tetherDomTake.toString()};
+// The pages a take ran in (dom-helper.ts leaves an observer, listeners and a stylesheet there)
+// until tetherDomRelease gave them back.
+__tether.domPgs ??= new Set();
+__tether.domPg ??= null;
 __tether.domTake = async (pg, arg, ms) => {
   if (__tether.hasDialog(pg)) return undefined;
+  // Another tab than the last take's: the tab mirrored before gets its page back first.
+  if (__tether.domPg !== pg) {
+    __tether.domPg = pg;
+    await __tether.domRelease(pg);
+  }
+  __tether.domPgs.add(pg);
   let timer;
   try {
     const bound = new Promise((resolve) => { timer = setTimeout(() => resolve('{"k":"err","why":"timeout"}'), ms); });
@@ -251,6 +263,19 @@ __tether.domBounded = async (pg, fn, arg, ms, late) => {
     const bound = new Promise((resolve) => { timer = setTimeout(() => resolve(late), ms); });
     return await Promise.race([pg.evaluate(fn, arg).catch(() => late), bound]);
   } finally { clearTimeout(timer); }
+};
+// Leave HTML mode: every mirrored page but the one to keep gets the helper's state, observer and scrollbar
+// sheet removed. A page showing a dialog (evaluate would hang) or not answering in time stays
+// listed and is tried again at the next release.
+__tether.domReleaseFn = ${tetherDomRelease.toString()};
+__tether.domRelease = async (keep) => {
+  for (const p of [...__tether.domPgs]) {
+    if (p === keep) continue;
+    if (p.isClosed?.()) { __tether.domPgs.delete(p); continue; }
+    if (__tether.hasDialog(p)) continue;
+    if (await __tether.domBounded(p, __tether.domReleaseFn, undefined, 1000, false)) __tether.domPgs.delete(p);
+  }
+  if (!keep) __tether.domPg = null;
 };
 __tether.domTap = async (pg, arg, ms) => {
   if (__tether.hasDialog(pg)) return { ok: false, why: 'busy' };
@@ -325,6 +350,12 @@ export class ReplDriver extends EventEmitter<DriverEvents> implements BrowserDri
   /** Times the REPL helper had to be installed again; a take that straddles one is not trusted. */
   private helperRestarts = 0;
   private domTakeMs: number;
+  /** A take was sent to a page since the last release: there is helper state to remove (dom-helper.ts). */
+  private domUsed = false;
+  /** A stream was started on this connection: close() has a tab to give back first. */
+  private streamed = false;
+  /** How long close() waits for that cleanup before it drops the REPL anyway. */
+  private closeCleanupMs: number;
   /** Wakes the frame loop from its pause (DOM demand, a snapshot request, input). */
   private wakeLoop: (() => void) | null = null;
   /** HTML mode: the phone's scroll positions not sent to the page yet (latest per node), for one document. */
@@ -333,10 +364,11 @@ export class ReplDriver extends EventEmitter<DriverEvents> implements BrowserDri
   /** Bridge log, for REPL calls slow enough to hold up input. */
   private log: ((m: string) => void) | null;
 
-  constructor(opts: { asideBin: string; profile: string | null; maxFps: number; frames?: CdpFrames | null; sitePatchesDir?: string | null; dom?: boolean; domTakeMs?: number; log?: (m: string) => void }) {
+  constructor(opts: { asideBin: string; profile: string | null; maxFps: number; frames?: CdpFrames | null; sitePatchesDir?: string | null; dom?: boolean; domTakeMs?: number; closeCleanupMs?: number; log?: (m: string) => void }) {
     super();
     this.log = opts.log ?? null;
     this.domTakeMs = opts.domTakeMs ?? DOM_TAKE_MS;
+    this.closeCleanupMs = Math.min(opts.closeCleanupMs ?? CLOSE_CLEANUP_MS, CLOSE_CLEANUP_MS);
     this.sitePatchesDir = opts.sitePatchesDir ?? null;
     this.bin = opts.asideBin;
     this.profile = opts.profile;
@@ -362,8 +394,24 @@ export class ReplDriver extends EventEmitter<DriverEvents> implements BrowserDri
     this.startTabPolling();
   }
 
+  /**
+   * The streamed tab gets its page back first (site patch, HTML mode state), like the CDP driver's
+   * close. Bounded: the cleanup queues behind whatever REPL call is in flight, and a tab that does
+   * not answer must not hold up shutdown or a profile switch.
+   */
   async close(): Promise<void> {
-    if (this.mcp) this.disconnect(this.mcp, new Error('aside mcp closed'));
+    const mcp = this.mcp;
+    if (!mcp) return;
+    let timer: NodeJS.Timeout | undefined;
+    try {
+      if (this.streamed) {
+        const bound = new Promise<void>((resolve) => { timer = setTimeout(resolve, this.closeCleanupMs); });
+        await Promise.race([this.stopStream().catch(() => {}), bound]);
+      }
+    } finally {
+      clearTimeout(timer);
+      this.disconnect(mcp, new Error('aside mcp closed'));
+    }
   }
 
   private disconnect(mcp: McpStdioClient, err: Error): void {
@@ -372,6 +420,8 @@ export class ReplDriver extends EventEmitter<DriverEvents> implements BrowserDri
     this.stream = null;
     this.demand = false;
     this.domDemand = false;
+    this.domUsed = false;
+    this.streamed = false;
     this.offFrames?.();
     this.offFrames = null;
     void this.frames?.stop();
@@ -458,6 +508,7 @@ export class ReplDriver extends EventEmitter<DriverEvents> implements BrowserDri
   }
 
   async startStream(opts: StreamOptions): Promise<{ tabId: string }> {
+    this.streamed = true;
     const { id, vp, ...page } = await this.queue.input(() => this.json<{ id: string; vp: { width: number; height: number } } & ReplPageState>(
       this.attachCode(opts),
       'Attach tab for Aside Tether',
@@ -549,10 +600,25 @@ export class ReplDriver extends EventEmitter<DriverEvents> implements BrowserDri
     this.stream = null;
     void this.frames?.stop();
     // Attached user tabs keep the emulated size until reset; there is no "clear" in the REPL API.
-    // Site patches do come off: the laptop gets the site as it was.
+    // Site patches and what HTML mode put into the page do come off: the laptop gets the site as it was.
+    const dom = this.releaseDom();
     if (this.mcp && this.sitePatchesDir) {
       await this.queue.input(() => this.exec(`if (__tether.patchedPg) await __tether.setPatchTarget(null);`, 'Remove site patch')).catch(() => {});
     }
+    await dom;
+  }
+
+  /**
+   * HTML mode: nobody mirrors any more, so the pages that were mirrored get their observer, state
+   * and scrollbar sheet removed (dom-helper.ts). Frame lane on purpose: a Frame call that carries a
+   * take may already be queued, and input jobs overtake frame jobs, so a release in the input lane
+   * would run first and that take would install everything again.
+   */
+  async releaseDom(): Promise<void> {
+    if (!this.mcp || !this.domUsed) return;
+    this.domUsed = false;
+    this.domAck = -1;
+    await this.queue.frame(() => this.exec(`await __tether.domRelease()`, 'Leave HTML mode', 10_000)).catch(() => {});
   }
 
   setFrameDemand(wanted: boolean): void {
@@ -945,7 +1011,10 @@ export class ReplDriver extends EventEmitter<DriverEvents> implements BrowserDri
         continue;
       }
       const domArg = takeDom ? { ack: this.domSnapWanted ? -1 : this.domAck, snap: this.domSnapWanted } : null;
-      if (takeDom) this.domSnapWanted = false;
+      if (takeDom) {
+        this.domSnapWanted = false;
+        this.domUsed = true;
+      }
       if (this.failed.stream !== s) this.failed = { stream: s, count: 0, told: false, reloaded: false };
       const failed = this.failed;
       // The size this capture is taken at, read when it runs: updateViewport replaces

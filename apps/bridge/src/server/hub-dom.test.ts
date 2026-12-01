@@ -40,6 +40,10 @@ class FakeDriver extends EventEmitter<DriverEvents> {
   requestDomSnapshot(): void {
     this.snapshots++;
   }
+  releases = 0;
+  async releaseDom(): Promise<void> {
+    this.releases++;
+  }
   taps: DomTap[] = [];
   tapResult: DomTapResult = { ok: true };
   async domTap(tap: DomTap): Promise<DomTapResult> {
@@ -401,4 +405,53 @@ test('M16b element scroll positions of a snapshot reach the phone', async (t) =>
   driver.emit('dom', snap(7, { scrolls: [{ i: 4, x: 0, y: 250 }] }));
   await flush();
   assert.deepEqual(payload<DomSnapshot>(p.doms[0]!).scrolls, [{ i: 4, x: 0, y: 250 }]);
+});
+
+test('B-002 the last HTML viewer leaving releases the page: mode switch, view.stop, disconnect, unavailable', async (t) => {
+  const { hub, driver, phone } = testHub(t);
+  const p = phone();
+  await hub.handlers['view.start'](p, { tabId: 'A', viewport, mode: 'dom' });
+  assert.equal(driver.releases, 0);
+  await hub.handlers['view.mode'](p, { mode: 'frames' });
+  assert.equal(driver.releases, 1, 'HTML -> pictures with the phone still viewing');
+  await hub.handlers['view.mode'](p, { mode: 'dom' });
+  await hub.onEvent(p, { t: 'view.stop' });
+  assert.equal(driver.releases, 2, 'view.stop');
+  await hub.handlers['view.start'](p, { tabId: 'A', viewport, mode: 'dom' });
+  hub.remove(p);
+  assert.equal(driver.releases, 3, 'socket closed');
+  const q = phone();
+  await hub.handlers['view.start'](q, { tabId: 'A', viewport, mode: 'dom' });
+  driver.emit('domFail', 'timeout', 'timeout');
+  assert.equal(driver.releases, 4, 'the page cannot be mirrored: nobody mirrors it any more');
+});
+
+test('B-002 two HTML phones: the page is released only when the second one leaves; a picture viewer keeps its frames', async (t) => {
+  const { hub, driver, phone } = testHub(t);
+  const a = phone();
+  const b = phone();
+  const pic = phone();
+  await hub.handlers['view.start'](a, { tabId: 'A', viewport, mode: 'dom' });
+  await hub.handlers['view.start'](b, { tabId: 'A', viewport, mode: 'dom' });
+  await hub.handlers['view.start'](pic, { tabId: 'A', viewport });
+  await hub.handlers['view.mode'](a, { mode: 'frames' });
+  assert.equal(driver.releases, 0, 'b still mirrors');
+  assert.equal(driver.domDemand, true);
+  hub.remove(b);
+  assert.equal(driver.releases, 1);
+  assert.equal(driver.domDemand, false);
+  assert.equal(driver.frameDemand, true, 'pictures go on');
+});
+
+test('B-002 a full ack window stops the takes but keeps the mirror: no release while the viewer is there', async (t) => {
+  const { hub, driver, phone, flush } = testHub(t);
+  const p = phone();
+  await hub.handlers['view.start'](p, { tabId: 'A', viewport, mode: 'dom' });
+  driver.emit('dom', snap());
+  for (let k = 0; k < 3; k++) driver.emit('dom', patch(7, `v${k}`));
+  await flush();
+  assert.equal(p.doms.length, 4, 'the window of 4 is full');
+  (hub as unknown as { refreshDemand(): void }).refreshDemand();
+  assert.equal(driver.domDemand, false, 'no capacity: no takes');
+  assert.equal(driver.releases, 0, 'but the phone still mirrors');
 });

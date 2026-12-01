@@ -9,8 +9,9 @@ import { ReplDriver } from './repl-driver.ts';
 const stream = { tabId: 'a', viewport, quality: 60, maxFps: 15 };
 
 function setup(t: TestContext, opts: { dom?: boolean; domTakeMs?: number } = {}) {
+  // A hanging tab (dom-hang) is given up quickly when the driver closes.
   const fake = fakeRepl();
-  const driver = new ReplDriver({ asideBin: fake.asideBin, profile: null, maxFps: 15, dom: opts.dom ?? true, domTakeMs: opts.domTakeMs });
+  const driver = new ReplDriver({ asideBin: fake.asideBin, profile: null, maxFps: 15, dom: opts.dom ?? true, domTakeMs: opts.domTakeMs, closeCleanupMs: 200 });
   const doms: RawDom[] = [];
   driver.on('dom', (d) => doms.push(d));
   t.after(async () => {
@@ -271,4 +272,113 @@ test('M16 a helper that throws in the page is reported once with its error, not 
   assert.match(fails[0]![1], /reading 'set'/);
   await sleep(400);
   assert.equal(fails.length, 1, 'reported once');
+});
+
+const takeLines = (lines: string[], tab: string) => lines.map((l, i) => (new RegExp(`^dom (snap|patch|none) ${tab}\\b`).test(l) ? i : -1)).filter((i) => i >= 0);
+
+test('B-002 the last HTML viewer leaving releases the page (once), and the next viewer starts at a snapshot', { timeout: 5000 }, async (t) => {
+  const { fake, driver, doms } = setup(t);
+  await driver.connect();
+  await driver.startStream(stream);
+  driver.setDomDemand(true);
+  await waitFor(t, () => doms.length === 1, 'first snapshot', 2000);
+  driver.setDomDemand(false);
+  await driver.releaseDom();
+  assert.equal(fake.count('dom-release a'), 1);
+  const lines = fake.lines();
+  assert.ok(lines.indexOf('dom-release a') > takeLines(lines, 'a').at(-1)!, 'released after the last take');
+  await driver.releaseDom();
+  await driver.stopStream();
+  assert.equal(fake.count('dom-release a'), 1, 'nothing left to release: no second call');
+  assert.equal(fake.count('call Leave HTML mode'), 1);
+  // A viewer comes back: a new helper state, so a snapshot of another doc id.
+  await driver.startStream(stream);
+  driver.setDomDemand(true);
+  await waitFor(t, () => doms.length === 2, 'snapshot after the release', 2000);
+  assert.equal(doms[1]!.kind, 'snap');
+  assert.notEqual(doms[1]!.doc, doms[0]!.doc);
+});
+
+test('B-002 stopStream alone releases the page, with site patches off', { timeout: 5000 }, async (t) => {
+  const { fake, driver, doms } = setup(t);
+  await driver.connect();
+  await driver.startStream(stream);
+  driver.setDomDemand(true);
+  await waitFor(t, () => doms.length === 1, 'first snapshot', 2000);
+  await driver.stopStream();
+  assert.equal(fake.count('dom-release a'), 1);
+  assert.equal(fake.count('call Remove site patch'), 0, 'no site patches configured');
+});
+
+test('B-002 a stream that never mirrored is not touched: no release call', { timeout: 5000 }, async (t) => {
+  const { fake, driver } = setup(t);
+  await driver.connect();
+  await driver.startStream(stream);
+  driver.setFrameDemand(true);
+  await waitFor(t, () => fake.count('picture a') > 0, 'a picture', 2000);
+  driver.setFrameDemand(false);
+  await driver.releaseDom();
+  await driver.stopStream();
+  assert.equal(fake.count('call Leave HTML mode'), 0);
+  assert.equal(fake.count('dom-release a'), 0);
+});
+
+test('B-002 switching tabs in HTML mode releases the tab mirrored before', { timeout: 5000 }, async (t) => {
+  const { fake, driver, doms } = setup(t);
+  await driver.connect();
+  await driver.startStream(stream);
+  driver.setDomDemand(true);
+  await waitFor(t, () => doms.length === 1, 'snapshot of a', 2000);
+  await driver.startStream({ ...stream, tabId: 'b' });
+  await waitFor(t, () => doms.some((d) => d.kind === 'snap' && d.url === 'https://b.test'), 'snapshot of b', 2000);
+  assert.equal(fake.count('dom-release a'), 1, 'tab a got its page back');
+  assert.equal(fake.count('dom-release b'), 0, 'tab b is still mirrored');
+  const lines = fake.lines();
+  assert.ok(lines.indexOf('dom-release a') < takeLines(lines, 'b')[0]!, 'before the first take of b');
+  await driver.stopStream();
+  assert.equal(fake.count('dom-release b'), 1);
+  assert.equal(fake.count('dom-release a'), 1);
+});
+
+test('B-002 a take queued before the release runs first: nothing re-installs the helper afterwards', { timeout: 5000 }, async (t) => {
+  const { fake, driver, doms } = setup(t);
+  await driver.connect();
+  await driver.startStream(stream);
+  driver.setDomDemand(true);
+  await waitFor(t, () => doms.length === 1, 'first snapshot', 2000);
+  // Hold the REPL so the next take sits in the queue when the last viewer leaves.
+  const queue = (driver as unknown as { queue: { input(run: () => Promise<void>): Promise<void>; lo: unknown[] } }).queue;
+  const held = queue.input(() => sleep(250));
+  driver.requestDomSnapshot();
+  await waitFor(t, () => queue.lo.length === 1, 'a take is queued behind the held call', 2000);
+  driver.setDomDemand(false);
+  await driver.releaseDom();
+  await held;
+  await sleep(100);
+  const lines = fake.lines();
+  assert.equal(fake.count('dom-release a'), 1);
+  assert.equal(takeLines(lines, 'a').length, 2, 'the queued take did run');
+  assert.ok(lines.indexOf('dom-release a') > takeLines(lines, 'a').at(-1)!, 'and the release came after it');
+});
+
+test('B-002/B-005 close releases the mirror before the REPL goes away; a tab that hangs cannot hold the close', { timeout: 5000 }, async (t) => {
+  const { fake, driver, doms } = setup(t);
+  await driver.connect();
+  await driver.startStream(stream);
+  driver.setDomDemand(true);
+  await waitFor(t, () => doms.length === 1, 'first snapshot', 2000);
+  await driver.close();
+  assert.equal(fake.count('dom-release a'), 1);
+
+  const second = setup(t, { domTakeMs: 60 });
+  await second.driver.connect();
+  await second.driver.startStream(stream);
+  second.driver.setDomDemand(true);
+  await waitFor(t, () => second.doms.length === 1, 'first snapshot', 2000);
+  second.fake.command('dom-hang');
+  await waitFor(t, () => second.fake.lines().filter((l) => l === 'call Frame').length >= 3, 'takes go on', 2000);
+  const t0 = performance.now();
+  await second.driver.close();
+  assert.ok(performance.now() - t0 < 900, `close is bounded (${Math.round(performance.now() - t0)} ms)`);
+  assert.equal(second.fake.count('dom-release a'), 0, 'the hanging tab could not be released');
 });

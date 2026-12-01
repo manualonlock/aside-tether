@@ -129,6 +129,8 @@ export class Hub {
   private keyboardStreamId = 0;
   private keyboardReady = false;
   private demandTimer: NodeJS.Timeout | undefined;
+  /** HTML mode: a DOM viewer existed at the last refreshDemand (the driver is told when the last one leaves). */
+  private domHeld = false;
   /** Set when H.264 is available (ffmpeg with libx264 unless disabled via --no-h264, or a test encoder). */
   private makeEncoder: EncoderFactory | null;
   private checkFfmpeg: (bin: string) => boolean;
@@ -1444,6 +1446,11 @@ export class Hub {
     const domWanted = domViewers.some((s) => s.domPump.hasCapacity(now));
     d.setFrameDemand(wanted);
     d.setDomDemand?.(domWanted);
+    // The last DOM viewer left (mode switch, stop, disconnect, page not mirrorable): the laptop tab
+    // gets its page back. Never tied to `domWanted`, which also drops on every full ack window.
+    const held = domViewers.length > 0;
+    if (this.domHeld && !held) void d.releaseDom?.().catch(() => {});
+    this.domHeld = held;
     if (d.kind !== 'repl' || !this.streamTabId) return;
 
     // A paused pull driver gets no further frames to trigger an ACK-window or socket check.

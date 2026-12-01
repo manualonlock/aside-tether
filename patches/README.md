@@ -1,8 +1,8 @@
 # Site patches
 
 CSS and JS that make desktop-only sites usable from the phone. The bridge applies them to the streamed
-tab only while a phone views it and removes them on view stop, hand back or a switch to another tab,
-so the laptop sees the site unchanged.
+tab only while a phone views it and removes them on view stop, hand back, a switch to another tab or
+bridge shutdown, so the laptop sees the site unchanged. HTML mode cleans up after itself the same way.
 
 - Name a file after the host: `teams.cloud.microsoft.css`, `intranet.example.com.js`. A file for
   `example.com` also covers its subdomains; the most specific host wins.
