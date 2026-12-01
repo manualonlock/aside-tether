@@ -16,11 +16,10 @@ Words aren't worth your time, but maybe a short GIF is:
 ```bash
 npm i -g aside-tether
 aside-tether setup
-aside-tether start
 aside-tether pair
 ```
 
-`setup` is the configuration wizard, `start` runs the bridge in the foreground, and `pair` (in a second terminal) shows the QR code to scan with the phone. `aside-tether --help` lists the other commands.
+`setup` is the configuration wizard. On macOS `setup` also installs a login service (autostart, on by default) that already runs the bridge, so `pair` comes next and shows the QR code to scan with the phone. If you declined autostart, or are not on macOS, run `aside-tether start` first: it runs the bridge in the foreground, so `pair` goes in a second terminal. `aside-tether --help` lists the other commands (`stop`, `update`, `uninstall`, …).
 
 ## Development
 

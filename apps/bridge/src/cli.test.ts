@@ -25,7 +25,12 @@ test('the README opens with an install quick start using the installed CLI', () 
     assert.equal(executable, 'aside-tether');
     return parseCommand(args).command;
   });
-  assert.deepEqual(parsed, ['setup', 'start', 'pair']);
+  // On macOS `setup` (autostart: default yes) installs a login service that already runs the bridge, so a
+  // `start` right after it exits with "port … is already in use". The block goes from `setup` to `pair`.
+  assert.deepEqual(parsed, ['setup', 'pair']);
+  const prose = install!.replace(/```[\s\S]*?```/g, '');
+  assert.match(prose, /`setup`[^.]*\blogin service\b[^.]*\balready runs the bridge\b/, 'says that setup already started the bridge');
+  assert.match(prose, /\bdeclined\b[^.]*`aside-tether start`[^.]*\bforeground\b/, 'says when `start` is the step to run');
 });
 
 test('defaults: REPL frames and the REPL driver, H.264 auto-enabled unless --no-h264', () => {
