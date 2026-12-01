@@ -163,6 +163,8 @@ export class Hub {
   private lostView = new WeakSet<ClientSession>();
   /** Sessions that asked for the view and did not stop it since: only for these a pending start counts. */
   private wantsView = new WeakSet<ClientSession>();
+  /** One entry per view.start that is attaching the browser; resolved when that start is over (also when it failed). */
+  private starting = new Set<Promise<void>>();
 
   constructor(cfg: Config, log: (m: string) => void, deps: HubDeps = {}) {
     this.cfg = cfg;
@@ -335,13 +337,22 @@ export class Hub {
 
   readonly handlers: Handlers = this.withInputTransitions({
     'view.start': async (s, p) => {
-      const d = this.mustDriver();
+      let d = this.mustDriver();
       const codec = this.pickCodec(p.codec ?? s.codec);
       const mode = p.mode === undefined ? s.mode : this.pickMode(p.mode, false);
       const codecReply = { ...(p.codec !== undefined ? { codec } : {}), ...(p.mode !== undefined ? { mode } : {}) };
       const viewport = sanitizeViewport(p.viewport);
       s.viewport = viewport;
       this.wantsView.add(s);
+      if (p.join && this.starting.size) {
+        // Another start is attaching the browser, and nobody counts as viewing until it is done. An
+        // automatic start waits for it and then joins what it started, instead of attaching a second
+        // time and moving the stream under the first phone.
+        while (this.starting.size) await Promise.all(this.starting);
+        // The phone stopped or left while it waited: it stays stopped.
+        if (!this.wantsView.has(s)) return { streamId: this.streamId, tabId: this.streamTabId ?? p.tabId ?? '', ...codecReply };
+        d = this.mustDriver();
+      }
       if (p.join && this.streamTabId !== null && this.viewport && [...this.sessions].some((x) => x !== s && x.viewing)) {
         // An automatic start (reconnect, wake) does not take the stream from a phone that views it:
         // it joins that stream as it is (tab and viewport).
@@ -358,37 +369,45 @@ export class Hub {
         this.syncEncoder();
         return { streamId: this.streamId, tabId: this.streamTabId, joined: true, ...codecReply };
       }
-      let tabId: string;
+      let release!: () => void;
+      const gate = new Promise<void>((r) => (release = r));
+      this.starting.add(gate);
       try {
-        // Exactly the tab that was asked for. Only a start without tabId means "the active tab";
-        // a tab that is gone (closed, other profile, bridge restarted) is never replaced by another.
-        ({ tabId } = await d.startStream({
-          tabId: p.tabId,
-          viewport,
-          quality: clampInt(p.quality ?? this.cfg.jpegQuality, 30, 90),
-          maxFps: clampInt(p.maxFps ?? this.cfg.maxFps, 1, this.cfg.maxFps),
-        }));
-      } catch (e) {
-        throw p.tabId ? tabGone(e) : e;
-      }
-      // Only a start that succeeded decides the viewport and who is watching: starts can overlap,
-      // and one that fails must leave what another one set (or is about to set) alone.
-      this.viewport = viewport;
-      if (!this.wantsView.has(s)) {
-        // The phone stopped (went to the background, or is gone) while the tab was attaching: it
-        // stays stopped. Phones that still watch follow the shared stream; for nobody it is stopped.
-        if ([...this.sessions].some((x) => x.viewing)) this.beginStream(tabId);
-        else await d.stopStream().catch(() => {});
+        let tabId: string;
+        try {
+          // Exactly the tab that was asked for. Only a start without tabId means "the active tab";
+          // a tab that is gone (closed, other profile, bridge restarted) is never replaced by another.
+          ({ tabId } = await d.startStream({
+            tabId: p.tabId,
+            viewport,
+            quality: clampInt(p.quality ?? this.cfg.jpegQuality, 30, 90),
+            maxFps: clampInt(p.maxFps ?? this.cfg.maxFps, 1, this.cfg.maxFps),
+          }));
+        } catch (e) {
+          throw p.tabId ? tabGone(e) : e;
+        }
+        // Only a start that succeeded decides the viewport and who is watching: starts can overlap,
+        // and one that fails must leave what another one set (or is about to set) alone.
+        this.viewport = viewport;
+        if (!this.wantsView.has(s)) {
+          // The phone stopped (went to the background, or is gone) while the tab was attaching: it
+          // stays stopped. Phones that still watch follow the shared stream; for nobody it is stopped.
+          if ([...this.sessions].some((x) => x.viewing)) this.beginStream(tabId);
+          else await d.stopStream().catch(() => {});
+          return { streamId: this.streamId, tabId, ...codecReply };
+        }
+        s.viewing = true;
+        this.lostView.delete(s);
+        this.viewportOwner = s;
+        this.setCodec(s, codec);
+        this.enterMode(s, mode);
+        this.beginStream(tabId, s);
+        this.syncEncoder();
         return { streamId: this.streamId, tabId, ...codecReply };
+      } finally {
+        this.starting.delete(gate);
+        release();
       }
-      s.viewing = true;
-      this.lostView.delete(s);
-      this.viewportOwner = s;
-      this.setCodec(s, codec);
-      this.enterMode(s, mode);
-      this.beginStream(tabId, s);
-      this.syncEncoder();
-      return { streamId: this.streamId, tabId, ...codecReply };
     },
     'view.codec': async (s, p) => {
       if (p.codec !== 'jpeg' && p.codec !== 'h264') throw new RequestError('bad_request', 'codec must be jpeg or h264');

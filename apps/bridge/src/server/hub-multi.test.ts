@@ -77,6 +77,141 @@ test('B-031 a second phone that starts automatically joins the stream: the first
   assert.deepEqual(started(b), [{ t: 'view.started', streamId: 1, tabId: '1', viewport: vpA }]);
 });
 
+/** Holds the driver's next `startStream` calls open until the returned function is called (`fail` rejects the first). */
+function holdStarts(driver: FakeDriver, fail?: Error): () => void {
+  const real = driver.startStream.bind(driver);
+  let release!: () => void;
+  const held = new Promise<void>((r) => (release = r));
+  let first = true;
+  driver.startStream = async (opts) => {
+    const r = await real(opts);
+    const failing = first && fail;
+    first = false;
+    await held;
+    if (failing) throw fail;
+    return r;
+  };
+  return release;
+}
+
+test('B-040 two phones that start automatically at the same moment share one stream', async (t) => {
+  const { hub, driver, phone } = testHub(t);
+  const a = phone();
+  const b = phone();
+  const [ra, rb] = await Promise.all([
+    hub.handlers['view.start'](a, { viewport: vpA, join: true }),
+    hub.handlers['view.start'](b, { viewport: vpB, join: true }),
+  ]);
+
+  assert.equal(driver.starts.length, 1, 'the browser is attached once');
+  assert.deepEqual(ra, { streamId: 1, tabId: '1' });
+  assert.deepEqual(rb, { streamId: 1, tabId: '1', joined: true }, 'the second joins the stream the first started');
+  assert.deepEqual(started(a), [{ t: 'view.started', streamId: 1, tabId: '1', viewport: vpA }], 'the first gets no second view.started');
+  assert.deepEqual(started(b), [{ t: 'view.started', streamId: 1, tabId: '1', viewport: vpA }]);
+  assert.equal(a.viewing && b.viewing, true);
+
+  // The first owns the viewport: a resize of the joiner does not move the stream.
+  await hub.onEvent(b, { t: 'view.resize', viewport: { ...vpB, height: 500 } });
+  assert.deepEqual(driver.viewports, []);
+});
+
+test('B-040 an automatic start waits for a slow start in flight, then joins it', async (t) => {
+  const { hub, driver, phone } = testHub(t);
+  const a = phone();
+  const b = phone();
+  const c = phone();
+  const release = holdStarts(driver);
+  const pa = hub.handlers['view.start'](a, { tabId: '2', viewport: vpA });
+  const pb = hub.handlers['view.start'](b, { viewport: vpB, join: true });
+  const pc = hub.handlers['view.start'](c, { viewport: vpB, join: true });
+  await tick();
+  assert.equal(driver.starts.length, 1, 'the joiners wait instead of attaching');
+  assert.equal(b.viewing || c.viewing, false);
+
+  release();
+  assert.deepEqual(await pa, { streamId: 1, tabId: '2' });
+  assert.deepEqual(await pb, { streamId: 1, tabId: '2', joined: true });
+  assert.deepEqual(await pc, { streamId: 1, tabId: '2', joined: true });
+  assert.equal(driver.starts.length, 1);
+});
+
+test('B-040 a phone that stops while it waits for another start stays stopped', async (t) => {
+  const { hub, driver, phone } = testHub(t);
+  const a = phone();
+  const b = phone();
+  const release = holdStarts(driver);
+  const pa = hub.handlers['view.start'](a, { viewport: vpA, join: true });
+  const pb = hub.handlers['view.start'](b, { viewport: vpB, join: true });
+  await tick();
+  await hub.onEvent(b, { t: 'view.stop' });
+  release();
+  const [ra, rb] = await Promise.all([pa, pb]);
+
+  assert.equal(driver.starts.length, 1, 'no stream is started for the phone that left');
+  assert.equal(b.viewing, false);
+  assert.deepEqual(started(b), []);
+  assert.equal(rb.joined, undefined);
+  assert.deepEqual(ra, { streamId: 1, tabId: '1' });
+  assert.equal(a.viewing, true, 'the first keeps its stream');
+});
+
+test('B-040 a phone that disconnects while it waits for another start is not counted as a viewer', async (t) => {
+  const { hub, driver, phone } = testHub(t);
+  const a = phone();
+  const b = phone();
+  const release = holdStarts(driver);
+  const pa = hub.handlers['view.start'](a, { viewport: vpA, join: true });
+  const pb = hub.handlers['view.start'](b, { viewport: vpB, join: true });
+  await tick();
+  hub.remove(b);
+  release();
+  await Promise.all([pa, pb]);
+
+  assert.equal(driver.starts.length, 1);
+  assert.equal(b.viewing, false);
+  assert.equal(a.viewing, true);
+});
+
+test('B-040 when the start in flight fails, the waiting phones start one stream of their own', async (t) => {
+  const { hub, driver, phone } = testHub(t);
+  const a = phone();
+  const b = phone();
+  const c = phone();
+  const release = holdStarts(driver, new Error('attach failed'));
+  const pa = hub.handlers['view.start'](a, { viewport: vpA, join: true });
+  const pb = hub.handlers['view.start'](b, { viewport: vpB, join: true });
+  const pc = hub.handlers['view.start'](c, { viewport: vpB, join: true });
+  await tick();
+  release();
+  const [ra, rb, rc] = await Promise.allSettled([pa, pb, pc]);
+
+  assert.equal(ra.status, 'rejected');
+  assert.equal(a.viewing, false);
+  assert.deepEqual(driver.starts.map((x) => x.viewport), [vpA, vpB], 'one of the waiting phones starts, the other joins it');
+  assert.deepEqual(rb.status === 'fulfilled' && rb.value, { streamId: 1, tabId: '1' });
+  assert.deepEqual(rc.status === 'fulfilled' && rc.value, { streamId: 1, tabId: '1', joined: true });
+  assert.equal(b.viewing && c.viewing, true);
+  assert.deepEqual(started(b), [{ t: 'view.started', streamId: 1, tabId: '1', viewport: vpB }]);
+
+  // Nothing is left waiting: a later automatic start joins at once.
+  const d = phone();
+  assert.deepEqual(await hub.handlers['view.start'](d, { viewport: vpA, join: true }), { streamId: 1, tabId: '1', joined: true });
+});
+
+test('B-040 an explicit start does not wait for a start in flight: it takes the stream', async (t) => {
+  const { hub, driver, phone } = testHub(t);
+  const a = phone();
+  const b = phone();
+  const release = holdStarts(driver);
+  const pa = hub.handlers['view.start'](a, { tabId: '1', viewport: vpA, join: true });
+  const pb = hub.handlers['view.start'](b, { tabId: '2', viewport: vpB });
+  await tick();
+  assert.equal(driver.starts.length, 2, 'both attach, as before');
+  release();
+  await Promise.all([pa, pb]);
+  assert.deepEqual(started(a).at(-1), { t: 'view.started', streamId: 2, tabId: '2', viewport: vpB, byOther: true });
+});
+
 test('B-031 a single phone that starts automatically streams the tab it asked for', async (t) => {
   const { hub, driver, phone } = testHub(t);
   const a = phone();
