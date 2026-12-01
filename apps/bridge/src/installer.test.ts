@@ -681,7 +681,8 @@ async function runSetupWithProbe(t: TestContext, probe: 'accepted' | 'rejected' 
   };
   const probes: Array<[string, string]> = [];
   const code = await runSetup(
-    { command: 'setup', yes: true, help: false },
+    // Manual start: the bridge the user starts from this shell takes the exported TETHER_TOKEN.
+    { command: 'setup', yes: true, autostart: false, help: false },
     {
       ...env,
       packageRoot: pkg,
@@ -726,6 +727,56 @@ test('setup prints no token warning when the bridge accepts the token, cannot te
   assert.equal(down.code, 0);
   assert.deepEqual(down.probes, []);
   assert.doesNotMatch(down.out, /rejects this token/);
+});
+
+test('setup with autostart pairs with the token the background service uses, not an exported TETHER_TOKEN (B-051)', async (t) => {
+  const env = makeTempEnv(t);
+  const pkg = join(env.root, 'repo');
+  createFakePackage(pkg);
+  const ui = mockIO();
+  const exec: ExecFn = async (file) => {
+    if (file === 'aside') return { stdout: JSON.stringify({ profiles: [{ profileId: 'p1', label: 'A', connected: true }] }), stderr: '' };
+    if (file === 'launchctl') return { stdout: '', stderr: '' };
+    throw new Error('not available');
+  };
+  // The launchd service gets no TETHER_TOKEN (the plist carries none): it serves the state-dir token.
+  const tokenFile = tokenFilePath({ stateDir: env.stateDir });
+  const serviceToken = () => (existsSync(tokenFile) ? readFileSync(tokenFile, 'utf8').trim() : '<no token file>');
+  const probes: string[] = [];
+  const qrUrls: string[] = [];
+  const code = await runSetup(
+    { command: 'setup', yes: true, autostart: true, help: false },
+    {
+      ...env,
+      packageRoot: pkg,
+      env: { PATH: `${env.localBinDir}:/usr/bin`, TETHER_TOKEN: 'exported-token' },
+      nodePath: '/opt/homebrew/bin/node',
+      platform: 'darwin',
+      uid: 501,
+      io: ui.io,
+      exec,
+      preflight: { nodeVersion: '24.10.1', exec, ffmpegHasH264: () => true, hasBrew: async () => false },
+      waitForBridge: async () => true,
+      probeToken: async (_origin, token) => {
+        probes.push(token);
+        return token === serviceToken() ? 'accepted' : 'rejected';
+      },
+      renderQr: async (url) => {
+        qrUrls.push(url);
+        return '[QR]';
+      },
+    },
+  );
+  const out = ui.text();
+
+  assert.equal(code, 0);
+  assert.doesNotMatch(readFileSync(launchdPlistPath({ launchAgentsDir: env.launchAgentsDir }), 'utf8'), /TETHER_TOKEN/);
+  assert.deepEqual(qrUrls, [`http://127.0.0.1:8787/#token=${serviceToken()}`]);
+  assert.deepEqual(probes, [serviceToken()]);
+  assert.notEqual(serviceToken(), 'exported-token');
+  assert.doesNotMatch(out, /rejects this token/);
+  assert.match(out, /Ready! Scan this QR code/);
+  assert.match(out, /TETHER_TOKEN in this command's environment is not used: the background service pairs with the token in ~\/\.aside-tether\/token/);
 });
 
 test('config, update, and uninstall lifecycle preserves config on update and cleans everything on uninstall', async (t) => {

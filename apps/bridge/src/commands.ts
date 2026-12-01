@@ -403,8 +403,13 @@ export async function runSetup(cmd: SetupCommand, deps: CommandDeps = {}): Promi
     host,
   };
   writeSavedConfig(saved, { env: ctx.env, homeDir: ctx.homeDir, stateDir: ctx.stateDir });
-  const { token, tokenSource, tokenPath } = resolveOrCreateToken(ctx.env.TETHER_TOKEN, { env: ctx.env, homeDir: ctx.homeDir, stateDir: ctx.stateDir });
+  // The launchd service gets no TETHER_TOKEN (its plist carries none) and serves the state-dir token:
+  // with autostart the QR must hold that one, not a token exported in this shell.
+  const { token, tokenSource, tokenPath } = resolveOrCreateToken(autostart ? undefined : ctx.env.TETHER_TOKEN, { env: ctx.env, homeDir: ctx.homeDir, stateDir: ctx.stateDir });
   ctx.ui.ok(`Saved config & token to ${displayPath(ctx.stateDir, ctx.homeDir)}/`);
+  if (autostart && ctx.env.TETHER_TOKEN && ctx.env.TETHER_TOKEN !== token) {
+    ctx.ui.info(`TETHER_TOKEN in this command's environment is not used: the background service pairs with the token in ${displayPath(tokenPath, ctx.homeDir)}.`);
+  }
 
   if (tailscale) {
     const tsServe = await ensureTailscaleServe(port, ctx.exec);
