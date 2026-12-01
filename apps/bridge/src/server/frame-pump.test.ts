@@ -99,3 +99,24 @@ test('keyed mode can use a larger window than latest-wins mode', () => {
   assert.deepEqual(s.sent, [1, 2, 11, 12, 13], 'H.264: 3 in flight, the 4th breaks the chain');
   assert.equal(p.needKey, true);
 });
+
+test('a lost-ack timeout marks the pump stalled until the next ack', () => {
+  const s = sink();
+  const p = new FramePump(s, { maxInFlight: 2, ackTimeoutMs: 20 });
+  p.setKeyed(true);
+  p.reset(1);
+  p.offer(1, 1, new Uint8Array([1]), true);
+  p.offer(1, 2, new Uint8Array([2]));
+  const now = Date.now();
+  assert.equal(p.slots(now), 0);
+  assert.equal(p.stalled, false, 'a full window alone is a slow viewer, not a stalled one');
+  assert.equal(p.slots(now + 21), 2, 'the lost-ack timeout empties the window');
+  assert.equal(p.stalled, true);
+  p.reset(2);
+  assert.equal(p.stalled, true, 'a new stream does not bring a silent peer back');
+  p.ack(1, 2);
+  assert.equal(p.stalled, true, 'nor does an ack for the old stream');
+  p.offer(2, 1, new Uint8Array([3]), true);
+  p.ack(2, 1);
+  assert.equal(p.stalled, false);
+});

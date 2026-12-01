@@ -65,7 +65,7 @@ class FakeEncoder implements FrameEncoder<Meta> {
 
 type Phone = ClientSession & { sent: ServerMessage[]; frames: Uint8Array[] };
 
-function testHub(t: TestContext, opts: { h264?: 'fake' | 'ffmpeg' | 'none'; window?: number } = {}) {
+function testHub(t: TestContext, opts: { h264?: 'fake' | 'ffmpeg' | 'none'; window?: number; ackTimeoutMs?: number } = {}) {
   const asideHome = mkdtempSync(join(tmpdir(), 'tether-test-hub-h264-'));
   let fake: FakeEncoder | null = null;
   const deps: HubDeps = {};
@@ -84,7 +84,7 @@ function testHub(t: TestContext, opts: { h264?: 'fake' | 'ffmpeg' | 'none'; wind
   const phone = (): Phone => {
     const sent: ServerMessage[] = [];
     const frames: Uint8Array[] = [];
-    const pump = new FramePump({ send: (bytes) => frames.push(bytes), bufferedAmount: () => 0 }, { maxInFlight: opts.window ?? 2 });
+    const pump = new FramePump({ send: (bytes) => frames.push(bytes), bufferedAmount: () => 0 }, { maxInFlight: opts.window ?? 2, ackTimeoutMs: opts.ackTimeoutMs });
     const s = { authed: true, viewing: false, viewport: null, codec: 'jpeg', sent, frames, pump, send: (m: ServerMessage) => sent.push(m), close: () => {} };
     hub.add(s as unknown as ClientSession);
     return s as unknown as Phone;
@@ -238,6 +238,95 @@ test('while a viewer waits for its keyframe, the encoder is not fed past its win
   enc.unit(enc.pushes[2]!, false);
   assert.deepEqual(decoded(b).map((f) => f.header.seq), [1, 2, 5]);
   assert.equal(b.pump.needKey, false, 'the chain that started with the keyframe holds');
+});
+
+/**
+ * B-004: two H.264 phones in sync on stream 1, then `b` stops acking. `round` plays one capture
+ * through the encoder and acks it on `a` only; it returns false when the hub held the capture back.
+ */
+async function withSilentPeer(t: TestContext) {
+  t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
+  const { hub, phone, frame, encoder } = testHub(t, { ackTimeoutMs: 30 });
+  const a = phone();
+  const b = phone();
+  await hub.handlers['view.start'](a, { tabId: '1', viewport: vpA, codec: 'h264' });
+  await hub.handlers['view.start'](b, { viewport: vpA, codec: 'h264', join: true });
+  frame();
+  const enc = encoder()!;
+  enc.unit(enc.pushes[0]!, true);
+  await ack(hub, a, 1, 1);
+  await ack(hub, b, 1, 1);
+  const round = async (): Promise<boolean> => {
+    const n = enc.pushes.length;
+    frame();
+    if (enc.pushes.length === n) return false;
+    const m = enc.pushes.at(-1)!;
+    enc.unit(m, false);
+    await ack(hub, a, 1, m.seq);
+    return true;
+  };
+  // b's window (2) fills and the next captures are held for it; then its lost-ack timeout passes.
+  for (let i = 0; i < 4; i++) await round();
+  assert.deepEqual(enc.pushes.map((m) => m.seq), [1, 2, 3], 'held while b may only be slow');
+  t.mock.timers.tick(40);
+  enc.keyRequests = [];
+  return { hub, a, b, enc, round };
+}
+
+test('B-004 a viewer that stops acking does not hold back another H.264 viewer', async (t) => {
+  const { a, enc, round } = await withSilentPeer(t);
+  const before = enc.pushes.length;
+  for (let i = 0; i < 10; i++) await round();
+  const pushed = enc.pushes.slice(before).map((m) => m.seq);
+  assert.ok(pushed.length >= 8, `captures encoded after the timeout: ${pushed.length} of 10`);
+  assert.deepEqual(decoded(a).map((f) => f.header.seq).slice(-pushed.length), pushed, 'the healthy viewer got every one of them');
+  assert.equal(a.pump.needKey, false, 'and its chain never broke');
+});
+
+test('B-004 a stalled viewer does not ask for keyframes', async (t) => {
+  const { b, enc, round } = await withSilentPeer(t);
+  for (let i = 0; i < 10; i++) await round();
+  assert.equal(b.pump.needKey, true, 'it dropped deltas meanwhile');
+  assert.deepEqual(enc.keyRequests, [], 'no encoder restart for a viewer that does not answer');
+});
+
+test('B-004 a stalled viewer catches up when it acks again', async (t) => {
+  const { hub, b, enc, round } = await withSilentPeer(t);
+  for (let i = 0; i < 10; i++) await round();
+  const latest = enc.pushes.at(-1)!.seq;
+  const before = enc.pushes.length;
+  const got = decoded(b).map((f) => f.header.seq);
+  await ack(hub, b, 1, got.at(-1)!);
+  assert.equal(b.pump.stalled, false);
+  assert.equal(enc.keyRequests.at(-1), 'now', 'a keyframe for it at once');
+  assert.deepEqual(enc.pushes.slice(before).map((m) => m.seq), [latest], 'the latest capture goes in again');
+  enc.unit(enc.pushes.at(-1)!, true);
+  assert.deepEqual(decoded(b).map((f) => [f.header.seq, f.header.flags & FrameFlags.KeyFrame]).at(-1), [latest, FrameFlags.KeyFrame]);
+  assert.equal(b.pump.needKey, false);
+});
+
+test('B-004 a lone stalled viewer is paced as before', async (t) => {
+  t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
+  const { hub, phone, frame, encoder } = testHub(t, { ackTimeoutMs: 30 });
+  const b = phone();
+  await hub.handlers['view.start'](b, { tabId: '1', viewport: vpA, codec: 'h264' });
+  frame();
+  const enc = encoder()!;
+  enc.unit(enc.pushes[0]!, true);
+  await ack(hub, b, 1, 1);
+  enc.keyRequests = [];
+  // It stops acking: per timeout period the encoder gets one window (2) of captures, no more.
+  for (let period = 0; period < 3; period++) {
+    const n = enc.pushes.length;
+    for (let i = 0; i < 6; i++) {
+      frame();
+      if (enc.pushes.length > n + i) enc.unit(enc.pushes.at(-1)!, false);
+    }
+    assert.equal(enc.pushes.length - n, 2, `period ${period}`);
+    t.mock.timers.tick(40);
+  }
+  assert.deepEqual(enc.keyRequests, []);
+  assert.equal(b.pump.needKey, false, 'the gate kept its chain whole');
 });
 
 test('a new encoder epoch makes every H.264 viewer wait for its keyframe', async (t) => {

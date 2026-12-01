@@ -31,6 +31,11 @@ export class FramePump {
   private keyed = false;
   /** Keyed mode: the chain is broken (or not started); deltas are dropped until a keyframe. */
   needKey = true;
+  /**
+   * The lost-ack timeout fired and no ack has come since: the peer may be gone. Other viewers stop
+   * waiting for it. A new stream does not clear it (`reset`), only the peer's next ack does.
+   */
+  stalled = false;
   dropped = 0;
   private sent = { frames: 0, bytes: 0, dropped: 0 };
 
@@ -67,7 +72,10 @@ export class FramePump {
 
   hasCapacity(now = Date.now()): boolean {
     // A lost ack must not wedge the stream forever.
-    if (this.inFlight.length > 0 && now - this.lastSentAt > this.ackTimeoutMs) this.inFlight = [];
+    if (this.inFlight.length > 0 && now - this.lastSentAt > this.ackTimeoutMs) {
+      this.inFlight = [];
+      this.stalled = true;
+    }
     return this.inFlight.length < this.maxInFlight && this.sink.bufferedAmount() < this.maxBuffered;
   }
 
@@ -125,6 +133,7 @@ export class FramePump {
 
   ack(streamId: number, seq: number): void {
     if (streamId !== this.streamId) return;
+    this.stalled = false;
     this.inFlight = this.inFlight.filter((s) => s > seq);
     if (this.parked && this.hasCapacity()) {
       const p = this.parked;

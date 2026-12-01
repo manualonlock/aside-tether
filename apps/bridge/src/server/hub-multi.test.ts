@@ -167,8 +167,41 @@ test('M15 a Display switch on a joined phone takes the viewport (a plain resize 
   // b owns it now: its resizes apply, a's (same mode) do not.
   await hub.onEvent(b, { t: 'view.resize', viewport: { ...vpB, height: 500 } });
   assert.deepEqual(driver.viewports.at(-1), { ...vpB, height: 500 });
-  await hub.onEvent(a, { t: 'view.resize', viewport: { ...vpA, height: 600 } });
+  await hub.onEvent(a, { t: 'view.resize', viewport: { ...desk, height: 600 } });
   assert.equal(driver.viewports.length, 2, "a plain resize of the phone that lost the viewport is kept for later");
+});
+
+test('B-001 a plain resize of a phone whose Display differs from the stream does not take the viewport', async (t) => {
+  // The other phone switched Display; this one still reports its own (old) mode with every resize.
+  for (const [mine, theirs] of [
+    [{ ...vpA, mobile: false, desktop: true }, { ...vpB, mobile: false, desktop: true }],
+    [vpA, vpB],
+  ] as [Viewport, Viewport][]) {
+    const { hub, driver, phone } = testHub(t);
+    const a = phone();
+    const b = phone();
+    const switched: Viewport = theirs.desktop ? vpB : { ...vpB, mobile: false, desktop: true };
+    await hub.handlers['view.start'](a, { tabId: '1', viewport: mine });
+    await hub.handlers['view.start'](b, { tabId: '1', viewport: theirs, join: true });
+    await hub.onEvent(b, { t: 'view.resize', viewport: switched });
+    assert.deepEqual(driver.viewports, [switched], 'b switched Display and took the viewport');
+
+    await hub.onEvent(a, { t: 'view.resize', viewport: { ...mine, height: 600 } });
+    assert.equal(driver.viewports.length, 1, "a's resize in its own unchanged mode is not a Display switch");
+    assert.deepEqual(started(b).at(-1)?.viewport, switched);
+  }
+});
+
+test('B-001 a joiner with another saved Display does not take the viewport by resizing', async (t) => {
+  const { hub, driver, phone } = testHub(t);
+  const a = phone();
+  const b = phone();
+  const desk = { ...vpB, mobile: false, desktop: true };
+  await hub.handlers['view.start'](a, { tabId: '1', viewport: vpA });
+  await hub.handlers['view.start'](b, { tabId: '1', viewport: desk, join: true });
+
+  await hub.onEvent(b, { t: 'view.resize', viewport: { ...desk, height: 500 } });
+  assert.deepEqual(driver.viewports, [], 'the first resize after joining is not a Display switch');
 });
 
 test('B-031 when the owner leaves, the viewport goes to a phone that still watches', async (t) => {

@@ -721,10 +721,12 @@ export class Hub {
     switch (msg.t) {
       case 'view.resize': {
         const viewport = sanitizeViewport(msg.viewport);
-        s.viewport = viewport;
         // Another phone owns the viewport: this size is kept for when it is handed over. A Display
         // switch (phone <-> desktop) is a choice, not a size: the phone that makes it takes the viewport.
-        const modeSwitch = !!viewport.desktop !== !!this.viewport?.desktop;
+        // A switch is this phone changing its own mode, not its mode differing from the stream's:
+        // after another phone switched, every plain resize here still carries this phone's old mode.
+        const modeSwitch = !!s.viewport && !!viewport.desktop !== !!s.viewport.desktop;
+        s.viewport = viewport;
         if (!d || !s.viewing || (!modeSwitch && this.viewportOwner?.viewing && this.viewportOwner !== s)) return;
         this.viewportOwner = s;
         await this.pauseInput(async () => {
@@ -747,11 +749,16 @@ export class Hub {
         else await this.handOverViewport(s);
         this.refreshDemand();
         return;
-      case 'frame.ack':
+      case 'frame.ack': {
+        const wasStalled = s.pump.stalled;
         s.pump.ack(msg.streamId, msg.seq);
-        if (s.codec === 'h264') this.feedEncoder();
+        // A viewer nobody waited for while its acks had stopped is back and missed frames: a keyframe
+        // now, of the latest frame, as for a viewer that joins (a still page sends no further one).
+        if (wasStalled && !s.pump.stalled && s.pump.needKey && s.codec === 'h264' && frameViewer(s)) this.kickEncoder('viewer acked again');
+        else if (s.codec === 'h264') this.feedEncoder();
         this.refreshDemand();
         return;
+      }
       case 'dom.ack':
         if (s.mode !== 'dom') return;
         s.domPump.ack(msg.streamId, msg.seq);
@@ -1094,9 +1101,21 @@ export class Hub {
     // capture goes in (latest-wins and the rate cap pace it), and a WebSocket viewer without room
     // drops deltas until a keyframe, as it would after any loss.
     const onTrack = [...this.sessions].some((s) => s.viewing && s.rtc?.live);
+    // Nor do the other WebSocket viewers wait for one whose acks stopped (`stalled`, set by `slots`
+    // when its lost-ack timeout fires): slow is paced, silent is not. When every one of them is
+    // stalled there is nobody to protect, and the window paces the encoder as for a single viewer.
+    let waitFor = false;
+    let waitForStalled = false;
+    let answering = false;
     for (const s of this.sessions) {
-      if (!onTrack && frameViewer(s) && s.codec === 'h264' && s.pump.slots(now) <= inside) return;
+      if (!frameViewer(s) || s.codec !== 'h264') continue;
+      const room = s.pump.slots(now) > inside;
+      if (!s.pump.stalled) answering = true;
+      if (room) continue;
+      if (s.pump.stalled) waitForStalled = true;
+      else waitFor = true;
     }
+    if (!onTrack && (waitFor || (waitForStalled && !answering))) return;
     this.h264Held = null;
     this.encoder.push(held.jpeg, held.meta);
   }
@@ -1161,7 +1180,8 @@ export class Hub {
       const before = s.pump.state;
       const wasSynced = !s.pump.needKey;
       s.pump.offer(m.streamId, m.seq, bytes, u.key);
-      if (!s.pump.needKey) continue;
+      // No restart for a viewer whose acks stopped: it would cost every viewer a keyframe a second.
+      if (!s.pump.needKey || s.pump.stalled) continue;
       starved = true;
       const now = Date.now();
       if (wasSynced && now - this.dropLoggedAt > 1000) {
