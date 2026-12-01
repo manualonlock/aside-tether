@@ -96,6 +96,8 @@ function newIsolate() {
     size: null,
     viewportSize() { return this.size; },
     async setViewportSize(size) {
+      // nav-uncommitted: a resize does not answer either until the page commits (seen live).
+      if (tab.nav?.uncommitted) return new Promise(() => {});
       if (this.pending) throw new Error('page.setViewportSize timed out');
       this.size = size;
       trace(`viewport ${this.targetId} ${size.width}x${size.height}`);
@@ -231,7 +233,8 @@ function newIsolate() {
         this.emit('domcontentloaded');
       };
       // The server has not answered: the old page stays, and the wait ends only with a Stop that never comes.
-      if (mode === 'uncommitted') return new Promise((_, reject) => { tab.nav = { uncommitted: true, reject }; });
+      // (nav-commit: the server answers after all and the page commits.)
+      if (mode === 'uncommitted') return new Promise((_, reject) => { tab.nav = { uncommitted: true, reject, commit }; });
       commit();
       // The page is there but never "interactive" for Aside: at once, or only after a long wait.
       const unready = new Error('NavigationReadinessTimeoutError: Timed out waiting for interactive page after 30000ms');
@@ -320,6 +323,12 @@ for await (const line of createInterface({ input: process.stdin })) {
       if (command === 'nav-unready') current.navMode = 'unready';
       if (command === 'nav-fail') current.navMode = 'fail';
       if (command === 'nav-uncommitted') current.navMode = 'uncommitted';
+      // The server answers the navigation it had left open: the page commits.
+      if (command === 'nav-commit' && current.nav?.uncommitted) {
+        const nav = current.nav;
+        current.nav = null;
+        nav.commit();
+      }
       // ... is refused as an invalid URL, or never commits on a page that stays alive.
       if (command === 'nav-invalid') current.navMode = 'invalid';
       if (command === 'nav-stuck') current.navMode = 'stuck';

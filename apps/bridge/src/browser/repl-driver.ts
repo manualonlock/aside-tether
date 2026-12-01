@@ -207,7 +207,8 @@ __tether.pageState = async (pg, force = false) => {
   return { url, title: __tether.titles.get(pg) ?? '', loading: __tether.navBusy(pg, ${NAV_PENDING_MS}), canGoBack: known ? h.back : true, canGoForward: known ? h.forward : true };
 };
 __tether.prepareViewport = async (pg, viewport) => {
-  if (!__tether.viewportPending || __tether.hasDialog(pg)) return;
+  // A page that has not committed a navigation may not answer the resize: it waits for the commit.
+  if (!__tether.viewportPending || __tether.hasDialog(pg) || __tether.navBusy(pg, ${NAV_PENDING_MS})) return;
   try { await pg.setViewportSize(viewport); }
   catch (e) { if (__tether.hasDialog(pg)) return; throw e; }
   __tether.viewportPending = false;
@@ -695,12 +696,23 @@ export class ReplDriver extends EventEmitter<DriverEvents> implements BrowserDri
     if (!viewport.desktop) s.viewport = viewport;
     // Desktop mode: the phone's stage does not size the tab; the laptop window does. The size is
     // known once the REPL has looked (the stream keeps its old one until then).
+    // A page that has not committed a navigation may answer neither the resize nor the site patch
+    // (seen live: the call was held for its full 30 s). Each is tried for a moment, for the page that
+    // still answers (a download, a 204); otherwise the size is left to the first frame call after the
+    // commit (prepareViewport), and the patch to the new document (refreshPatch puts it on).
     const vp = await this.queue.input(() => this.json<{ width: number; height: number }>(
       `{ const pg = __tether.pg;
          const vp = ${!!viewport.desktop} ? await __tether.desktopSize(pg, ${JSON.stringify(s.tabId)}) : { width: ${viewport.width}, height: ${viewport.height} };
+         const busy = __tether.navBusy(pg, ${NAV_PENDING_MS});
+         let late = false;
          if (__tether.hasDialog(pg)) __tether.viewportPending = true;
-         else await pg.setViewportSize(vp);
-         if (${wasDesktop !== !!viewport.desktop}) await __tether.setPatchTarget(${!!viewport.desktop} ? null : pg);
+         else if (!busy) await pg.setViewportSize(vp);
+         else if (!(await __tether.orSkip(async () => { await pg.setViewportSize(vp); return true; }, ${NAV_BUSY_INPUT_MS}))) late = __tether.viewportPending = true;
+         if (${wasDesktop !== !!viewport.desktop}) {
+           const target = ${!!viewport.desktop} ? null : pg;
+           if (!busy) await __tether.setPatchTarget(target);
+           else if (late || !(await __tether.orSkip(async () => { await __tether.setPatchTarget(target); return true; }, ${NAV_BUSY_INPUT_MS}))) __tether.patchedPg = target;
+         }
          console.log('${MARK}' + JSON.stringify(vp)); }`,
       'Resize',
     ));
@@ -1071,6 +1083,10 @@ export class ReplDriver extends EventEmitter<DriverEvents> implements BrowserDri
       let pg = sameTab && __tether.pg && !__tether.pg.isClosed?.() ? __tether.pg : await __tether.cached(tid);
       if (!pg) pg = await __tether.attach(tid);
       if (__tether.hasDialog(pg)) throw new Error('Cannot take a screenshot while a browser dialog is open');
+      // A page that has not committed a navigation may answer no screenshot, and would hold the REPL
+      // for the whole call. The frame loop's bounded shot tells (at once when it already gave up);
+      // a page that still answers (a download, a 204) keeps its screenshot.
+      if (__tether.navBusy(pg, ${NAV_PENDING_MS}) && !(await __tether.shot(pg, { type: 'jpeg', quality: 20, timeout: ${SHOT_TIMEOUT_MS} }))) throw new Error('Cannot take a screenshot while the page is still loading');
       if (sameTab) {
         await __tether.prepareViewport(pg, streamVp);
         await __tether.refreshPatch(pg);

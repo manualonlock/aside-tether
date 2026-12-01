@@ -1,4 +1,6 @@
 import assert from 'node:assert/strict';
+import { mkdirSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
 import { test, type TestContext } from 'node:test';
 import { setTimeout as sleep } from 'node:timers/promises';
 import type { PageState } from '@aside-tether/protocol';
@@ -11,9 +13,13 @@ const stream = { tabId: 'a', viewport, quality: 60, maxFps: 15 };
 const tap = (driver: ReplDriver, x: number, y: number) =>
   driver.input({ type: 'touch', phase: 'start', points: [{ id: 1, x, y }] }).then(() => driver.input({ type: 'touch', phase: 'end', points: [{ id: 1, x, y }] }));
 
-async function setup(t: TestContext) {
+/** `patchedHosts`: sites with a phone patch (site-patches.ts). */
+async function setup(t: TestContext, patchedHosts: string[] = []) {
   const fake = fakeRepl();
-  const driver = new ReplDriver({ asideBin: fake.asideBin, profile: null, maxFps: 15 });
+  const sitePatchesDir = join(fake.dir, 'patches');
+  if (patchedHosts.length) mkdirSync(sitePatchesDir);
+  for (const host of patchedHosts) writeFileSync(join(sitePatchesDir, host + '.css'), 'body{zoom:2}');
+  const driver = new ReplDriver({ asideBin: fake.asideBin, profile: null, maxFps: 15, ...(patchedHosts.length ? { sitePatchesDir } : {}) });
   const pages: PageState[] = [];
   driver.on('page', (page) => pages.push(page));
   t.after(async () => {
@@ -23,7 +29,7 @@ async function setup(t: TestContext) {
   await driver.connect();
   await driver.startStream(stream);
   /** The streamed tab's next goto behaves as `mode` says (the fake reads it at its next call). */
-  const arm = async (mode: 'nav-hang' | 'nav-unready' | 'nav-fail' | 'nav-uncommitted' | 'nav-invalid' | 'nav-stuck' | 'nav-aged') => {
+  const arm = async (mode: 'nav-hang' | 'nav-unready' | 'nav-fail' | 'nav-uncommitted' | 'nav-commit' | 'nav-invalid' | 'nav-stuck' | 'nav-aged') => {
     fake.command(mode);
     await driver.listTabs();
   };
@@ -197,4 +203,109 @@ test('T7 a navigation that never commits gives the mouse back after a minute', {
   await arm('nav-aged');
   await tap(driver, 30, 40);
   assert.equal(fake.count('click a 30,40'), 1, 'the tap arrives once the navigation is a minute old');
+});
+
+/** `run`'s outcome, or 'late' when it has not settled after `ms` (on a REPL that hangs it never does). */
+function within<T>(run: Promise<T>, ms: number): Promise<{ value: T } | { error: Error } | 'late'> {
+  return Promise.race([run.then((value) => ({ value }), (error: Error) => ({ error })), sleep(ms).then(() => 'late' as const)]);
+}
+
+test('T1 B-075 a screenshot during a navigation the server has not answered is refused within a second; frames and tabs go on', { timeout: 15000 }, async (t) => {
+  const { fake, driver, arm } = await setup(t);
+  driver.setFrameDemand(true);
+  await waitFor(t, () => fake.count('picture a') > 0, 'first picture', 2000);
+  await arm('nav-uncommitted');
+  await driver.navigate('goto', 'https://silent.test/');
+  await sleep(500);
+  const t0 = performance.now();
+  const shot = await within(driver.captureScreenshot({ viewport: 'phone' }), 5000);
+  const shotMs = Math.round(performance.now() - t0);
+  assert.notEqual(shot, 'late', 'the screenshot is answered, not waited for');
+  assert.match((shot as { error?: Error }).error?.message ?? 'no error', /Cannot take a screenshot while the page is still loading/);
+  assert.ok(shotMs < 1000, `the refusal took ${shotMs} ms`);
+  // The message reaches the phone as it is.
+  assert.equal(toRequestError((shot as { error: Error }).error).message, 'Cannot take a screenshot while the page is still loading');
+  // Asked again: the frame loop already knows the page gives no picture, so nothing is waited for.
+  const againMs = await timed(() => assert.rejects(driver.captureScreenshot({ viewport: 'phone' }), /still loading/));
+  assert.ok(againMs < 500, `the second refusal took ${againMs} ms`);
+  const listMs = await timed(() => driver.listTabs());
+  assert.ok(listMs < 700, `tabs.list took ${listMs} ms`);
+  const calls = fake.count('call Frame');
+  await waitFor(t, () => fake.count('call Frame') >= calls + 5, 'frame calls keep running', 1500);
+  assert.equal(fake.count('reload a'), 0);
+});
+
+test('T1 B-075 a page that still answers during a navigation (a download) keeps its screenshot', { timeout: 8000 }, async (t) => {
+  const { driver, arm } = await setup(t);
+  await arm('nav-stuck');
+  const page = await driver.navigate('goto', 'https://files.test/big.zip');
+  assert.equal(page?.loading, true);
+  const shot = await driver.captureScreenshot({ viewport: 'phone' });
+  assert.equal(shot.data.toString(), 'a 390x700');
+});
+
+test('T2 B-075 a resize during a navigation the server has not answered returns fast and is applied once the page commits', { timeout: 15000 }, async (t) => {
+  const { fake, driver, pages, arm } = await setup(t);
+  driver.setFrameDemand(true);
+  await waitFor(t, () => fake.count('picture a') > 0, 'first picture', 2000);
+  assert.equal(fake.count('viewport a 390x700'), 1);
+  await arm('nav-uncommitted');
+  await driver.navigate('goto', 'https://silent.test/');
+  // The keyboard closes right after Go: the stage grows.
+  const t0 = performance.now();
+  const resized = await within(driver.updateViewport({ ...viewport, height: 480 }), 5000);
+  const resizeMs = Math.round(performance.now() - t0);
+  assert.notEqual(resized, 'late', 'the resize is answered, not waited for');
+  assert.equal((resized as { error?: Error }).error, undefined);
+  assert.ok(resizeMs < 2500, `the resize took ${resizeMs} ms`);
+  const listMs = await timed(() => driver.listTabs());
+  assert.ok(listMs < 700, `tabs.list after the resize took ${listMs} ms`);
+  // Not applied, and not tried again by the frame calls, while the page has not committed.
+  const calls = fake.count('call Frame');
+  await waitFor(t, () => fake.count('call Frame') >= calls + 5, 'frame calls keep running after the resize', 1500);
+  assert.equal(fake.count('viewport a 390x480'), 0);
+  // The server answers: the next frame call gives the page the size the phone asked for.
+  await arm('nav-commit');
+  await waitFor(t, () => fake.count('viewport a 390x480') === 1, 'the deferred size is applied after the commit', 2000);
+  await waitFor(t, () => pages.at(-1)?.loading === false && pages.at(-1)?.url === 'https://silent.test/', 'the committed page is reported', 2000);
+  const pictures = fake.count('picture a');
+  await waitFor(t, () => fake.count('picture a') >= pictures + 3, 'pictures come again', 2000);
+  assert.equal(fake.count('viewport a 390x480'), 1, 'the size is set once');
+  assert.equal(fake.count('reload a'), 0);
+});
+
+test('T2 B-075 a Display switch during such a navigation is not waited for either; size and site patch follow the commit', { timeout: 20000 }, async (t) => {
+  const { fake, driver, arm } = await setup(t, ['a.test']);
+  driver.setFrameDemand(true);
+  await waitFor(t, () => fake.count('picture a') > 0, 'first picture', 2000);
+  assert.equal(fake.count('patch on a'), 1, 'the phone view has its patch');
+  // Phone -> Desktop.
+  await arm('nav-uncommitted');
+  await driver.navigate('goto', 'https://silent.test/');
+  let t0 = performance.now();
+  let resized = await within(driver.updateViewport({ ...viewport, desktop: true }), 5000);
+  let resizeMs = Math.round(performance.now() - t0);
+  assert.notEqual(resized, 'late', 'the switch to Desktop is answered, not waited for');
+  assert.equal((resized as { error?: Error }).error, undefined);
+  assert.ok(resizeMs < 2500, `the switch to Desktop took ${resizeMs} ms`);
+  let listMs = await timed(() => driver.listTabs());
+  assert.ok(listMs < 700, `tabs.list after the switch took ${listMs} ms`);
+  await arm('nav-commit');
+  // Desktop: the size the tab has in its laptop window, and the site as the laptop has it.
+  await waitFor(t, () => fake.count('viewport a 1520x1008') === 1, 'the desktop size is applied after the commit', 2000);
+  // Desktop -> Phone, on the way back to the patched site.
+  await arm('nav-uncommitted');
+  await driver.navigate('goto', 'https://a.test/again');
+  t0 = performance.now();
+  resized = await within(driver.updateViewport(viewport), 5000);
+  resizeMs = Math.round(performance.now() - t0);
+  assert.notEqual(resized, 'late', 'the switch to Phone is answered, not waited for');
+  assert.ok(resizeMs < 2500, `the switch to Phone took ${resizeMs} ms`);
+  listMs = await timed(() => driver.listTabs());
+  assert.ok(listMs < 700, `tabs.list after the switch back took ${listMs} ms`);
+  assert.equal(fake.count('patch on a'), 1, 'nothing ran in the page that has not committed');
+  await arm('nav-commit');
+  await waitFor(t, () => fake.count('viewport a 390x700') === 2, 'the phone size is applied after the commit', 2000);
+  await waitFor(t, () => fake.count('patch on a') === 2, 'the new document gets the phone patch', 2000);
+  assert.equal(fake.count('reload a'), 0);
 });
