@@ -33,7 +33,9 @@ export class FramePump {
   needKey = true;
   /**
    * The lost-ack timeout fired and no ack has come since: the peer may be gone. Other viewers stop
-   * waiting for it. A new stream does not clear it (`reset`), only the peer's next ack does.
+   * waiting for it. A new stream does not clear it (`reset`), only the peer's next ack does: any
+   * ack, also one for a stream that ended meanwhile (the only kind it can send when it missed the
+   * new stream's frames).
    */
   stalled = false;
   dropped = 0;
@@ -132,8 +134,9 @@ export class FramePump {
   }
 
   ack(streamId: number, seq: number): void {
-    if (streamId !== this.streamId) return;
+    // Any ack shows the peer is alive. One for an old stream counts for nothing else.
     this.stalled = false;
+    if (streamId !== this.streamId) return;
     this.inFlight = this.inFlight.filter((s) => s > seq);
     if (this.parked && this.hasCapacity()) {
       const p = this.parked;

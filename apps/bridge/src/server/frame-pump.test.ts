@@ -114,9 +114,26 @@ test('a lost-ack timeout marks the pump stalled until the next ack', () => {
   assert.equal(p.stalled, true);
   p.reset(2);
   assert.equal(p.stalled, true, 'a new stream does not bring a silent peer back');
-  p.ack(1, 2);
-  assert.equal(p.stalled, true, 'nor does an ack for the old stream');
   p.offer(2, 1, new Uint8Array([3]), true);
   p.ack(2, 1);
   assert.equal(p.stalled, false);
+});
+
+test('B-037 an ack for an old stream clears stalled and nothing else', () => {
+  const s = sink();
+  const p = new FramePump(s, { maxInFlight: 1, ackTimeoutMs: 20 });
+  p.setKeyed(true);
+  p.reset(1);
+  p.offer(1, 1, new Uint8Array([1]), true);
+  assert.equal(p.slots(Date.now() + 21), 1);
+  assert.equal(p.stalled, true);
+  p.reset(2);
+  p.offer(2, 1, new Uint8Array([2]), true);
+  p.offer(2, 2, new Uint8Array([3]), true); // parked behind the unacked 1
+  p.ack(1, 1);
+  assert.equal(p.stalled, false, 'the peer is alive');
+  assert.deepEqual(s.sent, [1, 2], 'the window of stream 2 is untouched: its seq 1 is still unacked');
+  assert.equal(p.slots(), 0);
+  p.ack(2, 1);
+  assert.deepEqual(s.sent, [1, 2, 3]);
 });

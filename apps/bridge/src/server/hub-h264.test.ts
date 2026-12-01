@@ -81,10 +81,10 @@ function testHub(t: TestContext, opts: { h264?: 'fake' | 'ffmpeg' | 'none'; wind
     await hub.shutdown();
     rmSync(asideHome, { recursive: true, force: true });
   });
-  const phone = (): Phone => {
+  const phone = (buffered: () => number = () => 0): Phone => {
     const sent: ServerMessage[] = [];
     const frames: Uint8Array[] = [];
-    const pump = new FramePump({ send: (bytes) => frames.push(bytes), bufferedAmount: () => 0 }, { maxInFlight: opts.window ?? 2, ackTimeoutMs: opts.ackTimeoutMs });
+    const pump = new FramePump({ send: (bytes) => frames.push(bytes), bufferedAmount: buffered }, { maxInFlight: opts.window ?? 2, ackTimeoutMs: opts.ackTimeoutMs });
     const s = { authed: true, viewing: false, viewport: null, codec: 'jpeg', sent, frames, pump, send: (m: ServerMessage) => sent.push(m), close: () => {} };
     hub.add(s as unknown as ClientSession);
     return s as unknown as Phone;
@@ -244,11 +244,11 @@ test('while a viewer waits for its keyframe, the encoder is not fed past its win
  * B-004: two H.264 phones in sync on stream 1, then `b` stops acking. `round` plays one capture
  * through the encoder and acks it on `a` only; it returns false when the hub held the capture back.
  */
-async function withSilentPeer(t: TestContext) {
+async function withSilentPeer(t: TestContext, bBuffered?: () => number) {
   t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
   const { hub, phone, frame, encoder } = testHub(t, { ackTimeoutMs: 30 });
   const a = phone();
-  const b = phone();
+  const b = phone(bBuffered);
   await hub.handlers['view.start'](a, { tabId: '1', viewport: vpA, codec: 'h264' });
   await hub.handlers['view.start'](b, { viewport: vpA, codec: 'h264', join: true });
   frame();
@@ -256,13 +256,13 @@ async function withSilentPeer(t: TestContext) {
   enc.unit(enc.pushes[0]!, true);
   await ack(hub, a, 1, 1);
   await ack(hub, b, 1, 1);
-  const round = async (): Promise<boolean> => {
+  const round = async (key = false): Promise<boolean> => {
     const n = enc.pushes.length;
     frame();
     if (enc.pushes.length === n) return false;
     const m = enc.pushes.at(-1)!;
-    enc.unit(m, false);
-    await ack(hub, a, 1, m.seq);
+    enc.unit(m, key);
+    await ack(hub, a, m.streamId, m.seq);
     return true;
   };
   // b's window (2) fills and the next captures are held for it; then its lost-ack timeout passes.
@@ -303,6 +303,59 @@ test('B-004 a stalled viewer catches up when it acks again', async (t) => {
   enc.unit(enc.pushes.at(-1)!, true);
   assert.deepEqual(decoded(b).map((f) => [f.header.seq, f.header.flags & FrameFlags.KeyFrame]).at(-1), [latest, FrameFlags.KeyFrame]);
   assert.equal(b.pump.needKey, false);
+});
+
+/**
+ * B-037: `b` is stalled with a full socket buffer when `a` moves the stream to another tab. The new
+ * stream's keyframe cannot reach `b` and the deltas after it break its chain.
+ */
+async function withSilentPeerOnNewStream(t: TestContext, bFull: boolean) {
+  let full = false;
+  const peer = await withSilentPeer(t, () => (full ? 1e7 : 0));
+  const { hub, a, b, enc, round } = peer;
+  full = bFull;
+  for (let i = 0; i < 3; i++) await round();
+  assert.equal(b.pump.stalled, true, 'the lost-ack timeout fired on stream 1');
+  const lastSeen = decoded(b).at(-1)!.header;
+  assert.equal(lastSeen.streamId, 1);
+  await hub.handlers['view.start'](a, { tabId: '2', viewport: vpA, codec: 'h264' });
+  assert.equal(await round(true), true, 'the first capture of stream 2 is not held for b');
+  for (let i = 0; i < 3; i++) await round();
+  enc.keyRequests = [];
+  return { ...peer, lastSeen, drain: () => void (full = false) };
+}
+
+test('B-037 a stalled viewer that missed a new stream gets its keyframe when it acks again', async (t) => {
+  const { hub, b, enc, lastSeen, drain } = await withSilentPeerOnNewStream(t, true);
+  assert.deepEqual(decoded(b).filter((f) => f.header.streamId === 2), [], 'nothing of stream 2 got through the full socket');
+  assert.equal(b.pump.needKey, true);
+  // The socket drains; the phone acks the last frame it has, which is of stream 1.
+  drain();
+  const latest = enc.pushes.at(-1)!;
+  const before = enc.pushes.length;
+  await ack(hub, b, 1, lastSeen.seq);
+  assert.equal(b.pump.stalled, false, 'any ack shows the peer is alive');
+  assert.equal(enc.keyRequests.at(-1), 'now', 'a keyframe of stream 2 for it at once');
+  assert.deepEqual(enc.pushes.slice(before), [latest], 'the latest capture goes in again');
+  enc.unit(enc.pushes.at(-1)!, true);
+  const got = decoded(b).at(-1)!.header;
+  assert.deepEqual([got.streamId, got.seq, got.flags & FrameFlags.KeyFrame], [2, latest.seq, FrameFlags.KeyFrame]);
+  assert.equal(b.pump.needKey, false);
+});
+
+test('B-037 a stalled viewer that never acks again does not hold back the new stream', async (t) => {
+  for (const bFull of [true, false]) {
+    const { a, b, enc, round } = await withSilentPeerOnNewStream(t, bFull);
+    const before = enc.pushes.length;
+    for (let i = 0; i < 10; i++) await round();
+    const pushed = enc.pushes.slice(before).map((m) => m.seq);
+    assert.equal(pushed.length, 10, `socket full ${bFull}: every capture of stream 2 is encoded`);
+    assert.deepEqual(decoded(a).map((f) => f.header.seq).slice(-10), pushed, 'the healthy viewer got every one of them');
+    assert.equal(a.pump.needKey, false);
+    assert.equal(b.pump.stalled, true);
+    assert.deepEqual(enc.keyRequests, [], 'no encoder restart for a viewer that does not answer');
+    t.mock.timers.reset();
+  }
 });
 
 test('B-004 a lone stalled viewer is paced as before', async (t) => {

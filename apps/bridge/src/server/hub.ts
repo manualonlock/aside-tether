@@ -760,6 +760,8 @@ export class Hub {
         s.pump.ack(msg.streamId, msg.seq);
         // A viewer nobody waited for while its acks had stopped is back and missed frames: a keyframe
         // now, of the latest frame, as for a viewer that joins (a still page sends no further one).
+        // Also when the ack is for a stream that ended while it was silent: it has no frame of the
+        // new one to ack, and onUnit asks for no keyframe on behalf of a stalled viewer.
         if (wasStalled && !s.pump.stalled && s.pump.needKey && s.codec === 'h264' && frameViewer(s)) this.kickEncoder('viewer acked again');
         else if (s.codec === 'h264') this.feedEncoder();
         this.refreshDemand();
