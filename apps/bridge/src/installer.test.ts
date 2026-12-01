@@ -852,7 +852,7 @@ test('config, update, and uninstall lifecycle preserves config on update and cle
     ),
     0,
   );
-  assert.equal(updateCmds.length, 1);
+  assert.deepEqual(updateCmds.map((c) => c.includes('aside-tether@latest')), [true, false]);
   assert.match(readFileSync(join(appDir, 'apps', 'client', 'dist', 'index.html'), 'utf8'), /Updated/);
   assert.equal(readSavedConfig({ stateDir: env.stateDir })?.frames, 'cdp');
   assert.equal(resolveOrCreateToken(undefined, { stateDir: env.stateDir }).token, token);
@@ -872,6 +872,80 @@ test('config, update, and uninstall lifecycle preserves config on update and cle
   );
   assert.equal(existsSync(launchdPlistPath({ launchAgentsDir: env.launchAgentsDir })), false);
   assert.equal(existsSync(env.stateDir), false);
+});
+
+test('update installs the new release\'s dependencies into the stable app, not just its files (B-049)', async (t) => {
+  const { root, homeDir, stateDir, localBinDir, launchAgentsDir } = makeTempEnv(t);
+  const npxPkg = join(root, '.npm', '_npx', 'deadbeef', 'node_modules', 'aside-tether');
+  createFakePackage(npxPkg);
+  writeFileSync(
+    join(npxPkg, 'package.json'),
+    JSON.stringify({ name: 'aside-tether', version: '0.4.0', type: 'module', dependencies: { qrcode: '1.5.4', ws: '8.18.3' }, optionalDependencies: { werift: '0.27.0' } }),
+  );
+  const { installDir: appDir } = await installStableApp({ packageRoot: npxPkg, stateDir, homeDir, localBinDir, envPath: '/usr/bin:/bin' });
+  const manifest = () => JSON.parse(readFileSync(join(appDir, 'package.json'), 'utf8')) as Record<string, unknown>;
+  assert.deepEqual(manifest().optionalDependencies, { werift: '0.27.0' });
+
+  // npm double. `install <spec>` does what npm does: the new package nested under node_modules, its own
+  // entry saved into the root dependencies, the root's other dependencies left at the old versions.
+  // A plain `install` installs what the root manifest names at that moment: record it.
+  const npmCalls: string[][] = [];
+  const installedAgainst: Array<Record<string, unknown>> = [];
+  const runUpdateCmd = async (cmd: string, args: string[]) => {
+    npmCalls.push([cmd, ...args]);
+    if (args.includes('aside-tether@latest')) {
+      const updatedPkg = join(appDir, 'node_modules', 'aside-tether');
+      createFakePackage(updatedPkg);
+      writeFileSync(
+        join(updatedPkg, 'package.json'),
+        JSON.stringify({ name: 'aside-tether', version: '0.4.1', type: 'module', dependencies: { qrcode: '1.5.4', ws: '8.21.0' }, optionalDependencies: { 'node-datachannel': '0.30.0' } }),
+      );
+      const rootPkg = manifest();
+      writeFileSync(
+        join(appDir, 'package.json'),
+        JSON.stringify({ ...rootPkg, dependencies: { ...(rootPkg.dependencies as Record<string, string>), 'aside-tether': '^0.4.1' } }, null, 2) + '\n',
+      );
+    } else {
+      const { dependencies, optionalDependencies } = manifest();
+      installedAgainst.push({ dependencies, optionalDependencies });
+    }
+  };
+  const ui = mockIO();
+  const exec: ExecFn = async (file) => { throw new Error(`unexpected ${file}`); };
+
+  const code = await runUpdate(
+    { yes: true, help: false },
+    { homeDir, stateDir, localBinDir, launchAgentsDir, packageRoot: appDir, platform: 'darwin', uid: 501, io: ui.io, exec, runUpdateCmd },
+  );
+
+  assert.equal(code, 0, ui.text());
+  assert.deepEqual(npmCalls, [
+    ['npm', 'install', '--prefix', appDir, 'aside-tether@latest', '--no-audit', '--no-fund'],
+    ['npm', 'install', '--prefix', appDir, '--no-audit', '--no-fund'],
+  ]);
+  // The second install ran on the manifest of the new release: new versions, and its optional
+  // dependencies in place of the old ones.
+  assert.deepEqual(installedAgainst, [{
+    dependencies: { qrcode: '1.5.4', ws: '8.21.0', 'aside-tether': '^0.4.1' },
+    optionalDependencies: { 'node-datachannel': '0.30.0' },
+  }]);
+  assert.equal(readPackageVersion(appDir), '0.4.1');
+  assert.match(ui.text(), /Updated package \(config & token preserved\)/);
+
+  // A failure of that second install is an update failure, not a silent half-update.
+  const failUi = mockIO();
+  const failCode = await runUpdate(
+    { yes: true, help: false },
+    {
+      homeDir, stateDir, localBinDir, launchAgentsDir, packageRoot: appDir, platform: 'darwin', uid: 501, io: failUi.io, exec,
+      runUpdateCmd: async (cmd, args) => {
+        if (!args.includes('aside-tether@latest')) throw new Error('npm ERR! network offline');
+        await runUpdateCmd(cmd, args);
+      },
+    },
+  );
+  assert.equal(failCode, 1);
+  assert.match(failUi.text(), /Update failed: npm ERR! network offline/);
 });
 
 test('stop command parses flags and stops launchd service + PID file without deleting plist', async (t) => {

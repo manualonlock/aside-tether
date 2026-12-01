@@ -229,7 +229,8 @@ export function syncUpdatedApp(appDir: string): boolean {
 
 /**
  * `--version` reads `<appDir>/package.json`, the lean file written once at install time. Move its
- * `version` (and `dependencies`) to the updated package's; every other field stays as it is.
+ * `version` (and `dependencies`, `optionalDependencies`: `update` installs against them) to the updated
+ * package's; every other field stays as it is.
  */
 function syncRootPackageJson(appDir: string, installedPkg: string): void {
   const rootPkgPath = join(appDir, 'package.json');
@@ -242,6 +243,9 @@ function syncRootPackageJson(appDir: string, installedPkg: string): void {
       // npm saves the package itself into the root dependencies on update: keep that entry.
       const self = (root.dependencies as Record<string, unknown> | null)?.['aside-tether'];
       root.dependencies = { ...((next.dependencies as Record<string, unknown> | undefined) ?? {}), ...(self === undefined ? {} : { 'aside-tether': self }) };
+    }
+    if ('optionalDependencies' in root || next.optionalDependencies !== undefined) {
+      root.optionalDependencies = (next.optionalDependencies as Record<string, unknown> | undefined) ?? {};
     }
     writeFileSync(rootPkgPath, JSON.stringify(root, null, 2) + '\n', 'utf8');
   } catch {

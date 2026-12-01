@@ -674,7 +674,10 @@ export async function runUpdate(cmd: { yes: boolean; help: boolean }, deps: Comm
     ctx.ui.step(`Updating ${displayPath(appDir, ctx.homeDir)}…`);
     try {
       await runCmd('npm', ['install', '--prefix', appDir, 'aside-tether@latest', '--no-audit', '--no-fund']);
-      syncUpdatedApp(appDir);
+      // That install left the app's own node_modules at the old release's versions (the new ones sit
+      // nested under node_modules/aside-tether, where the copied dist does not look). The manifest can
+      // only be synced once the new package is there, so install once more, now against it.
+      if (syncUpdatedApp(appDir)) await runCmd('npm', ['install', '--prefix', appDir, '--no-audit', '--no-fund']);
       ctx.ui.ok('Updated package (config & token preserved)');
     } catch (e) {
       ctx.ui.fail(`Update failed: ${(e as Error).message}`);
