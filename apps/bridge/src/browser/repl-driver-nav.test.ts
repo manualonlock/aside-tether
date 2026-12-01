@@ -121,6 +121,32 @@ test('T4 an early net::ERR_* failure reaches the phone as a plain message', { ti
   assert.equal(navFailure('Cannot navigate to invalid URL', 'foo:bar'), "Couldn't open foo:bar");
 });
 
+test('T5 nav stop during a pending goto is answered at once and its ERR_ABORTED is swallowed', { timeout: 8000 }, async (t) => {
+  const { fake, driver, arm } = await setup(t);
+  const rejections: unknown[] = [];
+  const onRejection = (e: unknown) => rejections.push(e);
+  process.on('unhandledRejection', onRejection);
+  t.after(() => process.off('unhandledRejection', onRejection));
+  await arm('nav-hang');
+  await driver.navigate('goto', 'https://slow.test/');
+  let page: PageState | null = null;
+  const stopMs = await timed(async () => { page = await driver.navigate('stop'); });
+  assert.ok(stopMs < 1000, `stop took ${stopMs} ms`);
+  assert.equal(fake.count('stop a'), 1);
+  assert.equal(page!.loading, false);
+  await sleep(50);
+  assert.deepEqual(rejections, []);
+  assert.deepEqual((await driver.listTabs()).map((tab) => tab.id), ['a', 'b']);
+});
+
+test('T5 nav stop is answered within a second even when the page cannot run it (navigation not committed)', { timeout: 8000 }, async (t) => {
+  const { driver, arm } = await setup(t);
+  await arm('nav-uncommitted');
+  await driver.navigate('goto', 'https://silent.test/');
+  const stopMs = await timed(() => driver.navigate('stop'));
+  assert.ok(stopMs < 2000, `stop took ${stopMs} ms`);
+});
+
 test('T6 B-056 a /res fetch that never answers holds the lane for 3 s at most, once: the URL is remembered', { timeout: 10000 }, async (t) => {
   const { fake, driver } = await setup(t);
   const url = 'https://cdn.test/never.css';

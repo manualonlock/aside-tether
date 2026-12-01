@@ -75,6 +75,12 @@ const NAV_PENDING_MS = 60_000;
 const NAV_BUSY_INPUT_MS = 600;
 /** During such a navigation a frame's screenshot is given up after this long, without a picture. */
 const NAV_BUSY_SHOT_MS = 1000;
+/**
+ * Stop, Back and Forward run in the page; one that has not committed a navigation runs nothing, so
+ * they are answered after this long at the latest. (Such a navigation cannot be stopped from the
+ * REPL: window.stop() does not run, and the page's CDP session is not exposed. Checked live.)
+ */
+const NAV_ACT_MS = 1000;
 /** Largest resource the browser fetches for /res. */
 const MAX_RESOURCE_BYTES = 8 * 1024 * 1024;
 /**
@@ -989,14 +995,24 @@ export class ReplDriver extends EventEmitter<DriverEvents> implements BrowserDri
       }
       return this.readPageState();
     }
-    const code = {
+    const fn = {
       // goBack()/goForward() wait for a load event and time out on bfcache/same-document
       // navigations; fire-and-forget history calls are enough, the frame loop reports the new URL.
-      back: `await __tether.pg.evaluate(() => history.back())`,
-      forward: `await __tether.pg.evaluate(() => history.forward())`,
-      stop: `await __tether.pg.evaluate(() => window.stop())`,
+      back: `() => history.back()`,
+      forward: `() => history.forward()`,
+      stop: `() => window.stop()`,
     }[action];
-    await this.queue.input(() => this.exec(code, 'Navigate', 45_000));
+    // A Stop that ran ends the phone's navigation: nothing is loading any more, and the ERR_ABORTED
+    // it leaves in the goto's wait is nobody's error (that wait is handled in __tether.go).
+    await this.queue.input(() =>
+      this.exec(
+        `{ const pg = __tether.pg;
+           const ran = await __tether.orSkip(async () => { await pg.evaluate(${fn}); return true; }, ${NAV_ACT_MS});
+           if (ran && ${action === 'stop'} && __tether.nav?.pg === pg) __tether.nav.over = true; }`,
+        'Navigate',
+        NAV_ACT_MS + 10_000,
+      ),
+    );
     return this.readPageState();
   }
 
