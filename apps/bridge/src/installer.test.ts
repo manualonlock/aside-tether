@@ -1492,6 +1492,147 @@ test('uninstall under a scratch state dir keeps the main launchd plist and servi
   assert.equal(existsSync(scratch), false);
 });
 
+test('uninstall stops the foreground bridge named in the PID file before it removes the state dir (G-018)', async (t) => {
+  const env = makeTempEnv(t);
+  const file = writePidFile(424242, { stateDir: env.stateDir });
+  resolveOrCreateToken(undefined, { stateDir: env.stateDir });
+  const { exec } = makeLifecycleExec(() => '01:00\n');
+  // The process dies on SIGTERM; what was still on disk at that moment is recorded.
+  const atSigterm: boolean[] = [];
+  const probes = makeKillPid(() => (atSigterm.length > 0 ? errnoError('ESRCH') : null));
+  const killPid = (pid: number, sig?: NodeJS.Signals | 0) => {
+    if (sig === 'SIGTERM') atSigterm.push(existsSync(file));
+    probes.killPid(pid, sig);
+  };
+  const ui = mockIO();
+
+  const code = await runUninstall(
+    { yes: true, help: false },
+    { ...env, packageRoot: join(env.root, 'pkg'), platform: 'darwin', uid: 501, io: ui.io, exec, killPid, stopWaitMs: 200 },
+  );
+
+  assert.deepEqual(probes.terms(), [[424242, 'SIGTERM']], ui.text());
+  assert.deepEqual(atSigterm, [true]);
+  assert.match(ui.text(), /Stopped bridge process \(PID 424242\)/);
+  assert.match(ui.text(), /Aside Tether uninstalled/);
+  assert.equal(existsSync(env.stateDir), false);
+  assert.equal(code, 0);
+});
+
+test('uninstall reads the real `ps`: a dummy bridge child is gone before the state dir is removed (G-018)', { timeout: 20_000 }, async (t) => {
+  const realPs: ExecFn = async (file, args, options) => {
+    if (file !== 'ps') throw new Error(`unexpected ${file}`);
+    return promisify(execFile)(file, args, options);
+  };
+  // A dummy child of this test, started the way a dev bridge is (`node <dir>/apps/bridge/src/main.ts`).
+  const scratch = makeTempEnv(t);
+  const fakeBridge = join(scratch.root, 'apps', 'bridge', 'src', 'main.ts');
+  mkdirSync(join(scratch.root, 'apps', 'bridge', 'src'), { recursive: true });
+  writeFileSync(fakeBridge, 'setInterval(() => {}, 1000);\n');
+  const child = spawn(process.execPath, [fakeBridge], { stdio: 'ignore' });
+  t.after(() => { child.kill('SIGKILL'); });
+  await once(child, 'spawn');
+  const pid = child.pid!;
+  const env = makeTempEnv(t);
+  writePidFile(pid, { stateDir: env.stateDir });
+  const signals: Array<NodeJS.Signals | 0 | undefined> = [];
+  // Only ever signals the dummy child.
+  const killPid = (target: number, sig?: NodeJS.Signals | 0) => {
+    assert.equal(target, pid);
+    signals.push(sig);
+    process.kill(pid, sig);
+  };
+  const ui = mockIO();
+
+  const code = await runUninstall(
+    { yes: true, help: false },
+    { ...env, packageRoot: join(env.root, 'pkg'), platform: 'linux', io: ui.io, exec: realPs, killPid, stopWaitMs: 5000 },
+  );
+
+  assert.equal(code, 0, ui.text());
+  assert.ok(signals.includes('SIGTERM'), ui.text());
+  assert.match(ui.text(), new RegExp(`Stopped bridge process \\(PID ${pid}\\)`));
+  assert.throws(() => process.kill(pid, 0), { code: 'ESRCH' });
+  assert.equal(existsSync(env.stateDir), false);
+});
+
+test('uninstall does not signal a stale or dead PID and still removes everything (G-018)', async (t) => {
+  // 1. A live PID that started ten minutes after the PID file was written: a recycled PID.
+  const stale = makeTempEnv(t);
+  const staleFile = writePidFile(424242, { stateDir: stale.stateDir });
+  const past = new Date(Date.now() - 600_000);
+  utimesSync(staleFile, past, past);
+  // 2. A live PID that runs something else. 3. No such process.
+  const other = makeTempEnv(t);
+  writePidFile(424242, { stateDir: other.stateDir });
+  const dead = makeTempEnv(t);
+  writePidFile(424242, { stateDir: dead.stateDir });
+
+  for (const [env, lifecycle, kill] of [
+    [stale, makeLifecycleExec(() => '   00:05\n'), makeKillPid()],
+    [other, makeLifecycleExec(() => '01:00\n', () => '/usr/bin/vim notes.txt\n'), makeKillPid()],
+    [dead, makeLifecycleExec(), makeKillPid(() => errnoError('ESRCH'))],
+  ] as const) {
+    const ui = mockIO();
+
+    const code = await runUninstall(
+      { yes: true, help: false },
+      { ...env, packageRoot: join(env.root, 'pkg'), platform: 'darwin', uid: 501, io: ui.io, exec: lifecycle.exec, killPid: kill.killPid, stopWaitMs: 200 },
+    );
+
+    assert.deepEqual(kill.terms(), [], ui.text());
+    assert.doesNotMatch(ui.text(), /Stopped bridge process/);
+    assert.match(ui.text(), /Aside Tether uninstalled/);
+    assert.equal(existsSync(env.stateDir), false);
+    assert.equal(code, 0);
+  }
+});
+
+test('uninstall reports a bridge that survives SIGTERM: exit 1, no "uninstalled", state dir kept for a retry (G-018)', async (t) => {
+  const env = makeTempEnv(t);
+  const file = writePidFile(424242, { stateDir: env.stateDir });
+  const { token } = resolveOrCreateToken(undefined, { stateDir: env.stateDir });
+  const { exec } = makeLifecycleExec(() => '01:00\n');
+  const kill = makeKillPid();
+  const ui = mockIO();
+
+  const code = await runUninstall(
+    { yes: true, help: false },
+    { ...env, packageRoot: join(env.root, 'pkg'), platform: 'darwin', uid: 501, io: ui.io, exec, killPid: kill.killPid, stopWaitMs: 200 },
+  );
+
+  assert.deepEqual(kill.terms(), [[424242, 'SIGTERM']], ui.text());
+  assert.match(ui.text(), /PID 424242\) is still running/);
+  assert.match(ui.text(), /kill -9 424242/);
+  assert.match(ui.text(), /aside-tether uninstall/);
+  assert.doesNotMatch(ui.text(), /Aside Tether uninstalled/);
+  assert.doesNotMatch(ui.text(), /Stopped bridge process/);
+  // `stop` and a second `uninstall` can still find the bridge; its token is still the one on disk.
+  assert.equal(existsSync(file), true);
+  assert.equal(resolveOrCreateToken(undefined, { stateDir: env.stateDir }).token, token);
+  assert.equal(code, 1);
+});
+
+test('uninstall does not signal a PID it cannot verify: it names the PID and finishes (G-018)', async (t) => {
+  const env = makeTempEnv(t);
+  writePidFile(424242, { stateDir: env.stateDir });
+  const { exec } = makeLifecycleExec(() => { throw new Error('ps: command not found'); });
+  const kill = makeKillPid();
+  const ui = mockIO();
+
+  const code = await runUninstall(
+    { yes: true, help: false },
+    { ...env, packageRoot: join(env.root, 'pkg'), platform: 'darwin', uid: 501, io: ui.io, exec, killPid: kill.killPid, stopWaitMs: 200 },
+  );
+
+  assert.deepEqual(kill.terms(), []);
+  assert.ok(ui.text().includes('kill 424242'), ui.text());
+  assert.doesNotMatch(ui.text(), /stale PID file/);
+  assert.match(ui.text(), /Aside Tether uninstalled/);
+  assert.equal(existsSync(env.stateDir), false);
+  assert.equal(code, 0);
+});
+
 test('config --no-autostart under a scratch state dir keeps the main launchd plist and service', async (t) => {
   const env = makeTempEnv(t);
   const scratch = join(env.root, 'scratch');

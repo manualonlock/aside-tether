@@ -715,6 +715,107 @@ export async function runUpdate(cmd: { yes: boolean; help: boolean }, deps: Comm
   return 0;
 }
 
+/** What became of the bridge named in the PID file (see `stopPidFileBridge`). */
+type PidFileBridgeStop =
+  /** No PID file, or it named a dead or recycled PID (the stale file is removed). */
+  | { state: 'none' }
+  /** The bridge got SIGTERM and exited; its PID file is removed. */
+  | { state: 'stopped'; pid: number }
+  /** A process with this PID runs, but it could not be told whether it is the bridge: not signalled. */
+  | { state: 'unverified'; pid: number; pidFile: string }
+  /** SIGTERM could not be sent. */
+  | { state: 'signal-failed'; pid: number; message: string }
+  /** The bridge is still running after SIGTERM and the wait. */
+  | { state: 'survived'; pid: number };
+
+/**
+ * Stop the bridge named in the PID file of this state dir (`stop`, `uninstall`). Only a process verified
+ * to be that bridge is signalled. Reports stale PID files and a stopped bridge itself; the cases where a
+ * bridge may still be running are left to the caller, and the PID file is kept for them.
+ */
+async function stopPidFileBridge(ctx: ReturnType<typeof resolveCommon>, deps: CommandDeps): Promise<PidFileBridgeStop> {
+  const killFn = deps.killPid ?? ((pid: number, sig?: NodeJS.Signals | 0) => process.kill(pid, sig));
+  const stateOpts = { env: ctx.env, homeDir: ctx.homeDir, stateDir: ctx.stateDir };
+  const pid = readPidFile(stateOpts);
+  if (pid === null || pid === process.pid) return { state: 'none' };
+
+  const pidFile = pidFilePath(stateOpts);
+  const isAlive = (): boolean => {
+    try {
+      killFn(pid, 0);
+      return true;
+    } catch {
+      return false;
+    }
+  };
+  const removeStale = (why: string): void => {
+    ctx.ui.info(`Removed stale PID file (PID ${pid} ${why}).`);
+    removePidFile(pid, stateOpts);
+  };
+
+  let probe: NodeJS.ErrnoException | null = null;
+  try {
+    killFn(pid, 0);
+  } catch (e) {
+    probe = e as NodeJS.ErrnoException;
+  }
+
+  if (probe?.code === 'EPERM') {
+    // Another user's process: never this user's bridge, so the PID was reused.
+    removeStale('belongs to another user');
+    return { state: 'none' };
+  }
+  if (probe) {
+    // No such process (ESRCH): the bridge is gone and left its PID file behind.
+    removePidFile(pid, stateOpts);
+    return { state: 'none' };
+  }
+
+  // A process with this PID exists. Signal it only when it is the bridge that wrote the PID file.
+  const owner = await verifyBridgePid(pid, pidFile, ctx.exec);
+  if (owner === 'gone') {
+    // The bridge exited and removed its own PID file meanwhile: nothing left to stop.
+    return { state: 'none' };
+  }
+  if (owner === 'stale') {
+    removeStale('is not the bridge');
+    return { state: 'none' };
+  }
+  if (owner === 'unknown') {
+    if (isAlive()) return { state: 'unverified', pid, pidFile };
+    removePidFile(pid, stateOpts);
+    return { state: 'none' };
+  }
+
+  let signalError: NodeJS.ErrnoException | null = null;
+  try {
+    killFn(pid, 'SIGTERM');
+  } catch (e) {
+    signalError = e as NodeJS.ErrnoException;
+  }
+  if (signalError?.code === 'ESRCH') {
+    removePidFile(pid, stateOpts);
+    return { state: 'none' };
+  }
+  if (signalError?.code === 'EPERM') {
+    removeStale('belongs to another user');
+    return { state: 'none' };
+  }
+  if (signalError) return { state: 'signal-failed', pid, message: signalError.message };
+
+  // Wait for the bridge to shut down (it removes its own PID file as the last step).
+  const deadline = Date.now() + (deps.stopWaitMs ?? 5000);
+  let exited = !isAlive();
+  while (!exited && Date.now() < deadline) {
+    await sleep(100);
+    exited = !isAlive();
+  }
+  if (!exited) return { state: 'survived', pid };
+  ctx.ui.ok(`Stopped bridge process (PID ${pid})`);
+  removePidFile(pid, stateOpts);
+  return { state: 'stopped', pid };
+}
+
 export async function runUninstall(cmd: { yes: boolean; help: boolean }, deps: CommandDeps = {}): Promise<number> {
   const ctx = resolveCommon(deps);
   if (cmd.help) {
@@ -751,6 +852,26 @@ export async function runUninstall(cmd: { yes: boolean; help: boolean }, deps: C
     ctx.ui.info(FOREIGN_SERVICE_NOTE);
   }
 
+  // A bridge started by hand (`aside-tether start`) is not the launchd service: stop it through its PID
+  // file while that file and the command are still there. Once the state dir is gone, `stop` finds nothing.
+  const bridge = await stopPidFileBridge(ctx, deps);
+  if (bridge.state === 'survived' || bridge.state === 'signal-failed') {
+    ctx.ui.warn(
+      (bridge.state === 'survived'
+        ? `Bridge process (PID ${bridge.pid}) is still running after SIGTERM.\n`
+        : `Could not stop PID ${bridge.pid}: ${bridge.message}\n`) +
+        `Run \`aside-tether uninstall\` again, or force it with: kill -9 ${bridge.pid}`,
+    );
+    ctx.ui.outro(`Uninstall not finished: the bridge is still running. ${displayPath(ctx.stateDir, ctx.homeDir)} was kept.`);
+    return 1;
+  }
+  if (bridge.state === 'unverified') {
+    ctx.ui.warn(
+      `Could not verify that PID ${bridge.pid} is the bridge; not signalling it.\n` +
+        `If it is the bridge, stop it with: kill ${bridge.pid}`,
+    );
+  }
+
   const unlinked = unlinkBinaryIfOwned(ctx.localBinDir, [ctx.stateDir, ctx.packageRoot]);
   if (unlinked) {
     ctx.ui.ok(`Removed ${displayPath(join(ctx.localBinDir, 'aside-tether'), ctx.homeDir)}`);
@@ -777,7 +898,6 @@ export async function runStop(cmd: { help: boolean }, deps: CommandDeps = {}): P
   }
 
   ctx.ui.intro('Aside Tether — stop');
-  const killFn = deps.killPid ?? ((pid: number, sig?: NodeJS.Signals | 0) => process.kill(pid, sig));
   let stoppedAny = false;
 
   const ld = await stopLaunchdAgent({
@@ -795,90 +915,27 @@ export async function runStop(cmd: { help: boolean }, deps: CommandDeps = {}): P
     ctx.ui.info(FOREIGN_SERVICE_NOTE);
   }
 
-  const stateOpts = { env: ctx.env, homeDir: ctx.homeDir, stateDir: ctx.stateDir };
-  const pid = readPidFile(stateOpts);
   /** Set when a bridge may still be running: outro line, exit code 1, PID file kept. */
   let notStopped: string | null = null;
-  if (pid !== null && pid !== process.pid) {
-    const pidFile = pidFilePath(stateOpts);
-    const isAlive = (): boolean => {
-      try {
-        killFn(pid, 0);
-        return true;
-      } catch {
-        return false;
-      }
-    };
-    const removeStale = (why: string): void => {
-      ctx.ui.info(`Removed stale PID file (PID ${pid} ${why}).`);
-      removePidFile(pid, stateOpts);
-    };
-
-    let probe: NodeJS.ErrnoException | null = null;
-    try {
-      killFn(pid, 0);
-    } catch (e) {
-      probe = e as NodeJS.ErrnoException;
-    }
-
-    if (probe?.code === 'EPERM') {
-      // Another user's process: never this user's bridge, so the PID was reused.
-      removeStale('belongs to another user');
-    } else if (probe) {
-      // No such process (ESRCH): the bridge is gone and left its PID file behind.
-      removePidFile(pid, stateOpts);
-    } else {
-      // A process with this PID exists. Signal it only when it is the bridge that wrote the PID file.
-      const owner = await verifyBridgePid(pid, pidFile, ctx.exec);
-      if (owner === 'gone') {
-        // The bridge exited and removed its own PID file meanwhile: nothing left to stop.
-      } else if (owner === 'stale') {
-        removeStale('is not the bridge');
-      } else if (owner === 'unknown' && !isAlive()) {
-        removePidFile(pid, stateOpts);
-      } else if (owner === 'unknown') {
-        ctx.ui.warn(
-          `Could not verify that PID ${pid} is the bridge; not signalling it.\n` +
-            `If it is the bridge, stop it with: kill ${pid}\n` +
-            `If it is not, delete the stale PID file: ${pidFile}`,
-        );
-        notStopped = 'Aside Tether may still be running.';
-      } else {
-        let signalError: NodeJS.ErrnoException | null = null;
-        try {
-          killFn(pid, 'SIGTERM');
-        } catch (e) {
-          signalError = e as NodeJS.ErrnoException;
-        }
-        if (signalError?.code === 'ESRCH') {
-          removePidFile(pid, stateOpts);
-        } else if (signalError?.code === 'EPERM') {
-          removeStale('belongs to another user');
-        } else if (signalError) {
-          ctx.ui.warn(`Could not stop PID ${pid}: ${signalError.message}`);
-          notStopped = 'Aside Tether may still be running.';
-        } else {
-          // Wait for the bridge to shut down (it removes its own PID file as the last step).
-          const deadline = Date.now() + (deps.stopWaitMs ?? 5000);
-          let exited = !isAlive();
-          while (!exited && Date.now() < deadline) {
-            await sleep(100);
-            exited = !isAlive();
-          }
-          if (exited) {
-            ctx.ui.ok(`Stopped bridge process (PID ${pid})`);
-            stoppedAny = true;
-            removePidFile(pid, stateOpts);
-          } else {
-            ctx.ui.warn(
-              `Bridge process (PID ${pid}) is still running after SIGTERM.\n` +
-                `Run \`aside-tether stop\` again, or force it with: kill -9 ${pid}`,
-            );
-            notStopped = 'Aside Tether is still running.';
-          }
-        }
-      }
-    }
+  const bridge = await stopPidFileBridge(ctx, deps);
+  if (bridge.state === 'stopped') {
+    stoppedAny = true;
+  } else if (bridge.state === 'unverified') {
+    ctx.ui.warn(
+      `Could not verify that PID ${bridge.pid} is the bridge; not signalling it.\n` +
+        `If it is the bridge, stop it with: kill ${bridge.pid}\n` +
+        `If it is not, delete the stale PID file: ${bridge.pidFile}`,
+    );
+    notStopped = 'Aside Tether may still be running.';
+  } else if (bridge.state === 'signal-failed') {
+    ctx.ui.warn(`Could not stop PID ${bridge.pid}: ${bridge.message}`);
+    notStopped = 'Aside Tether may still be running.';
+  } else if (bridge.state === 'survived') {
+    ctx.ui.warn(
+      `Bridge process (PID ${bridge.pid}) is still running after SIGTERM.\n` +
+        `Run \`aside-tether stop\` again, or force it with: kill -9 ${bridge.pid}`,
+    );
+    notStopped = 'Aside Tether is still running.';
   }
 
   if (notStopped) {
