@@ -32,8 +32,8 @@ export function renderMarkdown(src: string): string {
       }
       list!.items.push((bullet ?? numbered)![1]!);
     } else if (!line.trim()) {
+      // A blank line ends a paragraph, not a list: items of a loose list stay in one list.
       flushPara();
-      flushList();
     } else {
       flushList();
       para.push(line);
