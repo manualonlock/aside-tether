@@ -13,6 +13,7 @@ import {
   screenshotFilename,
   shareOrDownload,
   triggerDownload,
+  truncationNotice,
   type CropHandle,
 } from '../state/screenshot.ts';
 import { IconClose, IconDesktop, IconDownload, IconPhone, IconShare } from './icons.tsx';
@@ -33,6 +34,8 @@ interface Captured {
   width: number;
   height: number;
   viewport: { width: number; height: number };
+  /** The picture holds only the top of a very tall page: what to tell the user. */
+  cut: string | null;
 }
 
 type DragState =
@@ -117,7 +120,7 @@ export function ScreenshotOverlay({ conn, initialViewport, tabId, pageUrl, pageT
         const url = URL.createObjectURL(blob);
         if (shotUrlRef.current) URL.revokeObjectURL(shotUrlRef.current);
         shotUrlRef.current = url;
-        setShot({ url, blob, width: res.width, height: res.height, viewport: res.viewport });
+        setShot({ url, blob, width: res.width, height: res.height, viewport: res.viewport, cut: truncationNotice(res) });
         setLoading(false);
       } catch (e) {
         if (seq !== reqSeq.current) return;
@@ -340,6 +343,11 @@ export function ScreenshotOverlay({ conn, initialViewport, tabId, pageUrl, pageT
       <footer class="shot-foot">
         {!loading && !error && shot && !fullPage && !cropped && (
           <p class="shot-hint">Drag on the image to select an area</p>
+        )}
+        {!loading && !error && shot?.cut && (
+          <p class="shot-hint" role="status">
+            {shot.cut}
+          </p>
         )}
         <div class="shot-bar">
           <div class="segmented shot-area" role="radiogroup" aria-label="Area">

@@ -119,6 +119,17 @@ function newIsolate() {
         trace(`png ${this.targetId} ${size} full=${!!opts.fullPage} clip=${clip}`);
       }
       trace('picture ' + this.targetId);
+      // A page with a scripted height (page-tall, page-long): its full-page shot is a PNG header of
+      // that size at 2x, cut at 16384 px the way the browser cuts it.
+      if (opts?.type === 'png' && opts.fullPage && tab.pageHeight) {
+        const png = Buffer.alloc(32);
+        Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]).copy(png, 0);
+        png.writeUInt32BE(13, 8);
+        png.write('IHDR', 12, 'ascii');
+        png.writeUInt32BE((opts.clip?.width ?? this.size?.width ?? 1520) * 2, 16);
+        png.writeUInt32BE(Math.min(16384, (opts.clip?.height ?? tab.pageHeight) * 2), 20);
+        return png;
+      }
       return Buffer.from(`${this.targetId} ${size}`);
     },
     async evaluate(fn, arg) {
@@ -165,7 +176,9 @@ function newIsolate() {
       // A page may define its own global `navigation` (a classic-script `var navigation = ...`).
       const navigation = tab.foreignNavigation ? { mine: true } : { canGoBack: index > 0, canGoForward: index < length - 1, entries: () => Array.from({ length }) };
       // Unemulated, the page is the laptop window's content area (1520x1008).
-      return runInNewContext(`(${fn})()`, { history: { length }, navigation, window: {}, innerWidth: this.size?.width ?? 1520, innerHeight: this.size?.height ?? 1008 });
+      // A page with a scripted height also answers for its document size, at 2x.
+      const doc = tab.pageHeight ? { document: { documentElement: { scrollWidth: this.size?.width ?? 1520, scrollHeight: tab.pageHeight } }, devicePixelRatio: 2 } : {};
+      return runInNewContext(`(${fn})()`, { history: { length }, navigation, window: {}, innerWidth: this.size?.width ?? 1520, innerHeight: this.size?.height ?? 1008, ...doc });
     },
     keyboard: { press: async (key) => trace('key ' + key), insertText: async (text) => trace('text ' + text) },
     mouse: {
@@ -239,6 +252,9 @@ for await (const line of createInterface({ input: process.stdin })) {
       // The streamed tab moves to another document and history reads fail there.
       if (command === 'navigate-eval-fails') Object.assign(current, { url: current.url + '/next', evalFails: true });
       if (command === 'hang') current.hang = true;
+      // The streamed page is 30000 px high (more than one picture holds) or 3000 px (fits).
+      if (command === 'page-tall') current.pageHeight = 30000;
+      if (command === 'page-long') current.pageHeight = 3000;
       // HTML mode: the streamed page changes, loads another document, loads a document too big to
       // mirror, or stops answering DOM takes.
       if (command === 'dom-mutate') current.dom.pending++;

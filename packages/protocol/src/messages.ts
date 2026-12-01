@@ -380,6 +380,14 @@ export interface ScreenshotResult {
   viewport: { width: number; height: number };
   /** Tab that was captured. */
   tabId: string;
+  /**
+   * Full page only: the page is taller than the browser puts in one picture, so the PNG holds only
+   * the top of it. Absent when the PNG holds everything that was asked for.
+   */
+  truncated?: true;
+  /** With `truncated`, in PNG pixels like `height`: the height in the picture, and the height all of the page would take. */
+  capturedHeight?: number;
+  totalHeight?: number;
 }
 
 export type KeyName =

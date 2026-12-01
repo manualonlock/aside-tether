@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { FULL_CLIP, MIN_CROP, adjustClip, clipFromDrag, clipPixelRect, commitDragClip, isCropped, screenshotFilename } from './screenshot.ts';
+import { FULL_CLIP, MIN_CROP, adjustClip, clipFromDrag, clipPixelRect, commitDragClip, isCropped, screenshotFilename, truncationNotice } from './screenshot.ts';
 
 test('isCropped detects meaningful crops and ignores full-frame bounds', () => {
   assert.equal(isCropped(FULL_CLIP), false);
@@ -59,4 +59,14 @@ test('screenshotFilename produces clean filenames from host, viewport, fullPage,
   assert.equal(screenshotFilename('https://www.github.com/owner/repo', 'desktop', false, ts), 'aside-tether-github-com-desktop-20261130-140509.png');
   assert.equal(screenshotFilename('https://example.org/docs', 'phone', true, ts), 'aside-tether-example-org-phone-full-20261130-140509.png');
   assert.equal(screenshotFilename(undefined, 'phone', false, ts), 'aside-tether-page-phone-20261130-140509.png');
+});
+
+test('B-042 a cut full-page screenshot gets a notice with how much of the page it holds; a whole one gets none', () => {
+  assert.equal(truncationNotice({ height: 16384, truncated: true, capturedHeight: 16384, totalHeight: 60000 }), 'Page too tall — saved the top 16384 of 60000 px');
+  // A bridge that only sends the flag: the picture's own height says how much was saved.
+  assert.equal(truncationNotice({ height: 16384, truncated: true }), 'Page too tall — saved the top 16384 px');
+  assert.equal(truncationNotice({ height: 16384, truncated: true, capturedHeight: 16384, totalHeight: 0 }), 'Page too tall — saved the top 16384 px');
+  // An older bridge, or a page that fits: no notice.
+  assert.equal(truncationNotice({ height: 6000 }), null);
+  assert.equal(truncationNotice({ height: 6000, capturedHeight: 6000, totalHeight: 6000 }), null);
 });

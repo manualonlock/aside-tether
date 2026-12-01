@@ -2,7 +2,7 @@ import { EventEmitter } from 'node:events';
 import { Codec, type Capabilities, type DialogInfo, type DomNode, type DomOp, type NavAction, type PageState, type TabInfo, type Viewport } from '@aside-tether/protocol';
 import type { CastFrame, CdpFrames } from './cdp-frames.ts';
 import { tetherDomRelease, tetherDomScroll, tetherDomTake, tetherDomTap, type DomTapPlace } from './dom-helper.ts';
-import { KEY_CODES, clipToCssRect, normalizeUrl, pngDimensions, type BrowserDriver, type BrowserResource, type CapturedScreenshot, type DomScroll, type DomTap, type DomTapResult, type DriverEvents, type DriverInput, type RawDom, type ScreenshotOptions, type StreamOptions } from './driver.ts';
+import { KEY_CODES, clipToCssRect, normalizeUrl, pngDimensions, shotTruncation, type BrowserDriver, type BrowserResource, type CapturedScreenshot, type DomScroll, type DomTap, type DomTapResult, type DriverEvents, type DriverInput, type RawDom, type ScreenshotOptions, type StreamOptions } from './driver.ts';
 import { McpStdioClient } from './mcp-stdio.ts';
 import { needsMobileUa } from './mobile-ua.ts';
 import { loadSitePatches, matchSitePatch } from './site-patches.ts';
@@ -958,16 +958,22 @@ export class ReplDriver extends EventEmitter<DriverEvents> implements BrowserDri
           ]);
         }
         const shotOpts = { type: 'png', fullPage, timeout: 20000 };
+        // Full page: the page's size, for the clip and to tell afterwards whether the picture holds
+        // all of it. A page that does not answer within two seconds is shot unmeasured.
+        let doc = null;
+        if (fullPage) {
+          try {
+            const size = await Promise.race([
+              pg.evaluate(() => typeof document !== 'undefined' && document.documentElement
+                ? { width: Math.max(1, Math.round(document.documentElement.scrollWidth)), height: Math.max(1, Math.round(document.documentElement.scrollHeight)), dpr: typeof devicePixelRatio === 'number' ? devicePixelRatio : 0 }
+                : null),
+              new Promise((r) => setTimeout(() => r(null), 2000)),
+            ]);
+            if (size?.width && size?.height) doc = size;
+          } catch {}
+        }
         if (normClip) {
-          let base = captureVp;
-          if (fullPage) {
-            try {
-              const doc = await pg.evaluate(() => typeof document !== 'undefined' && document.documentElement
-                ? { width: Math.max(1, Math.round(document.documentElement.scrollWidth)), height: Math.max(1, Math.round(document.documentElement.scrollHeight)) }
-                : null);
-              if (doc?.width && doc?.height) base = doc;
-            } catch {}
-          }
+          const base = doc ?? captureVp;
           const x = Math.max(0, Math.min(base.width - 1, Math.round(normClip.x * base.width)));
           const y = Math.max(0, Math.min(base.height - 1, Math.round(normClip.y * base.height)));
           const width = Math.max(1, Math.min(base.width - x, Math.round(normClip.width * base.width)));
@@ -975,7 +981,8 @@ export class ReplDriver extends EventEmitter<DriverEvents> implements BrowserDri
           shotOpts.clip = { x, y, width, height };
         }
         const buf = await pg.screenshot(shotOpts);
-        console.log('${MARK}' + JSON.stringify({ tabId: tid, viewport: captureVp }));
+        const asked = doc ? { width: shotOpts.clip?.width ?? doc.width, height: shotOpts.clip?.height ?? doc.height, dpr: doc.dpr || 0 } : null;
+        console.log('${MARK}' + JSON.stringify({ tabId: tid, viewport: captureVp, asked }));
         console.log('${MARK}' + buf.toString('base64'));
       } finally {
         if (changed && restoreVp) {
@@ -990,13 +997,15 @@ export class ReplDriver extends EventEmitter<DriverEvents> implements BrowserDri
     try {
       const out = await this.queue.input(() => this.exec(code, 'Capture screenshot', 30_000));
       const parts = marked(out);
-      const meta = JSON.parse(parts[0] ?? '{}') as { tabId: string; viewport: { width: number; height: number } };
+      const meta = JSON.parse(parts[0] ?? '{}') as { tabId: string; viewport: { width: number; height: number }; asked?: { width: number; height: number; dpr: number } | null };
       const b64 = parts[1];
       if (!b64) throw new Error('Screenshot returned no image data');
       const data = Buffer.from(b64, 'base64');
       const fallback = normClip ? clipToCssRect(normClip, meta.viewport) : meta.viewport;
       const { width, height } = pngDimensions(data, fallback);
-      return { data, width, height, viewport: meta.viewport, tabId: meta.tabId || targetId };
+      // A page taller than one picture holds comes back cut, with no word about it (B-042).
+      const truncated = meta.asked ? shotTruncation(data, meta.asked) : null;
+      return { data, width, height, viewport: meta.viewport, tabId: meta.tabId || targetId, ...(truncated ? { truncated } : {}) };
     } finally {
       if (wantDesktop && sameTab && this.stream && this.frames) this.followCast();
     }

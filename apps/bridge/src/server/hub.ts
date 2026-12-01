@@ -559,7 +559,16 @@ export class Hub {
         .captureScreenshot({ targetId, viewport: p.viewport, clip, fullPage: p.fullPage })
         .catch((e) => Promise.reject(targetId ? tabGone(e) : e));
       const id = this.screenshots.put(shot.data);
-      return { id, mime: 'image/png', width: shot.width, height: shot.height, viewport: shot.viewport, tabId: shot.tabId };
+      return {
+        id,
+        mime: 'image/png',
+        width: shot.width,
+        height: shot.height,
+        viewport: shot.viewport,
+        tabId: shot.tabId,
+        // The picture holds only the top of a very tall page: the phone says so (B-042).
+        ...(shot.truncated ? { truncated: true as const, capturedHeight: shot.truncated.capturedHeight, totalHeight: shot.truncated.totalHeight } : {}),
+      };
     },
     'agent.run': async (_s, p) => {
       validatePrompt(p.prompt);

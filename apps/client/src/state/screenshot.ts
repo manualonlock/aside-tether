@@ -74,6 +74,17 @@ export function screenshotFilename(pageUrl: string | undefined, viewport: Screen
   return `aside-tether-${host}-${viewport}${fullPage ? '-full' : ''}-${stamp}.png`;
 }
 
+/**
+ * What to tell the user about a full-page shot that the bridge marked as cut (the page is taller
+ * than the browser puts in one picture); null when the picture holds the whole page.
+ */
+export function truncationNotice(res: { height: number; truncated?: boolean; capturedHeight?: number; totalHeight?: number }): string | null {
+  if (!res.truncated) return null;
+  const saved = res.capturedHeight && res.capturedHeight > 0 ? res.capturedHeight : res.height;
+  const of = res.totalHeight && res.totalHeight > saved ? ` of ${res.totalHeight}` : '';
+  return `Page too tall — saved the top ${saved}${of} px`;
+}
+
 /** Crop a loaded full-resolution PNG image on an offscreen canvas without downscaling. */
 export async function cropImageToBlob(img: HTMLImageElement, clip: ScreenshotClip): Promise<Blob> {
   const rect = clipPixelRect(clip, img.naturalWidth, img.naturalHeight);

@@ -1,7 +1,7 @@
 import { EventEmitter } from 'node:events';
 import { Codec, type Capabilities, type DialogInfo, type NavAction, type PageState, type TabInfo, type Viewport } from '@aside-tether/protocol';
 import { CdpConnection } from './cdp-client.ts';
-import { KEY_CODES, clipToCssRect, normalizeUrl, pngDimensions, type BrowserDriver, type CapturedScreenshot, type DriverEvents, type DriverInput, type RawFrame, type ScreenshotOptions, type StreamOptions } from './driver.ts';
+import { KEY_CODES, clipToCssRect, normalizeUrl, pngDimensions, shotTruncation, type BrowserDriver, type CapturedScreenshot, type DriverEvents, type DriverInput, type RawFrame, type ScreenshotOptions, type StreamOptions } from './driver.ts';
 import { FrameThrottle } from './frame-throttle.ts';
 import { DESKTOP_UA_RESET, mobileUaParams, needsMobileUa } from './mobile-ua.ts';
 
@@ -292,6 +292,8 @@ export class CdpDriver extends EventEmitter<DriverEvents> implements BrowserDriv
       }
 
       const params: Record<string, unknown> = { format: 'png' };
+      /** Full page: the area that was asked for, in CSS px, to tell whether the picture holds all of it. */
+      let asked: { width: number; height: number; dpr: number } | null = null;
       if (opts.fullPage) {
         const metrics = await send<{ cssContentSize?: { width: number; height: number }; contentSize?: { width: number; height: number } }>('Page.getLayoutMetrics');
         const cs = metrics.cssContentSize ?? metrics.contentSize ?? captureVp;
@@ -299,9 +301,13 @@ export class CdpDriver extends EventEmitter<DriverEvents> implements BrowserDriv
         const fullH = Math.max(1, Math.min(16384, Math.round(cs.height)));
         params.captureBeyondViewport = true;
         if (opts.clip) {
-          params.clip = { ...clipToCssRect(opts.clip, { width: fullW, height: fullH }), scale: 1 };
+          const rect = clipToCssRect(opts.clip, { width: fullW, height: fullH });
+          params.clip = { ...rect, scale: 1 };
+          asked = { width: rect.width, height: rect.height, dpr: 0 };
         } else {
           params.clip = { x: 0, y: 0, width: fullW, height: fullH, scale: 1 };
+          // The whole page, also the part past the 16384 px this asks for.
+          asked = { width: fullW, height: Math.max(1, Math.round(cs.height)), dpr: 0 };
         }
       } else if (opts.clip) {
         params.clip = { ...clipToCssRect(opts.clip, captureVp), scale: 1 };
@@ -311,7 +317,8 @@ export class CdpDriver extends EventEmitter<DriverEvents> implements BrowserDriv
       const data = Buffer.from(res.data, 'base64');
       const fallback = opts.clip ? clipToCssRect(opts.clip, captureVp) : captureVp;
       const { width, height } = pngDimensions(data, fallback);
-      return { data, width, height, viewport: captureVp, tabId: targetId };
+      const truncated = asked ? shotTruncation(data, asked) : null;
+      return { data, width, height, viewport: captureVp, tabId: targetId, ...(truncated ? { truncated } : {}) };
     } finally {
       if (sameTab && this.session === s && this.cdp) {
         if (toggledEmulation) await this.applyEmulation().catch(() => {});

@@ -74,6 +74,31 @@ export interface CapturedScreenshot {
   height: number;
   viewport: { width: number; height: number };
   tabId: string;
+  /** A full-page shot that holds only the top of the page (see shotTruncation); absent when it holds all of it. */
+  truncated?: ShotTruncation;
+}
+
+/** In PNG pixels: the height in the picture, and the height the whole area asked for would take. */
+export interface ShotTruncation {
+  capturedHeight: number;
+  totalHeight: number;
+}
+
+/**
+ * A browser puts only so much of a tall page in one picture (16384 px in Chromium) and says nothing
+ * about the rest. `asked` is the area that was shot, in CSS px, with the page's pixel ratio (0 =
+ * unknown); `png` is what came back. The scale is the smaller of the pixel ratio and what the PNG's
+ * width shows, so a picture taken at another scale than expected is never called cut. Null = the
+ * picture holds everything, or it cannot be told (not a PNG, no size).
+ */
+export function shotTruncation(png: Buffer, asked: { width: number; height: number; dpr: number }): ShotTruncation | null {
+  const { width, height } = pngDimensions(png, { width: 0, height: 0 });
+  if (!width || !height || !(asked.width > 0) || !(asked.height > 0)) return null;
+  const scale = Math.min(asked.dpr > 0 ? asked.dpr : Infinity, width / asked.width);
+  const totalHeight = Math.round(asked.height * scale);
+  // Two CSS px of slack: page heights and pixel ratios are fractions, pictures are whole pixels.
+  if (height + Math.ceil(2 * scale) >= totalHeight) return null;
+  return { capturedHeight: height, totalHeight };
 }
 
 const PNG_SIG = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
