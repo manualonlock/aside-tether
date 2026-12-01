@@ -8,7 +8,7 @@ import type { Config } from '../config.ts';
 import type { ClientSession } from '../server/client-session.ts';
 import { FramePump } from '../server/frame-pump.ts';
 import { Hub } from '../server/hub.ts';
-import type { CdpConnection } from './cdp-client.ts';
+import { CdpConnection } from './cdp-client.ts';
 import { CdpDriver } from './cdp-driver.ts';
 import type { BrowserDriver } from './driver.ts';
 
@@ -338,4 +338,41 @@ test('B-060 CDP: a first start that fails leaves no session attached and announc
   calls.length = 0;
   await driver.input({ type: 'text', text: 'x' });
   assert.deepEqual(calls, []);
+});
+
+for (const failing of ['Target.setDiscoverTargets', 'Target.getTargets']) {
+  test(`B-061 CDP: connect() closes the socket it opened when ${failing} fails`, async (t) => {
+    let closed = 0;
+    const link = {
+      on() {},
+      send: async (method: string) => {
+        if (method === failing) throw new Error(`CDP ${failing} timed out after 15000ms`);
+        return { targetInfos: [] };
+      },
+      close: () => void closed++,
+    };
+    const statics = CdpConnection as unknown as { connect(url: string): Promise<unknown> };
+    const realConnect = statics.connect;
+    statics.connect = async () => link;
+    t.after(() => void (statics.connect = realConnect));
+
+    const driver = new CdpDriver({ cdpUrl: 'http://127.0.0.1:1', maxFps: 30 });
+    await assert.rejects(driver.connect(), /timed out/);
+    assert.equal(closed, 1, 'the hub retries with a new driver: this socket would stay open for good');
+    assert.equal((driver as unknown as { cdp: unknown }).cdp, null);
+  });
+}
+
+test('B-061 CDP: connect() that succeeds keeps its socket open', async (t) => {
+  let closed = 0;
+  const link = { on() {}, send: async () => ({ targetInfos: [{ targetId: 'T1', type: 'page', title: 'T1', url: 'https://example.com/', attached: false }] }), close: () => void closed++ };
+  const statics = CdpConnection as unknown as { connect(url: string): Promise<unknown> };
+  const realConnect = statics.connect;
+  statics.connect = async () => link;
+  t.after(() => void (statics.connect = realConnect));
+
+  const driver = new CdpDriver({ cdpUrl: 'http://127.0.0.1:1', maxFps: 30 });
+  await driver.connect();
+  assert.equal(closed, 0);
+  assert.deepEqual((await driver.listTabs()).map((tab) => tab.id), ['T1']);
 });

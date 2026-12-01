@@ -55,11 +55,19 @@ export class CdpDriver extends EventEmitter<DriverEvents> implements BrowserDriv
       this.throttle.reset();
       this.emit('down', err);
     });
-    await cdp.send('Target.setDiscoverTargets', { discover: true });
-    const { targetInfos } = await cdp.send<{ targetInfos: TargetInfo[] }>('Target.getTargets');
-    for (const t of targetInfos) if (isTab(t)) this.targets.set(t.targetId, t);
-    // /json/list orders page targets by most recent activation; good enough for "active".
-    this.activeTargetId = targetInfos.find(isTab)?.targetId ?? null;
+    try {
+      await cdp.send('Target.setDiscoverTargets', { discover: true });
+      const { targetInfos } = await cdp.send<{ targetInfos: TargetInfo[] }>('Target.getTargets');
+      for (const t of targetInfos) if (isTab(t)) this.targets.set(t.targetId, t);
+      // /json/list orders page targets by most recent activation; good enough for "active".
+      this.activeTargetId = targetInfos.find(isTab)?.targetId ?? null;
+    } catch (err) {
+      // The caller drops a driver that did not connect and tries again with a new one: this socket
+      // would stay open for good.
+      this.cdp = null;
+      cdp.close();
+      throw err;
+    }
   }
 
   async close(): Promise<void> {
