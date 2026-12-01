@@ -1,5 +1,5 @@
 import { on } from 'node:events';
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test, type TestContext } from 'node:test';
@@ -120,11 +120,11 @@ test('session ID extraction ignores status lines before the announcement', () =>
   assert.equal(lines.map(extractSessionId).find(Boolean), id);
 });
 
-function testAgent(t: TestContext, script: string): AsideAgent {
+function testAgent(t: TestContext, script: string, opts: { cliTimeoutMs?: number } = {}): AsideAgent {
   const asideHome = mkdtempSync(join(tmpdir(), 'tether-test-agent-'));
   const asideBin = join(asideHome, 'fake-aside');
   writeFileSync(asideBin, '#!/usr/bin/env node\n' + script, { mode: 0o700 });
-  const agent = new AsideAgent({ asideBin, asideHome, profile: null });
+  const agent = new AsideAgent({ asideBin, asideHome, profile: null, ...opts });
   t.after(() => {
     agent.shutdown();
     rmSync(asideHome, { recursive: true, force: true });
@@ -185,4 +185,130 @@ test('session list CLI fallback never answers a profile filter with every profil
   `);
   assert.deepEqual((await agent.sessions({})).items.map((s) => s.id), ['s1', 's2', 's3']);
   await assert.rejects(agent.sessions({ profileId: 'work' }), /profile filter/i);
+});
+
+// ------------------------------------------------------------------ P-w2-cli-timeout (B-030)
+
+const pidAlive = (pid: number): boolean => {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch {
+    return false;
+  }
+};
+const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+
+/**
+ * Fake `aside` whose `session <cmd>` calls hang. Commands in `stubborn` also ignore SIGTERM, so
+ * only SIGKILL ends them. Every call appends `<cmd> <pid>` to a file once it is ready.
+ */
+function hungAgent(t: TestContext, stubborn: string[], opts: { cliTimeoutMs?: number } = {}) {
+  const dir = mkdtempSync(join(tmpdir(), 'tether-test-hung-'));
+  const pidFile = join(dir, 'pids');
+  const agent = testAgent(
+    t,
+    `
+    const fs = require('node:fs');
+    const cmd = process.argv[2] === 'session' ? process.argv[3] : process.argv[2];
+    if (${JSON.stringify(stubborn)}.includes(cmd)) process.on('SIGTERM', () => {});
+    fs.appendFileSync(${JSON.stringify(pidFile)}, cmd + ' ' + process.pid + '\\n');
+    setTimeout(() => {}, 20000);
+  `,
+    opts,
+  );
+  const pids = (cmd?: string): number[] =>
+    (existsSync(pidFile) ? readFileSync(pidFile, 'utf8').split('\n').filter(Boolean) : [])
+      .map((l) => l.split(' '))
+      .filter(([c]) => !cmd || c === cmd)
+      .map(([, pid]) => Number(pid));
+  t.after(() => {
+    for (const pid of pids()) if (pidAlive(pid)) process.kill(pid, 'SIGKILL');
+    rmSync(dir, { recursive: true, force: true });
+  });
+  const waitPids = async (n: number, cmd?: string) => {
+    const until = Date.now() + 10000;
+    while (pids(cmd).length < n) {
+      if (Date.now() > until) assert.fail(`timed out waiting for ${n} fake aside ${cmd ?? ''} call(s)`);
+      await sleep(20);
+    }
+  };
+  return { agent, pids, waitPids };
+}
+
+/** Settles with the promise or, after `ms`, with 'pending' (a hung call must not hang the test). */
+const settledWithin = <T>(p: Promise<T>, ms: number): Promise<{ value: T } | { error: Error } | 'pending'> =>
+  new Promise((resolve) => {
+    const timer = setTimeout(() => resolve('pending'), ms);
+    const settle = (res: { value: T } | { error: Error }) => {
+      clearTimeout(timer);
+      resolve(res);
+    };
+    p.then((value) => settle({ value }), (error: Error) => settle({ error }));
+  });
+
+test('T1 a hung session steer is rejected "timed out" and its child is killed even if it ignores SIGTERM', { timeout: 15000 }, async (t) => {
+  const { agent, pids } = hungAgent(t, ['steer'], { cliTimeoutMs: 1000 });
+  const t0 = Date.now();
+  // timeout 1 s + SIGKILL grace 1 s + margin
+  const res = await settledWithin(agent.steer('testSession01', 'secret prompt text'), 4000);
+  assert.notEqual(res, 'pending', 'steer must settle within timeout + grace');
+  assert.ok(typeof res === 'object' && 'error' in res, 'steer must be rejected');
+  assert.match(res.error.message, /timed out/);
+  assert.ok(Date.now() - t0 >= 900, 'not rejected before the timeout');
+  // Under heavy load the child can get the SIGTERM before it is ready (it then dies at once and logs no pid).
+  const until = Date.now() + 3000;
+  const gone = () => pids('steer').every((pid) => !pidAlive(pid));
+  while (!(pids('steer').length > 0 && gone()) && Date.now() < until) await sleep(25);
+  assert.ok(gone(), 'steer child that ignores SIGTERM must be SIGKILLed after the grace');
+});
+
+test('T2 bridge shutdown terminates in-flight steer and stop children before it resolves', { timeout: 15000 }, async (t) => {
+  const { agent, pids, waitPids } = hungAgent(t, ['steer', 'stop']);
+  const steer = settledWithin(agent.steer('testSession01', 'hello'), 8000);
+  const stop = settledWithin(agent.stop('testSession01'), 8000);
+  await waitPids(2);
+  const [steerPid, stopPid] = [pids('steer')[0]!, pids('stop')[0]!];
+  await agent.shutdown();
+  assert.equal(pidAlive(steerPid), false, 'steer child must be gone when shutdown resolves');
+  assert.equal(pidAlive(stopPid), false, 'stop child must be gone when shutdown resolves');
+  for (const res of [await steer, await stop]) {
+    assert.ok(typeof res === 'object' && 'error' in res, 'in-flight call must be rejected by shutdown');
+    assert.match(res.error.message, /cancelled/);
+  }
+});
+
+test('T3 a timed-out stop does not mark the later run end as stopped', { timeout: 15000 }, async (t) => {
+  const { agent, pids, waitPids } = hungAgent(t, ['stop'], { cliTimeoutMs: 1000 });
+  const done = new Promise<{ stopped?: boolean }>((resolve) => {
+    agent.on('event', (event) => { if (event.kind === 'done') resolve(event); });
+  });
+  agent.run({ sessionId: 'testSession01', prompt: 'long task' });
+  await waitPids(1, 'resume');
+  const res = await settledWithin(agent.stop('testSession01'), 2500);
+  // The run then ends on its own (crash), not through a Stop.
+  process.kill(pids('resume')[0]!, 'SIGKILL');
+  const ev = await done;
+  assert.equal(ev.stopped, undefined, 'a Stop that never succeeded must not report the run as stopped');
+  assert.ok(typeof res === 'object' && 'error' in res, 'the hung stop must be rejected');
+  assert.match(res.error.message, /timed out/);
+});
+
+test('T4 CLI timeout and cancel errors never contain the prompt', { timeout: 15000 }, async (t) => {
+  // Children die on the first SIGTERM here: the message must still say "timed out", not "exited null".
+  const { agent } = hungAgent(t, [], { cliTimeoutMs: 300 });
+  const prompt = 'private words --and "flags"';
+  for (const call of ['steer', 'queue'] as const) {
+    const res = await settledWithin(agent[call]('testSession01', prompt), 3000);
+    assert.ok(typeof res === 'object' && 'error' in res, `${call} must be rejected`);
+    assert.equal(res.error.message, `aside session ${call} timed out`);
+    assert.ok(!res.error.message.includes('private words'), 'no prompt in the error text');
+  }
+  const { agent: slow, waitPids: waitSlow } = hungAgent(t, []);
+  const pending = settledWithin(slow.steer('testSession01', prompt), 5000);
+  await waitSlow(1, 'steer');
+  await slow.shutdown();
+  const res = await pending;
+  assert.ok(typeof res === 'object' && 'error' in res, 'steer must be rejected by shutdown');
+  assert.equal(res.error.message, 'aside session steer cancelled');
 });
