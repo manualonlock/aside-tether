@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { parseHTML } from 'linkedom';
 import { DomMirror } from './dom-apply.ts';
-import { ECHO_MS, LOCAL_MS, ScrollSync, isEditable, refusalText, tapTarget } from './dom-input.ts';
+import { ECHO_MS, LOCAL_MS, ScrollSync, TapLedger, isEditable, refusalText, tapTarget } from './dom-input.ts';
 
 function mirror() {
   const { document } = parseHTML('<!doctype html><html><head></head><body></body></html>');
@@ -92,4 +92,36 @@ test('M16b refused taps get a short reason', () => {
   assert.match(refusalText('changed'), /changed/);
   assert.match(refusalText('covered'), /covers/);
   assert.match(refusalText(undefined), /Tap again/);
+});
+
+test('B-032 a late refusal of an older tap leaves the keyboard a newer tap opened; its own refusal closes it', () => {
+  const taps = new TapLedger();
+  const a = taps.sent(false); // a button
+  const b = taps.sent(true); // a field: the phone keyboard opens
+  assert.notEqual(a, b);
+  assert.ok(Number.isInteger(a) && a >= 0 && Number.isInteger(b) && b >= 0);
+  // The laptop refused the button (its text changed), and says so after the field was tapped.
+  assert.deepEqual(taps.refused(a), { keyboard: false, latest: false }, 'the keyboard and the latency of tap B stay');
+  assert.deepEqual(taps.refused(b), { keyboard: true, latest: true }, 'the field was not focused: close it');
+  assert.deepEqual(taps.refused(b), { keyboard: false, latest: true }, 'closed once');
+});
+
+test('B-032 tap ledger: one tap, a bridge that names no tap, and a tap elsewhere after the field', () => {
+  const taps = new TapLedger();
+  assert.deepEqual(taps.refused(taps.sent(true)), { keyboard: true, latest: true });
+  assert.deepEqual(taps.refused(taps.sent(false)), { keyboard: false, latest: true });
+  // An older bridge echoes no id: the answer counts for the last tap, as it always did.
+  taps.sent(false);
+  taps.sent(true);
+  assert.deepEqual(taps.refused(undefined), { keyboard: true, latest: true });
+  assert.deepEqual(taps.refused(undefined), { keyboard: false, latest: true });
+  // A tap on something else after the field: the keyboard is no longer that field's to close.
+  const field = taps.sent(true);
+  taps.sent(false);
+  assert.deepEqual(taps.refused(field), { keyboard: false, latest: false });
+  // Two fields: only the refusal of the second, which the keyboard is now for, closes it.
+  const one = taps.sent(true);
+  const two = taps.sent(true);
+  assert.deepEqual(taps.refused(one), { keyboard: false, latest: false });
+  assert.deepEqual(taps.refused(two), { keyboard: true, latest: true });
 });

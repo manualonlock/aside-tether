@@ -421,6 +421,51 @@ test('M16b dom.tap reaches the driver with the streamed tab and is answered; ref
   assert.equal(driver.taps.length, n);
 });
 
+test('B-032 dom.tapped names the tap it answers (answers can overtake each other); no id, none echoed', async (t) => {
+  const { hub, driver, phone, flush } = testHub(t);
+  const p = phone();
+  const first = await hub.handlers['view.start'](p, { tabId: 'A', viewport, mode: 'dom' });
+  driver.emit('dom', snap());
+  await flush();
+  const streamId = first.streamId;
+  const tap = { t: 'dom.tap', streamId, doc: 7, node: 6, fx: 0.5, fy: 0.5 } as const;
+  await hub.onEvent(p, { ...tap, tap: 41 });
+  assert.deepEqual(tapped(p).at(-1), { t: 'dom.tapped', streamId, ok: true, tap: 41 });
+  driver.tapResult = { ok: false, reason: 'changed' };
+  await hub.onEvent(p, { ...tap, tap: 42 });
+  assert.deepEqual(tapped(p).at(-1), { t: 'dom.tapped', streamId, ok: false, reason: 'changed', tap: 42 });
+  assert.deepEqual(driver.taps.at(-1), { tabId: 'A', doc: 7, node: 6, fx: 0.5, fy: 0.5 }, 'the id is the phone\'s own business, not the driver\'s');
+  // A slow refusal of tap 1 is overtaken by tap 2's answer: each still says which tap it is for.
+  let refuse!: (r: DomTapResult) => void;
+  driver.domTap = async (tp) => {
+    driver.taps.push(tp);
+    return tp.node === 5 ? new Promise<DomTapResult>((res) => (refuse = res)) : { ok: true };
+  };
+  const slow = hub.onEvent(p, { ...tap, node: 5, tap: 1 });
+  await hub.onEvent(p, { ...tap, tap: 2 });
+  refuse({ ok: false, reason: 'changed' });
+  await slow;
+  assert.deepEqual(tapped(p).slice(-2), [
+    { t: 'dom.tapped', streamId, ok: true, tap: 2 },
+    { t: 'dom.tapped', streamId, ok: false, reason: 'changed', tap: 1 },
+  ]);
+  // An id that is no non-negative integer is not echoed, and the tap is clicked all the same.
+  const n = driver.taps.length;
+  for (const bad of ['x', 1.5, -1, null, 2 ** 53]) {
+    await hub.onEvent(p, { ...tap, tap: bad } as never);
+    assert.deepEqual(tapped(p).at(-1), { t: 'dom.tapped', streamId, ok: true });
+  }
+  assert.equal(driver.taps.length, n + 5);
+  // Refused on arrival (a tap for the stream before this one): the id comes back too.
+  const second = await hub.handlers['view.start'](p, { tabId: 'B', viewport, mode: 'dom' });
+  driver.emit('dom', snap(8));
+  await flush();
+  await hub.onEvent(p, { ...tap, tap: 43 });
+  assert.deepEqual(tapped(p).at(-1), { t: 'dom.tapped', streamId, ok: false, reason: 'stale', tap: 43 });
+  assert.notEqual(second.streamId, streamId);
+  assert.equal(driver.taps.length, n + 5);
+});
+
 test('M16b a tap for another tab or an older stream is refused on arrival (wrong-tab rejection)', async (t) => {
   const { hub, driver, phone, flush } = testHub(t);
   const p = phone();

@@ -151,3 +151,32 @@ export function refusalText(reason: string | undefined): string {
       return 'The page moved on before that tap. Tap again.';
   }
 }
+
+/**
+ * Which tap an answer of the bridge is for. Every `dom.tap` carries an id that `dom.tapped` echoes:
+ * answers can overtake each other (a tap refused on arrival is answered at once, one that waits for
+ * the page later), and a refusal of an older tap says nothing about the field tapped after it.
+ */
+export class TapLedger {
+  private last = 0;
+  /** The tap that opened the phone keyboard, while it is the last tap. */
+  private opener: number | null = null;
+
+  /** A tap goes out (`editable`: on a field, the phone keyboard opens). Its id for `dom.tap`. */
+  sent(editable: boolean): number {
+    const id = ++this.last;
+    this.opener = editable ? id : null;
+    return id;
+  }
+
+  /**
+   * The bridge refused tap `id` (undefined: a bridge that names no tap; taken for the last one).
+   * `keyboard`: that tap opened the keyboard, close it (its field is not focused on the laptop).
+   * `latest`: it is the last tap, the one whose answer on screen is being timed.
+   */
+  refused(id: number | undefined): { keyboard: boolean; latest: boolean } {
+    const keyboard = this.opener !== null && (id === undefined || id === this.opener);
+    if (keyboard) this.opener = null;
+    return { keyboard, latest: id === undefined || id === this.last };
+  }
+}

@@ -779,9 +779,11 @@ export class Hub {
         // HTML mode: answered either way, so the phone can say a refused tap did nothing.
         const tabId = this.streamTabId;
         const tap = domTapOf(msg);
+        // The phone's own id for this tap, echoed so it knows which tap an answer is for (they can overtake).
+        const echo = Number.isSafeInteger(msg.tap) && (msg.tap as number) >= 0 ? { tap: msg.tap as number } : {};
         if (!d?.domTap || !tap || !domViewer(s) || tabId === null || !this.acceptsInput(s, msg.streamId)) {
           this.log(`html: tap refused on arrival (${this.tapRefusal(s, msg.streamId, !!d?.domTap, !!tap)})`);
-          if (typeof msg.streamId === 'number') s.send({ t: 'dom.tapped', streamId: msg.streamId, ok: false, reason: 'stale' });
+          if (typeof msg.streamId === 'number') s.send({ t: 'dom.tapped', streamId: msg.streamId, ok: false, reason: 'stale', ...echo });
           return;
         }
         const t0 = Date.now();
@@ -794,7 +796,7 @@ export class Hub {
         }
         // One line per tap (human pace): what reached the laptop and what did not, and why.
         this.log(r.ok ? `html: tap clicked (${Date.now() - t0} ms)` : `html: tap refused (${r.reason}${r.detail ? `: ${r.detail}` : ''})`);
-        s.send(r.ok ? { t: 'dom.tapped', streamId: msg.streamId, ok: true } : { t: 'dom.tapped', streamId: msg.streamId, ok: false, reason: r.reason });
+        s.send(r.ok ? { t: 'dom.tapped', streamId: msg.streamId, ok: true, ...echo } : { t: 'dom.tapped', streamId: msg.streamId, ok: false, reason: r.reason, ...echo });
         return;
       }
       case 'dom.scroll': {
