@@ -2,6 +2,7 @@ import { createReadStream, existsSync, statSync } from 'node:fs';
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
 import { extname, join, normalize, sep } from 'node:path';
 import { WebSocketServer } from 'ws';
+import { MAX_CLIENT_MESSAGE_BYTES } from '@aside-tether/protocol';
 import { checkUpgrade, tokenMatches } from './auth.ts';
 import { ClientSession } from './client-session.ts';
 import type { Hub } from './hub.ts';
@@ -25,7 +26,7 @@ export function createBridgeServer(hub: Hub, log: (m: string) => void): Server {
     noServer: true,
     // JPEG is already compressed; deflate would only add latency and CPU.
     perMessageDeflate: false,
-    maxPayload: 256 * 1024,
+    maxPayload: MAX_CLIENT_MESSAGE_BYTES,
   });
 
   const server = createServer((req, res) => {

@@ -7,6 +7,12 @@
 
 export const PROTOCOL_VERSION = 1;
 
+/**
+ * Largest client → bridge message, in bytes (a text frame's UTF-8 size). The bridge closes a
+ * socket that sends more (1009) before any handler runs, so the client refuses to send it.
+ */
+export const MAX_CLIENT_MESSAGE_BYTES = 256 * 1024;
+
 /** WebSocket close codes used by the bridge (4000-4999 is the app range). */
 export const CloseCode = {
   Unauthorized: 4001,

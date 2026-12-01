@@ -1,6 +1,7 @@
 import {
   BinKind,
   CloseCode,
+  MAX_CLIENT_MESSAGE_BYTES,
   PROTOCOL_VERSION,
   decodeFrame,
   type Capabilities,
@@ -126,13 +127,20 @@ export class BridgeConnection {
   request<T extends RequestType>(t: T, params: RequestParams<T>): Promise<RequestResult<T>> {
     if (this.state !== 'open' || !this.ws) return Promise.reject(new Error('not connected'));
     const id = String(this.nextId++);
+    const frame = JSON.stringify({ ...params, t, id });
+    // The bridge closes the socket on a bigger message (1009) and cannot answer it: refuse it here,
+    // so the socket and every other request survive and the caller can say why.
+    const bytes = messageBytes(frame);
+    if (bytes > MAX_CLIENT_MESSAGE_BYTES) {
+      return Promise.reject(new Error(`Too long to send (${Math.ceil(bytes / 1024)} KB, max ${MAX_CLIENT_MESSAGE_BYTES / 1024} KB)`));
+    }
     return new Promise((resolve, reject) => {
       const timer = window.setTimeout(() => {
         this.pending.delete(id);
         reject(new Error(`${t} timed out`));
       }, REQUEST_TIMEOUT_MS);
       this.pending.set(id, { resolve: resolve as (v: unknown) => void, reject, timer });
-      this.ws!.send(JSON.stringify({ ...params, t, id }));
+      this.ws!.send(frame);
     });
   }
 
@@ -277,6 +285,11 @@ export class BridgeConnection {
     this.state = s;
     this.stateListeners.forEach((fn) => fn(s));
   }
+}
+
+/** UTF-8 size of a text frame. A UTF-16 unit is at most 3 bytes, so a short frame is under the limit without encoding it: its length stands in. */
+function messageBytes(frame: string): number {
+  return frame.length * 3 <= MAX_CLIENT_MESSAGE_BYTES ? frame.length : new TextEncoder().encode(frame).length;
 }
 
 function defaultUrl(): string {

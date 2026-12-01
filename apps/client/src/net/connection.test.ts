@@ -1,6 +1,7 @@
 import { test, type TestContext } from 'node:test';
 import assert from 'node:assert/strict';
-import { BinKind, CloseCode, encodeFrame, type ServerMessage } from '@aside-tether/protocol';
+import { BinKind, CloseCode, MAX_CLIENT_MESSAGE_BYTES, encodeFrame, type ServerMessage } from '@aside-tether/protocol';
+import { createSender, settleSend, type Composer } from '../state/chat.ts';
 
 /** Browser stand-ins: connection.ts only touches window timers/events, document visibility, WebSocket and performance.now. */
 let clock = 0;
@@ -251,4 +252,63 @@ test('M16 binary frames go by kind: pictures to onFrame, DOM batches to onDom', 
     sockets[0]!.onmessage?.({ data: bytes.buffer });
   }
   assert.deepEqual(got, ['frame 1', `dom ${BinKind.DomSnapshot} 2`, `dom ${BinKind.DomPatch} 3`], 'an unknown kind is ignored');
+});
+
+const utf8 = (s: string) => new TextEncoder().encode(s).length;
+const sentOf = (t: string) => sockets[0]!.sent.filter((f) => f.includes(`"t":"${t}"`));
+
+test('B-029 a request over the bridge message limit is refused here: nothing sent, socket stays open', async (t) => {
+  const { conn, states } = connected(t);
+  const other = conn.request('tabs.list', {});
+  const big = conn.request('agent.run', { prompt: 'x'.repeat(300 * 1024) });
+  assert.equal(sentOf('agent.run').length, 0, 'the oversize message must not reach the socket (the bridge would close it with 1009)');
+  await assert.rejects(big, { message: 'Too long to send (301 KB, max 256 KB)' });
+  assert.equal(conn.state, 'open');
+  assert.equal(sockets.length, 1, 'no reconnect');
+  assert.deepEqual(states, ['connecting', 'open']);
+  // A request already in flight is not disturbed, and the next one goes out on the same socket.
+  sockets[0]!.receive({ t: 'result', id: JSON.parse(sentOf('tabs.list')[0]!).id, ok: true, data: { tabs: [] } } as unknown as ServerMessage);
+  assert.deepEqual(await other, { tabs: [] });
+  void conn.request('agent.run', { prompt: 'short' }).catch(() => {});
+  assert.equal(sentOf('agent.run').length, 1);
+});
+
+test('B-029 the limit counts UTF-8 bytes, not characters', async (t) => {
+  const { conn } = connected(t);
+  const prompt = 'я'.repeat(140 * 1024); // 140 K characters, 280 KB on the wire
+  assert.ok(prompt.length < MAX_CLIENT_MESSAGE_BYTES);
+  const big = conn.request('agent.steer', { sessionId: 'S', prompt });
+  assert.equal(sentOf('agent.steer').length, 0);
+  await assert.rejects(big, /^Error: Too long to send \(281 KB, max 256 KB\)$/);
+  assert.equal(conn.state, 'open');
+});
+
+test('B-029 a message of exactly the limit is still sent; one byte more is not', async (t) => {
+  const { conn } = connected(t);
+  const envelope = utf8(JSON.stringify({ prompt: '', t: 'agent.run', id: '1' }));
+  void conn.request('agent.run', { prompt: 'x'.repeat(MAX_CLIENT_MESSAGE_BYTES - envelope) }).catch(() => {});
+  const frames = sentOf('agent.run');
+  assert.equal(frames.length, 1, 'the bridge accepts a message of exactly maxPayload bytes');
+  assert.equal(utf8(frames[0]!), MAX_CLIENT_MESSAGE_BYTES);
+  const over = conn.request('agent.run', { prompt: 'x'.repeat(MAX_CLIENT_MESSAGE_BYTES - envelope + 1) });
+  assert.equal(sentOf('agent.run').length, 1);
+  await assert.rejects(over, { message: 'Too long to send (257 KB, max 256 KB)' });
+});
+
+test('B-029 the chat composer shows the size error and keeps the draft and @tab refs', async (t) => {
+  const { conn } = connected(t);
+  const sender = createSender();
+  const sent: Composer = { sel: { kind: 'session', id: 'S' }, draft: 'log line\n'.repeat(40 * 1024), refs: ['tab-1'] };
+  // Wired as ChatSheet `send` wires it: the plan goes to conn.request, the outcome to settleSend.
+  const pending = sender.submit(sent, [], true, 'run', (plan) => conn.request('agent.run', { prompt: plan.prompt, sessionId: 'S', tabRefs: plan.tabRefs }));
+  assert.equal(sentOf('agent.run').length, 0);
+  t.mock.timers.tick(60_000); // without the check the request would only end by its timeout
+  const res = await pending;
+  const after = settleSend(sent, sent, res, []);
+  assert.match(after.error ?? '', /^Too long to send \(\d+ KB, max 256 KB\)$/);
+  assert.equal(after.draft, sent.draft);
+  assert.deepEqual(after.refs, ['tab-1']);
+  assert.equal(sender.busy, false, 'the composer can send again once the text is shortened');
+  assert.equal(conn.state, 'open');
+  assert.equal(sockets.length, 1);
 });
