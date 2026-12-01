@@ -9,6 +9,13 @@ describe('pairing helpers', () => {
     assert.equal(pairingUrl('http://127.0.0.1:8787', 'abc+123'), 'http://127.0.0.1:8787/#token=abc%2B123');
   });
 
+  it('localOrigin puts an IPv6 host in brackets, as a URL needs it (B-074)', () => {
+    assert.equal(localOrigin('::1', 8787), 'http://[::1]:8787');
+    assert.equal(localOrigin('fd7a:115c:a1e0::1', 47132), 'http://[fd7a:115c:a1e0::1]:47132');
+    assert.equal(new URL(localOrigin('::1', 8787)).port, '8787');
+    assert.equal(localOrigin('localhost', 8787), 'http://localhost:8787');
+  });
+
   it('ensureTailscaleServe is a no-op when port is already served', async () => {
     const calls: string[][] = [];
     const exec: ExecFn = async (_file, args) => {

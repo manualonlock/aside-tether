@@ -5,7 +5,7 @@ import { claimPidFile } from './commands.ts';
 import { loadConfig } from './config.ts';
 import { runLaunchWizard } from './launch.ts';
 import { renderQr } from './pair.ts';
-import { ensureTailscaleServe, localOrigin, pairingBase, pairingUrl } from './pairing.ts';
+import { ensureTailscaleServe, localOrigin, pairingBase, pairingUrl, urlHost } from './pairing.ts';
 import { mergeEnvWithSaved, readSavedConfig, removePidFile, resolveStateDir } from './saved-config.ts';
 import { createBridgeServer } from './server/http.ts';
 import { Hub } from './server/hub.ts';
@@ -75,7 +75,7 @@ export function startBridge(cli: Cli, env: NodeJS.ProcessEnv = process.env, log:
     } catch {
       // Non-fatal: bridge can still run without a PID file.
     }
-    log(`bridge listening on http://${cfg.host}:${cfg.port}`);
+    log(`bridge listening on http://${urlHost(cfg.host)}:${cfg.port}`);
     for (const line of describeVideo(cfg, cli, env)) log(line);
     if (cfg.tokenSource === 'generated') log('generated a new pairing token in ~/.aside-tether/token');
     if (useTailscale) {

@@ -26,7 +26,7 @@ import {
   uninstallLaunchdAgent,
 } from './launchd.ts';
 import { maskPairingUrl, probeBridgeToken, renderQr, tokenRejectedWarning, type TokenProbe } from './pair.ts';
-import { ensureTailscaleServe, pairingBase, pairingUrl, type ExecFn } from './pairing.ts';
+import { ensureTailscaleServe, localOrigin, pairingBase, pairingUrl, type ExecFn } from './pairing.ts';
 import { checkAside, checkTailscale, runPreflight, type PreflightDeps, type PreflightResult } from './preflight.ts';
 import { createTerminalPromptIO, PromptPrinter, type PromptIO } from './prompt-ui.ts';
 import {
@@ -469,7 +469,7 @@ export async function runSetup(cmd: SetupCommand, deps: CommandDeps = {}): Promi
 
   const { base } = await pairingBase(host, port, ctx.env, ctx.exec);
   const fullUrl = pairingUrl(base, token);
-  const healthUrl = `http://${host === '0.0.0.0' ? '127.0.0.1' : host}:${port}/healthz`;
+  const healthUrl = `${localOrigin(host, port)}/healthz`;
   const waitFn = deps.waitForBridge ?? defaultWaitForBridge;
   const bridgeUp = await waitFn(healthUrl, autostart ? 5000 : 1000);
 

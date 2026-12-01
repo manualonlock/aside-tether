@@ -786,6 +786,51 @@ test('setup warns when the running bridge rejects the token of the QR it prints'
   assert.match(out, /\[QR\]/);
 });
 
+test('setup with a saved IPv6 host waits for the bridge on a bracketed URL (B-074)', async (t) => {
+  const env = makeTempEnv(t);
+  const pkg = join(env.root, 'repo');
+  createFakePackage(pkg);
+  mkdirSync(env.stateDir, { recursive: true });
+  writeFileSync(join(env.stateDir, 'config.json'), JSON.stringify({ version: 1, host: '::1', port: 47132 }));
+  const ui = mockIO();
+  const exec: ExecFn = async (file) => {
+    if (file === 'aside') return { stdout: JSON.stringify({ profiles: [{ profileId: 'p1', label: 'A', connected: true }] }), stderr: '' };
+    if (file === 'launchctl') return { stdout: '', stderr: '' };
+    throw new Error('not available');
+  };
+  const waits: string[] = [];
+  const probes: Array<[string, string]> = [];
+  const code = await runSetup(
+    { command: 'setup', yes: true, autostart: false, help: false },
+    {
+      ...env,
+      packageRoot: pkg,
+      env: { PATH: `${env.localBinDir}:/usr/bin`, TETHER_TOKEN: 'setup-token' },
+      nodePath: '/opt/homebrew/bin/node',
+      platform: 'darwin',
+      uid: 501,
+      io: ui.io,
+      exec,
+      preflight: { nodeVersion: '24.10.1', exec, ffmpegHasH264: () => true, hasBrew: async () => false },
+      waitForBridge: async (url) => {
+        waits.push(url);
+        // As fetch does: a URL that cannot be parsed never reaches a bridge.
+        return URL.canParse(url);
+      },
+      probeToken: async (origin, token) => {
+        probes.push([origin, token]);
+        return 'accepted';
+      },
+      renderQr: async () => '[QR]',
+    },
+  );
+
+  assert.equal(code, 0);
+  assert.deepEqual(waits, ['http://[::1]:47132/healthz']);
+  assert.deepEqual(probes, [['http://[::1]:47132', 'setup-token']]);
+  assert.match(ui.text(), /Bridge is up on http:\/\/\[::1\]:47132\//);
+});
+
 test('setup prints no token warning when the bridge accepts the token, cannot tell, or is not up', async (t) => {
   for (const probe of ['accepted', 'unknown'] as const) {
     const { code, out, probes } = await runSetupWithProbe(t, probe);

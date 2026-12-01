@@ -419,6 +419,51 @@ test('start --ts names --port in the `aside-tether pair` hint exactly when the b
   assert.equal(bare.paired.url, `http://127.0.0.1:${bridgePort}/#token=test-token`);
 });
 
+test('start on an IPv6 TETHER_HOST prints URLs with the host in brackets (B-074)', { timeout: 20_000 }, async (t) => {
+  const home = mkdtempSync(join(tmpdir(), 'tether-start-'));
+  t.after(() => rmSync(home, { recursive: true, force: true }));
+  // Reserve an ephemeral port number (--port=0 is rejected by the CLI), then free it for the bridge.
+  const listener = createServer();
+  listener.listen(0, '::1');
+  await once(listener, 'listening');
+  const address = listener.address();
+  assert(address && typeof address === 'object');
+  listener.close();
+  await once(listener, 'close');
+
+  const entry = fileURLToPath(new URL('./main.ts', import.meta.url));
+  const child = spawn(process.execPath, [
+    entry, `--port=${address.port}`, '--profile=fake', '--driver=repl', '--frames=repl', '--no-ts', '--no-h264',
+  ], {
+    env: {
+      TETHER_HOME: home,
+      TETHER_HOST: '::1',
+      TETHER_TOKEN: 'test-token',
+      TETHER_ASIDE_BIN: join(home, 'fake-aside'),
+      TETHER_ASIDE_HOME: home,
+      TETHER_ASIDE_USER_DATA: home,
+    },
+    stdio: ['ignore', 'pipe', 'pipe'],
+  });
+  t.after(() => { child.kill('SIGKILL'); });
+  let out = '';
+  child.stdout.on('data', (d) => { out += d; });
+  child.stderr.on('data', (d) => { out += d; });
+  const exited = once(child, 'exit');
+
+  for (let i = 0; i < 200 && !out.includes('open locally') && child.exitCode === null; i++) await sleep(50);
+  // The printed link is the one that answers.
+  const link = /open locally: (\S+)\/#token=test-token /.exec(out);
+  assert.ok(link, out);
+  const health = await fetch(`${link[1]}/healthz`, { signal: AbortSignal.timeout(2000) }).then((r) => r.ok, () => false);
+  child.kill('SIGTERM');
+  await exited;
+
+  assert.equal(link[1], `http://[::1]:${address.port}`, out);
+  assert.equal(health, true, out);
+  assert.ok(out.includes(`bridge listening on http://[::1]:${address.port}\n`), out);
+});
+
 test('start --ts never replaces a foreign `tailscale serve` :443 entry (B-071)', { timeout: 40_000 }, async (t) => {
   // Start the bridge with a stub `tailscale` (the only thing on its PATH: the real CLI is never run) whose
   // `serve status --json` is scripted; returns the bridge log and every argument list the stub was called with.

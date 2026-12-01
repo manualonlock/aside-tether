@@ -17,7 +17,7 @@ const noTailscale: ExecFn = async () => {
 };
 
 /** Fake bridge: `/healthz` answers ok, every other request goes to `probe`; WebSocket upgrades are counted. */
-async function fakeBridge(t: TestContext, probe: (req: IncomingMessage, res: ServerResponse) => void) {
+async function fakeBridge(t: TestContext, probe: (req: IncomingMessage, res: ServerResponse) => void, host = '127.0.0.1') {
   const seen = { requests: [] as Array<{ method: string; url: string; authorization: string | undefined }>, upgrades: 0 };
   const server = createServer((req, res) => {
     seen.requests.push({ method: req.method ?? '', url: req.url ?? '', authorization: req.headers.authorization });
@@ -32,7 +32,7 @@ async function fakeBridge(t: TestContext, probe: (req: IncomingMessage, res: Ser
     server.closeAllConnections();
     server.close();
   });
-  server.listen(0, '127.0.0.1');
+  server.listen(0, host);
   await once(server, 'listening');
   const address = server.address();
   assert(address && typeof address === 'object');
@@ -276,6 +276,29 @@ test('pair --port=N prints the link for port N and asks that bridge, not the sav
     assert.equal(bridge.seen.requests[1]!.authorization, 'Bearer pair-token');
     assert.deepEqual(urls(other), []);
   }
+});
+
+test('pair with an IPv6 TETHER_HOST prints a bracketed link and finds the bridge listening there (B-074)', { timeout: 10_000 }, async (t) => {
+  const accepting = await fakeBridge(t, status(404), '::1');
+  const home = makeHome(t);
+  const { result, out, err } = await pair(accepting.port, home, { TETHER_HOST: '::1', TETHER_TOKEN: 'pair-token' });
+
+  assert.equal(result.base, `http://[::1]:${accepting.port}`);
+  assert.equal(result.url, `http://[::1]:${accepting.port}/#token=pair-token`);
+  assert.ok(out.includes(`open: http://[::1]:${accepting.port}/#token=pair-token`), out);
+  assert.equal(result.bridgeUp, true, out);
+  assert.doesNotMatch(out, /not running/);
+  assert.equal(err, '');
+  // The health check and the token probe both reached the bridge on [::1].
+  assert.deepEqual(urls(accepting), ['/healthz', '/screenshots/<id>']);
+  assert.equal(accepting.seen.requests[1]!.authorization, 'Bearer pair-token');
+
+  // The token probe works there too: a bridge on [::1] that refuses the token is reported.
+  const refuses = await fakeBridge(t, refusing(404), '::1');
+  const rejected = await pair(refuses.port, home, { TETHER_HOST: '::1', TETHER_TOKEN: 'pair-token' });
+  assert.equal(rejected.result.bridgeUp, true, rejected.out);
+  assert.equal(rejected.result.tokenRejected, true);
+  assert.match(rejected.err, /rejects this token/);
 });
 
 test('pair --port=N passes N to the Tailscale lookup and names it in every port warning (G-013)', { timeout: 10_000 }, async (t) => {

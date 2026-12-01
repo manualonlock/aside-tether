@@ -161,7 +161,7 @@ export async function runPair(opts: PairOptions = {}): Promise<PairOutput> {
       : 'warning: Tailscale not found; this link only works on the laptop itself.');
   }
 
-  const healthUrl = `http://${cfg.host === '0.0.0.0' ? '127.0.0.1' : cfg.host}:${cfg.port}/healthz`;
+  const healthUrl = `${localOrigin(cfg.host, cfg.port)}/healthz`;
   let bridgeUp = false;
   if (opts.checkHealth) {
     bridgeUp = await opts.checkHealth(healthUrl);

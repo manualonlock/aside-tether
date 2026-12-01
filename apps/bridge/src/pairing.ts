@@ -29,8 +29,11 @@ export interface TailscaleServeResult {
   error?: string;
 }
 
+/** A host as it goes into a URL: an IPv6 address (`::1`) in brackets. */
+export const urlHost = (host: string) => (host.includes(':') ? `[${host}]` : host);
+
 export const localOrigin = (host: string, port: number) =>
-  `http://${host === '0.0.0.0' ? '127.0.0.1' : host}:${port}`;
+  `http://${host === '0.0.0.0' ? '127.0.0.1' : urlHost(host)}:${port}`;
 
 /**
  * Where the phone reaches the bridge. Prefers the `tailscale serve` entry that proxies to the bridge
