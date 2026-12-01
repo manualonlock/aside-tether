@@ -84,7 +84,7 @@ test('keeps keyboard input across a same-tab resize but not across a tab switch'
   const types = () => delivered.splice(0).map((event) => event.type);
   const resize = Promise.withResolvers<void>();
   driver.updateViewport = () => resize.promise;
-  const resizing = hub.onEvent(client, { t: 'view.resize', viewport });
+  const resizing = hub.onEvent(client, { t: 'view.resize', viewport: { ...viewport, height: 600 } });
   await send(inputsFor(streamId));
   assert.deepEqual(types(), ['text', 'key'], 'the phone keyboard resizing the stage must not drop typing');
 
@@ -110,7 +110,7 @@ test('keeps touch paused until overlapping viewport changes finish', async () =>
   const types = () => delivered.splice(0).map((event) => event.type);
   const resize = Promise.withResolvers<void>();
   driver.updateViewport = () => resize.promise;
-  const resizing = hub.onEvent(client, { t: 'view.resize', viewport });
+  const resizing = hub.onEvent(client, { t: 'view.resize', viewport: { ...viewport, height: 600 } });
   await send(inputsFor(streamId).slice(2));
   assert.deepEqual(types(), []);
 

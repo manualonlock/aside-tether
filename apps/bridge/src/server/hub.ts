@@ -734,6 +734,9 @@ export class Hub {
         const modeSwitch = !!s.viewport && !!viewport.desktop !== !!s.viewport.desktop;
         s.viewport = viewport;
         if (!d || !s.viewing || (!modeSwitch && this.viewportOwner?.viewing && this.viewportOwner !== s)) return;
+        // The owner reports the size the stream already has (a phone reports its stage once right
+        // after it started): nothing to resize, no new stream.
+        if (this.viewportOwner === s && sameViewport(viewport, this.viewport)) return;
         this.viewportOwner = s;
         await this.pauseInput(async () => {
           this.viewport = viewport;

@@ -204,6 +204,52 @@ test('B-001 a joiner with another saved Display does not take the viewport by re
   assert.deepEqual(driver.viewports, [], 'the first resize after joining is not a Display switch');
 });
 
+test('B-023 a resize to the size the stream already has does not restart it', async (t) => {
+  // A phone reports its stage once right after it mounted: the same viewport its view.start carried.
+  const { hub, driver, phone } = testHub(t);
+  const a = phone();
+  const { streamId } = await hub.handlers['view.start'](a, { tabId: '1', viewport: vpA });
+
+  await hub.onEvent(a, { t: 'view.resize', viewport: { ...vpA } });
+  assert.deepEqual(driver.viewports, [], 'the browser is not resized to the size it already has');
+  assert.deepEqual(started(a).map((m) => m.streamId), [streamId], 'exactly one stream');
+});
+
+test('B-023 a resize of the owner to another size or sharpness still restarts the stream', async (t) => {
+  const { hub, driver, phone } = testHub(t);
+  const a = phone();
+  await hub.handlers['view.start'](a, { tabId: '1', viewport: vpA });
+
+  const keyboard = { ...vpA, height: 500 };
+  await hub.onEvent(a, { t: 'view.resize', viewport: keyboard });
+  assert.deepEqual(driver.viewports, [keyboard]);
+  assert.deepEqual(started(a).map((m) => m.streamId), [1, 2]);
+  assert.deepEqual(started(a).at(-1)?.viewport, keyboard);
+
+  const sharper = { ...keyboard, dpr: 1 };
+  await hub.onEvent(a, { t: 'view.resize', viewport: sharper });
+  assert.deepEqual(driver.viewports, [keyboard, sharper]);
+  await hub.onEvent(a, { t: 'view.resize', viewport: { ...sharper } });
+  assert.deepEqual(started(a).map((m) => m.streamId), [1, 2, 3], 'the repeated report of the new size is skipped too');
+
+  await hub.onEvent(a, { t: 'view.resize', viewport: vpA });
+  assert.deepEqual(driver.viewports, [keyboard, sharper, vpA], 'back to the first size is a real change');
+});
+
+test('B-023 a Display switch to the size the stream has still hands the viewport over', async (t) => {
+  // Only the owner's own repeated size is skipped: a phone that takes the viewport restarts as before.
+  const { hub, driver, phone } = testHub(t);
+  const a = phone();
+  const b = phone();
+  await hub.handlers['view.start'](a, { tabId: '1', viewport: vpA });
+  await hub.handlers['view.start'](b, { tabId: '1', viewport: { ...vpA, mobile: false, desktop: true }, join: true });
+
+  await hub.onEvent(b, { t: 'view.resize', viewport: vpA });
+  assert.deepEqual(driver.viewports, [vpA]);
+  await hub.onEvent(a, { t: 'view.resize', viewport: { ...vpA, height: 500 } });
+  assert.equal(driver.viewports.length, 1, 'b owns the viewport now');
+});
+
 test('B-031 when the owner leaves, the viewport goes to a phone that still watches', async (t) => {
   const { hub, driver, phone } = testHub(t);
   const a = phone();
