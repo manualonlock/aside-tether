@@ -1,8 +1,10 @@
 import assert from 'node:assert/strict';
-import { spawn } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import { readFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
+import { fileURLToPath } from 'node:url';
 import { fakeRepl, waitFor } from './browser/fake-repl-testkit.ts';
 import { CLI_USAGE, CliError, describeVideo, PAIR_USAGE, parseCli, parseCommand } from './cli.ts';
 import { loadConfig } from './config.ts';
@@ -243,4 +245,33 @@ test('main: --frames=cdp logs the frame source and why CDP is not connected, REP
   assert.match(out, /REPL screenshots, next try in 10 s/);
   run.child.kill('SIGTERM');
   await run.exited;
+});
+
+test('the launcher refuses Node < 24 with one line, before it imports anything that needs Node 24 (B-048)', () => {
+  // Preload: pose as Node 22.12, where `node:sqlite` (imported by the bridge) does not exist.
+  const preload = `data:text/javascript,${encodeURIComponent(`
+    import { registerHooks } from 'node:module';
+    Object.defineProperty(process, 'versions', { value: { ...process.versions, node: '22.12.0' } });
+    registerHooks({
+      resolve(specifier, context, nextResolve) {
+        if (specifier === 'node:sqlite') {
+          throw Object.assign(new Error('No such built-in module: node:sqlite'), { code: 'ERR_UNKNOWN_BUILTIN_MODULE' });
+        }
+        return nextResolve(specifier, context);
+      },
+    });
+  `)}`;
+  const bin = fileURLToPath(new URL('../../../bin/aside-tether.mjs', import.meta.url));
+  for (const args of [['--version'], ['--help'], ['setup', '--help']]) {
+    const run = spawnSync(process.execPath, ['--import', preload, bin, ...args], {
+      env: { PATH: process.env.PATH, TETHER_HOME: join(tmpdir(), 'tether-no-such-home') },
+      encoding: 'utf8',
+      timeout: 10_000,
+      killSignal: 'SIGKILL',
+    });
+    assert.ifError(run.error);
+    assert.equal(run.stderr, 'aside-tether: requires Node.js >= 24 (you have 22.12.0)\n', args.join(' '));
+    assert.equal(run.stdout, '', args.join(' '));
+    assert.equal(run.status, 1, args.join(' '));
+  }
 });

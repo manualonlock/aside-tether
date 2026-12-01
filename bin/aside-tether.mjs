@@ -3,6 +3,12 @@ import { existsSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
+// Before the bridge is imported: on an older Node that import dies with a raw stack (`node:sqlite`).
+if (Number(process.versions.node.split('.')[0]) < 24) {
+  console.error(`aside-tether: requires Node.js >= 24 (you have ${process.versions.node})`);
+  process.exit(1);
+}
+
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const distBin = join(root, 'apps', 'bridge', 'dist', 'bin.js');
 const srcBin = join(root, 'apps', 'bridge', 'src', 'bin.ts');
