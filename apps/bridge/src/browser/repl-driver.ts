@@ -302,12 +302,21 @@ __tether.applyPatch = async (pg) => {
     + ' if (!document.adoptedStyleSheets.includes(s)) document.adoptedStyleSheets = [...document.adoptedStyleSheets, s]; }'
     + (p.js ? 'if (!window.__tetherPatchJs) { window.__tetherPatchJs = true; try {\\n' + p.js + '\\n} catch (e) { console.warn("Aside Tether site patch", e); } }' : '')
     + '})()';
-  try { await pg.evaluate(code); } catch {}
+  try { await __tether.patchRun(pg, () => pg.evaluate(code)); } catch {}
+};
+// A page that has not committed a navigation runs no script: the call would be held for its full
+// 30 s, and with it the phone that leaves the tab, stops viewing or comes back to it. So putting a
+// patch on or taking it off is tried for a moment only, for the page that still answers (a
+// download, a 204). Nothing is lost by giving up: the document that carries the patch goes away
+// with the commit, and the new one gets its patch from refreshPatch.
+__tether.patchRun = async (pg, run) => {
+  if (__tether.navBusy(pg, ${NAV_PENDING_MS})) await __tether.orSkip(run, ${NAV_BUSY_INPUT_MS});
+  else await run();
 };
 __tether.removePatch = async (pg) => {
   if (!pg || pg.isClosed?.() || __tether.hasDialog(pg)) return;
   try {
-    await pg.evaluate(() => {
+    await __tether.patchRun(pg, () => pg.evaluate(() => {
       document.documentElement?.removeAttribute('data-tether-phone');
       const s = window.__tetherSheet;
       if (s) document.adoptedStyleSheets = document.adoptedStyleSheets.filter((x) => x !== s);
@@ -316,7 +325,7 @@ __tether.removePatch = async (pg) => {
         try { window.__tetherPatchCleanup?.(); } catch {}
         window.__tetherPatchCleanup = undefined;
       }
-    });
+    }));
   } catch {}
 };
 // The page the phone views (null: none). The previous one gets its page back.

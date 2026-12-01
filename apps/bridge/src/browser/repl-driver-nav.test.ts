@@ -346,3 +346,109 @@ test('T3 B-076 Stop on a navigation that cannot be stopped ends the spinner at o
   await tap(driver, 30, 40);
   assert.equal(fake.count('click a 30,40'), 1, 'the committed page takes taps again');
 });
+
+/**
+ * The first frame call of a navigation that has not committed waits a second for its screenshot
+ * (NAV_BUSY_SHOT_MS) and holds whatever is asked meanwhile: the timings below start after it.
+ */
+async function pastFirstFrame(t: TestContext, fake: ReturnType<typeof fakeRepl>): Promise<void> {
+  const calls = fake.count('call Frame');
+  await waitFor(t, () => fake.count('call Frame') >= calls + 2, 'the frame calls go on after the goto', 4000);
+}
+
+test('T1 B-079 leaving a tab whose navigation has not committed is not waited for: the other tab is attached within 2 s', { timeout: 30000 }, async (t) => {
+  const { fake, driver, pages, arm } = await setup(t, ['a.test']);
+  driver.setFrameDemand(true);
+  await waitFor(t, () => fake.count('picture a') > 0, 'first picture', 2000);
+  assert.equal(fake.count('patch on a'), 1, 'the phone view has its patch');
+  await arm('nav-uncommitted');
+  await driver.navigate('goto', 'https://a.test/next');
+  await pastFirstFrame(t, fake);
+  // The tab sheet: pick another tab (tabs.activate and view.start {tabId} both attach it).
+  let t0 = performance.now();
+  let started = await within(driver.startStream({ ...stream, tabId: 'b' }), 5000);
+  let startMs = Math.round(performance.now() - t0);
+  assert.notEqual(started, 'late', 'the other tab is attached, not waited for');
+  assert.deepEqual((started as { value?: unknown }).value, { tabId: 'b' });
+  assert.ok(startMs < 2000, `the switch to the other tab took ${startMs} ms`);
+  const listMs = await timed(() => driver.listTabs());
+  assert.ok(listMs < 700, `tabs.list after the switch took ${listMs} ms`);
+  // The other tab is a page like any other: its taps arrive.
+  const tapMs = await timed(() => tap(driver, 10, 20));
+  assert.ok(tapMs < 500, `a tap on the other tab took ${tapMs} ms`);
+  assert.equal(fake.count('click b 10,20'), 1);
+  // Back to the tab that is still loading: its patch is not waited for either.
+  t0 = performance.now();
+  started = await within(driver.startStream(stream), 5000);
+  startMs = Math.round(performance.now() - t0);
+  assert.notEqual(started, 'late', 'the loading tab is attached again, not waited for');
+  assert.deepEqual((started as { value?: unknown }).value, { tabId: 'a' });
+  assert.ok(startMs < 2000, `the switch back took ${startMs} ms`);
+  assert.equal(fake.count('patch on a'), 1, 'nothing ran in the page that has not committed');
+  // The server answers: the new document gets the phone patch.
+  await arm('nav-commit');
+  await waitFor(t, () => fake.count('patch on a') === 2, 'the new document gets the phone patch', 3000);
+  await waitFor(t, () => pages.at(-1)?.url === 'https://a.test/next' && pages.at(-1)?.loading === false, 'the committed page is reported', 3000);
+  assert.equal(fake.count('reload a'), 0);
+});
+
+test('T1 B-079 the same without site patches: the tab the phone leaves is not asked anything it cannot answer', { timeout: 30000 }, async (t) => {
+  const { fake, driver, arm } = await setup(t);
+  await arm('nav-uncommitted');
+  await driver.navigate('goto', 'https://silent.test/');
+  const t0 = performance.now();
+  const started = await within(driver.startStream({ ...stream, tabId: 'b' }), 5000);
+  const startMs = Math.round(performance.now() - t0);
+  assert.notEqual(started, 'late', 'the other tab is attached, not waited for');
+  assert.equal((started as { error?: Error }).error, undefined);
+  assert.ok(startMs < 2000, `the switch to the other tab took ${startMs} ms`);
+  await tap(driver, 10, 20);
+  assert.equal(fake.count('click b 10,20'), 1);
+});
+
+test('T2 B-079 Stop viewing during such a navigation is answered within 2 s and the next call is not held up', { timeout: 30000 }, async (t) => {
+  const { fake, driver, arm } = await setup(t, ['a.test']);
+  assert.equal(fake.count('patch on a'), 1, 'the phone view has its patch');
+  await arm('nav-uncommitted');
+  await driver.navigate('goto', 'https://silent.test/');
+  const t0 = performance.now();
+  const stopped = await within(driver.stopStream(), 5000);
+  const stopMs = Math.round(performance.now() - t0);
+  assert.notEqual(stopped, 'late', 'view.stop is answered, not waited for');
+  assert.ok(stopMs < 2000, `view.stop took ${stopMs} ms`);
+  for (let i = 0; i < 2; i++) {
+    const listMs = await timed(() => driver.listTabs());
+    assert.ok(listMs < 700, `tabs.list #${i + 1} after view.stop took ${listMs} ms`);
+  }
+  // Another tab can be viewed right away.
+  const startMs = await timed(() => driver.startStream({ ...stream, tabId: 'b' }));
+  assert.ok(startMs < 2000, `view.start on another tab took ${startMs} ms`);
+  assert.equal(fake.count('reload a'), 0);
+});
+
+test('T3 B-079 a phone that comes back during such a navigation is attached within 3 s; the patch follows the commit', { timeout: 30000 }, async (t) => {
+  const { fake, driver, pages, arm } = await setup(t, ['a.test']);
+  driver.setFrameDemand(true);
+  await waitFor(t, () => fake.count('picture a') > 0, 'first picture', 2000);
+  assert.equal(fake.count('patch on a'), 1, 'the phone view has its patch');
+  await arm('nav-uncommitted');
+  await driver.navigate('goto', 'https://a.test/next');
+  await pastFirstFrame(t, fake);
+  // The screen locks (the last viewer leaves), then the phone wakes up and views the same tab.
+  const t0 = performance.now();
+  const back = await within(driver.stopStream().then(() => driver.startStream(stream)), 8000);
+  const backMs = Math.round(performance.now() - t0);
+  assert.notEqual(back, 'late', 'the phone is attached again, not waited for');
+  assert.deepEqual((back as { value?: unknown }).value, { tabId: 'a' });
+  assert.ok(backMs < 3000, `leaving and coming back took ${backMs} ms`);
+  assert.equal(pages.at(-1)?.loading, true, 'the page is still reported as loading');
+  const listMs = await timed(() => driver.listTabs());
+  assert.ok(listMs < 2000, `tabs.list after coming back took ${listMs} ms`);
+  assert.equal(fake.count('patch on a'), 1, 'nothing ran in the page that has not committed');
+  // The server answers: pictures come again, and the new document gets the phone patch.
+  await arm('nav-commit');
+  await waitFor(t, () => fake.count('patch on a') === 2, 'the new document gets the phone patch', 3000);
+  const pictures = fake.count('picture a');
+  await waitFor(t, () => fake.count('picture a') >= pictures + 3, 'pictures come again', 3000);
+  assert.equal(fake.count('reload a'), 0);
+});
