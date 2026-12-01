@@ -621,7 +621,17 @@ function Remote({ token, onUnauthorized }: { token: string; onUnauthorized: (rea
           </div>
         )}
         {needPick && !switching && conState === 'open' && driver.status === 'ready' && <div class="overlay">That tab was closed. Pick a tab.</div>}
-        {conState !== 'open' && <div class="overlay">{connMessage(conState)}</div>}
+        {conState !== 'open' && conState !== 'outdated' && <div class="overlay">{connMessage(conState)}</div>}
+        {conState === 'outdated' && (
+          <div class="overlay">
+            <div class="overlay-action">
+              <span>{connMessage(conState)}</span>
+              <button type="button" class="pill" onClick={() => location.reload()}>
+                Reload
+              </button>
+            </div>
+          </div>
+        )}
         {conState === 'open' && driver.status !== 'ready' && <div class="overlay">{status.label}</div>}
       </div>
       {conState === 'open' && approval && approvalId !== dismissedApproval && (

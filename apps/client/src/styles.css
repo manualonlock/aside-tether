@@ -148,6 +148,9 @@ svg { display: block; flex: none; }
 @keyframes overlay-in { from { opacity: 0; } to { opacity: 1; } }
 .overlay { position: absolute; inset: 0; display: grid; place-items: center; color: var(--muted); background: color-mix(in srgb, var(--bg) 75%, transparent); pointer-events: none; padding: 24px; text-align: center; }
 .overlay-row { display: inline-flex; align-items: center; gap: 8px; }
+/* A message with a way out. The overlay lets touches through to the stream; its button takes them. */
+.overlay-action { display: grid; justify-items: center; gap: 16px; max-width: 420px; }
+.overlay-action .pill { pointer-events: auto; }
 .spinner { width: 14px; height: 14px; border-radius: 50%; border: 2px solid currentColor; border-right-color: transparent; display: inline-block; flex: none; animation: spin 0.7s linear infinite; }
 @keyframes spin { to { transform: rotate(360deg); } }
 /* Aside paused on a prompt only the Mac can answer. Above the chat sheet (10), below sheets/scrims (20). */

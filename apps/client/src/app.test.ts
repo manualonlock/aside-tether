@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { existsSync } from 'node:fs';
+import { existsSync, readFileSync } from 'node:fs';
 import { registerHooks } from 'node:module';
 import { test, type TestContext } from 'node:test';
 import { parseHTML } from 'linkedom';
@@ -251,4 +251,36 @@ test('B-033 a notice shown again restarts its five seconds, and a different noti
   assert.equal(shown(), 'X', 't = 8.9 s: five seconds from the last time it was shown');
   wait(200);
   assert.equal(shown(), null);
+});
+
+test('G-007 the outdated overlay has a Reload button that reloads the page', (t) => {
+  const app = mountApp(t, '#token=t');
+  let reloads = 0;
+  Object.assign(app.location, { reload: () => void reloads++ });
+  app.sockets[0]!.onopen!();
+  app.sockets[0]!.drop(4002); // the bridge refuses this page's protocol version
+
+  const overlay = app.root.querySelector('.overlay')!;
+  assert.match(overlay.textContent ?? '', /different versions/);
+  const buttons = [...overlay.querySelectorAll('button')];
+  assert.deepEqual(buttons.map((b) => b.textContent?.trim()), ['Reload']);
+  assert.equal(reloads, 0, 'nothing reloads by itself');
+  act(() => buttons[0]!.click());
+  assert.equal(reloads, 1);
+  assert.equal(app.sockets.length, 1, 'the old page does not retry the handshake');
+});
+
+test('G-007 the Reload button takes taps although the overlay lets them through', () => {
+  const css = readFileSync(new URL('./styles.css', import.meta.url), 'utf8');
+  assert.ok(/\.overlay \{[^}]*pointer-events: none/.test(css), 'the overlay lets touches through to the stream');
+  assert.ok(/\.overlay-action \.pill \{[^}]*pointer-events: auto/.test(css), 'the button in it must take them');
+});
+
+test('G-007 the connecting and reconnecting overlays stay text only', (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout', 'setInterval'] });
+  const app = mountApp(t, '#token=t');
+  assert.equal(app.root.querySelector('.overlay')?.outerHTML, '<div class="overlay">Connecting…</div>');
+  app.sockets[0]!.accept();
+  app.sockets[0]!.drop(1006);
+  assert.equal(app.root.querySelector('.overlay')?.outerHTML, '<div class="overlay">Reconnecting…</div>');
 });
