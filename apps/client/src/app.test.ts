@@ -62,6 +62,8 @@ function mountApp(t: TestContext, hash = '') {
     location,
     sockets,
     storedToken: () => tokens.get('tether.token') ?? null,
+    /** Another tab of the origin stored a token: the storage is shared, this page is not told. */
+    storeToken: (value: string) => void tokens.set('tether.token', value),
     navigateHash: (next: string) => act(() => {
       location.hash = next;
       window.dispatchEvent(new Event('hashchange'));
@@ -112,4 +114,31 @@ test('a new pairing link replaces the current socket and unrelated hashes leave 
   app.navigateHash('#other');
   assert.equal(app.location.hash, '#other');
   assert.equal(app.sockets.length, 2);
+});
+
+test('B-020 a rejected token does not remove a newer one another tab stored, and this tab connects with it', (t) => {
+  const app = mountApp(t, '#token=tok-1');
+  app.sockets[0]!.onopen!();
+  app.storeToken('tok-2'); // tab B opened a new pairing link
+  act(() => app.sockets[0]!.onclose!({ code: 4001 })); // the bridge rejects tab A's old token
+  assert.equal(app.storedToken(), 'tok-2');
+  assert.equal(app.root.querySelector('.pair'), null, 'no pair screen: a good token is stored');
+  assert.equal(app.sockets.length, 2);
+  app.sockets[1]!.onopen!();
+  assert.equal(JSON.parse(app.sockets[1]!.sent[0]!).token, 'tok-2');
+
+  // The adopted token is rejected too: it is the stored one, so it goes and the pair screen shows.
+  act(() => app.sockets[1]!.onclose!({ code: 4001 }));
+  assert.equal(app.storedToken(), null);
+  assert.match(app.root.querySelector('.pair .err')?.textContent ?? '', /rejected/);
+  assert.equal(app.sockets.length, 2);
+});
+
+test('B-020 a rejected token that is the stored one is removed and the pair screen shows', (t) => {
+  const app = mountApp(t, '#token=tok-1');
+  app.sockets[0]!.onopen!();
+  act(() => app.sockets[0]!.onclose!({ code: 4001 }));
+  assert.equal(app.storedToken(), null);
+  assert.match(app.root.querySelector('.pair .err')?.textContent ?? '', /rejected/);
+  assert.equal(app.sockets.length, 1);
 });

@@ -6,7 +6,7 @@ import { useAgentOptions, useRunPrefs } from './state/options.ts';
 import { caughtUp, noSwitch, passingThrough, sessionProfilePlan, switchTo, type ProfileSwitches } from './state/profile.ts';
 import { BookmarkMemory, type TabSheetMode } from './state/bookmarks.ts';
 import { agentTab, openTab } from './state/tab-sheet.ts';
-import { tokenFromHash } from './state/token.ts';
+import { forgetToken, tokenFromHash } from './state/token.ts';
 import { fpsOverlay, loadDisplay, loadSharpness, loadShowFps, loadView, saveDisplay, saveSharpness, saveShowFps, saveView, streamDpr, streamStats, videoSetting, viewMode, viewSetting, type Display, type Sharpness, type ViewPref } from './state/settings.ts';
 import { chooseCodec, chooseTransport, deviceDecodesH264, deviceDoesRtc, effectiveCodec, h264Offered, loadVideoPref, noStats, rtcOffered, saveVideoPref, startCodec, statsLine, type Transport, type VideoPref, type VideoStats } from './state/video.ts';
 import { afterActivate, applied, asking, autoStart, bump, choose, failed, initialView, profileSeen, reduceDialogs, retryAfterClose, sessionAnchor, startFor, started, stopped, switchRefused, unasked, type StartKind, type ViewIntent } from './state/view.ts';
@@ -66,7 +66,10 @@ export function App() {
       key={token} // a new pairing link starts over, as a page load with it would
       token={token}
       onUnauthorized={() => {
-        safe(() => localStorage.removeItem(TOKEN_KEY));
+        // Another tab may have paired again meanwhile: its token stays stored and this tab uses it.
+        // That one being rejected too ends here: it is the stored token then, and it is removed.
+        const newer = safe(() => forgetToken(localStorage, TOKEN_KEY, token));
+        if (newer) return setToken(newer);
         setPairError(unauthorizedMessage());
         setToken(null);
       }}
