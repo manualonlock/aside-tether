@@ -179,6 +179,8 @@ svg { display: block; flex: none; }
   box-shadow: var(--sheet-shadow);
   z-index: 10;
 }
+/* With the approval banner up (top 58px, about 60px for two lines) a full-height sheet ends below it: the banner must not cover the header (Stop). */
+.approval-banner ~ .chat { max-height: calc(100dvh - 124px - env(safe-area-inset-top)); }
 .chat.peek { height: calc(var(--peek) + env(safe-area-inset-bottom)); }
 .chat.dragging { transition: none; }
 .chat.peek .log, .chat.peek .sessions, .chat.peek .composer { display: none; }
@@ -561,6 +563,8 @@ a.pill { text-decoration: none; }
     left: calc(var(--rail) + env(safe-area-inset-left) + 8px);
     right: calc(var(--peek) + env(safe-area-inset-right) + 8px);
   }
+  /* The side panel keeps its full height: the banner is beside it here, not above it. */
+  .approval-banner ~ .chat { max-height: none; }
   .toast {
     left: calc(var(--rail) + env(safe-area-inset-left) + 16px);
     right: calc(var(--peek) + env(safe-area-inset-right) + 16px);

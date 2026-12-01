@@ -284,3 +284,23 @@ test('G-007 the connecting and reconnecting overlays stay text only', (t) => {
   app.sockets[0]!.drop(1006);
   assert.equal(app.root.querySelector('.overlay')?.outerHTML, '<div class="overlay">Reconnecting…</div>');
 });
+
+test('B-068 the approval banner is rendered before the chat sheet, which leaves it room at full height', (t) => {
+  const app = mountApp(t, '#token=t');
+  app.sockets[0]!.accept();
+  app.sockets[0]!.receive({ t: 'agent.state', runningSessionIds: ['s1'], activeRunIds: [], pendingApprovals: [{ id: 'a', sessionId: 's1', kind: 'approval', app: 'Finder' }] });
+  const banner = app.root.querySelector('.approval-banner');
+  const chat = app.root.querySelector('.chat');
+  assert.ok(banner && chat, 'the banner and the chat sheet are both shown');
+  assert.equal(banner.parentElement, chat.parentElement, 'the CSS rule needs them to be siblings');
+  assert.ok(banner.compareDocumentPosition(chat) & 4, 'the banner comes first (`.approval-banner ~ .chat`)');
+
+  // The banner sits at top 58px, above the sheet (z-index 15 > 10): a full-height sheet must end below it.
+  const css = readFileSync(new URL('./styles.css', import.meta.url), 'utf8');
+  const landscapeAt = css.indexOf('@media (orientation: landscape)');
+  const rule = /\.approval-banner ~ \.chat \{[^}]*max-height: calc\(100dvh - (\d+)px - env\(safe-area-inset-top\)\)/.exec(css.slice(0, landscapeAt));
+  assert.ok(rule, 'with the banner shown the sheet has a smaller max-height');
+  assert.ok(Number(rule[1]) >= 58 + 60, `the sheet must start below a two-line banner (58 + 60 px), got ${rule[1]}`);
+  // Landscape: the sheet is a side panel and the banner sits beside it, so its height is not capped.
+  assert.match(css.slice(landscapeAt), /\.approval-banner ~ \.chat \{[^}]*max-height: none/);
+});
