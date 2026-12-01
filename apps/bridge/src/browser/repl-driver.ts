@@ -2,7 +2,7 @@ import { EventEmitter } from 'node:events';
 import { Codec, type Capabilities, type DialogInfo, type DomNode, type DomOp, type NavAction, type PageState, type TabInfo, type Viewport } from '@aside-tether/protocol';
 import type { CastFrame, CdpFrames } from './cdp-frames.ts';
 import { tetherDomRelease, tetherDomScroll, tetherDomTake, tetherDomTap, type DomTapPlace } from './dom-helper.ts';
-import { KEY_CODES, clipToCssRect, normalizeUrl, pngDimensions, shotTruncation, type BrowserDriver, type BrowserResource, type CapturedScreenshot, type DomScroll, type DomTap, type DomTapResult, type DriverEvents, type DriverInput, type RawDom, type ScreenshotOptions, type StreamOptions } from './driver.ts';
+import { KEY_CODES, clipToCssRect, navFailure, normalizeUrl, pngDimensions, shotTruncation, type BrowserDriver, type BrowserResource, type CapturedScreenshot, type DomScroll, type DomTap, type DomTapResult, type DriverEvents, type DriverInput, type RawDom, type ScreenshotOptions, type StreamOptions } from './driver.ts';
 import { McpStdioClient } from './mcp-stdio.ts';
 import { needsMobileUa } from './mobile-ua.ts';
 import { loadSitePatches, matchSitePatch } from './site-patches.ts';
@@ -59,14 +59,33 @@ const SLOW_REPL_MS = 1500;
 const SLOW_TAKE_MS = 300;
 /** A tap's check in the page, or a mirrored scroll, that does not answer in this time is given up. */
 const DOM_INPUT_MS = 3000;
+/**
+ * A goto or reload is waited for this long inside its REPL call. Aside's goto() returns only when the
+ * server has answered and the page is "interactive" (up to 30 s each), and the REPL runs one call at
+ * a time: everything else (frames, taps, the tab list, Stop) would wait behind it. A page that loads
+ * fast, or fails fast, is still answered as before.
+ */
+const NAV_GRACE_MS = 1200;
+/** A navigation not seen to commit counts as over after this long (loading flag, HTML mode takes). */
+const NAV_PENDING_MS = 60_000;
+/**
+ * Until a navigation commits, the page answers neither script nor the mouse (checked on a live
+ * Aside; the keyboard and screenshots still work): mouse input is given up after this long.
+ */
+const NAV_BUSY_INPUT_MS = 600;
 /** Largest resource the browser fetches for /res. */
 const MAX_RESOURCE_BYTES = 8 * 1024 * 1024;
 
 /** What `__tether.pageState()` reports; history flags are missing when unknown (Back/Forward stay enabled). */
-type ReplPageState = { url: string; title: string; canGoBack?: boolean; canGoForward?: boolean };
+type ReplPageState = { url: string; title: string; loading?: boolean; canGoBack?: boolean; canGoForward?: boolean };
 
 function toPageState(tabId: string, meta: ReplPageState): PageState {
-  return { tabId, url: meta.url, title: meta.title, loading: false, canGoBack: meta.canGoBack ?? true, canGoForward: meta.canGoForward ?? true };
+  return { tabId, url: meta.url, title: meta.title, loading: meta.loading ?? false, canGoBack: meta.canGoBack ?? true, canGoForward: meta.canGoForward ?? true };
+}
+
+/** Mouse input: given up, not waited for, while the page has not committed a navigation. */
+function mouseCode(body: string): string {
+  return `{ const run = async () => { ${body} }; if (__tether.navBusy(__tether.pg)) await __tether.orSkip(run, ${NAV_BUSY_INPUT_MS}); else await run(); }`;
 }
 
 /**
@@ -92,6 +111,41 @@ __tether.readHistory = (pg) => (async () => pg.evaluate(() => {
   } catch {}
   return { back: n > 1, forward: n > 1 };
 }))().catch(() => undefined);
+// A goto or reload the phone asked for: started here, waited for at most \`ms\`. When the call returns
+// with the wait still open, the REPL aborts the wait ("Operation aborted") and the navigation itself
+// goes on in the browser (checked live). Until the page commits it runs no script and takes no mouse
+// input, so whatever needs the page is skipped or given up early meanwhile (navBusy).
+__tether.nav ??= null;
+globalThis.__tetherNavHooked ??= new WeakSet();
+__tether.go = async (pg, start, ms) => {
+  const nav = __tether.nav = { pg, from: pg.url(), at: Date.now(), over: false };
+  if (!__tetherNavHooked.has(pg)) {
+    __tetherNavHooked.add(pg);
+    // Only marks: the REPL aborts page calls made from an event listener.
+    pg.on('domcontentloaded', () => { const n = globalThis.__tether?.nav; if (n && n.pg === pg) n.over = true; });
+  }
+  const out = { done: false, err: null };
+  // Both branches handled here: a rejection after this call is nobody's (no unhandled rejection).
+  const wait = (async () => start(pg))().then(() => { out.done = true; }, (e) => { out.done = true; out.err = String(e?.message ?? e).slice(0, 300); });
+  let timer;
+  try { await Promise.race([wait, new Promise((resolve) => { timer = setTimeout(resolve, ms); })]); } finally { clearTimeout(timer); }
+  if (out.done) nav.over = true;
+  // A copy: what settles the wait after this call is the REPL's abort, not the page.
+  return { done: out.done, err: out.err };
+};
+// The phone's navigation of this page has not committed yet (the document is still the old one).
+// \`cap\`: only while it is younger than that many ms.
+__tether.navBusy = (pg, cap) => {
+  const n = __tether.nav;
+  if (!n || n.pg !== pg || n.over) return false;
+  if (pg.url() !== n.from) { n.over = true; return false; }
+  return cap === undefined || Date.now() - n.at < cap;
+};
+// Runs \`run\`, but gives it up (quietly, undefined) after \`ms\`.
+__tether.orSkip = async (run, ms) => {
+  let timer;
+  try { return await Promise.race([(async () => run())(), new Promise((resolve) => { timer = setTimeout(resolve, ms); })]); } finally { clearTimeout(timer); }
+};
 // History is re-read only when forced (attach, after navigate), on a URL change, or when the last read
 // is older than 1 s; title() and the history read share one 500 ms bound. A value read for another URL
 // is never reported: unknown (no answer, dialog open) leaves Back/Forward enabled.
@@ -103,7 +157,8 @@ __tether.pageState = async (pg, force = false) => {
     const due = force || !last || last.url !== url || Date.now() - last.at > 1000;
     let timer;
     try {
-      const bound = new Promise((resolve) => { timer = setTimeout(resolve, 500); });
+      // During a navigation that has not committed the page answers neither: do not wait for it.
+      const bound = new Promise((resolve) => { timer = setTimeout(resolve, __tether.navBusy(pg, ${NAV_PENDING_MS}) ? 80 : 500); });
       const [title, h] = await Promise.all([
         Promise.race([pg.title().catch(() => undefined), bound]),
         due ? Promise.race([__tether.readHistory(pg), bound]) : undefined,
@@ -114,7 +169,7 @@ __tether.pageState = async (pg, force = false) => {
   }
   const h = __tether.history.get(pg);
   const known = h?.url === url;
-  return { url, title: __tether.titles.get(pg) ?? '', canGoBack: known ? h.back : true, canGoForward: known ? h.forward : true };
+  return { url, title: __tether.titles.get(pg) ?? '', loading: __tether.navBusy(pg, ${NAV_PENDING_MS}), canGoBack: known ? h.back : true, canGoForward: known ? h.forward : true };
 };
 __tether.prepareViewport = async (pg, viewport) => {
   if (!__tether.viewportPending || __tether.hasDialog(pg)) return;
@@ -250,7 +305,8 @@ __tether.domHelper = ${tetherDomTake.toString()};
 __tether.domPgs ??= new Set();
 __tether.domPg ??= null;
 __tether.domTake = async (pg, arg, ms) => {
-  if (__tether.hasDialog(pg)) return undefined;
+  // Also skipped while a navigation has not committed: the take would only time out.
+  if (__tether.hasDialog(pg) || __tether.navBusy(pg, ${NAV_PENDING_MS})) return undefined;
   // Another tab than the last take's: the tab mirrored before gets its page back first.
   if (__tether.domPg !== pg) {
     __tether.domPg = pg;
@@ -291,7 +347,7 @@ __tether.domRelease = async (keep) => {
   if (!keep) __tether.domPg = null;
 };
 __tether.domTap = async (pg, arg, ms) => {
-  if (__tether.hasDialog(pg)) return { ok: false, why: 'busy' };
+  if (__tether.hasDialog(pg) || __tether.navBusy(pg, ${NAV_PENDING_MS})) return { ok: false, why: 'busy' };
   const place = await __tether.domBounded(pg, __tether.domTapFn, arg, ms, { ok: false, why: 'busy' });
   if (!place?.ok) return place ?? { ok: false, why: 'busy' };
   const m = pg.mouse;
@@ -301,7 +357,7 @@ __tether.domTap = async (pg, arg, ms) => {
   return place;
 };
 __tether.domScroll = async (pg, arg, ms) => {
-  if (__tether.hasDialog(pg)) return 'busy';
+  if (__tether.hasDialog(pg) || __tether.navBusy(pg, ${NAV_PENDING_MS})) return 'busy';
   return __tether.domBounded(pg, __tether.domScrollFn, arg, ms, 'busy');
 };
 'ready'
@@ -750,13 +806,13 @@ export class ReplDriver extends EventEmitter<DriverEvents> implements BrowserDri
         // No touch API in the REPL: emulate with the mouse (tap = click, drag = drag-select).
         const p = ev.points[0];
         if (!p) {
-          if (ev.phase === 'end' || ev.phase === 'cancel') return this.act(`await __tether.pg.mouse.up()`, 'Release');
+          if (ev.phase === 'end' || ev.phase === 'cancel') return this.act(mouseCode(`await __tether.pg.mouse.up();`), 'Release');
           return;
         }
         const { x, y } = p;
-        if (ev.phase === 'start') return this.act(`{ const m = __tether.pg.mouse; await m.move(${x}, ${y}); await m.down(); }`, 'Tap');
-        if (ev.phase === 'move') return this.queue.coalesce('move', () => this.exec(`await __tether.pg.mouse.move(${x}, ${y})`, 'Drag'));
-        return this.act(`{ const m = __tether.pg.mouse; await m.move(${x}, ${y}); await m.up(); }`, 'Release');
+        if (ev.phase === 'start') return this.act(mouseCode(`const m = __tether.pg.mouse; await m.move(${x}, ${y}); await m.down();`), 'Tap');
+        if (ev.phase === 'move') return this.queue.coalesce('move', () => this.exec(mouseCode(`await __tether.pg.mouse.move(${x}, ${y});`), 'Drag'));
+        return this.act(mouseCode(`const m = __tether.pg.mouse; await m.move(${x}, ${y}); await m.up();`), 'Release');
       }
       case 'scroll': {
         const { x, y } = ev;
@@ -765,7 +821,7 @@ export class ReplDriver extends EventEmitter<DriverEvents> implements BrowserDri
           (d) => {
             const move = this.mouseAt?.x === x && this.mouseAt?.y === y ? '' : `await __tether.pg.mouse.move(${x}, ${y});`;
             this.mouseAt = { x, y };
-            return this.exec(`{ ${move} await __tether.pg.mouse.wheel(${d?.dx ?? 0}, ${d?.dy ?? 0}); }`, 'Scroll');
+            return this.exec(mouseCode(`${move} await __tether.pg.mouse.wheel(${d?.dx ?? 0}, ${d?.dy ?? 0});`), 'Scroll');
           },
           { dx: ev.dx, dy: ev.dy },
         );
@@ -873,9 +929,24 @@ export class ReplDriver extends EventEmitter<DriverEvents> implements BrowserDri
       this.stream.url = targetUrl;
       await this.frames?.setMobileUa(this.stream.tabId, !this.stream.viewport.desktop && needsMobileUa(targetUrl));
     }
+    if (action === 'goto' || action === 'reload') {
+      // The call returns after NAV_GRACE_MS at the latest; the page goes on loading and the frame
+      // loop reports its URL and state (as it does for Back and Forward).
+      const start = action === 'goto' ? `(pg) => pg.goto(${JSON.stringify(targetUrl)})` : `(pg) => pg.reload()`;
+      const fromUrl = this.stream.url;
+      const r = await this.queue.input(() =>
+        this.json<{ done: boolean; err: string | null }>(`console.log('${MARK}' + JSON.stringify(await __tether.go(__tether.pg, ${start}, ${NAV_GRACE_MS})))`, 'Navigate', NAV_GRACE_MS + 10_000),
+      );
+      // Only a failure inside the grace is reported, in plain words. A later one shows as Chrome's
+      // own error page in the picture.
+      const failure = r.err ? navFailure(r.err, targetUrl ?? fromUrl) : null;
+      if (failure) {
+        this.log?.(`nav: ${action} failed: ${r.err}`);
+        throw new Error(`NAV_FAILED: ${failure}`);
+      }
+      return this.readPageState();
+    }
     const code = {
-      goto: `await __tether.pg.goto(${JSON.stringify(targetUrl)})`,
-      reload: `await __tether.pg.reload()`,
       // goBack()/goForward() wait for a load event and time out on bfcache/same-document
       // navigations; fire-and-forget history calls are enough, the frame loop reports the new URL.
       back: `await __tether.pg.evaluate(() => history.back())`,

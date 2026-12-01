@@ -85,7 +85,7 @@ function newIsolate() {
     pending: false,
     url: () => tab.url,
     async title() {
-      if (tab.hang) return new Promise(() => {});
+      if (tab.hang || tab.nav?.uncommitted) return new Promise(() => {});
       if (this.pending) throw new Error('page.title timed out');
       return tab.title;
     },
@@ -97,6 +97,8 @@ function newIsolate() {
       trace(`viewport ${this.targetId} ${size.width}x${size.height}`);
     },
     async screenshot(opts = {}) {
+      // nav-uncommitted: the capture neither answers nor honours its timeout until the page commits.
+      if (tab.nav?.uncommitted) return new Promise(() => {});
       if (dialogOnShot) {
         dialogOnShot = false;
         openDialog(this);
@@ -133,6 +135,16 @@ function newIsolate() {
       return Buffer.from(`${this.targetId} ${size}`);
     },
     async evaluate(fn, arg) {
+      // Before a navigation commits, nothing that runs in the page answers (Stop included).
+      if (tab.nav?.uncommitted) return new Promise(() => {});
+      // Stop: a navigation still on its way ends with ERR_ABORTED.
+      if (typeof fn === 'function' && String(fn).includes('window.stop')) {
+        trace('stop ' + tab.targetId);
+        const nav = tab.nav;
+        tab.nav = null;
+        nav?.reject(new Error('net::ERR_ABORTED'));
+        return undefined;
+      }
       if (typeof fn === 'function' && fn.name === 'tetherDomTap') {
         if (tab.hang || tab.domHang) return new Promise(() => {});
         return domTap(tab, arg);
@@ -183,7 +195,10 @@ function newIsolate() {
     keyboard: { press: async (key) => trace('key ' + key), insertText: async (text) => trace('text ' + text) },
     mouse: {
       at: '',
-      async move(x, y) { this.at = `${x},${y}`; },
+      async move(x, y) {
+        if (tab.nav?.uncommitted) return new Promise(() => {});
+        this.at = `${x},${y}`;
+      },
       down: async () => {},
       async up() { trace(`click ${tab.targetId} ${this.at}`); },
       wheel: async () => trace('wheel'),
@@ -192,6 +207,30 @@ function newIsolate() {
       trace('reload ' + this.targetId);
       if (this.pending) throw new Error('page.reload timed out');
     },
+    // Like Aside's goto: it settles only when the page is "interactive", or fails after its own waits.
+    goto(url) {
+      trace(`goto ${this.targetId} ${url}`);
+      const mode = tab.navMode;
+      tab.navMode = null;
+      if (mode === 'fail') return Promise.reject(new Error('net::ERR_NAME_NOT_RESOLVED'));
+      const commit = () => {
+        Object.assign(tab, { url, history: { length: tab.history.length + 1, index: tab.history.length }, dom: newDocument() });
+        this.emit('domcontentloaded');
+      };
+      // The server has not answered: the old page stays, and the wait ends only with a Stop that never comes.
+      if (mode === 'uncommitted') return new Promise((_, reject) => { tab.nav = { uncommitted: true, reject }; });
+      commit();
+      // The page is there but never "interactive" for Aside: at once, or only after a long wait.
+      const unready = new Error('NavigationReadinessTimeoutError: Timed out waiting for interactive page after 30000ms');
+      if (mode === 'unready') return Promise.reject(unready);
+      if (mode === 'hang') {
+        return new Promise((_, reject) => {
+          const nav = tab.nav = { reject };
+          setTimeout(() => { if (tab.nav === nav) tab.nav = null; reject(unready); }, 4000);
+        });
+      }
+      return Promise.resolve();
+    },
   }));
   return createContext({
     console: { log: (line) => output.push(String(line)) },
@@ -199,6 +238,13 @@ function newIsolate() {
     clearTimeout,
     // matchSitePatch (site-patches.ts) parses the tab's URL.
     URL,
+    btoa,
+    // The REPL's own fetch (fetchResource): a URL with "never" in it does not answer.
+    fetch: (url) => {
+      trace('fetch ' + url);
+      if (String(url).includes('never')) return new Promise(() => {});
+      return Promise.resolve({ status: 200, url, headers: { get: () => 'text/css' }, arrayBuffer: async () => new TextEncoder().encode('body{}').buffer });
+    },
     listBrowserTabs: async () => tabs,
     attachBrowserTab: async (id) => {
       const pg = pages.find((page) => page.targetId === id);
@@ -255,6 +301,12 @@ for await (const line of createInterface({ input: process.stdin })) {
       // The streamed page is 30000 px high (more than one picture holds) or 3000 px (fits).
       if (command === 'page-tall') current.pageHeight = 30000;
       if (command === 'page-long') current.pageHeight = 3000;
+      // The next goto of the streamed tab: commits but is never "interactive" (rejects 4 s later),
+      // rejects for that at once, fails to resolve the name, or gets no answer from the server.
+      if (command === 'nav-hang') current.navMode = 'hang';
+      if (command === 'nav-unready') current.navMode = 'unready';
+      if (command === 'nav-fail') current.navMode = 'fail';
+      if (command === 'nav-uncommitted') current.navMode = 'uncommitted';
       // HTML mode: the streamed page changes, loads another document, loads a document too big to
       // mirror, or stops answering DOM takes.
       if (command === 'dom-mutate') current.dom.pending++;

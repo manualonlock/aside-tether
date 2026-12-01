@@ -55,6 +55,9 @@ export function toRequestError(e: unknown): RequestError {
     return new RequestError('driver_unavailable', 'No Aside window is open in this profile. Open Aside on the laptop or switch profile.');
   }
   if (/TAB_NOT_CLOSABLE/.test(msg)) return new RequestError('unsupported', 'Chrome kept this tab open (it has back history or is asleep). Close it on the laptop.');
+  // A navigation that failed right away: the driver already put it in plain words (driver.ts navFailure).
+  const nav = /NAV_FAILED: ([^\n]+)/.exec(msg);
+  if (nav) return new RequestError('internal', nav[1]!.slice(0, 200));
   const timeout = /MCP (\S+) timed out after (\d+)ms/.exec(msg);
   if (timeout) return new RequestError('timeout', `Aside didn't respond within ${Math.round(Number(timeout[2]) / 1000)} s. Try again.`);
   if (/aside mcp (is not running|not connected|exited)/.test(msg)) return new RequestError('driver_unavailable', 'The browser connection is restarting. Try again in a moment.');

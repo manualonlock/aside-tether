@@ -247,6 +247,26 @@ export function normalizeUrl(input: string): string {
   return `https://www.google.com/search?q=${encodeURIComponent(s)}`;
 }
 
+/**
+ * What to tell the phone when a navigation failed right away; null when it did not fail at all.
+ * Aside's goto also waits for an "interactive" page (NavigationReadinessTimeoutError) and for the
+ * server's first answer (CDP command timeout: Page.navigate): the page is there, or still on its way,
+ * when either gives up. "Operation aborted" is the REPL letting go of a wait when its call returns.
+ * The raw text never goes to the phone.
+ */
+export function navFailure(raw: string, url: string): string | null {
+  if (/NavigationReadinessTimeoutError|waiting for interactive page|Page\.navigate|operation (was )?aborted|interrupted by another navigation/i.test(raw)) return null;
+  let host = url;
+  try {
+    host = new URL(url).hostname || url;
+  } catch {
+    /* not a URL: say it as typed */
+  }
+  const where = `Couldn't open ${host.slice(0, 80)}`;
+  const net = /net::ERR_([A-Z0-9_]+)/.exec(raw);
+  return net ? `${where}: ${net[1]!.toLowerCase().replace(/_/g, ' ')}` : where;
+}
+
 export const KEY_CODES: Record<KeyName, { code: string; keyCode: number; text?: string }> = {
   Enter: { code: 'Enter', keyCode: 13, text: '\r' },
   Backspace: { code: 'Backspace', keyCode: 8 },
