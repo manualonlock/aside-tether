@@ -102,9 +102,14 @@ function toPageState(tabId: string, meta: ReplPageState): PageState {
 /**
  * Mouse input: given up, not waited for, while the page has not committed a navigation. One that
  * never commits (a download, a 204) stops counting after NAV_PENDING_MS, as everywhere else.
+ * One miss is enough (as for the screenshot, noShot): the mouse steps that follow are dropped at
+ * once until the page commits, so a row of taps does not hold Stop behind it. A page that still
+ * answers the mouse keeps it: only a step that was really given up turns it off.
  */
 function mouseCode(body: string): string {
-  return `{ const run = async () => { ${body} }; if (__tether.navBusy(__tether.pg, ${NAV_PENDING_MS})) await __tether.orSkip(run, ${NAV_BUSY_INPUT_MS}); else await run(); }`;
+  return `{ const run = async () => { ${body} }; const nav = __tether.navBusy(__tether.pg, ${NAV_PENDING_MS}) ? __tether.nav : null;
+    if (!nav) await run();
+    else if (!nav.noMouse && !(await __tether.orSkip(async () => { await run(); return true; }, ${NAV_BUSY_INPUT_MS}))) nav.noMouse = true; }`;
 }
 
 /**

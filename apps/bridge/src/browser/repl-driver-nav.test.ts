@@ -452,3 +452,54 @@ test('T3 B-079 a phone that comes back during such a navigation is attached with
   await waitFor(t, () => fake.count('picture a') >= pictures + 3, 'pictures come again', 3000);
   assert.equal(fake.count('reload a'), 0);
 });
+
+test('T4 B-081 taps on a page that has not committed do not queue up in front of Stop: 8 taps, then Stop within 3 s', { timeout: 30000 }, async (t) => {
+  const { fake, driver, arm } = await setup(t);
+  await arm('nav-uncommitted');
+  await driver.navigate('goto', 'https://silent.test/');
+  // The user hammers the picture that does nothing, then presses Stop.
+  const t0 = performance.now();
+  const taps: Promise<void>[] = [];
+  for (let i = 0; i < 8; i++) {
+    taps.push(driver.input({ type: 'touch', phase: 'start', points: [{ id: 1, x: 10 + i, y: 20 }] }));
+    taps.push(driver.input({ type: 'touch', phase: 'end', points: [{ id: 1, x: 10 + i, y: 20 }] }));
+  }
+  await sleep(50);
+  let stopped: PageState | null = null;
+  const stop = await within(driver.navigate('stop').then((page) => { stopped = page; }), 15000);
+  const stopMs = Math.round(performance.now() - t0);
+  assert.notEqual(stop, 'late', 'Stop is answered');
+  assert.ok(stopMs < 3000, `Stop after 8 taps was answered after ${stopMs} ms`);
+  assert.equal(stopped!.loading, false);
+  await Promise.all(taps);
+  assert.equal(fake.lines().filter((line) => line.startsWith('click a')).length, 0, 'no tap reaches the page that has not committed');
+  // More taps cost nothing now: only the first mouse step of the navigation was waited for.
+  const tapMs = await timed(() => tap(driver, 50, 60));
+  assert.ok(tapMs < 500, `a later tap took ${tapMs} ms`);
+  const listMs = await timed(() => driver.listTabs());
+  assert.ok(listMs < 700, `tabs.list took ${listMs} ms`);
+  // The page commits: the mouse is back.
+  await arm('nav-commit');
+  await tap(driver, 30, 40);
+  assert.equal(fake.count('click a 30,40'), 1, 'the committed page takes taps again');
+});
+
+test('T4 B-081 a new navigation gets its own try: the mouse is not kept off by the one before', { timeout: 30000 }, async (t) => {
+  const { fake, driver, arm } = await setup(t);
+  await arm('nav-uncommitted');
+  await driver.navigate('goto', 'https://silent.test/');
+  await tap(driver, 10, 20);
+  assert.equal(fake.count('click a 10,20'), 0);
+  await arm('nav-commit');
+  // A download or a 204: the old page lives on and its (slow) mouse is tried once, then left alone.
+  await arm('nav-stuck');
+  await driver.navigate('goto', 'https://files.test/big.zip');
+  const firstMs = await timed(() => driver.input({ type: 'touch', phase: 'start', points: [{ id: 1, x: 30, y: 40 }] }));
+  assert.ok(firstMs >= 400, `the first mouse step of the new navigation was tried (${firstMs} ms)`);
+  const nextMs = await timed(() => tap(driver, 30, 40));
+  assert.ok(nextMs < 500, `the following tap took ${nextMs} ms`);
+  // After a minute the navigation no longer counts: the page gets its taps, as before the goto.
+  await arm('nav-aged');
+  await tap(driver, 50, 60);
+  assert.equal(fake.count('click a 50,60'), 1, 'the tap arrives once the navigation is a minute old');
+});
