@@ -127,7 +127,14 @@ export async function loadWeriftFactory(opts: { host: string; ports: [number, nu
       await pc.close().catch(() => {});
       throw e;
     }
-    const sdp = filterSdpCandidates(pc.localDescription!.sdp);
+    const raw = pc.localDescription!.sdp;
+    // No candidate at all: werift bound no UDP socket (ports taken or used up, host not on this Mac).
+    // Fail the offer now, with the cause; else the phone only learns at the connect deadline.
+    if (!/^a=candidate:/m.test(raw)) {
+      await pc.close().catch(() => {});
+      throw new Error(`no free UDP port on ${opts.host}${opts.ports ? ` in ${opts.ports.join('-')}` : ''}`);
+    }
+    const sdp = filterSdpCandidates(raw);
 
     const peer: RtcPeer = {
       pcId,
