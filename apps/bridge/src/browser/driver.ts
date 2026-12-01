@@ -189,6 +189,8 @@ export interface BrowserDriver extends EventEmitter<DriverEvents> {
 /** Turn what the user typed in the URL bar into a navigable URL. */
 export function normalizeUrl(input: string): string {
   const s = input.trim();
+  // `host:port` (localhost or a dotted host name) is an address, not a URL scheme.
+  if (/^(localhost|[a-z0-9-]+(\.[a-z0-9-]+)+):\d{1,5}([/?#].*)?$/i.test(s)) return `https://${s}`;
   if (/^[a-z][a-z0-9+.-]*:/i.test(s)) return s;
   if (/^[^\s]+\.[^\s]{2,}(\/.*)?$/.test(s) || /^localhost(:\d+)?/.test(s)) return `https://${s}`;
   return `https://www.google.com/search?q=${encodeURIComponent(s)}`;
