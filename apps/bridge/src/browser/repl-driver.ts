@@ -73,6 +73,8 @@ const NAV_PENDING_MS = 60_000;
  * Aside; the keyboard and screenshots still work): mouse input is given up after this long.
  */
 const NAV_BUSY_INPUT_MS = 600;
+/** During such a navigation a frame's screenshot is given up after this long, without a picture. */
+const NAV_BUSY_SHOT_MS = 1000;
 /** Largest resource the browser fetches for /res. */
 const MAX_RESOURCE_BYTES = 8 * 1024 * 1024;
 
@@ -145,6 +147,18 @@ __tether.navBusy = (pg, cap) => {
 __tether.orSkip = async (run, ms) => {
   let timer;
   try { return await Promise.race([(async () => run())(), new Promise((resolve) => { timer = setTimeout(resolve, ms); })]); } finally { clearTimeout(timer); }
+};
+// The frame loop's screenshot. One that answers nothing must not hold the REPL (Playwright's own
+// timeout is not always honoured): during a navigation it is given up without a picture; otherwise
+// it fails as a timeout, which is what the stalled-tab check of the frame loop looks for.
+__tether.shot = async (pg, opts) => {
+  const busy = __tether.navBusy(pg, ${NAV_PENDING_MS});
+  let timer;
+  try {
+    return await Promise.race([pg.screenshot(opts), new Promise((resolve, reject) => {
+      timer = setTimeout(() => { if (busy) resolve(undefined); else reject(new Error('page.screenshot timed out')); }, busy ? ${NAV_BUSY_SHOT_MS} : opts.timeout + 500);
+    })]);
+  } finally { clearTimeout(timer); }
 };
 // History is re-read only when forced (attach, after navigate), on a URL change, or when the last read
 // is older than 1 s; title() and the history read share one 500 ms bound. A value read for another URL
@@ -397,6 +411,8 @@ export class ReplDriver extends EventEmitter<DriverEvents> implements BrowserDri
   private announcedDialogs = new Set<string>();
   /** Screenshot timeouts in a row for the current stream; kept across frame-loop restarts. */
   private failed = { stream: null as object | null, count: 0, told: false, reloaded: false };
+  /** A goto or reload of the streamed tab is still on its way until then: the tab is navigating, not stalled. */
+  private navPendingUntil = 0;
   /** Pushed frames over CDP (TETHER_FRAMES=cdp); null = REPL screenshots only. */
   private frames: CdpFrames | null;
   private offFrames: (() => void) | null = null;
@@ -585,6 +601,7 @@ export class ReplDriver extends EventEmitter<DriverEvents> implements BrowserDri
     ));
     this.stream = { tabId: id, url: page.url, viewport: resolvedViewport(opts.viewport, vp), stage: { width: opts.viewport.width, height: opts.viewport.height }, quality: opts.quality, maxFps: Math.min(opts.maxFps, this.capabilities.maxFps) };
     this.mouseAt = null;
+    this.navPendingUntil = 0;
     this.resetDom();
     this.followCast();
     // Show the new tab's address right away, before its first frame arrives.
@@ -939,6 +956,7 @@ export class ReplDriver extends EventEmitter<DriverEvents> implements BrowserDri
       );
       // Only a failure inside the grace is reported, in plain words. A later one shows as Chrome's
       // own error page in the picture.
+      this.navPendingUntil = r.done ? 0 : Date.now() + NAV_PENDING_MS;
       const failure = r.err ? navFailure(r.err, targetUrl ?? fromUrl) : null;
       if (failure) {
         this.log?.(`nav: ${action} failed: ${r.err}`);
@@ -1133,7 +1151,7 @@ export class ReplDriver extends EventEmitter<DriverEvents> implements BrowserDri
                await __tether.prepareViewport(pg, { width: ${vp.width}, height: ${vp.height} });
                await __tether.refreshPatch(pg);
                if (${shoot} && !__tether.hasDialog(pg)) {
-                 try { b = await pg.screenshot({ type: 'jpeg', quality: ${s.quality}, timeout: ${SHOT_TIMEOUT_MS} }); }
+                 try { b = await __tether.shot(pg, { type: 'jpeg', quality: ${s.quality}, timeout: ${SHOT_TIMEOUT_MS} }); }
                  catch (e) { if (!__tether.hasDialog(pg)) throw e; }
                }
                const dom = ${domArg ? `await __tether.domTake(pg, ${JSON.stringify(domArg)}, ${this.domTakeMs})` : 'undefined'};
@@ -1164,6 +1182,7 @@ export class ReplDriver extends EventEmitter<DriverEvents> implements BrowserDri
         } else if (domArg) this.onDomTake(out, this.stream === s && current, { width: vp.width, height: vp.height }, started);
         // A frame in flight during a tab switch reads the new page: drop its state, not just its picture.
         if (this.stream === s) {
+          if (!meta.loading) this.navPendingUntil = 0;
           this.publishPage(toPageState(s.tabId, meta));
           if (cast) this.keepCastAlive(s.tabId, meta.url);
         }
@@ -1194,8 +1213,9 @@ export class ReplDriver extends EventEmitter<DriverEvents> implements BrowserDri
         }
         // A tab that does not draw. Chrome sometimes stops compositing a background tab, and
         // only a reload brings it back (resize/repaint do not). Reload once, then just say so.
-        // Only a screenshot counts: a slow DOM take never reloads the page.
-        if (shoot && /time(d)? ?out/i.test(String(err)) && this.stream === s) {
+        // Only a screenshot counts: a slow DOM take never reloads the page. Nor does a tab whose
+        // navigation is still on its way: the reload would cancel it and hold the REPL 20 s more.
+        if (shoot && /time(d)? ?out/i.test(String(err)) && this.stream === s && Date.now() >= this.navPendingUntil) {
           failed.count++;
           if (!failed.reloaded) {
             failed.reloaded = true;

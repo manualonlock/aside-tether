@@ -60,6 +60,42 @@ test('T1 B-041/B-045 a goto that never becomes ready is answered early; tabs and
   assert.deepEqual((await driver.listTabs()).map((tab) => tab.id), ['a', 'b']);
 });
 
+test('T2 B-043 frames keep flowing during a pending goto, and the tab is not reloaded', { timeout: 8000 }, async (t) => {
+  const { fake, driver, arm } = await setup(t);
+  driver.setFrameDemand(true);
+  await waitFor(t, () => fake.count('picture a') > 0, 'first picture', 2000);
+  await arm('nav-hang');
+  const answered = await Promise.race([driver.navigate('goto', 'https://slow.test/').then(() => true), sleep(2500).then(() => false)]);
+  assert.equal(answered, true, 'nav is answered while the goto is still pending');
+  const before = fake.count('picture a');
+  await waitFor(t, () => fake.count('picture a') >= before + 5, 'five more pictures within 1.5 s of the answer', 1500);
+  assert.equal(fake.count('reload a'), 0);
+});
+
+test('T2 B-043 a navigation the server has not answered does not hold the lane: tabs, keys and taps are answered, no reload', { timeout: 20000 }, async (t) => {
+  const { fake, driver, pages, arm } = await setup(t);
+  driver.setFrameDemand(true);
+  await waitFor(t, () => fake.count('picture a') > 0, 'first picture', 2000);
+  await arm('nav-uncommitted');
+  const page = await Promise.race([driver.navigate('goto', 'https://silent.test/'), sleep(2500).then(() => 'late' as const)]);
+  assert.notEqual(page, 'late', 'nav is answered although the server has not');
+  assert.equal((page as PageState).loading, true, 'the page is reported as loading');
+  for (let i = 0; i < 3; i++) {
+    const listMs = await timed(() => driver.listTabs());
+    assert.ok(listMs < 2000, `tabs.list #${i + 1} took ${listMs} ms`);
+  }
+  await driver.input({ type: 'key', key: 'Enter', modifiers: 0 });
+  assert.equal(fake.count('key Enter'), 1);
+  // The mouse does not answer before the page commits: the tap is given up, not waited for.
+  const tapMs = await timed(() => tap(driver, 10, 20));
+  assert.ok(tapMs < 3000, `a tap on the page that has not committed took ${tapMs} ms`);
+  // The capture hangs too (in the fake): each frame call gives it up after a second instead of holding the lane.
+  const calls = fake.count('call Frame');
+  await waitFor(t, () => fake.count('call Frame') >= calls + 2, 'frame calls keep running', 3000);
+  assert.equal(fake.count('reload a'), 0, 'a navigating tab is not "a tab that stopped drawing"');
+  assert.equal(pages.at(-1)?.loading, true);
+});
+
 test('T3 B-045 a readiness timeout is not an error: the page did load', { timeout: 5000 }, async (t) => {
   const { driver, arm } = await setup(t);
   await arm('nav-unready');
