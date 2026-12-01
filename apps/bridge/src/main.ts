@@ -51,7 +51,9 @@ export function startBridge(cli: Cli, env: NodeJS.ProcessEnv = process.env, log:
       const { base, via } = await pairingBase(cfg.host, cfg.port, env);
       const url = pairingUrl(base, cfg.token);
       if (cli.interactive) await printQr(url);
-      log(`pair the phone once: ${url}${cli.interactive ? '' : ' (or run `aside-tether pair` for a QR code)'}`);
+      // A bare `pair` looks at the saved port, else 8787: name this bridge's port when it is another one.
+      const pairCmd = `aside-tether pair${cfg.port === (saved?.port ?? 8787) ? '' : ` --port=${cfg.port}`}`;
+      log(`pair the phone once: ${url}${cli.interactive ? '' : ` (or run \`${pairCmd}\` for a QR code)`}`);
       if (via === 'tailnet' && !ts.error) log(`expose it on the tailnet (once): tailscale serve --bg ${cfg.port}`);
       if (via === 'local' && !ts.error) log('warning: Tailscale not found; this link only works on the laptop itself.');
     } else {

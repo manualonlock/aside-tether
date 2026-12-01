@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { spawn, spawnSync } from 'node:child_process';
 import { once } from 'node:events';
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -273,4 +273,61 @@ test('a second bridge on the same state dir keeps the first bridge\'s PID file',
   const [aCode] = await a.exited;
   assert.equal(aCode, 0, a.log.out);
   assert.equal(existsSync(pidFile), false);
+});
+
+test('start --ts on a non-default port names that port in the `aside-tether pair` hint (B-047)', { timeout: 20_000 }, async (t) => {
+  const home = mkdtempSync(join(tmpdir(), 'tether-start-'));
+  t.after(() => rmSync(home, { recursive: true, force: true }));
+  // Reserve an ephemeral port number (--port=0 is rejected by the CLI), then free it for the bridge.
+  const listener = createServer();
+  listener.listen(0, '127.0.0.1');
+  await once(listener, 'listening');
+  const address = listener.address();
+  assert(address && typeof address === 'object');
+  listener.close();
+  await once(listener, 'close');
+
+  // A stub `tailscale`, the only thing on the bridge's PATH: the real CLI is never run.
+  const binDir = join(home, 'bin');
+  mkdirSync(binDir);
+  writeFileSync(join(binDir, 'tailscale'), [
+    '#!/bin/sh',
+    'if [ "$1 $2" = "status --json" ]; then echo \'{"Self":{"DNSName":"stub-host.tail0.ts.net."}}\'; exit 0; fi',
+    'if [ "$1 $2" = "serve status" ]; then echo \'{}\'; exit 0; fi',
+    'exit 0',
+    '',
+  ].join('\n'));
+  chmodSync(join(binDir, 'tailscale'), 0o755);
+
+  const entry = fileURLToPath(new URL('./main.ts', import.meta.url));
+  const child = spawn(process.execPath, [
+    entry, `--port=${address.port}`, '--profile=fake', '--driver=repl', '--frames=repl', '--ts', '--no-h264',
+  ], {
+    env: {
+      PATH: binDir,
+      TETHER_HOME: home,
+      TETHER_HOST: '127.0.0.1',
+      TETHER_TOKEN: 'test-token',
+      TETHER_ASIDE_BIN: join(home, 'fake-aside'),
+      TETHER_ASIDE_HOME: home,
+      TETHER_ASIDE_USER_DATA: home,
+    },
+    stdio: ['ignore', 'pipe', 'pipe'],
+  });
+  t.after(() => { child.kill('SIGKILL'); });
+  let out = '';
+  child.stdout.on('data', (d) => { out += d; });
+  child.stderr.on('data', (d) => { out += d; });
+  const exited = once(child, 'exit');
+
+  for (let i = 0; i < 200 && !out.includes('pair the phone once') && child.exitCode === null; i++) await sleep(50);
+  child.kill('SIGTERM');
+  await exited;
+
+  assert.ok(
+    out.includes(`pair the phone once: https://stub-host.tail0.ts.net/#token=test-token (or run \`aside-tether pair --port=${address.port}\` for a QR code)`),
+    out,
+  );
+  assert.ok(out.includes(`expose it on the tailnet (once): tailscale serve --bg ${address.port}`), out);
+  assert.doesNotMatch(out, /8787/);
 });
