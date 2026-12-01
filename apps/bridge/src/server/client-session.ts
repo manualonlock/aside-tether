@@ -1,6 +1,5 @@
 import { CloseCode, PROTOCOL_VERSION, isRequestType, type ClientEvent, type ErrorCode, type RequestMessage, type ServerMessage, type VideoCodec, type ViewMode, type Viewport } from '@aside-tether/protocol';
 import WebSocket from 'ws';
-import type { Config } from '../config.ts';
 import { tokenMatches } from './auth.ts';
 import { FramePump } from './frame-pump.ts';
 import type { Hub } from './hub.ts';
@@ -37,11 +36,9 @@ const H264_WINDOW = 3;
 const DOM_WINDOW = 4;
 const DOM_BUFFER = 1024 * 1024;
 
-/** Close reason for a rejected token, naming where the bridge read its token from. */
-export function unauthorizedCloseReason(source: Config['tokenSource'] | undefined): string {
-  if (source === 'env') return 'bad token; source: TETHER_TOKEN in .env';
-  if (source === 'file' || source === 'generated') return 'bad token; source: ~/.aside-tether/token';
-  return 'bad token';
+/** Close reason for a rejected token (a WebSocket close reason holds at most 123 bytes). */
+export function unauthorizedCloseReason(): string {
+  return 'bad token; run "aside-tether pair" on the laptop for a new link';
 }
 
 /** Turn driver/CLI failures into messages a phone user can act on. */
@@ -156,7 +153,7 @@ export class ClientSession {
   private onHello(hello: Extract<ClientEvent, { t: 'hello' }>): void {
     if (hello.protocol !== PROTOCOL_VERSION) return void this.ws.close(CloseCode.ProtocolMismatch, `server speaks protocol ${PROTOCOL_VERSION}`);
     if (!tokenMatches(hello.token, this.hub.cfg.token)) {
-      return void this.ws.close(CloseCode.Unauthorized, unauthorizedCloseReason(this.hub.cfg.tokenSource));
+      return void this.ws.close(CloseCode.Unauthorized, unauthorizedCloseReason());
     }
     clearTimeout(this.helloTimer);
     this.authed = true;

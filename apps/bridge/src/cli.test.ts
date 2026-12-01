@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
+import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { fakeRepl, waitFor } from './browser/fake-repl-testkit.ts';
@@ -11,6 +12,21 @@ const configFor = (argv: string[], env: NodeJS.ProcessEnv = {}) => {
   const cli = parseCli(argv);
   return { cli, cfg: loadConfig({ ...base, ...env, ...cli.env }) };
 };
+
+test('the README opens with an install quick start using the installed CLI', () => {
+  const readme = readFileSync(new URL('../../../README.md', import.meta.url), 'utf8');
+  const [, install, development] = readme.split(/^## /m);
+  assert.match(install ?? '', /^Install\n/);
+  assert.match(development ?? '', /^Development\n/);
+  const commands = Array.from(install!.matchAll(/```bash\n([\s\S]*?)```/g), ([, code]) => code!.trim().split('\n')).flat();
+  assert.equal(commands.shift(), 'npm i -g aside-tether');
+  const parsed = commands.map((line) => {
+    const [executable, ...args] = line.split(' ');
+    assert.equal(executable, 'aside-tether');
+    return parseCommand(args).command;
+  });
+  assert.deepEqual(parsed, ['setup', 'start', 'pair']);
+});
 
 test('defaults: REPL frames and the REPL driver, H.264 auto-enabled unless --no-h264', () => {
   const { cfg, cli } = configFor([]);

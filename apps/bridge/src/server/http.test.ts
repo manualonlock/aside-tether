@@ -8,7 +8,7 @@ import { join } from 'node:path';
 import { test, type TestContext } from 'node:test';
 import { CloseCode, PROTOCOL_VERSION } from '@aside-tether/protocol';
 import WebSocket from 'ws';
-import { unauthorizedCloseReason, type ClientSession } from './client-session.ts';
+import type { ClientSession } from './client-session.ts';
 import { createBridgeServer } from './http.ts';
 import type { Hub } from './hub.ts';
 import { ResourceStore } from './resources.ts';
@@ -129,7 +129,7 @@ test('SPA fallback serves index.html for navigation paths only; missing assets a
 });
 
 for (const tokenSource of ['env', 'file', 'generated'] as const) {
-  test(`M7: bad token closes with Unauthorized and names the token source (${tokenSource})`, { timeout: 3000 }, async (t) => {
+  test(`bad token closes with Unauthorized and a pairing hint (${tokenSource})`, { timeout: 3000 }, async (t) => {
     const bridge = createBridgeServer({
       cfg: { token: 'right-token', tokenSource, allowedTailscaleUsers: [] },
       add: () => {},
@@ -150,9 +150,8 @@ for (const tokenSource of ['env', 'file', 'generated'] as const) {
     ws.send(JSON.stringify({ t: 'hello', protocol: PROTOCOL_VERSION, token: 'wrong-token' }));
     const [code, reason] = await closed;
     assert.equal(code, CloseCode.Unauthorized);
-    assert.equal(reason.toString(), unauthorizedCloseReason(tokenSource));
-    if (tokenSource === 'env') assert.match(reason.toString(), /TETHER_TOKEN/);
-    else assert.match(reason.toString(), /~\/\.aside-tether\/token/);
+    assert.match(reason.toString(), /aside-tether pair/);
+    assert.doesNotMatch(reason.toString(), /npm run pair|\.env|TETHER_TOKEN|~\/\.aside-tether\/token/);
   });
 }
 

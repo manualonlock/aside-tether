@@ -165,15 +165,14 @@ test('a socket still waiting for welcome is not taken for a silent one', (t) => 
   assert.notEqual(conn.state, 'outdated');
 });
 
-test('M7: unauthorized close records the reason and names the token source file', (t) => {
+test('unauthorized close records the reason and suggests getting a new pairing link', (t) => {
   const { conn } = connected(t);
   sockets[0]!.drop(CloseCode.Unauthorized, 'bad token; source: TETHER_TOKEN in .env');
   assert.equal(conn.state, 'unauthorized');
   assert.equal(conn.closeReason, 'bad token; source: TETHER_TOKEN in .env');
-  assert.match(unauthorizedMessage(conn.closeReason), /TETHER_TOKEN.*\.env/);
-  assert.match(unauthorizedMessage('bad token; source: ~/.aside-tether/token'), /~\/\.aside-tether\/token/);
-  assert.match(unauthorizedMessage('bad token'), /~\/\.aside-tether\/token.*TETHER_TOKEN/);
-  assert.match(unauthorizedMessage(), /~\/\.aside-tether\/token/);
+  const hint = unauthorizedMessage();
+  assert.match(hint, /aside-tether pair/);
+  assert.doesNotMatch(hint, /npm run pair|\.env|TETHER_TOKEN/);
 });
 
 test('M16 binary frames go by kind: pictures to onFrame, DOM batches to onDom', (t) => {

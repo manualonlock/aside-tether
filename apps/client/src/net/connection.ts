@@ -26,15 +26,9 @@ export function connMessage(s: ConnState): string {
   return s === 'reconnecting' ? 'Reconnecting…' : 'Connecting…';
 }
 
-/** Pairing error when the bridge rejects the token (names the source file so it isn't confused with an older path). */
-export function unauthorizedMessage(reason?: string): string {
-  if (reason?.includes('TETHER_TOKEN')) {
-    return 'The bridge rejected this token. It is reading TETHER_TOKEN from .env (not ~/.aside-tether/token). Run "npm run pair" on the laptop.';
-  }
-  if (reason?.includes('~/.aside-tether/token')) {
-    return 'The bridge rejected this token. Check ~/.aside-tether/token on the laptop, or run "npm run pair".';
-  }
-  return 'The bridge rejected this token. Check ~/.aside-tether/token (or TETHER_TOKEN in .env, if set), or run "npm run pair" on the laptop.';
+/** Pairing error when the bridge rejects the token: wherever the bridge reads its token from, a new link fixes it. */
+export function unauthorizedMessage(): string {
+  return 'The bridge rejected this token: its token changed, or this link is old. Run "aside-tether pair" on the laptop for a new link.';
 }
 
 export class RequestFailed extends Error {

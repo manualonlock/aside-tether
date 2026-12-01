@@ -23,20 +23,33 @@ import { KeyboardProxy } from './viewport/KeyboardProxy.tsx';
 
 const TOKEN_KEY = 'tether.token';
 
-function readToken(): string | null {
+/** The token of a `#token=` pairing link: stored, and taken out of the URL. Null when the hash carries none. */
+function takeHashToken(): string | null {
   const { found, token: t } = tokenFromHash(location.hash);
   if (found) history.replaceState(null, '', location.pathname + location.search); // keep the secret out of history
-  if (t) {
-    safe(() => localStorage.setItem(TOKEN_KEY, t));
-    return t;
-  }
+  if (t) safe(() => localStorage.setItem(TOKEN_KEY, t));
+  return t;
+}
+
+function readToken(): string | null {
   // A malformed hash token is ignored: fall back to the stored one (or the pair screen).
-  return safe(() => localStorage.getItem(TOKEN_KEY)) ?? null;
+  return takeHashToken() ?? safe(() => localStorage.getItem(TOKEN_KEY)) ?? null;
 }
 
 export function App() {
   const [token, setToken] = useState(readToken);
   const [pairError, setPairError] = useState<string>();
+  // A pairing link opened in a tab that already runs the app only changes the hash: the page does not load again.
+  useEffect(() => {
+    const onHash = () => {
+      const t = takeHashToken();
+      if (!t) return;
+      setPairError(undefined);
+      setToken(t);
+    };
+    window.addEventListener('hashchange', onHash);
+    return () => window.removeEventListener('hashchange', onHash);
+  }, []);
   if (!token) {
     return (
       <PairScreen
@@ -50,10 +63,11 @@ export function App() {
   }
   return (
     <Remote
+      key={token} // a new pairing link starts over, as a page load with it would
       token={token}
-      onUnauthorized={(reason) => {
+      onUnauthorized={() => {
         safe(() => localStorage.removeItem(TOKEN_KEY));
-        setPairError(unauthorizedMessage(reason));
+        setPairError(unauthorizedMessage());
         setToken(null);
       }}
     />

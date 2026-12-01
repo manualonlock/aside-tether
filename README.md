@@ -8,11 +8,24 @@ Words aren't worth your time, but maybe a short GIF is:
   <img src="assets/demo.gif" width="320" alt="Aside Tether demo: streaming a laptop tab to the phone, switching browser profiles and their tabs, and an Aside agent run from the sidebar">
 </p>
 
-## Installation & Run
+## Install
 
 - Node 24 or later
 - The `aside` CLI signed in
 - Optionally Tailscale
+```bash
+npm i -g aside-tether
+aside-tether setup
+aside-tether start
+aside-tether pair
+```
+
+`setup` is the configuration wizard, `start` runs the bridge in the foreground, and `pair` (in a second terminal) shows the QR code to scan with the phone. `aside-tether --help` lists the other commands.
+
+## Development
+
+From a clone of this repository, with the same requirements:
+
 ```bash
 npm install
 cp .env.example .env          # set TETHER_ASIDE_PROFILE (see `aside host profiles`)
@@ -23,7 +36,7 @@ npm start -- -i               # interactive: pick profile, frames, video, Tailsc
 npm start -- --help           # all startup flags
 ```
 
-## Frame Source
+### Frame Source
 The bridge gets the tab's picture in one of two ways, chosen when it starts (a flag beats `.env`, which beats the default):
 
 | | `--frames=repl` (default) | `--frames=cdp` |
@@ -39,5 +52,5 @@ npm start -- --frames=repl                       # or: npm run start:repl
 
 With `cdp`, the phone gets REPL screenshots until you click Allow (or if you refuse). The log says which one is in use: `video: frames=cdp (flag) …`, then `cdp frames: connected; frames now come from the CDP screencast`, or why it is not connected. `--h264` adds H.264 next to JPEG (needs ffmpeg with libx264). `--h264 --rtc` also offers it over a WebRTC track (Settings → Transport → WebRTC; needs UDP from the phone to this Mac's tailnet IP, see [docs/RTC-PLAN.md](docs/RTC-PLAN.md)). Tabs, input and navigation always go through `aside mcp`; `--driver=cdp` (raw CDP for everything) is only for a Chromium started with `--remote-debugging-port`.
 
-## Phone Pairing
+### Phone Pairing
 run `npm run pair` to print the QR code. Run `npm run pair -- --copy` to copy into buffer. Then use "Add to Home Screen" to add as PWA.
