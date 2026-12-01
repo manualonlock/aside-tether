@@ -438,6 +438,102 @@ test('B-062 CDP: a screencast that is silent for 2 s is restarted, one that send
   assert.equal(sent('Page.startScreencast'), before);
 });
 
+/** A fake whose Page.startScreencast on S-A gets no answer once `hang()` was called; `held` settles them. */
+function hangingCast() {
+  let hanging = false;
+  const held: Array<{ answer: () => void; timeOut: () => void }> = [];
+  const cdp = scriptedCdp({
+    wait: (c) =>
+      hanging && c.method === 'Page.startScreencast' && c.sessionId === 'S-A'
+        ? new Promise<void>((answer, reject) => held.push({ answer, timeOut: () => reject(new Error('CDP Page.startScreencast timed out')) }))
+        : null,
+  });
+  return { ...cdp, held, hang: () => void (hanging = true) };
+}
+
+test('B-062 CDP: a restart that hangs is the only one: the silence watchdog queues no more, and the next tab pick waits for that one alone', async (t) => {
+  t.mock.timers.enable({ apis: ['setInterval', 'Date'] });
+  const { driver, sent, settle, held, hang } = hangingCast();
+  await driver.startStream({ ...start, tabId: 'A' });
+  driver.setFrameDemand(true);
+  hang();
+
+  // A renderer that crashed or sits behind a dialog: no frame, and the restart gets no answer for 20 s.
+  for (let i = 0; i < 40; i++) {
+    t.mock.timers.tick(500);
+    await settle();
+  }
+  assert.equal(held.length, 1, 'one restart is under way');
+
+  // The user picks another tab meanwhile: it waits for the restart that hangs.
+  const pick = driver.startStream({ ...start, tabId: 'B' });
+  await settle();
+  assert.equal(sent('Target.attachToTarget'), 1, 'the pick has not started yet');
+
+  // The client's timeout ends that call: the pick is next, no other restart stands before it.
+  held[0]!.timeOut();
+  await settle();
+  assert.equal(held.length, 1, 'no second restart was queued ahead of the pick');
+  assert.equal(sent('Target.attachToTarget'), 2, 'the pick runs as soon as the one restart is over');
+  assert.deepEqual(await pick, { tabId: 'B' });
+  assert.equal(sent('Page.startScreencast', 'S-B'), 1);
+});
+
+test('B-062 CDP: after a restart that hung the watchdog waits 2 s before the next one', async (t) => {
+  t.mock.timers.enable({ apis: ['setInterval', 'Date'] });
+  const { driver, settle, held, hang } = hangingCast();
+  await driver.startStream({ ...start, tabId: 'A' });
+  driver.setFrameDemand(true);
+  hang();
+
+  for (let i = 0; i < 40; i++) {
+    t.mock.timers.tick(500);
+    await settle();
+  }
+  assert.equal(held.length, 1);
+  held[0]!.timeOut();
+  await settle();
+
+  // Still silent: the next restart comes, but not back to back with the one that just ended.
+  for (let i = 0; i < 3; i++) {
+    t.mock.timers.tick(500);
+    await settle();
+  }
+  assert.equal(held.length, 1, 'no restart within 2 s of the last one');
+  t.mock.timers.tick(1000);
+  await settle();
+  assert.equal(held.length, 2, 'the watchdog tries again');
+  t.mock.timers.tick(10_000);
+  await settle();
+  assert.equal(held.length, 2, 'and again only one at a time');
+});
+
+test('B-062 CDP: URL changes during a restart get one more restart after it, however many there were', async () => {
+  const { driver, event, sent, settle, held, hang } = hangingCast();
+  await driver.startStream({ ...start, tabId: 'A' });
+  driver.setFrameDemand(true);
+  hang();
+  const navigate = (n: number) => event('Target.targetInfoChanged', { targetInfo: { targetId: 'A', type: 'page', title: 'Next', url: `https://example.org/${n}`, attached: true } });
+
+  // A redirect chain: the first hop starts a restart, the next hops arrive while it is under way.
+  navigate(1);
+  await settle();
+  assert.equal(held.length, 1);
+  navigate(2);
+  navigate(3);
+  await settle();
+  assert.equal(held.length, 1, 'nothing runs next to the restart under way');
+
+  // The restart under way may have reached the document that is gone: one more for the last one.
+  held[0]!.answer();
+  await settle();
+  assert.equal(held.length, 2, 'the later hops get a restart of their own');
+  held[1]!.answer();
+  await settle();
+  assert.equal(held.length, 2, 'one, not one per hop');
+  assert.equal(sent('Page.startScreencast', 'S-A'), 3);
+});
+
 test('B-062 CDP: a restart never cuts into a same-tab screenshot that stopped the screencast', async () => {
   let release!: () => void;
   const shooting = new Promise<void>((r) => (release = r));

@@ -49,6 +49,8 @@ export class CdpDriver extends EventEmitter<DriverEvents> implements BrowserDriv
   private castHolds = 0;
   /** The session whose crash the phones were told about; a frame of it clears this. */
   private crashTold: string | null = null;
+  /** The screencast restart that is queued or under way; `again`: one more was asked for while it ran. */
+  private castRearm: { running: boolean; again: boolean } | null = null;
 
   constructor(opts: { cdpUrl: string; maxFps: number }) {
     super();
@@ -448,18 +450,34 @@ export class CdpDriver extends EventEmitter<DriverEvents> implements BrowserDriv
    * goes away with the old one) and only a new startScreencast brings them back. It also sends one
    * frame of a still page. The stream stays the same one for the hub, so no frame is held back.
    * Queued behind stream moves: it never runs into a tab switch.
+   * One at a time: a renderer that does not answer holds each call until the client's timeout, and
+   * restarts stacked behind it would keep the next stream move waiting for all of them. A restart
+   * asked for while one runs (the next hop of a redirect) is done once, after it.
    */
   private rearmScreencast(): void {
+    if (this.castRearm) {
+      if (this.castRearm.running) this.castRearm.again = true;
+      return;
+    }
+    const rearm = { running: false, again: false };
+    this.castRearm = rearm;
     this.lastCastStartAt = Date.now();
     this.moving = this.moving
       .then(async () => {
+        rearm.running = true;
         const s = this.session;
         const cdp = this.cdp;
         if (!s || !cdp || this.castHolds) return;
         await cdp.send('Page.stopScreencast', {}, s.sessionId).catch(() => {});
         if (this.session === s && !this.castHolds) await cdp.send('Page.startScreencast', this.castParams(s), s.sessionId);
       })
-      .catch(() => {});
+      .catch(() => {})
+      .then(() => {
+        this.castRearm = null;
+        // From the end of the restart: one that hung is not followed by the next at once.
+        this.lastCastStartAt = Date.now();
+        if (rearm.again) this.rearmScreencast();
+      });
   }
 
   /** While a stream runs: restart a screencast that went silent (see rearmScreencast). */
@@ -472,7 +490,7 @@ export class CdpDriver extends EventEmitter<DriverEvents> implements BrowserDriv
         return;
       }
       const now = Date.now();
-      if (now - this.lastFrameAt > REARM_CAST_MS && now - this.lastCastStartAt >= REARM_CAST_MS) this.rearmScreencast();
+      if (!this.castRearm && now - this.lastFrameAt > REARM_CAST_MS && now - this.lastCastStartAt >= REARM_CAST_MS) this.rearmScreencast();
     }, CAST_WATCH_MS);
     this.castWatch.unref();
   }
