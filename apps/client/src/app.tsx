@@ -288,6 +288,9 @@ function Remote({ token, onUnauthorized }: { token: string; onUnauthorized: (rea
   /** `gen` ties the start to the user choice it belongs to; automatic restarts use the current one. */
   const startView = useCallback(
     async (tabId?: string, gen = view.current.gen, kind: StartKind = 'explicit') => {
+      // Nobody is looking (reconnect, driver recovery or a retry in the background): a start nobody
+      // asked for waits. The visibility handler below restarts the view when the page is shown.
+      if (kind === 'auto' && document.visibilityState === 'hidden') return;
       try {
         setView(asking(view.current, gen));
         // Not sent at all once the user chose something else (a New tab that opened too late).

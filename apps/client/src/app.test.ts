@@ -22,8 +22,10 @@ const jsx = registerHooks({
 const { App } = await import('./app.tsx');
 jsx.deregister();
 
+const capabilities = { driver: 'repl', touch: false, dialogs: true, mobileEmulation: false, maxFps: 15, agent: true };
+
 function mountApp(t: TestContext, hash = '') {
-  const { document, HTMLCanvasElement } = parseHTML('<html><body><div id="app"></div></body></html>');
+  const { document, HTMLCanvasElement, Event: DomEvent } = parseHTML('<html><body><div id="app"></div></body></html>');
   const root = document.getElementById('app')!;
   HTMLCanvasElement.prototype.getContext = () => ({ setTransform() {}, fillRect() {} });
   const location = new URL(`https://bridge.test/?tab=example${hash}`);
@@ -31,7 +33,12 @@ function mountApp(t: TestContext, hash = '') {
   const sockets: FakeSocket[] = [];
   const window = Object.assign(new EventTarget(), { setTimeout, setInterval });
   class FakeSocket {
+    static OPEN = 1;
+    static CLOSING = 2;
+    static CLOSED = 3;
+    readyState = 0;
     onopen?: () => void;
+    onmessage?: (event: { data: string }) => void;
     onclose?: (event: { code: number }) => void;
     closed = false;
     sent: string[] = [];
@@ -39,7 +46,19 @@ function mountApp(t: TestContext, hash = '') {
     send(data: string) { this.sent.push(data); }
     close() {
       this.closed = true;
-      this.onclose?.({ code: 1000 });
+      this.drop(1000);
+    }
+    /** The bridge takes the connection: `welcome`, then the driver's state. */
+    accept(status: 'ready' | 'down' = 'ready') {
+      this.readyState = FakeSocket.OPEN;
+      act(() => this.onopen?.());
+      this.receive({ t: 'welcome', capabilities });
+      this.receive({ t: 'driver.state', driver: 'repl', status, profileId: null, capabilities });
+    }
+    receive(msg: object) { act(() => this.onmessage?.({ data: JSON.stringify(msg) })); }
+    drop(code: number) {
+      this.readyState = FakeSocket.CLOSED;
+      act(() => this.onclose?.({ code }));
     }
   }
   Object.assign(globalThis, {
@@ -64,6 +83,13 @@ function mountApp(t: TestContext, hash = '') {
     storedToken: () => tokens.get('tether.token') ?? null,
     /** Another tab of the origin stored a token: the storage is shared, this page is not told. */
     storeToken: (value: string) => void tokens.set('tether.token', value),
+    /** Every `view.start` this page sent, over all its sockets. */
+    starts: () => sockets.flatMap((ws) => ws.sent.map((data) => JSON.parse(data))).filter((m) => m.t === 'view.start'),
+    /** The phone is locked or the PWA goes to the background (`hidden`), and comes back. */
+    setVisibility: (state: 'hidden' | 'visible') => act(() => {
+      Object.defineProperty(document, 'visibilityState', { value: state, configurable: true });
+      document.dispatchEvent(new DomEvent('visibilitychange'));
+    }),
     navigateHash: (next: string) => act(() => {
       location.hash = next;
       window.dispatchEvent(new Event('hashchange'));
@@ -141,4 +167,48 @@ test('B-020 a rejected token that is the stored one is removed and the pair scre
   assert.equal(app.storedToken(), null);
   assert.match(app.root.querySelector('.pair .err')?.textContent ?? '', /rejected/);
   assert.equal(app.sockets.length, 1);
+});
+
+test('B-021 a hidden page does not start the stream after a reconnect or a driver recovery', (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout', 'setInterval'] });
+  const app = mountApp(t, '#token=t');
+  app.setVisibility('hidden');
+  app.sockets[0]!.accept();
+  assert.deepEqual(app.starts(), [], 'connected and ready while hidden');
+
+  app.sockets[0]!.drop(1006); // the bridge restarts
+  t.mock.timers.tick(1_000);
+  assert.equal(app.sockets.length, 2);
+  app.sockets[1]!.accept();
+  assert.deepEqual(app.starts(), [], 'reconnected while hidden');
+
+  app.sockets[1]!.receive({ t: 'driver.state', driver: 'repl', status: 'down', profileId: null, capabilities });
+  app.sockets[1]!.receive({ t: 'driver.state', driver: 'repl', status: 'ready', profileId: null, capabilities });
+  assert.deepEqual(app.starts(), [], 'the driver recovered while hidden');
+
+  app.setVisibility('visible');
+  const starts = app.starts();
+  assert.equal(starts.length, 1, 'shown again: the stream starts once');
+  assert.deepEqual([starts[0].tabId, starts[0].join], ['example', true]);
+  assert.equal(JSON.parse(app.sockets[1]!.sent.at(-1)!).t, 'view.start', 'on the live socket');
+});
+
+test('B-021 the retry after a closed tab waits while the page is hidden', (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout', 'setInterval'] });
+  const app = mountApp(t, '#token=t');
+  const ws = app.sockets[0]!;
+  app.setVisibility('visible'); // linkedom's document has no visibilityState
+  ws.accept();
+  assert.equal(app.starts().length, 1, 'a visible page starts the stream when connected and ready');
+  assert.deepEqual([app.starts()[0].tabId, app.starts()[0].join], ['example', true]);
+  ws.receive({ t: 'result', id: app.starts()[0].id, ok: true, data: { streamId: 1, tabId: 'example' } });
+
+  ws.receive({ t: 'view.stopped', streamId: 1, reason: 'tab_closed' }); // retried one second later
+  app.setVisibility('hidden');
+  act(() => t.mock.timers.tick(1_000));
+  assert.equal(app.starts().length, 1, 'hidden when the retry is due: nothing is started');
+
+  app.setVisibility('visible');
+  assert.equal(app.starts().length, 2);
+  assert.deepEqual([app.starts()[1].tabId, app.starts()[1].join], ['example', true]);
 });
