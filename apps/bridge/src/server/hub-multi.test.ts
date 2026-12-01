@@ -440,3 +440,74 @@ test('B-031 after a tab closes the phone that resumes can resize its view', asyn
   assert.deepEqual(driver.starts.at(-1), { tabId: '2', viewport: vpB });
   assert.equal(started(b).at(-1)?.viewport.height, resized.height);
 });
+
+/**
+ * B-059: `a` owns the viewport and `b` joined. A frame goes to both; `b` acks it, `a` does not.
+ * `silent()` lets a's lost-ack timeout pass and sends the next frame, which is when the pump notices.
+ */
+async function withJoinedPhones(t: TestContext) {
+  t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
+  const { hub, driver, phone } = testHub(t);
+  const a = phone();
+  const b = phone();
+  await hub.handlers['view.start'](a, { tabId: '1', viewport: vpA });
+  await hub.handlers['view.start'](b, { tabId: '1', viewport: vpB, join: true });
+  let seq = 0;
+  const frame = async () => {
+    driver.emit('frame', { data: Buffer.from('jpeg'), codec: Codec.Jpeg, viewport: vpA, ts: Date.now() });
+    await hub.onEvent(b, { t: 'frame.ack', streamId: 1, seq: ++seq });
+  };
+  await frame();
+  const silent = async () => {
+    t.mock.timers.tick(2001);
+    await frame();
+  };
+  return { hub, driver, a, b, silent };
+}
+
+test('B-059 a phone takes the viewport by resizing when the owner stopped acking', async (t) => {
+  const { hub, driver, a, b, silent } = await withJoinedPhones(t);
+  await silent();
+  assert.equal(a.pump.stalled, true, "a's lost-ack timeout fired");
+  assert.equal(b.pump.stalled, false);
+
+  const resized = { ...vpB, height: 500 };
+  await hub.onEvent(b, { t: 'view.resize', viewport: resized });
+  assert.deepEqual(driver.viewports, [resized], "the stream moved to b's size");
+  assert.deepEqual(started(b).at(-1), { t: 'view.started', streamId: 2, tabId: '1', viewport: resized });
+
+  // b owns it now: its resizes apply, and a's do not once it answers again.
+  await hub.onEvent(a, { t: 'frame.ack', streamId: 1, seq: 2 });
+  assert.equal(a.pump.stalled, false);
+  await hub.onEvent(a, { t: 'view.resize', viewport: { ...vpA, height: 600 } });
+  assert.deepEqual(driver.viewports, [resized], 'a plain resize of the phone that lost the viewport is kept for later');
+  await hub.onEvent(b, { t: 'view.resize', viewport: vpB });
+  assert.deepEqual(driver.viewports, [resized, vpB]);
+});
+
+test('B-059 an owner that is only slow, or answers again, keeps the viewport', async (t) => {
+  const { hub, driver, a, b, silent } = await withJoinedPhones(t);
+  // One unacked frame inside the timeout: slow, not silent.
+  t.mock.timers.tick(1000);
+  assert.equal(a.pump.hasCapacity(), true);
+  assert.equal(a.pump.stalled, false);
+  await hub.onEvent(b, { t: 'view.resize', viewport: { ...vpB, height: 500 } });
+  assert.deepEqual(driver.viewports, []);
+
+  await silent();
+  assert.equal(a.pump.stalled, true);
+  await hub.onEvent(a, { t: 'frame.ack', streamId: 1, seq: 2 });
+  await hub.onEvent(b, { t: 'view.resize', viewport: { ...vpB, height: 520 } });
+  assert.deepEqual(driver.viewports, [], 'a acked again before b resized');
+  assert.deepEqual(started(b).map((m) => m.streamId), [1]);
+});
+
+test('B-059 an owner in HTML mode keeps the viewport: its frame pump is not what it answers on', async (t) => {
+  const { hub, driver, a, b, silent } = await withJoinedPhones(t);
+  await silent();
+  assert.equal(a.pump.stalled, true);
+  // It switched to HTML since: no frame goes to it and no frame ack comes back to clear the flag.
+  (a as { mode?: string }).mode = 'dom';
+  await hub.onEvent(b, { t: 'view.resize', viewport: { ...vpB, height: 500 } });
+  assert.deepEqual(driver.viewports, []);
+});

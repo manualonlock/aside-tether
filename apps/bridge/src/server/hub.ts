@@ -752,7 +752,11 @@ export class Hub {
         // after another phone switched, every plain resize here still carries this phone's old mode.
         const modeSwitch = !!s.viewport && !!viewport.desktop !== !!s.viewport.desktop;
         s.viewport = viewport;
-        if (!d || !s.viewing || (!modeSwitch && this.viewportOwner?.viewing && this.viewportOwner !== s)) return;
+        // An owner whose frame acks stopped (`stalled`) may be gone though its socket still answers
+        // pings: as for pacing, nobody waits for it, and the phone that resizes takes the viewport.
+        const owner = this.viewportOwner;
+        const ownerSilent = !!owner && frameViewer(owner) && !owner.rtc?.live && owner.pump.stalled;
+        if (!d || !s.viewing || (!modeSwitch && owner?.viewing && owner !== s && !ownerSilent)) return;
         // The owner reports the size the stream already has (a phone reports its stage once right
         // after it started): nothing to resize, no new stream.
         if (this.viewportOwner === s && sameViewport(viewport, this.viewport)) return;
