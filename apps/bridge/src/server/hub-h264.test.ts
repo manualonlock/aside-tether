@@ -358,6 +358,137 @@ test('B-037 a stalled viewer that never acks again does not hold back the new st
   }
 });
 
+/**
+ * B-038: `b` is stalled with a full socket buffer and nothing in flight. One late ack arrives (for
+ * the frame before the last it was sent, of stream 1) while the buffer is still full, then it is
+ * silent again. `newStream`: `a` moved the stream to another tab meanwhile, so that ack is for a
+ * stream that ended. `lastSeen` is the frame it has yet to ack.
+ */
+async function withLateAckThenSilence(t: TestContext, newStream: boolean) {
+  let full = false;
+  const buffered = () => (full ? 1e7 : 0);
+  let peer: Awaited<ReturnType<typeof withSilentPeer>>;
+  if (newStream) {
+    // Same as withSilentPeerOnNewStream(t, true), with the buffer in this function's hands.
+    peer = await withSilentPeer(t, buffered);
+    full = true;
+    for (let i = 0; i < 3; i++) await peer.round();
+    await peer.hub.handlers['view.start'](peer.a, { tabId: '2', viewport: vpA, codec: 'h264' });
+    assert.equal(await peer.round(true), true, 'the first capture of stream 2 is not held for b');
+    for (let i = 0; i < 3; i++) await peer.round();
+  } else {
+    peer = await withSilentPeer(t, buffered);
+    full = true;
+    for (let i = 0; i < 3; i++) await peer.round();
+  }
+  const { hub, b, enc, round } = peer;
+  assert.equal(b.pump.stalled, true, 'the lost-ack timeout fired');
+  assert.deepEqual(b.pump.state, { inFlight: 0, buffered: 1e7 }, 'nothing in flight, the socket is full');
+  const lastSeen = decoded(b).at(-1)!.header;
+  assert.equal(lastSeen.streamId, 1);
+  await ack(hub, b, 1, lastSeen.seq - 1);
+  assert.equal(b.pump.stalled, false, 'the late ack shows the peer alive');
+  for (let i = 0; i < 3; i++) assert.equal(await round(), false, 'held while b may only be slow');
+  t.mock.timers.tick(40);
+  enc.keyRequests = [];
+  return { ...peer, lastSeen, drain: () => void (full = false) };
+}
+
+test('B-038 a viewer that acks once with a full socket and goes silent does not hold back the other viewer', async (t) => {
+  for (const newStream of [false, true]) {
+    const { a, b, enc, round } = await withLateAckThenSilence(t, newStream);
+    const before = enc.pushes.length;
+    for (let i = 0; i < 10; i++) await round();
+    const pushed = enc.pushes.slice(before).map((m) => m.seq);
+    assert.ok(pushed.length >= 9, `new stream ${newStream}: captures encoded after the timeout: ${pushed.length} of 10`);
+    assert.deepEqual(decoded(a).map((f) => f.header.seq).slice(-pushed.length), pushed, 'the healthy viewer got every one of them');
+    assert.equal(a.pump.needKey, false, 'and its chain never broke');
+    assert.equal(b.pump.stalled, true, `new stream ${newStream}: b is latched again`);
+    assert.deepEqual(enc.keyRequests, [], 'no encoder restart for a viewer that does not answer');
+    t.mock.timers.reset();
+  }
+});
+
+test('B-038 a viewer latched with a full socket catches up when it drains and acks', async (t) => {
+  for (const newStream of [false, true]) {
+    const { hub, b, enc, round, lastSeen, drain } = await withLateAckThenSilence(t, newStream);
+    for (let i = 0; i < 10; i++) await round();
+    assert.equal(b.pump.stalled, true, `new stream ${newStream}: b is latched again`);
+    assert.equal(b.pump.needKey, true);
+    drain();
+    const latest = enc.pushes.at(-1)!;
+    const before = enc.pushes.length;
+    await ack(hub, b, 1, lastSeen.seq);
+    assert.equal(b.pump.stalled, false);
+    assert.equal(enc.keyRequests.at(-1), 'now', 'a keyframe for it at once');
+    assert.deepEqual(enc.pushes.slice(before), [latest], 'the latest capture goes in again');
+    enc.unit(enc.pushes.at(-1)!, true);
+    const got = decoded(b).at(-1)!.header;
+    assert.deepEqual([got.streamId, got.seq, got.flags & FrameFlags.KeyFrame], [newStream ? 2 : 1, latest.seq, FrameFlags.KeyFrame]);
+    assert.equal(b.pump.needKey, false);
+    t.mock.timers.reset();
+  }
+});
+
+test('B-038 a slow viewer whose acks keep coming inside the timeout is paced, never latched', async (t) => {
+  t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
+  let full = false;
+  const { hub, phone, frame, encoder } = testHub(t, { ackTimeoutMs: 30 });
+  const a = phone();
+  const b = phone(() => (full ? 1e7 : 0));
+  await hub.handlers['view.start'](a, { tabId: '1', viewport: vpA, codec: 'h264' });
+  await hub.handlers['view.start'](b, { viewport: vpA, codec: 'h264', join: true });
+  frame();
+  const enc = encoder()!;
+  enc.unit(enc.pushes[0]!, true);
+  await ack(hub, a, 1, 1);
+  await ack(hub, b, 1, 1);
+  enc.keyRequests = [];
+  // b's socket stays full for five timeouts, and an ack from it lands every 20 ms: slow, not silent.
+  full = true;
+  for (let i = 0; i < 8; i++) {
+    t.mock.timers.tick(20);
+    await ack(hub, b, 1, 1);
+    frame();
+    assert.deepEqual(enc.pushes.map((m) => m.seq), [1], `capture ${i} is held for b`);
+    assert.equal(b.pump.stalled, false, `capture ${i}: not latched`);
+  }
+  full = false;
+  frame();
+  assert.equal(enc.pushes.length, 2, 'room again: the capture goes in');
+  enc.unit(enc.pushes[1]!, false);
+  assert.deepEqual(decoded(b).map((f) => f.header.seq), [1, enc.pushes[1]!.seq], 'b gets it as a delta');
+  assert.equal(b.pump.needKey, false, 'the gate kept its chain whole');
+  assert.deepEqual(enc.keyRequests, []);
+  assert.equal(a.pump.stalled, false);
+});
+
+test('B-038 a viewer that joins with a full socket is waited for and starts when it drains', async (t) => {
+  t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
+  let full = true;
+  const { hub, phone, frame, encoder } = testHub(t, { ackTimeoutMs: 30 });
+  const a = phone();
+  const b = phone(() => (full ? 1e7 : 0));
+  await hub.handlers['view.start'](a, { tabId: '1', viewport: vpA, codec: 'h264' });
+  frame();
+  const enc = encoder()!;
+  enc.unit(enc.pushes[0]!, true);
+  await ack(hub, a, 1, 1);
+  await hub.handlers['view.start'](b, { viewport: vpA, codec: 'h264', join: true });
+  // It was never sent a frame, so it has no ack to come back with: latching it would leave it
+  // without a keyframe (none is asked for a stalled viewer) after its socket drains.
+  t.mock.timers.tick(40);
+  frame();
+  assert.equal(b.pump.stalled, false);
+  assert.deepEqual(enc.pushes.map((m) => m.seq), [1], 'held for it');
+  full = false;
+  frame();
+  enc.unit(enc.pushes.at(-1)!, true);
+  const got = decoded(b).at(-1)!.header;
+  assert.deepEqual([got.seq, got.flags & FrameFlags.KeyFrame], [enc.pushes.at(-1)!.seq, FrameFlags.KeyFrame]);
+  assert.equal(b.pump.needKey, false);
+});
+
 test('B-004 a lone stalled viewer is paced as before', async (t) => {
   t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
   const { hub, phone, frame, encoder } = testHub(t, { ackTimeoutMs: 30 });
