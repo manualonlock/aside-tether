@@ -120,3 +120,23 @@ test('T4 an early net::ERR_* failure reaches the phone as a plain message', { ti
   assert.equal(navFailure('page.goto: net::ERR_CERT_AUTHORITY_INVALID at https://self.test/', 'https://self.test/'), "Couldn't open self.test: cert authority invalid");
   assert.equal(navFailure('Cannot navigate to invalid URL', 'foo:bar'), "Couldn't open foo:bar");
 });
+
+test('T6 B-056 a /res fetch that never answers holds the lane for 3 s at most, once: the URL is remembered', { timeout: 10000 }, async (t) => {
+  const { fake, driver } = await setup(t);
+  const url = 'https://cdn.test/never.css';
+  const res = driver.fetchResource(url).then(() => null, (e: Error) => e);
+  await sleep(50);
+  const tapMs = await timed(() => tap(driver, 10, 20));
+  assert.ok(tapMs < 3500, `a tap behind the fetch took ${tapMs} ms`);
+  assert.match((await res)?.message ?? 'no error', /timed out/);
+  // Asked again (the phone's next snapshot): no REPL call at all, so a tap is answered at once.
+  const againMs = await timed(() => assert.rejects(driver.fetchResource(url), /did not answer/));
+  assert.ok(againMs < 100, `the second ask took ${againMs} ms`);
+  assert.equal(fake.count('fetch ' + url), 1);
+  const tap2Ms = await timed(() => tap(driver, 30, 40));
+  assert.ok(tap2Ms < 500, `the next tap took ${tap2Ms} ms`);
+  // A resource that answers still comes through.
+  const ok = await driver.fetchResource('https://cdn.test/site.css');
+  assert.equal(ok?.status, 200);
+  assert.equal(ok?.body.toString(), 'body{}');
+});

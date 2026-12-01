@@ -77,6 +77,14 @@ const NAV_BUSY_INPUT_MS = 600;
 const NAV_BUSY_SHOT_MS = 1000;
 /** Largest resource the browser fetches for /res. */
 const MAX_RESOURCE_BYTES = 8 * 1024 * 1024;
+/**
+ * The browser's fetch for /res, headers and body together. The REPL runs one call at a time and
+ * drops a fetch when the call that started it returns (checked live), so the fetch cannot run beside
+ * taps and frames: it gets this long, and a URL that did not answer is not asked again for a while.
+ */
+const RESOURCE_FETCH_MS = 3000;
+const RESOURCE_RETRY_MS = 60_000;
+const RESOURCE_FAILS_MAX = 256;
 
 /** What `__tether.pageState()` reports; history flags are missing when unknown (Back/Forward stay enabled). */
 type ReplPageState = { url: string; title: string; loading?: boolean; canGoBack?: boolean; canGoForward?: boolean };
@@ -446,6 +454,9 @@ export class ReplDriver extends EventEmitter<DriverEvents> implements BrowserDri
   /** HTML mode: the phone's scroll positions not sent to the page yet (latest per node), for one document. */
   private domScrolls: { tabId: string; doc: number; items: Map<number, { node: number; x: number; y: number }> } | null = null;
 
+  /** /res: URLs the browser's fetch got no answer from, and until when they are not asked again. */
+  private resourceFails = new Map<string, number>();
+
   /** Bridge log, for REPL calls slow enough to hold up input. */
   private log: ((m: string) => void) | null;
 
@@ -789,15 +800,20 @@ export class ReplDriver extends EventEmitter<DriverEvents> implements BrowserDri
   /** The browser's own fetch() (profile cookies, no CORS) for a resource Node could not get. Low lane. */
   async fetchResource(url: string): Promise<BrowserResource | null> {
     if (!this.mcp || !/^https?:\/\//i.test(url)) return null;
-    // No AbortController in the REPL: a timer bounds the wait instead (the request may finish later).
+    const failedUntil = this.resourceFails.get(url);
+    if (failedUntil !== undefined) {
+      if (Date.now() < failedUntil) throw new Error('resource did not answer a moment ago');
+      this.resourceFails.delete(url);
+    }
+    // No AbortController in the REPL: a timer bounds the wait (headers and body) instead.
     const code = `{
       let timer;
       try {
-        const r = await Promise.race([
-          fetch(${JSON.stringify(url)}, { credentials: 'include' }),
-          new Promise((_, reject) => { timer = setTimeout(() => reject(new Error('resource fetch timed out')), 15000); }),
+        const got = (async () => { const r = await fetch(${JSON.stringify(url)}, { credentials: 'include' }); return { r, u8: new Uint8Array(await r.arrayBuffer()) }; })();
+        const { r, u8 } = await Promise.race([
+          got,
+          new Promise((_, reject) => { timer = setTimeout(() => reject(new Error('resource fetch timed out')), ${RESOURCE_FETCH_MS}); }),
         ]);
-        const u8 = new Uint8Array(await r.arrayBuffer());
         if (u8.length > ${MAX_RESOURCE_BYTES}) throw new Error('resource too large');
         let b64;
         if (typeof Buffer !== 'undefined') b64 = Buffer.from(u8).toString('base64');
@@ -806,7 +822,16 @@ export class ReplDriver extends EventEmitter<DriverEvents> implements BrowserDri
         console.log('${MARK}' + b64);
       } finally { clearTimeout(timer); }
     }`;
-    const out = await this.queue.frame(() => this.exec(code, 'Fetch page resource', 20_000));
+    let out: string;
+    try {
+      out = await this.queue.frame(() => this.exec(code, 'Fetch page resource', RESOURCE_FETCH_MS + 7000));
+    } catch (err) {
+      if (/timed out/i.test(String(err))) {
+        if (this.resourceFails.size >= RESOURCE_FAILS_MAX) this.resourceFails.delete(this.resourceFails.keys().next().value!);
+        this.resourceFails.set(url, Date.now() + RESOURCE_RETRY_MS);
+      }
+      throw err;
+    }
     const parts = marked(out);
     const meta = JSON.parse(parts[0] ?? 'null') as { status: number; type: string; url: string } | null;
     if (!meta) return null;
