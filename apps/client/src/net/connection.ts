@@ -233,7 +233,13 @@ export class BridgeConnection {
     clearInterval(this.pingTimer);
     this.pingTimer = window.setInterval(() => {
       if (performance.now() - this.lastSeen > DEAD_AFTER_MS) {
-        this.ws?.close(); // half-open socket (phone switched networks): force a reconnect
+        // Half-open socket (bridge frozen or asleep, phone switched networks): its close() gets no
+        // answer for about a minute, so give it up now instead of waiting for the close event.
+        const ws = this.ws;
+        this.detach();
+        ws?.close();
+        if (this.stopped) this.setState('closed');
+        else this.scheduleRetry();
         return;
       }
       this.send({ t: 'ping', ts: performance.now() });

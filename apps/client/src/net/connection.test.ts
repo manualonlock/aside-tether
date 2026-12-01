@@ -97,19 +97,86 @@ test('foregrounding with an OPEN socket that has been silent past the dead timeo
   assert.equal(sockets.length, 2);
 });
 
-test('foregrounding replaces a half-open socket the heartbeat already moved to CLOSING', async (t) => {
-  const { conn } = connected(t);
-  const pending = conn.request('tabs.list', {});
-  for (let i = 0; i < 4; i++) {
+/** Fake time passes with no message from the bridge; the heartbeat ticks every 10 s. */
+function silence(t: TestContext, ms: number): void {
+  for (let i = 0; i < ms / 10_000; i++) {
     clock += 10_000;
     t.mock.timers.tick(10_000);
   }
-  assert.equal(sockets[0]!.readyState, FakeSocket.CLOSING);
-  assert.equal(conn.state, 'open');
-  foreground();
-  assert.equal(sockets.length, 2, 'a fresh socket replaces the CLOSING one');
+}
+
+test('B-022 the heartbeat gives up a silent bridge itself: reconnecting within the pong deadline, new socket', async (t) => {
+  const { conn, states } = connected(t);
+  const pending = conn.request('tabs.list', {});
+  silence(t, 30_000); // never a pong, never a close event
+  assert.equal(conn.state, 'reconnecting', 'left "open" without waiting for the close handshake');
+  assert.equal(states.at(-1), 'reconnecting');
   await assert.rejects(pending, /connection lost/);
-  assert.notEqual(conn.state, 'open');
+  assert.equal(sockets[0]!.readyState, FakeSocket.CLOSING, 'the dead socket is closed best-effort');
+  assert.equal(sockets.length, 1, 'the replacement waits for the backoff');
+  t.mock.timers.tick(1_000);
+  assert.equal(sockets.length, 2, 'a new socket is attempted');
+  assert.equal(conn.state, 'reconnecting');
+  sockets[1]!.accept();
+  assert.equal(conn.state, 'open');
+  assert.equal(sockets.length, 2);
+});
+
+test('B-022 a bridge that answers pings stays open on its one socket', (t) => {
+  const { conn, states } = connected(t);
+  for (let i = 0; i < 12; i++) {
+    clock += 10_000;
+    t.mock.timers.tick(10_000);
+    const ping = JSON.parse(sockets[0]!.sent.at(-1)!) as { t: string; ts: number };
+    assert.equal(ping.t, 'ping');
+    sockets[0]!.receive({ t: 'pong', ts: ping.ts } as ServerMessage);
+  }
+  assert.equal(conn.state, 'open');
+  assert.equal(sockets.length, 1);
+  assert.deepEqual(states, ['connecting', 'open']);
+});
+
+test('B-022 a late message or close from the socket the heartbeat gave up changes nothing', (t) => {
+  const { conn, states } = connected(t);
+  silence(t, 30_000);
+  assert.equal(conn.state, 'reconnecting');
+  const dead = sockets[0]!;
+  // Before the replacement exists: the frozen bridge wakes up and talks on the old socket.
+  dead.receive({ t: 'welcome', capabilities: conn.capabilities! } as ServerMessage);
+  dead.receive({ t: 'pong', ts: clock } as ServerMessage);
+  assert.equal(conn.state, 'reconnecting', 'a detached socket cannot reopen the connection');
+  t.mock.timers.tick(1_000);
+  assert.equal(sockets.length, 2);
+  sockets[1]!.accept();
+  const before = states.length;
+  dead.receive({ t: 'pong', ts: clock } as ServerMessage);
+  dead.drop(CloseCode.Unauthorized, 'late');
+  assert.equal(conn.state, 'open', 'the late close does not disturb the new socket');
+  assert.equal(conn.closeReason, '');
+  assert.equal(states.length, before);
+  t.mock.timers.tick(60_000);
+  assert.equal(sockets.length, 2, 'and schedules no further socket');
+});
+
+test('B-022 a closed connection is not reopened by its heartbeat', (t) => {
+  const { conn } = connected(t);
+  conn.close(); // half-open: the close event never comes, the ping timer is still running
+  silence(t, 40_000);
+  t.mock.timers.tick(10_000);
+  assert.equal(sockets.length, 1);
+  assert.equal(conn.state, 'closed');
+});
+
+test('foregrounding after the heartbeat gave up a half-open socket keeps the one replacement', async (t) => {
+  const { conn } = connected(t);
+  const pending = conn.request('tabs.list', {});
+  silence(t, 40_000);
+  assert.equal(sockets[0]!.readyState, FakeSocket.CLOSING);
+  assert.equal(conn.state, 'reconnecting');
+  assert.equal(sockets.length, 2, 'the heartbeat already replaced the silent socket');
+  await assert.rejects(pending, /connection lost/);
+  foreground();
+  assert.equal(sockets.length, 2, 'foreground adds no second replacement');
   // The abandoned socket closing late must not disturb the new one.
   sockets[0]!.drop(1006);
   sockets[1]!.accept();
@@ -117,18 +184,16 @@ test('foregrounding replaces a half-open socket the heartbeat already moved to C
   assert.equal(sockets.length, 2);
 });
 
-test('coming online replaces a half-open socket the heartbeat already moved to CLOSING', async (t) => {
+test('coming online after the heartbeat gave up a half-open socket keeps the one replacement', async (t) => {
   const { conn } = connected(t);
   const pending = conn.request('tabs.list', {});
-  for (let i = 0; i < 4; i++) {
-    clock += 10_000;
-    t.mock.timers.tick(10_000);
-  }
+  silence(t, 40_000);
   assert.equal(sockets[0]!.readyState, FakeSocket.CLOSING);
-  win.dispatchEvent(new Event('online'));
-  assert.equal(sockets.length, 2, 'online replaces the CLOSING socket');
+  assert.equal(conn.state, 'reconnecting');
+  assert.equal(sockets.length, 2, 'the heartbeat already replaced the silent socket');
   await assert.rejects(pending, /connection lost/);
-  assert.notEqual(conn.state, 'open');
+  win.dispatchEvent(new Event('online'));
+  assert.equal(sockets.length, 2, 'online adds no second replacement');
   sockets[0]!.drop(1006);
   sockets[1]!.accept();
   assert.equal(conn.state, 'open');
