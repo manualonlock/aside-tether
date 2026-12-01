@@ -77,3 +77,26 @@ export function nextStopExpiry(m: PendingStops, now: number): number | null {
 export function cardShowsStop(s: { id: string; status: string }, state: RunState | null, localRunning: ReadonlySet<string>): boolean {
   return sessionBadge(s, state, localRunning).live;
 }
+
+/**
+ * A Stop press marks its live runs as stopped by this phone at once (see `runOutcome`), so their end
+ * reads "Stopped." even on a bridge that sends no `stopped` flag. `stopReply` is the settled
+ * `agent.stop` request: `undefined` when it was rejected or failed. Then the marks this press added
+ * are taken back (the run goes on, and a later crash must read as failed); a mark that was already
+ * there, from an earlier Stop, stays. `apply` is the state setter, called with an updater.
+ */
+export function trackUserStop(
+  apply: (update: (s: ReadonlySet<string>) => ReadonlySet<string>) => void,
+  runIds: readonly string[],
+  stopReply: Promise<unknown>,
+): Promise<void> {
+  // Worked out inside the updater (it sees the current set) and read only by the rollback updater, which always runs after it.
+  let added: string[] = [];
+  apply((s) => {
+    added = runIds.filter((id) => !s.has(id));
+    return new Set([...s, ...added]);
+  });
+  return stopReply.then((ok) => {
+    if (ok === undefined) apply((s) => new Set([...s].filter((id) => !added.includes(id))));
+  });
+}

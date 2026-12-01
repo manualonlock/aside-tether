@@ -1,7 +1,9 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import type { AgentEvent } from '@aside-tether/protocol';
 import { applyAgentState, sessionBadge } from './agent-events.ts';
-import { STOP_PENDING_MAX_MS, beginStop, cardShowsStop, isStopping, nextStopExpiry, pruneStops, settleStop, type PendingStops } from './stopping.ts';
+import { groupRuns, runOutcome } from './chat.ts';
+import { STOP_PENDING_MAX_MS, beginStop, cardShowsStop, isStopping, nextStopExpiry, pruneStops, settleStop, trackUserStop, type PendingStops } from './stopping.ts';
 
 const none: PendingStops = new Map();
 
@@ -67,4 +69,72 @@ test('G-002: Sessions-list cards with the live dot offer Stop; the others do not
   const pending = beginStop(none, 'A', 5);
   assert.equal(isStopping(pending, 'A', cardShowsStop(cards[0]!, state, new Set()), 5), true);
   assert.equal(isStopping(pending, 'C', cardShowsStop(cards[2]!, state, new Set()), 5), false);
+});
+
+/** ChatSheet's `userStopped` state: `apply` is its setter, called with an updater. */
+function userStoppedState(initial: string[] = []) {
+  const st = {
+    set: new Set(initial) as ReadonlySet<string>,
+    apply: (update: (s: ReadonlySet<string>) => ReadonlySet<string>) => {
+      st.set = update(st.set);
+    },
+  };
+  return st;
+}
+
+/** `call()` in ChatSheet turns a rejected `agent.stop` into `undefined`; a successful one resolves with the reply. */
+const rejectedStop = () => Promise.resolve(undefined);
+const acceptedStop = () => Promise.resolve({});
+
+/** One run of session S that ended with `done`. */
+function endedRun(runId: string, done: Partial<AgentEvent>) {
+  const events: AgentEvent[] = [
+    { runId, seq: 1, ts: 1, kind: 'started', text: 'go' },
+    { runId, sessionId: 'S', seq: 2, ts: 2, kind: 'session' },
+    { runId, sessionId: 'S', seq: 3, ts: 3, kind: 'done', ...done },
+  ];
+  return groupRuns(events)[0]!;
+}
+
+test('B-026: a failed session Stop takes back the run ids it marked, and only those', async () => {
+  // r1 was marked by an earlier Stop that succeeded (pressed while the run was still Starting).
+  const st = userStoppedState();
+  await trackUserStop(st.apply, ['r1'], acceptedStop());
+  assert.deepEqual([...st.set], ['r1']);
+
+  // The session Stop covers r1 and r2 and is rejected: r2 (added by this call) goes, r1 stays.
+  const failed = trackUserStop(st.apply, ['r1', 'r2'], rejectedStop());
+  // While the request is in flight both read as stopped.
+  assert.deepEqual([...st.set].sort(), ['r1', 'r2']);
+  await failed;
+  assert.deepEqual([...st.set], ['r1']);
+
+  // Ids of other runs are never touched by a rollback.
+  const other = userStoppedState(['x']);
+  await trackUserStop(other.apply, ['r3'], rejectedStop());
+  assert.deepEqual([...other.set], ['x']);
+
+  // A successful Stop keeps its marks.
+  const ok = userStoppedState();
+  await trackUserStop(ok.apply, ['r4', 'r5'], acceptedStop());
+  assert.deepEqual([...ok.set].sort(), ['r4', 'r5']);
+});
+
+test('B-026: a run that crashes after a rejected session Stop reads "Run failed", not "Stopped."', async () => {
+  const st = userStoppedState();
+  const stop = trackUserStop(st.apply, ['r1'], rejectedStop());
+  // In flight: a crash right now still reads as stopped (no flash of "Run failed" for a Stop that works).
+  const crashed = endedRun('r1', { exitCode: -1 });
+  assert.equal(runOutcome(crashed, st.set), 'stopped');
+  await stop;
+  // The Stop was rejected, the run went on and crashed later: the bridge sends no `stopped` flag.
+  assert.equal(runOutcome(crashed, st.set), 'failed');
+
+  // A Stop the phone saw rejected but that did take effect: the bridge's `stopped` flag still wins.
+  assert.equal(runOutcome(endedRun('r1', { exitCode: -1, stopped: true }), st.set), 'stopped');
+
+  // An accepted Stop on a bridge that sends no `stopped` flag keeps reading "Stopped.".
+  const ok = userStoppedState();
+  await trackUserStop(ok.apply, ['r2'], acceptedStop());
+  assert.equal(runOutcome(endedRun('r2', { exitCode: -1 }), ok.set), 'stopped');
 });
