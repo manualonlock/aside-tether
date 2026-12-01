@@ -37,6 +37,8 @@ class FakePage {
   shots = 0;
   /** Entries in the tab's history: Chrome honours window.close() only with one. */
   historyLength = 1;
+  /** The URL the REPL's openTab() was called with (tabs the driver opened). */
+  openedWith: string | null = null;
   /** window.close() in the page; anything else this fake page cannot run. */
   async evaluate(fn: () => unknown): Promise<void> {
     this.alive();
@@ -98,8 +100,9 @@ async function replDriver(t: TestContext): Promise<{ driver: ReplDriver; pages: 
       [...pages.values()].filter((p) => !p.closed && !p.ghost).map((p) => ({ targetId: p.targetId, title: p.targetId, url: p.url(), active: p.targetId === 'A', windowId: 1 })),
     attachBrowserTab: async (id: string) => pages.get(id),
     getTabByTargetId: (id: string) => pages.get(id),
-    openTab: async () => {
+    openTab: async (url: string) => {
       const p = new FakePage(`new-${++opened}`);
+      p.openedWith = url;
       pages.set(p.targetId, p);
       return p;
     },
@@ -283,6 +286,14 @@ test('M7 REPL: createTab does not stall when the new page title() hangs', { time
   assert.equal(tab.id, 'new-1');
   assert.equal(tab.title, '');
   assert.ok(pages.has(tab.id));
+});
+
+test('B-044 REPL: createTab opens a typed local host:port over http and a public host over https', async (t) => {
+  const { driver, pages } = await replDriver(t);
+  const local = await driver.createTab('localhost:47102/lh');
+  assert.equal(pages.get(local.id)!.openedWith, 'http://localhost:47102/lh');
+  const remote = await driver.createTab('example.com:8080/a');
+  assert.equal(pages.get(remote.id)!.openedWith, 'https://example.com:8080/a');
 });
 
 /** Frames of a driver no hub drives: ask for them the way an ack would. */

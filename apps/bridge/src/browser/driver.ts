@@ -186,13 +186,39 @@ export interface BrowserDriver extends EventEmitter<DriverEvents> {
   captureScreenshot(opts: ScreenshotOptions): Promise<CapturedScreenshot>;
 }
 
+/**
+ * A host on this machine or on a private network: localhost and *.localhost, 127.0.0.0/8, [::1],
+ * 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, 169.254.0.0/16 and *.local.
+ */
+function isLocalAddress(address: string): boolean {
+  let host: string;
+  try {
+    host = new URL(`http://${address}`).hostname;
+  } catch {
+    return false;
+  }
+  if (host === 'localhost' || host === '[::1]' || /\.(localhost|local)$/.test(host)) return true;
+  const ip = /^(\d+)\.(\d+)\.\d+\.\d+$/.exec(host);
+  if (!ip) return false;
+  const [a, b] = [Number(ip[1]), Number(ip[2])];
+  return a === 127 || a === 10 || (a === 172 && b >= 16 && b <= 31) || (a === 192 && b === 168) || (a === 169 && b === 254);
+}
+
+/**
+ * A typed address without a scheme. Local hosts get http: a dev server there speaks plain http, and
+ * the bridge cannot fall back from https to http as the browser's address bar does.
+ */
+function withScheme(address: string): string {
+  return `${isLocalAddress(address) ? 'http' : 'https'}://${address}`;
+}
+
 /** Turn what the user typed in the URL bar into a navigable URL. */
 export function normalizeUrl(input: string): string {
   const s = input.trim();
   // `host:port` (localhost or a dotted host name) is an address, not a URL scheme.
-  if (/^(localhost|[a-z0-9-]+(\.[a-z0-9-]+)+):\d{1,5}([/?#].*)?$/i.test(s)) return `https://${s}`;
+  if (/^(localhost|[a-z0-9-]+(\.[a-z0-9-]+)+):\d{1,5}([/?#].*)?$/i.test(s)) return withScheme(s);
   if (/^[a-z][a-z0-9+.-]*:/i.test(s)) return s;
-  if (/^[^\s]+\.[^\s]{2,}(\/.*)?$/.test(s) || /^localhost(:\d+)?/.test(s)) return `https://${s}`;
+  if (/^[^\s]+\.[^\s]{2,}(\/.*)?$/.test(s) || /^localhost(:\d+)?/.test(s) || /^\[::1\](:\d{1,5})?([/?#].*)?$/.test(s)) return withScheme(s);
   return `https://www.google.com/search?q=${encodeURIComponent(s)}`;
 }
 
