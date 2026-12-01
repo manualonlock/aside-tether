@@ -266,6 +266,8 @@ export class CdpDriver extends EventEmitter<DriverEvents> implements BrowserDriv
     const targetId = opts.targetId ?? s?.targetId;
     if (!targetId) throw new Error('No active tab to capture');
     const sameTab = !!s && s.targetId === targetId;
+    // A page behind a modal dialog does not answer: every step below would only time out.
+    if (sameTab && this.openDialog?.sessionId === s.sessionId) throw new Error('Cannot take a screenshot while a browser dialog is open');
 
     let sessionId: string;
     let tempAttached = false;

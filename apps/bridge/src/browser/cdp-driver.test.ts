@@ -502,3 +502,32 @@ test('B-063 CDP: a tab that needs no mobile UA, or a desktop-mode stream, is not
   assert.equal(desktop.sent('Emulation.setUserAgentOverride'), 0);
   assert.equal(desktop.sent('Page.reload'), 0);
 });
+
+for (const shotViewport of ['desktop', 'phone'] as const) {
+  test(`B-064 CDP: a ${shotViewport} screenshot of the streamed tab is refused at once while a dialog is open`, async () => {
+    // A renderer blocked by a modal dialog answers neither of these (the real client gives up after 15 s each).
+    const { driver, calls, event } = scriptedCdp({ wait: (c) => (c.method === 'Runtime.evaluate' || c.method === 'Page.captureScreenshot' ? new Promise(() => {}) : null) });
+    await driver.startStream({ ...start, tabId: 'A' });
+    event('Page.javascriptDialogOpening', { type: 'alert', message: 'hi', url: 'https://example.com/' }, 'S-A');
+    calls.length = 0;
+
+    const outcome = await Promise.race([
+      driver.captureScreenshot({ viewport: shotViewport }).then(() => 'resolved', (e: Error) => `rejected: ${e.message}`),
+      new Promise<string>((r) => setTimeout(() => r('still pending after 300 ms'), 300)),
+    ]);
+    assert.equal(outcome, 'rejected: Cannot take a screenshot while a browser dialog is open', 'the same answer as the REPL driver');
+    assert.deepEqual(calls, [], 'the screencast and the emulation of the stream are not touched');
+  });
+}
+
+test('B-064 CDP: once the dialog is closed the screenshot is taken again', async () => {
+  const { driver, event, sent } = scriptedCdp();
+  await driver.startStream({ ...start, tabId: 'A' });
+  event('Page.javascriptDialogOpening', { type: 'alert', message: 'hi', url: 'https://example.com/' }, 'S-A');
+  await assert.rejects(driver.captureScreenshot({ viewport: 'phone' }), /dialog is open/);
+  // A dialog on the streamed tab does not block a screenshot of another tab.
+  assert.equal((await driver.captureScreenshot({ viewport: 'phone', targetId: 'B' })).tabId, 'B');
+  event('Page.javascriptDialogClosed', {}, 'S-A');
+  assert.equal((await driver.captureScreenshot({ viewport: 'phone' })).tabId, 'A');
+  assert.equal(sent('Page.captureScreenshot'), 2);
+});
