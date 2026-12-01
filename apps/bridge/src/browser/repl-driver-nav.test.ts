@@ -29,7 +29,7 @@ async function setup(t: TestContext, patchedHosts: string[] = []) {
   await driver.connect();
   await driver.startStream(stream);
   /** The streamed tab's next goto behaves as `mode` says (the fake reads it at its next call). */
-  const arm = async (mode: 'nav-hang' | 'nav-unready' | 'nav-fail' | 'nav-uncommitted' | 'nav-commit' | 'nav-invalid' | 'nav-stuck' | 'nav-aged') => {
+  const arm = async (mode: 'nav-hang' | 'nav-unready' | 'nav-fail' | 'nav-uncommitted' | 'nav-commit' | 'nav-commit-loading' | 'nav-subframe' | 'nav-invalid' | 'nav-stuck' | 'nav-aged') => {
     fake.command(mode);
     await driver.listTabs();
   };
@@ -502,4 +502,24 @@ test('T4 B-081 a new navigation gets its own try: the mouse is not kept off by t
   await arm('nav-aged');
   await tap(driver, 50, 60);
   assert.equal(fake.count('click a 50,60'), 1, 'the tap arrives once the navigation is a minute old');
+});
+
+test('T4 B-081 a goto of the same address takes taps again as soon as it has committed, before DOMContentLoaded', { timeout: 30000 }, async (t) => {
+  const { fake, driver, arm } = await setup(t);
+  await driver.navigate('goto', 'https://same.test/');
+  // The same address again (a reload looks the same): the URL does not change when it commits.
+  await arm('nav-uncommitted');
+  await driver.navigate('goto', 'https://same.test/');
+  await tap(driver, 10, 20);
+  const droppedMs = await timed(() => tap(driver, 10, 20));
+  assert.ok(droppedMs < 500, `a tap after the first give-up took ${droppedMs} ms`);
+  // An iframe of the old page navigates: that is not the page's commit, taps stay dropped.
+  await arm('nav-subframe');
+  const frameMs = await timed(() => tap(driver, 15, 25));
+  assert.ok(frameMs < 500, `a tap after an iframe navigated took ${frameMs} ms`);
+  assert.equal(fake.lines().filter((line) => line.startsWith('click a')).length, 0, 'no tap reaches the page that has not committed');
+  // The new document is there and answers the mouse; it is still loading.
+  await arm('nav-commit-loading');
+  await tap(driver, 30, 40);
+  assert.equal(fake.count('click a 30,40'), 1, 'the committed page takes the tap before DOMContentLoaded');
 });

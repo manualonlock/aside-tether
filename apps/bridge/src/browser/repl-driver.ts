@@ -103,8 +103,9 @@ function toPageState(tabId: string, meta: ReplPageState): PageState {
  * Mouse input: given up, not waited for, while the page has not committed a navigation. One that
  * never commits (a download, a 204) stops counting after NAV_PENDING_MS, as everywhere else.
  * One miss is enough (as for the screenshot, noShot): the mouse steps that follow are dropped at
- * once until the page commits, so a row of taps does not hold Stop behind it. A page that still
- * answers the mouse keeps it: only a step that was really given up turns it off.
+ * once until the page commits (the main frame's framenavigated, see __tether.go), so a row of taps
+ * does not hold Stop behind it. A page that still answers the mouse keeps it: only a step that was
+ * really given up turns it off.
  */
 function mouseCode(body: string): string {
   return `{ const run = async () => { ${body} }; const nav = __tether.navBusy(__tether.pg, ${NAV_PENDING_MS}) ? __tether.nav : null;
@@ -147,6 +148,13 @@ __tether.go = async (pg, start, ms) => {
     __tetherNavHooked.add(pg);
     // Only marks: the REPL aborts page calls made from an event listener.
     pg.on('domcontentloaded', () => { const n = globalThis.__tether?.nav; if (n && n.pg === pg) n.over = true; });
+    // The main frame committed: the new document answers the mouse, also when its URL is the old
+    // one (a reload) and DOMContentLoaded is still to come. Never in the way of the navigation.
+    try {
+      pg.on('framenavigated', (frame) => {
+        try { const n = globalThis.__tether?.nav; if (n && n.pg === pg && (typeof pg.mainFrame !== 'function' || frame === pg.mainFrame())) n.noMouse = false; } catch {}
+      });
+    } catch {}
   }
   const out = { done: false, err: null };
   // Both branches handled here: a rejection after this call is nobody's (no unhandled rejection).

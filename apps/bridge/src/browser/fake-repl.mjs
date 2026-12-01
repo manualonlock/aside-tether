@@ -88,6 +88,8 @@ function newIsolate() {
     targetId: tab.targetId,
     pending: false,
     url: () => tab.url,
+    main: {},
+    mainFrame() { return this.main; },
     async title() {
       if (tab.hang || tab.nav?.uncommitted) return new Promise(() => {});
       if (this.pending) throw new Error('page.title timed out');
@@ -228,9 +230,11 @@ function newIsolate() {
       // A download or a 204: the document never changes and the wait never ends, but the old page
       // lives on (its mouse is slow: 900 ms a move).
       if (mode === 'stuck') return new Promise((_, reject) => { tab.nav = { stuck: true, reject }; });
-      const commit = () => {
+      // `loaded` false: the new document is there and answers, DOMContentLoaded has not come yet.
+      const commit = (loaded = true) => {
         Object.assign(tab, { url, history: { length: tab.history.length + 1, index: tab.history.length }, dom: newDocument() });
-        this.emit('domcontentloaded');
+        this.emit('framenavigated', this.mainFrame());
+        if (loaded) this.emit('domcontentloaded');
       };
       // The server has not answered: the old page stays, and the wait ends only with a Stop that never comes.
       // (nav-commit: the server answers after all and the page commits.)
@@ -329,6 +333,14 @@ for await (const line of createInterface({ input: process.stdin })) {
         current.nav = null;
         nav.commit();
       }
+      // ... and commits, but the new document is still loading (no DOMContentLoaded).
+      if (command === 'nav-commit-loading' && current.nav?.uncommitted) {
+        const nav = current.nav;
+        current.nav = null;
+        nav.commit(false);
+      }
+      // An iframe of the streamed page navigates.
+      if (command === 'nav-subframe') context.__tether.pg.emit('framenavigated', {});
       // ... is refused as an invalid URL, or never commits on a page that stays alive.
       if (command === 'nav-invalid') current.navMode = 'invalid';
       if (command === 'nav-stuck') current.navMode = 'stuck';
