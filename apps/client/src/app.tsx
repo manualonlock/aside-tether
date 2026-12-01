@@ -5,7 +5,7 @@ import { appendAgentEvent, applyAgentState, approvalBanner, approvalKey, type Ru
 import { useAgentOptions, useRunPrefs } from './state/options.ts';
 import { caughtUp, noSwitch, passingThrough, sessionProfilePlan, switchTo, type ProfileSwitches } from './state/profile.ts';
 import { BookmarkMemory, type TabSheetMode } from './state/bookmarks.ts';
-import { agentTab } from './state/tab-sheet.ts';
+import { agentTab, openTab } from './state/tab-sheet.ts';
 import { tokenFromHash } from './state/token.ts';
 import { fpsOverlay, loadDisplay, loadSharpness, loadShowFps, loadView, saveDisplay, saveSharpness, saveShowFps, saveView, streamDpr, streamStats, videoSetting, viewMode, viewSetting, type Display, type Sharpness, type ViewPref } from './state/settings.ts';
 import { chooseCodec, chooseTransport, deviceDecodesH264, deviceDoesRtc, effectiveCodec, h264Offered, loadVideoPref, noStats, rtcOffered, saveVideoPref, startCodec, statsLine, type Transport, type VideoPref, type VideoStats } from './state/video.ts';
@@ -100,6 +100,8 @@ function Remote({ token, onUnauthorized }: { token: string; onUnauthorized: (rea
   const switches = useRef<ProfileSwitches>(noSwitch);
   /** What a refused switch goes back to: the intent and bridge profile from before the pending switches. */
   const switchBase = useRef<{ before: ViewIntent; from: string | null } | null>(null);
+  /** Choice number of this phone's latest new-tab open; null = none is on its way. */
+  const opens = useRef<number | null>(null);
   const driverReady = useRef(false);
   /** `gen` of a profile switch of ours that settled while its tab had not been asked for (`unasked`). */
   const [owedStart, setOwedStart] = useState(-1);
@@ -504,22 +506,17 @@ function Remote({ token, onUnauthorized }: { token: string; onUnauthorized: (rea
     // redirects): close the sheet and say "Opening tab…" at once, as a tab switch does.
     setShowTabs(false);
     setSwitching({ tabId: '', streamId: null });
-    void conn
-      .request('tabs.create', url ? { url } : {})
-      .then(
-        (t) => {
-          if (gen !== view.current.gen) return;
-          setSwitching({ tabId: t.id, streamId: null });
-          return startView(t.id, gen);
-        },
-        (e) => {
-          setSwitching((w) => (w && w.tabId === '' ? null : w));
-          notify((e as Error).message);
-        },
-      )
-      .finally(() => {
-        setBusy(null);
-      });
+    void openTab((t, p) => conn.request(t, p), opens, () => view.current.gen, gen, url, {
+      start: (t) => {
+        setSwitching({ tabId: t.id, streamId: null });
+        return startView(t.id, gen);
+      },
+      failed: (e) => {
+        setSwitching((w) => (w && w.tabId === '' ? null : w));
+        if (e) notify(e.message);
+      },
+      done: () => setBusy(null),
+    });
   };
 
   const approval = approvalBanner(runState?.pendingApprovals);

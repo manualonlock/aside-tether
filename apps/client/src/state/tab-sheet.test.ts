@@ -47,3 +47,83 @@ test('M12: new-tab address input trims values and ignores blank submits', async 
   assert.equal(newTabTarget('  github.com/openai  '), 'github.com/openai');
   assert.equal(newTabTarget('weather berlin'), 'weather berlin');
 });
+
+/** The part of app.tsx's `openNewTab` around `openTab`: "Opening tab…", the busy New button, toasts. */
+async function newTabHarness() {
+  const { openTab } = await import('./tab-sheet.ts');
+  const held: { url?: string; resolve: (tab: unknown) => void; reject: (e: Error) => void }[] = [];
+  const ask = ((_t: string, p: { url?: string }) => new Promise((resolve, reject) => held.push({ url: p.url, resolve, reject }))) as never;
+  const ui = { gen: 0, opening: false, busy: false, toasts: [] as string[], started: [] as string[] };
+  const opens = { current: null as number | null };
+  const open = (url?: string) => {
+    ui.busy = true;
+    ui.gen += 1;
+    ui.opening = true;
+    return openTab(ask, opens, () => ui.gen, ui.gen, url, {
+      start: (tab) => {
+        ui.started.push(tab.id);
+        ui.opening = false;
+      },
+      failed: (e: Error | null) => {
+        ui.opening = false;
+        if (e) ui.toasts.push(e.message);
+      },
+      done: () => {
+        ui.busy = false;
+      },
+    });
+  };
+  const shown = () => ({ opening: ui.opening, busy: ui.busy, toasts: [...ui.toasts], started: [...ui.started] });
+  return { held, ui, open, shown };
+}
+const newTab = (id: string) => ({ id, title: id, url: `https://${id}.test/`, active: true });
+
+test('B-019: an older new-tab open that fails leaves the newer open its "Opening tab…", busy New and no toast', async () => {
+  const { held, open, shown } = await newTabHarness();
+  const first = open('https://one.example/');
+  const second = open('https://two.example/'); // bookmark rows stay tappable while New is busy
+  assert.deepEqual(held.map((h) => h.url), ['https://one.example/', 'https://two.example/']);
+
+  held[0]!.reject(new Error('OLD-FAIL-ONE'));
+  await first;
+  assert.deepEqual(shown(), { opening: true, busy: true, toasts: [], started: [] }, 'the second open is still on its way');
+
+  held[1]!.resolve(newTab('two'));
+  await second;
+  assert.deepEqual(shown(), { opening: false, busy: false, toasts: [], started: ['two'] }, 'the newer open completes as usual');
+});
+
+test('B-019: an older new-tab open that succeeds late does not free New while the newer one is pending', async () => {
+  const { held, open, shown } = await newTabHarness();
+  const first = open('https://one.example/');
+  const second = open('https://two.example/');
+  held[0]!.resolve(newTab('one'));
+  await first;
+  assert.deepEqual(shown(), { opening: true, busy: true, toasts: [], started: [] }, 'not streamed (as before), and New stays busy');
+  held[1]!.reject(new Error('NEW-FAIL-TWO'));
+  await second;
+  assert.deepEqual(shown(), { opening: false, busy: false, toasts: ['NEW-FAIL-TWO'], started: [] }, 'the latest open reports its own failure');
+});
+
+test('B-019: the latest new-tab open always frees New, also after the user picked another tab meanwhile', async () => {
+  const one = await newTabHarness();
+  const failing = one.open();
+  one.held[0]!.reject(new Error('FAIL'));
+  await failing;
+  assert.deepEqual(one.shown(), { opening: false, busy: false, toasts: ['FAIL'], started: [] }, 'a single failing open: toast, overlay gone, New free');
+
+  const left = await newTabHarness();
+  const late = left.open('https://one.example/');
+  left.ui.gen += 1; // the user picked an existing tab while the open was pending
+  left.held[0]!.reject(new Error('FAIL-AFTER-LEAVING'));
+  await late;
+  assert.deepEqual(left.shown(), { opening: false, busy: false, toasts: [], started: [] }, 'nothing to say about an open the user left; New is not stuck');
+
+  const made = await newTabHarness();
+  const created = made.open('https://one.example/');
+  made.ui.gen += 1;
+  made.held[0]!.resolve(newTab('one'));
+  await created;
+  assert.equal(made.shown().busy, false, 'New is not stuck when the tab opens after the user left');
+  assert.deepEqual(made.shown().started, [], 'and the stream stays on the tab the user picked');
+});

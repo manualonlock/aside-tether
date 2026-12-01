@@ -1,4 +1,5 @@
 import type { AgentSessionSummary, TabInfo } from '@aside-tether/protocol';
+import type { Ask } from './view.ts';
 
 /**
  * Pure tab-sheet logic (no preact, no DOM, type-only imports: `node --test` runs it).
@@ -46,4 +47,41 @@ export function agentTab(sessions: AgentSessionSummary[], running: ReadonlySet<s
 export function newTabTarget(raw: string): string | null {
   const target = raw.trim();
   return target ? target : null;
+}
+
+/**
+ * `tabs.create` for the new-tab open numbered `mine` ("+ New", a bookmark), then `ui.start` for
+ * the tab it made (not when the user chose something else meanwhile: the tab stays in the list).
+ * Bookmark rows stay tappable while an open is pending, so two can be on their way. `opens` holds
+ * the number of the latest one (null = none): only that one owns "Opening tab…", the sheet's busy
+ * New and the toast, and the failure or end of an older one changes nothing.
+ * `ui.failed`: take "Opening tab…" away; the error to show, or null when the user chose another
+ * tab meanwhile (as for a late `view.start`). `ui.done`: the sheet's New is free again; the latest
+ * open always gets there, whatever was chosen since.
+ */
+export async function openTab(
+  ask: Ask,
+  opens: { current: number | null },
+  gen: () => number,
+  mine: number,
+  url: string | undefined,
+  ui: { start(tab: TabInfo): unknown; failed(error: Error | null): void; done(): void },
+): Promise<void> {
+  opens.current = mine;
+  try {
+    let tab: TabInfo;
+    try {
+      tab = await ask('tabs.create', url ? { url } : {});
+    } catch (e) {
+      if (opens.current === mine) ui.failed(gen() === mine ? (e as Error) : null);
+      return;
+    }
+    if (gen() !== mine) return;
+    await ui.start(tab);
+  } finally {
+    if (opens.current === mine) {
+      opens.current = null;
+      ui.done();
+    }
+  }
 }
