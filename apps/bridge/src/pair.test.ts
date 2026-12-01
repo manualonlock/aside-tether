@@ -298,10 +298,44 @@ test('pair --port=N passes N to the Tailscale lookup and names it in every port 
     write: (line) => out.push(line),
     warn: (line) => err.push(line),
   });
-  // The serve entry for 8787 is not this bridge's: no `serve` link to another bridge.
+  // The serve entry for 8787 on :443 is not this bridge's: neither a link to it (the bare tailnet name)
+  // nor the bare `serve --bg N` that would replace it (B-071). The link and the command use HTTPS port N.
   assert.equal(result.via, 'tailnet');
-  assert.match(out.join('\n'), new RegExp(`no \`tailscale serve\` entry proxies to port ${bridge.port}\\. Run once: tailscale serve --bg ${bridge.port}$`, 'm'));
+  assert.equal(result.url, `https://laptop.tail.ts.net:${bridge.port}/#token=pair-token`);
+  assert.match(out.join('\n'), new RegExp(`no \`tailscale serve\` entry proxies to port ${bridge.port}\\. Run once: tailscale serve --bg --https=${bridge.port} http://127\\.0\\.0\\.1:${bridge.port}$`, 'm'));
+  assert.doesNotMatch(out.join('\n'), new RegExp(`tailscale serve --bg ${bridge.port}\\b`));
+  assert.doesNotMatch(out.join('\n'), /https:\/\/laptop\.tail\.ts\.net\/#token=/);
   assert.match(err.join('\n'), new RegExp(`the bridge on 127\\.0\\.0\\.1:${bridge.port} rejects this token`));
+});
+
+test('pair gives the local link and the reason when no HTTPS port can be named for the bridge (B-071)', { timeout: 10_000 }, async (t) => {
+  const bridge = await fakeBridge(t, status(404));
+  const home = makeHome(t);
+  const entry = (proxy: string) => ({ Handlers: { '/': { Proxy: proxy } } });
+  for (const [serveStatus, reason] of [
+    [() => JSON.stringify({ Web: { 'laptop.tail.ts.net:443': entry('http://127.0.0.1:8787'), [`laptop.tail.ts.net:${bridge.port}`]: entry('http://127.0.0.1:3000') } }),
+      new RegExp(`^warning: this link only works on the laptop itself: HTTPS ports 443 and ${bridge.port} already have other \`tailscale serve\` entries.* tailscale serve --bg --https=8443 http://127\\.0\\.0\\.1:${bridge.port}$`, 'm')],
+    [() => { throw new Error('timed out'); },
+      new RegExp(`^warning: this link only works on the laptop itself: could not read \`tailscale serve status\` \\(timed out\\).* tailscale serve --bg --https=${bridge.port} http://127\\.0\\.0\\.1:${bridge.port}$`, 'm')],
+  ] as const) {
+    const tailscale: ExecFn = async (_file, args) => {
+      if (args[0] === 'serve') return { stdout: serveStatus(), stderr: '' };
+      return { stdout: JSON.stringify({ Self: { DNSName: 'laptop.tail.ts.net.' } }), stderr: '' };
+    };
+    const out: string[] = [];
+    const result = await runPair({
+      port: bridge.port,
+      env: { TETHER_HOST: '127.0.0.1', TETHER_TOKEN: 'pair-token' },
+      ...home,
+      exec: tailscale,
+      write: (line) => out.push(line),
+      warn: () => {},
+    });
+    assert.equal(result.via, 'local');
+    assert.equal(result.url, `http://127.0.0.1:${bridge.port}/#token=pair-token`);
+    assert.match(out.join('\n'), reason);
+    assert.doesNotMatch(out.join('\n'), /Tailscale not found/);
+  }
 });
 
 test('pair --port=N for a port nothing listens on says to start the bridge with the same --port (G-013)', { timeout: 10_000 }, async (t) => {

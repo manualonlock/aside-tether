@@ -332,6 +332,86 @@ test('start --ts on a non-default port names that port in the `aside-tether pair
   assert.doesNotMatch(out, /8787/);
 });
 
+test('start --ts never replaces a foreign `tailscale serve` :443 entry (B-071)', { timeout: 40_000 }, async (t) => {
+  // Start the bridge with a stub `tailscale` (the only thing on its PATH: the real CLI is never run) whose
+  // `serve status --json` is scripted; returns the bridge log and every argument list the stub was called with.
+  const start = async (serveStatus: string[]) => {
+    const home = mkdtempSync(join(tmpdir(), 'tether-start-'));
+    t.after(() => rmSync(home, { recursive: true, force: true }));
+    // Reserve an ephemeral port number (--port=0 is rejected by the CLI), then free it for the bridge.
+    const listener = createServer();
+    listener.listen(0, '127.0.0.1');
+    await once(listener, 'listening');
+    const address = listener.address();
+    assert(address && typeof address === 'object');
+    const port = address.port;
+    listener.close();
+    await once(listener, 'close');
+
+    const binDir = join(home, 'bin');
+    const callsFile = join(home, 'tailscale-calls.log');
+    mkdirSync(binDir);
+    writeFileSync(join(binDir, 'tailscale'), [
+      '#!/bin/sh',
+      `echo "$*" >> '${callsFile}'`,
+      'if [ "$1 $2" = "status --json" ]; then echo \'{"Self":{"DNSName":"stub-host.tail0.ts.net."}}\'; exit 0; fi',
+      'if [ "$1 $2" = "serve status" ]; then',
+      ...serveStatus.map((line) => line.replaceAll('PORT', String(port)).replaceAll('HOME', home)),
+      'fi',
+      `if [ "$1 $2" = "serve --bg" ]; then : > '${home}/served'; fi`,
+      'exit 0',
+      '',
+    ].join('\n'));
+    chmodSync(join(binDir, 'tailscale'), 0o755);
+
+    const entry = fileURLToPath(new URL('./main.ts', import.meta.url));
+    const child = spawn(process.execPath, [
+      entry, `--port=${port}`, '--profile=fake', '--driver=repl', '--frames=repl', '--ts', '--no-h264',
+    ], {
+      env: {
+        PATH: binDir,
+        TETHER_HOME: home,
+        TETHER_HOST: '127.0.0.1',
+        TETHER_TOKEN: 'test-token',
+        TETHER_ASIDE_BIN: join(home, 'fake-aside'),
+        TETHER_ASIDE_HOME: home,
+        TETHER_ASIDE_USER_DATA: home,
+      },
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+    t.after(() => { child.kill('SIGKILL'); });
+    let out = '';
+    child.stdout.on('data', (d) => { out += d; });
+    child.stderr.on('data', (d) => { out += d; });
+    const exited = once(child, 'exit');
+    for (let i = 0; i < 200 && !out.includes('pair the phone once') && child.exitCode === null; i++) await sleep(50);
+    child.kill('SIGTERM');
+    await exited;
+    const calls = readFileSync(callsFile, 'utf8').trim().split('\n');
+    return { out, port, calls, changes: calls.filter((line) => line.startsWith('serve ') && !line.startsWith('serve status')) };
+  };
+  const entry = (hostPort: string, target: string) => `"${hostPort}":{"Handlers":{"/":{"Proxy":"http://127.0.0.1:${target}"}}}`;
+  const other = entry('stub-host.tail0.ts.net:443', '8787');
+
+  // :443 proxies to another bridge: this one is served on its own HTTPS port, and the link names it.
+  const taken = await start([
+    `  if [ -f 'HOME/served' ]; then echo '{"Web":{${other},${entry('stub-host.tail0.ts.net:PORT', 'PORT')}}}'; exit 0; fi`,
+    `  echo '{"TCP":{"443":{"HTTPS":true}},"Web":{${other}}}'; exit 0`,
+  ]);
+  assert.deepEqual(taken.changes, [`serve --bg --https=${taken.port} http://127.0.0.1:${taken.port}`], taken.out);
+  assert.ok(taken.out.includes(`started tailscale serve for port ${taken.port}`), taken.out);
+  assert.ok(taken.out.includes(`pair the phone once: https://stub-host.tail0.ts.net:${taken.port}/#token=test-token `), taken.out);
+  assert.doesNotMatch(taken.out, /https:\/\/stub-host\.tail0\.ts\.net\/#token=/);
+
+  // The serve status cannot be read: nothing is changed, the reason and the local link are logged.
+  const unreadable = await start(['  echo "failed to connect to local tailscaled" >&2; exit 1']);
+  assert.deepEqual(unreadable.changes, [], unreadable.out);
+  assert.match(unreadable.out, /warning: failed to start tailscale serve: could not read `tailscale serve status` \(failed to connect to local tailscaled\)/);
+  assert.ok(unreadable.out.includes(`pair the phone once: http://127.0.0.1:${unreadable.port}/#token=test-token `), unreadable.out);
+  assert.doesNotMatch(unreadable.out, /https:\/\/stub-host\.tail0\.ts\.net\/#token=/);
+  assert.doesNotMatch(unreadable.out, /Tailscale not found/);
+});
+
 test('a second bridge takes over the PID file once the first bridge is gone, so `stop` can find it (B-053)', { timeout: 40_000 }, async (t) => {
   const home = mkdtempSync(join(tmpdir(), 'tether-start-'));
   t.after(() => rmSync(home, { recursive: true, force: true }));

@@ -30,10 +30,12 @@ npm install
 cp .env.example .env          # set TETHER_ASIDE_PROFILE (see `aside host profiles`)
 npm run build                 # build the PWA into apps/client/dist
 npm start                     # bridge on 127.0.0.1:8787; prints the localhost link with token
-npm start -- --ts             # same, plus starts `tailscale serve` and prints the tailnet link
+npm start -- --ts             # same, plus starts `tailscale serve` and prints the tailnet link (see below)
 npm start -- -i               # interactive: pick profile, frames, video, Tailscale; prints the pairing QR
 npm start -- --help           # all startup flags
 ```
+
+`--ts` (and `aside-tether setup`) never replaces an existing `tailscale serve` entry. If HTTPS port 443 is free, the bridge gets `https://<machine>.<tailnet>.ts.net`. If 443 already serves something else, the bridge is served on its own port instead, `https://<machine>.<tailnet>.ts.net:<bridge port>`. If that port is taken too, or `tailscale serve status` cannot be read, nothing is changed and the bridge prints the command to run yourself. Remove an entry with `tailscale serve --https=<port> off`.
 
 ### Frame Source
 The bridge gets the tab's picture in one of two ways, chosen when it starts (a flag beats `.env`, which beats the default):

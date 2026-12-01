@@ -146,7 +146,7 @@ export async function runPair(opts: PairOptions = {}): Promise<PairOutput> {
   const write = opts.write ?? ((line: string) => console.log(line));
   const warn = opts.warn ?? ((line: string) => console.error(line));
   const cfg = loadConfig(env, { readSaved: true, stateDir: opts.stateDir, homeDir: opts.homeDir });
-  const { base, via } = await pairingBase(cfg.host, cfg.port, env, opts.exec);
+  const { base, via, expose, blocked } = await pairingBase(cfg.host, cfg.port, env, opts.exec);
   const url = pairingUrl(base, cfg.token);
   const qr = await renderQr(url);
 
@@ -154,8 +154,12 @@ export async function runPair(opts: PairOptions = {}): Promise<PairOutput> {
   write(`Scan with the phone camera, or open: ${url}\n`);
   write(`token from ${describeTokenSource(cfg.tokenSource, cfg.tokenPath, opts.homeDir)}`);
 
-  if (via === 'tailnet') write(`warning: no \`tailscale serve\` entry proxies to port ${cfg.port}. Run once: tailscale serve --bg ${cfg.port}`);
-  if (via === 'local') write('warning: Tailscale not found; this link only works on the laptop itself.');
+  if (via === 'tailnet') write(`warning: no \`tailscale serve\` entry proxies to port ${cfg.port}. Run once: ${expose}`);
+  if (via === 'local') {
+    write(blocked
+      ? `warning: this link only works on the laptop itself: ${blocked}`
+      : 'warning: Tailscale not found; this link only works on the laptop itself.');
+  }
 
   const healthUrl = `http://${cfg.host === '0.0.0.0' ? '127.0.0.1' : cfg.host}:${cfg.port}/healthz`;
   let bridgeUp = false;

@@ -626,6 +626,74 @@ test('setup: skips profile prompt when 1 profile exists, and skips brew prompt w
   assert.equal(saved?.autostart, false);
 });
 
+test('setup never replaces a foreign `tailscale serve` :443 entry (B-071)', async (t) => {
+  const entry = (target: number) => ({ Handlers: { '/': { Proxy: `http://127.0.0.1:${target}` } } });
+  const run = async (serveStatus: (served: boolean) => string) => {
+    const env = makeTempEnv(t);
+    const pkg = join(env.root, 'repo');
+    createFakePackage(pkg);
+    const ui = mockIO();
+    const serveCalls: string[][] = [];
+    let served = false;
+    const exec: ExecFn = async (file, args) => {
+      if (file === 'aside') return { stdout: JSON.stringify({ profiles: [{ profileId: 'p1', label: 'A', connected: true }] }), stderr: '' };
+      if (file === 'tailscale' && args[0] === 'status') {
+        return { stdout: JSON.stringify({ BackendState: 'Running', Self: { DNSName: 'macbook.tail1234.ts.net.' } }), stderr: '' };
+      }
+      if (file === 'tailscale' && args[0] === 'serve' && args[1] === 'status') return { stdout: serveStatus(served), stderr: '' };
+      if (file === 'tailscale' && args[0] === 'serve') {
+        serveCalls.push(args);
+        served = true;
+        return { stdout: '', stderr: '' };
+      }
+      throw new Error(`unexpected exec: ${file} ${args.join(' ')}`);
+    };
+    const code = await runSetup(
+      { command: 'setup', yes: true, autostart: false, help: false },
+      {
+        ...env,
+        packageRoot: pkg,
+        env: { PATH: `${env.localBinDir}:/usr/bin` },
+        nodePath: '/opt/homebrew/bin/node',
+        platform: 'darwin',
+        uid: 501,
+        io: ui.io,
+        exec,
+        preflight: { nodeVersion: '24.10.1', exec, ffmpegHasH264: () => false, hasBrew: async () => true },
+        waitForBridge: async () => false,
+        renderQr: async () => '[QR]',
+      },
+    );
+    assert.equal(code, 0);
+    assert.equal(readSavedConfig({ stateDir: env.stateDir })?.tailscale, true);
+    return { out: ui.text(), serveCalls };
+  };
+
+  // :443 serves another app (port 3000): the bridge gets HTTPS port 8787, and the link names it.
+  const taken = await run((served) => JSON.stringify({
+    TCP: { '443': { HTTPS: true } },
+    Web: {
+      'macbook.tail1234.ts.net:443': entry(3000),
+      ...(served ? { 'macbook.tail1234.ts.net:8787': entry(8787) } : {}),
+    },
+  }));
+  assert.deepEqual(taken.serveCalls, [['serve', '--bg', '--https=8787', 'http://127.0.0.1:8787']]);
+  assert.match(taken.out, /URL: https:\/\/macbook\.tail1234\.ts\.net:8787\/#token=••••••/);
+  assert.doesNotMatch(taken.out, /tailscale serve could not start/);
+
+  // :443 free: the bare command and the bare name, as before.
+  const free = await run((served) => JSON.stringify(served ? { Web: { 'macbook.tail1234.ts.net:443': entry(8787) } } : {}));
+  assert.deepEqual(free.serveCalls, [['serve', '--bg', '8787']]);
+  assert.match(free.out, /URL: https:\/\/macbook\.tail1234\.ts\.net\/#token=••••••/);
+
+  // The serve status cannot be read: nothing is changed, setup says why and prints the local link.
+  const unreadable = await run(() => { throw Object.assign(new Error('Command failed'), { stderr: 'failed to connect to local tailscaled' }); });
+  assert.deepEqual(unreadable.serveCalls, []);
+  assert.match(unreadable.out, /tailscale serve could not start: could not read `tailscale serve status` \(failed to connect to local tailscaled\)/);
+  assert.match(unreadable.out, /URL: http:\/\/127\.0\.0\.1:8787\/#token=••••••/);
+  assert.doesNotMatch(unreadable.out, /https:\/\/macbook\.tail1234\.ts\.net\/#token=/);
+});
+
 test('setup --yes runs non-interactively with zero prompts', async (t) => {
   const env = makeTempEnv(t);
   const pkg = join(env.root, 'repo');
