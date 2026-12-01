@@ -25,7 +25,7 @@ import {
   stopLaunchdAgent,
   uninstallLaunchdAgent,
 } from './launchd.ts';
-import { maskPairingUrl, renderQr } from './pair.ts';
+import { maskPairingUrl, probeBridgeToken, renderQr, tokenRejectedWarning, type TokenProbe } from './pair.ts';
 import { ensureTailscaleServe, pairingBase, pairingUrl, type ExecFn } from './pairing.ts';
 import { checkAside, checkTailscale, runPreflight, type PreflightDeps, type PreflightResult } from './preflight.ts';
 import { createTerminalPromptIO, PromptPrinter, type PromptIO } from './prompt-ui.ts';
@@ -36,8 +36,10 @@ import {
   removePidFile,
   resolveOrCreateToken,
   resolveStateDir,
+  writePidFile,
   writeSavedConfig,
   type SavedConfig,
+  type StateDirOptions,
 } from './saved-config.ts';
 
 const defaultExec: ExecFn = promisify(execFile);
@@ -60,6 +62,8 @@ export interface CommandDeps {
   installFfmpeg?: () => Promise<boolean>;
   /** Override waiting for bridge /healthz (tests). */
   waitForBridge?: (url: string, timeoutMs: number) => Promise<boolean>;
+  /** Override asking the bridge whether it accepts the pairing token (tests). */
+  probeToken?: (origin: string, token: string) => Promise<TokenProbe>;
   /** Override QR rendering (tests). */
   renderQr?: (url: string) => Promise<string>;
   /** Override `installStableApp` (tests). */
@@ -130,6 +134,39 @@ async function verifyBridgePid(pid: number, pidFile: string, exec: ExecFn): Prom
   }
   if (etime === null) return 'unknown';
   return now - etime * 1000 <= mtimeMs + PID_START_SLACK_MS ? 'owned' : 'stale';
+}
+
+export interface PidClaim {
+  file: string;
+  /** The live bridge that keeps the PID file; null when this process wrote it. */
+  ownerPid: number | null;
+}
+
+/**
+ * Write a starting bridge's PID file, unless the file names another live bridge of the same state dir.
+ * That first bridge stays the one `aside-tether stop` stops: a second bridge (another port) must not take
+ * the file over, and then delete it when it exits. A dead, recycled or unverifiable PID is overwritten.
+ */
+export async function claimPidFile(
+  pid: number,
+  opts: StateDirOptions = {},
+  deps: Pick<CommandDeps, 'exec' | 'killPid'> = {},
+): Promise<PidClaim> {
+  const file = pidFilePath(opts);
+  const owner = readPidFile(opts);
+  if (owner !== null && owner !== pid) {
+    const killFn = deps.killPid ?? ((p: number, sig?: NodeJS.Signals | 0) => process.kill(p, sig));
+    let alive = true;
+    try {
+      killFn(owner, 0);
+    } catch {
+      // ESRCH: gone. EPERM: another user's process, so not this user's bridge.
+      alive = false;
+    }
+    if (alive && (await verifyBridgePid(owner, file, deps.exec ?? defaultExec)) === 'owned') return { file, ownerPid: owner };
+  }
+  writePidFile(pid, opts);
+  return { file, ownerPid: null };
 }
 
 function displayPath(p: string, homeDir: string): string {
@@ -366,7 +403,7 @@ export async function runSetup(cmd: SetupCommand, deps: CommandDeps = {}): Promi
     host,
   };
   writeSavedConfig(saved, { env: ctx.env, homeDir: ctx.homeDir, stateDir: ctx.stateDir });
-  const { token } = resolveOrCreateToken(ctx.env.TETHER_TOKEN, { env: ctx.env, homeDir: ctx.homeDir, stateDir: ctx.stateDir });
+  const { token, tokenSource, tokenPath } = resolveOrCreateToken(ctx.env.TETHER_TOKEN, { env: ctx.env, homeDir: ctx.homeDir, stateDir: ctx.stateDir });
   ctx.ui.ok(`Saved config & token to ${displayPath(ctx.stateDir, ctx.homeDir)}/`);
 
   if (tailscale) {
@@ -413,6 +450,20 @@ export async function runSetup(cmd: SetupCommand, deps: CommandDeps = {}): Promi
 
   if (bridgeUp) {
     ctx.ui.ok(`Bridge is up on ${base}/`);
+    // An injected health wait stands in for the bridge: there is then no real bridge to ask.
+    const probe = deps.probeToken ?? (deps.waitForBridge ? null : probeBridgeToken);
+    const rejected = probe
+      ? await tokenRejectedWarning({
+          host,
+          port,
+          token,
+          tokenSource,
+          tokenPath,
+          homeDir: ctx.homeDir,
+          allowlist: (ctx.env.TETHER_TAILSCALE_USERS ?? '').split(',').some((s) => s.trim()),
+        }, probe)
+      : null;
+    if (rejected) ctx.ui.warn(rejected);
   } else if (autostart) {
     ctx.ui.warn(`Bridge did not respond on ${healthUrl} yet. Check ${displayPath(join(ctx.stateDir, 'logs', 'bridge.err.log'), ctx.homeDir)}`);
   } else {

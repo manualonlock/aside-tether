@@ -5,11 +5,16 @@
  *   --copy   also copy the link to the clipboard (macOS pbcopy)
  */
 import { execFileSync } from 'node:child_process';
+import { randomBytes } from 'node:crypto';
 import { realpathSync } from 'node:fs';
+import { homedir } from 'node:os';
 import { fileURLToPath } from 'node:url';
 import QRCode from 'qrcode';
 import { loadConfig } from './config.ts';
-import { pairingBase, pairingUrl, type ExecFn } from './pairing.ts';
+import { localOrigin, pairingBase, pairingUrl, type ExecFn } from './pairing.ts';
+
+/** What the running bridge says about a token: it takes it, it refuses it, or it could not be asked. */
+export type TokenProbe = 'accepted' | 'rejected' | 'unknown';
 
 export interface PairOptions {
   copy?: boolean;
@@ -18,7 +23,11 @@ export interface PairOptions {
   homeDir?: string;
   exec?: ExecFn;
   write?: (line: string) => void;
+  /** Where the token warning goes (default: stderr). */
+  warn?: (line: string) => void;
   checkHealth?: (url: string) => Promise<boolean>;
+  /** Override asking the bridge whether it accepts the token (tests). */
+  probeToken?: (origin: string, token: string) => Promise<TokenProbe>;
 }
 
 export interface PairOutput {
@@ -28,6 +37,8 @@ export interface PairOutput {
   base: string;
   via: 'env' | 'serve' | 'tailnet' | 'local';
   bridgeUp: boolean;
+  /** The running bridge answered that it does not accept the token of this link. */
+  tokenRejected: boolean;
 }
 
 export function maskPairingUrl(url: string): string {
@@ -58,9 +69,76 @@ export async function renderQr(url: string): Promise<string> {
   return lines.join('\n');
 }
 
+/**
+ * Does the bridge on `origin` accept `token`? Asks for a screenshot that does not exist, with the token
+ * as Bearer: 401 = token refused, 404 = token accepted and nothing found (http.ts serveScreenshot).
+ * Plain HTTP on purpose: a WebSocket `hello` would open a session on the bridge. Any other answer, a
+ * timeout or a network error is 'unknown'.
+ */
+export async function probeBridgeToken(origin: string, token: string, timeoutMs = 2000): Promise<TokenProbe> {
+  // HTTP strips whitespace around a header value, so such a token cannot be checked this way.
+  if (token !== token.trim()) return 'unknown';
+  const id = randomBytes(8).toString('hex');
+  const head = (path: string, headers: Record<string, string> = {}): Promise<Response> =>
+    fetch(`${origin}${path}`, { method: 'HEAD', headers, redirect: 'manual', signal: AbortSignal.timeout(timeoutMs) });
+  try {
+    const shot = await head(`/screenshots/${id}`, { Authorization: `Bearer ${token}` });
+    if (shot.status === 404) return 'accepted';
+    if (shot.status !== 401) return 'unknown';
+    // A bridge with a Tailscale user allowlist also answers 401, whatever the token, to a request that
+    // carries no tailnet identity. `/res/` takes no token: it answers such a request 403, else 404.
+    const open = await head(`/res/${id}/${id}`);
+    return open.status === 404 ? 'rejected' : 'unknown';
+  } catch {
+    return 'unknown';
+  }
+}
+
+/** Where a command took the pairing token from, for its own output. */
+export function describeTokenSource(
+  tokenSource: 'env' | 'file' | 'generated',
+  tokenPath: string,
+  homeDir: string = homedir(),
+): string {
+  if (tokenSource === 'env') return "TETHER_TOKEN in this command's environment";
+  return tokenPath.startsWith(homeDir + '/') ? `~${tokenPath.slice(homeDir.length)}` : tokenPath;
+}
+
+export interface TokenCheck {
+  host: string;
+  port: number;
+  token: string;
+  tokenSource: 'env' | 'file' | 'generated';
+  tokenPath: string;
+  homeDir?: string;
+  /** This command has a Tailscale user allowlist configured: a local request cannot check the token. */
+  allowlist: boolean;
+}
+
+/**
+ * The warning to print with a pairing link whose token the running bridge refuses (the bridge and this
+ * command resolved different tokens); null when the bridge accepts the token or cannot tell.
+ */
+export async function tokenRejectedWarning(
+  check: TokenCheck,
+  probe: (origin: string, token: string) => Promise<TokenProbe> = probeBridgeToken,
+): Promise<string | null> {
+  if (check.allowlist) return null;
+  if ((await probe(localOrigin(check.host, check.port), check.token)) !== 'rejected') return null;
+  const from = describeTokenSource(check.tokenSource, check.tokenPath, check.homeDir);
+  return [
+    `the bridge on ${check.host}:${check.port} rejects this token (from ${from}): the phone cannot pair with this link.`,
+    'The bridge was started with a different token (e.g. TETHER_TOKEN in its environment).',
+    check.tokenSource === 'env'
+      ? "Run `aside-tether pair` with the bridge's TETHER_TOKEN (without TETHER_TOKEN if the bridge has none), or restart the bridge with this TETHER_TOKEN."
+      : 'Run `aside-tether pair` with the same TETHER_TOKEN as the bridge, or restart the bridge without TETHER_TOKEN.',
+  ].join('\n');
+}
+
 export async function runPair(opts: PairOptions = {}): Promise<PairOutput> {
   const env = opts.env ?? process.env;
   const write = opts.write ?? ((line: string) => console.log(line));
+  const warn = opts.warn ?? ((line: string) => console.error(line));
   const cfg = loadConfig(env, { readSaved: true, stateDir: opts.stateDir, homeDir: opts.homeDir });
   const { base, via } = await pairingBase(cfg.host, cfg.port, env, opts.exec);
   const url = pairingUrl(base, cfg.token);
@@ -68,7 +146,7 @@ export async function runPair(opts: PairOptions = {}): Promise<PairOutput> {
 
   write(qr);
   write(`Scan with the phone camera, or open: ${url}\n`);
-  write(`token from ${cfg.tokenSource === 'env' ? 'TETHER_TOKEN in .env' : '~/.aside-tether/token'}`);
+  write(`token from ${describeTokenSource(cfg.tokenSource, cfg.tokenPath, opts.homeDir)}`);
 
   if (via === 'tailnet') write(`warning: no \`tailscale serve\` entry proxies to port ${cfg.port}. Run once: tailscale serve --bg ${cfg.port}`);
   if (via === 'local') write('warning: Tailscale not found; this link only works on the laptop itself.');
@@ -85,8 +163,27 @@ export async function runPair(opts: PairOptions = {}): Promise<PairOutput> {
       bridgeUp = false;
     }
   }
+  let tokenRejected = false;
   if (!bridgeUp) {
     write(`warning: the bridge is not running on ${cfg.host}:${cfg.port}. Start it with: aside-tether start`);
+  } else {
+    // An injected health check stands in for the bridge: there is then no real bridge to ask.
+    const probe = opts.probeToken ?? (opts.checkHealth ? null : probeBridgeToken);
+    const rejected = probe
+      ? await tokenRejectedWarning({
+          host: cfg.host,
+          port: cfg.port,
+          token: cfg.token,
+          tokenSource: cfg.tokenSource,
+          tokenPath: cfg.tokenPath,
+          homeDir: opts.homeDir,
+          allowlist: cfg.allowedTailscaleUsers.length > 0,
+        }, probe)
+      : null;
+    if (rejected) {
+      tokenRejected = true;
+      warn(`warning: ${rejected}`);
+    }
   }
 
   if (opts.copy) {
@@ -98,7 +195,7 @@ export async function runPair(opts: PairOptions = {}): Promise<PairOutput> {
     }
   }
 
-  return { qr, url, maskedUrl: maskPairingUrl(url), base, via, bridgeUp };
+  return { qr, url, maskedUrl: maskPairingUrl(url), base, via, bridgeUp, tokenRejected };
 }
 
 function isDirectEntry(metaUrl: string): boolean {

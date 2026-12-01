@@ -18,6 +18,8 @@ export interface Config {
   port: number;
   token: string;
   tokenSource: 'env' | 'file' | 'generated';
+  /** The token file: read ('file'), just written ('generated'), or unused while TETHER_TOKEN is set ('env'). */
+  tokenPath: string;
   allowedTailscaleUsers: string[];
   driver: DriverChoice;
   cdpUrl: string;
@@ -94,7 +96,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env, opts: LoadConfi
   const saved = opts.savedConfig !== undefined ? opts.savedConfig : opts.readSaved ? readSavedConfig(stateOpts) : null;
   const effectiveEnv = saved ? mergeEnvWithSaved(saved, env) : env;
 
-  const { token, tokenSource } = resolveOrCreateToken(effectiveEnv.TETHER_TOKEN, stateOpts);
+  const { token, tokenSource, tokenPath } = resolveOrCreateToken(effectiveEnv.TETHER_TOKEN, stateOpts);
   // repl by default: Aside serves no /json/version, and `auto` would drive any Chromium on TETHER_CDP_URL.
   const driver = (effectiveEnv.TETHER_DRIVER || 'repl') as DriverChoice;
   if (!['auto', 'cdp', 'repl'].includes(driver)) throw new Error(`TETHER_DRIVER must be auto|cdp|repl, got ${driver}`);
@@ -111,6 +113,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env, opts: LoadConfi
     port: int(effectiveEnv.TETHER_PORT, 8787),
     token,
     tokenSource,
+    tokenPath,
     allowedTailscaleUsers: list(effectiveEnv.TETHER_TAILSCALE_USERS),
     driver,
     cdpUrl: effectiveEnv.TETHER_CDP_URL || 'http://127.0.0.1:9222',

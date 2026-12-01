@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test, type TestContext } from 'node:test';
 import { parseCommand } from './cli.ts';
-import { runConfig, runSetup, runStop, runUninstall, runUpdate, type CommandDeps } from './commands.ts';
+import { claimPidFile, runConfig, runSetup, runStop, runUninstall, runUpdate, type CommandDeps } from './commands.ts';
 import { loadConfig, resolveClientDist } from './config.ts';
 import {
   installStableApp,
@@ -668,6 +668,66 @@ test('setup --yes runs non-interactively with zero prompts', async (t) => {
   assert.equal(saved?.autostart, true);
 });
 
+/** `setup --yes` on a fake package with a bridge that answers /healthz; `probeToken` decides what the bridge says about the token. */
+async function runSetupWithProbe(t: TestContext, probe: 'accepted' | 'rejected' | 'unknown', extra: Partial<CommandDeps> = {}) {
+  const env = makeTempEnv(t);
+  const pkg = join(env.root, 'repo');
+  createFakePackage(pkg);
+  const ui = mockIO();
+  const exec: ExecFn = async (file) => {
+    if (file === 'aside') return { stdout: JSON.stringify({ profiles: [{ profileId: 'p1', label: 'A', connected: true }] }), stderr: '' };
+    if (file === 'launchctl') return { stdout: '', stderr: '' };
+    throw new Error('not available');
+  };
+  const probes: Array<[string, string]> = [];
+  const code = await runSetup(
+    { command: 'setup', yes: true, help: false },
+    {
+      ...env,
+      packageRoot: pkg,
+      env: { PATH: `${env.localBinDir}:/usr/bin`, TETHER_TOKEN: 'setup-token' },
+      nodePath: '/opt/homebrew/bin/node',
+      platform: 'darwin',
+      uid: 501,
+      io: ui.io,
+      exec,
+      preflight: { nodeVersion: '24.10.1', exec, ffmpegHasH264: () => true, hasBrew: async () => false },
+      waitForBridge: async () => true,
+      probeToken: async (origin, token) => {
+        probes.push([origin, token]);
+        return probe;
+      },
+      renderQr: async () => '[QR]',
+      ...extra,
+    },
+  );
+  return { code, out: ui.text(), probes };
+}
+
+test('setup warns when the running bridge rejects the token of the QR it prints', async (t) => {
+  const { code, out, probes } = await runSetupWithProbe(t, 'rejected');
+
+  assert.equal(code, 0);
+  assert.deepEqual(probes, [['http://127.0.0.1:8787', 'setup-token']]);
+  assert.match(out, /the bridge on 127\.0\.0\.1:8787 rejects this token \(from TETHER_TOKEN in this command's environment\)/);
+  assert.match(out, /started with a different token/);
+  assert.match(out, /\[QR\]/);
+});
+
+test('setup prints no token warning when the bridge accepts the token, cannot tell, or is not up', async (t) => {
+  for (const probe of ['accepted', 'unknown'] as const) {
+    const { code, out, probes } = await runSetupWithProbe(t, probe);
+    assert.equal(code, 0);
+    assert.equal(probes.length, 1);
+    assert.doesNotMatch(out, /rejects this token/, probe);
+  }
+
+  const down = await runSetupWithProbe(t, 'rejected', { waitForBridge: async () => false });
+  assert.equal(down.code, 0);
+  assert.deepEqual(down.probes, []);
+  assert.doesNotMatch(down.out, /rejects this token/);
+});
+
 test('config, update, and uninstall lifecycle preserves config on update and cleans everything on uninstall', async (t) => {
   const env = makeTempEnv(t);
   const appDir = join(env.stateDir, 'app');
@@ -1039,6 +1099,70 @@ test('stop treats EPERM from the liveness probe as a stale PID file (another use
   assert.match(ui.text(), /Aside Tether is not running/);
   assert.equal(existsSync(file), false);
   assert.equal(code, 0);
+});
+
+test('claimPidFile keeps the PID file of another live bridge of the same state dir', async (t) => {
+  const env = makeTempEnv(t);
+  // PID 424242 has been running for ten minutes and the file was written just now: it is the writer.
+  const file = writePidFile(424242, { stateDir: env.stateDir });
+  const { exec, psCalls } = makeLifecycleExec(() => '   10:00\n');
+  const kill = makeKillPid();
+
+  const claim = await claimPidFile(515151, { stateDir: env.stateDir }, { exec, killPid: kill.killPid });
+
+  assert.deepEqual(claim, { file, ownerPid: 424242 });
+  assert.equal(readFileSync(file, 'utf8'), '424242\n');
+  assert.deepEqual(psCalls, [['-o', 'etime=', '-p', '424242']]);
+  assert.deepEqual(kill.signals, [[424242, 0]]);
+});
+
+test('claimPidFile overwrites a stale, dead or unverifiable PID file', async (t) => {
+  // Stale: the process holding the PID started ten minutes after the file was written (recycled PID).
+  const stale = makeTempEnv(t);
+  const staleFile = writePidFile(424242, { stateDir: stale.stateDir });
+  const past = new Date(Date.now() - 600_000);
+  utimesSync(staleFile, past, past);
+  const staleExec = makeLifecycleExec(() => '   00:05\n');
+  assert.deepEqual(
+    await claimPidFile(515151, { stateDir: stale.stateDir }, { exec: staleExec.exec, killPid: makeKillPid().killPid }),
+    { file: staleFile, ownerPid: null },
+  );
+  assert.equal(readFileSync(staleFile, 'utf8'), '515151\n');
+
+  // Dead (ESRCH) or another user's process (EPERM): no `ps` needed.
+  for (const code of ['ESRCH', 'EPERM']) {
+    const dead = makeTempEnv(t);
+    const deadFile = writePidFile(424242, { stateDir: dead.stateDir });
+    const deadExec = makeLifecycleExec();
+    const claim = await claimPidFile(515151, { stateDir: dead.stateDir }, { exec: deadExec.exec, killPid: makeKillPid(() => errnoError(code)).killPid });
+    assert.equal(claim.ownerPid, null, code);
+    assert.equal(readFileSync(deadFile, 'utf8'), '515151\n', code);
+    assert.deepEqual(deadExec.psCalls, [], code);
+  }
+
+  // Unverifiable: `ps` gives nothing usable, so nothing shows the PID is a bridge. Overwrite, as before.
+  const unknown = makeTempEnv(t);
+  const unknownFile = writePidFile(424242, { stateDir: unknown.stateDir });
+  const unknownExec = makeLifecycleExec(() => '');
+  const claim = await claimPidFile(515151, { stateDir: unknown.stateDir }, { exec: unknownExec.exec, killPid: makeKillPid().killPid });
+  assert.equal(claim.ownerPid, null);
+  assert.equal(readFileSync(unknownFile, 'utf8'), '515151\n');
+});
+
+test('claimPidFile writes the PID file when there is none or it already names this process', async (t) => {
+  const env = makeTempEnv(t);
+  const { exec, psCalls } = makeLifecycleExec();
+  const kill = makeKillPid();
+  const file = pidFilePath({ stateDir: env.stateDir });
+
+  assert.deepEqual(await claimPidFile(515151, { stateDir: env.stateDir }, { exec, killPid: kill.killPid }), { file, ownerPid: null });
+  assert.equal(readFileSync(file, 'utf8'), '515151\n');
+  assert.equal(statSync(file).mode & 0o777, 0o600);
+
+  assert.deepEqual(await claimPidFile(515151, { stateDir: env.stateDir }, { exec, killPid: kill.killPid }), { file, ownerPid: null });
+  assert.equal(readFileSync(file, 'utf8'), '515151\n');
+  assert.deepEqual(psCalls, []);
+  assert.deepEqual(kill.signals, []);
 });
 
 test('stop with a non-default state dir and no plist calls no launchctl', async (t) => {

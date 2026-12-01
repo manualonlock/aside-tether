@@ -1,11 +1,12 @@
 import { realpathSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { CliError, describeVideo, parseCli, USAGE, type Cli } from './cli.ts';
+import { claimPidFile } from './commands.ts';
 import { loadConfig } from './config.ts';
 import { runLaunchWizard } from './launch.ts';
 import { renderQr } from './pair.ts';
 import { ensureTailscaleServe, localOrigin, pairingBase, pairingUrl } from './pairing.ts';
-import { readSavedConfig, removePidFile, writePidFile } from './saved-config.ts';
+import { readSavedConfig, removePidFile } from './saved-config.ts';
 import { createBridgeServer } from './server/http.ts';
 import { Hub } from './server/hub.ts';
 
@@ -33,7 +34,10 @@ export function startBridge(cli: Cli, env: NodeJS.ProcessEnv = process.env, log:
   server.listen(cfg.port, cfg.host, async () => {
     server.off('error', onListenError);
     try {
-      writePidFile(process.pid, { env });
+      const claim = await claimPidFile(process.pid, { env });
+      if (claim.ownerPid !== null) {
+        log(`another bridge (pid ${claim.ownerPid}) already owns ${claim.file}; \`aside-tether stop\` will not stop this one (port ${cfg.port})`);
+      }
     } catch {
       // Non-fatal: bridge can still run without a PID file.
     }

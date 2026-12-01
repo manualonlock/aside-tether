@@ -1,0 +1,227 @@
+import assert from 'node:assert/strict';
+import { once } from 'node:events';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { test, type TestContext } from 'node:test';
+import { probeBridgeToken, runPair } from './pair.ts';
+import type { ExecFn } from './pairing.ts';
+import { createBridgeServer } from './server/http.ts';
+import type { Hub } from './server/hub.ts';
+
+const noTailscale: ExecFn = async () => {
+  throw new Error('tailscale not installed');
+};
+
+/** Fake bridge: `/healthz` answers ok, every other request goes to `probe`; WebSocket upgrades are counted. */
+async function fakeBridge(t: TestContext, probe: (req: IncomingMessage, res: ServerResponse) => void) {
+  const seen = { requests: [] as Array<{ method: string; url: string; authorization: string | undefined }>, upgrades: 0 };
+  const server = createServer((req, res) => {
+    seen.requests.push({ method: req.method ?? '', url: req.url ?? '', authorization: req.headers.authorization });
+    if (req.url === '/healthz') return void res.writeHead(200, { 'Content-Type': 'application/json' }).end('{"ok":true}');
+    probe(req, res);
+  });
+  server.on('upgrade', (_req, socket) => {
+    seen.upgrades++;
+    socket.destroy();
+  });
+  t.after(() => {
+    server.closeAllConnections();
+    server.close();
+  });
+  server.listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  const address = server.address();
+  assert(address && typeof address === 'object');
+  const close = (done: () => void): void => {
+    server.closeAllConnections();
+    server.close(done);
+  };
+  return { port: address.port, seen, close };
+}
+
+const status = (code: number) => (_req: IncomingMessage, res: ServerResponse) =>
+  void res.writeHead(code, { 'Content-Type': 'application/json' }).end('{}');
+
+/** A bridge that refuses the Bearer token (`/screenshots/` 401); `res` is what its token-less `/res/` route answers. */
+const refusing = (res: number) => (req: IncomingMessage, out: ServerResponse) =>
+  status(req.url?.startsWith('/screenshots/') ? 401 : res)(req, out);
+
+function makeHome(t: TestContext) {
+  const homeDir = mkdtempSync(join(tmpdir(), 'tether-pair-'));
+  t.after(() => rmSync(homeDir, { recursive: true, force: true }));
+  return { homeDir, stateDir: join(homeDir, '.aside-tether') };
+}
+
+async function pair(port: number, home: { homeDir: string; stateDir: string }, env: NodeJS.ProcessEnv = {}) {
+  const out: string[] = [];
+  const err: string[] = [];
+  const result = await runPair({
+    env: { TETHER_HOST: '127.0.0.1', TETHER_PORT: String(port), ...env },
+    ...home,
+    exec: noTailscale,
+    write: (line) => out.push(line),
+    warn: (line) => err.push(line),
+  });
+  // The first line written is the QR block: leave it out, so that a failed assertion stays readable.
+  return { result, out: out.slice(1).join('\n'), err: err.join('\n') };
+}
+
+test('pair warns when the running bridge rejects the token it is about to print (TETHER_TOKEN in pair\'s environment)', { timeout: 10_000 }, async (t) => {
+  const bridge = await fakeBridge(t, refusing(404));
+  const { result, out, err } = await pair(bridge.port, makeHome(t), { TETHER_TOKEN: 'pair-token' });
+
+  assert.equal(result.bridgeUp, true);
+  assert.equal(result.tokenRejected, true);
+  assert.match(out, /#token=pair-token/);
+  assert.match(err, new RegExp(`warning: the bridge on 127\\.0\\.0\\.1:${bridge.port} rejects this token`));
+  assert.match(err, /TETHER_TOKEN in this command's environment/);
+  assert.match(err, /started with a different token/);
+  assert.match(err, /same TETHER_TOKEN|restart the bridge/);
+  assert.doesNotMatch(out, /rejects this token/);
+
+  // The check is plain HTTP with no side effects: no WebSocket, no session. The token goes only to the
+  // authenticated route; the second request tells a refused token from a Tailscale user allowlist.
+  assert.equal(bridge.seen.upgrades, 0);
+  const probes = bridge.seen.requests.filter((r) => r.url !== '/healthz');
+  assert.equal(probes.length, 2);
+  assert.equal(probes[0]!.method, 'HEAD');
+  assert.match(probes[0]!.url, /^\/screenshots\/[0-9a-f]+$/);
+  assert.equal(probes[0]!.authorization, 'Bearer pair-token');
+  assert.match(probes[1]!.url, /^\/res\/[0-9a-f]+\/[0-9a-f]+$/);
+  assert.equal(probes[1]!.authorization, undefined);
+});
+
+test('pair warning names the token file when the token came from the state dir', { timeout: 10_000 }, async (t) => {
+  const bridge = await fakeBridge(t, refusing(404));
+  const home = makeHome(t);
+  mkdirSync(home.stateDir, { recursive: true });
+  writeFileSync(join(home.stateDir, 'token'), 'file-token\n');
+  const { out, err } = await pair(bridge.port, home);
+
+  assert.match(out, /#token=file-token/);
+  assert.match(out, /^token from ~\/\.aside-tether\/token$/m);
+  assert.match(err, /rejects this token \(from ~\/\.aside-tether\/token\)/);
+  assert.equal(bridge.seen.requests.find((r) => r.url !== '/healthz')?.authorization, 'Bearer file-token');
+});
+
+test('pair says where this run took the token from, not ".env"', { timeout: 10_000 }, async (t) => {
+  const bridge = await fakeBridge(t, status(404));
+  const fromEnv = await pair(bridge.port, makeHome(t), { TETHER_TOKEN: 'pair-token' });
+  assert.match(fromEnv.out, /^token from TETHER_TOKEN in this command's environment$/m);
+  assert.doesNotMatch(fromEnv.out, /\.env/);
+
+  // A state dir outside the home dir (TETHER_HOME) is printed as it is.
+  const home = makeHome(t);
+  const elsewhere = { homeDir: join(home.homeDir, 'home'), stateDir: join(home.homeDir, 'scratch-state') };
+  const fromFile = await pair(bridge.port, elsewhere);
+  assert.ok(fromFile.out.split('\n').includes(`token from ${join(elsewhere.stateDir, 'token')}`), fromFile.out);
+});
+
+test('pair prints no token warning when the bridge accepts the token', { timeout: 10_000 }, async (t) => {
+  const bridge = await fakeBridge(t, status(404));
+  const { result, out, err } = await pair(bridge.port, makeHome(t), { TETHER_TOKEN: 'pair-token' });
+
+  assert.equal(result.bridgeUp, true);
+  assert.equal(result.tokenRejected, false);
+  assert.equal(err, '');
+  assert.doesNotMatch(out, /rejects this token/);
+  assert.equal(bridge.seen.upgrades, 0);
+  assert.equal(bridge.seen.requests.filter((r) => r.url !== '/healthz').length, 1);
+});
+
+test('pair prints no token warning when the probe answer is neither 401 nor 404', { timeout: 10_000 }, async (t) => {
+  for (const code of [500, 200, 403]) {
+    const bridge = await fakeBridge(t, status(code));
+    const { err, out } = await pair(bridge.port, makeHome(t), { TETHER_TOKEN: 'pair-token' });
+    assert.equal(err, '', `status ${code}`);
+    assert.doesNotMatch(out, /rejects this token/, `status ${code}`);
+    assert.equal(bridge.seen.upgrades, 0);
+  }
+});
+
+test('pair does not probe the token when the bridge is down', { timeout: 10_000 }, async (t) => {
+  const bridge = await fakeBridge(t, status(401));
+  const out: string[] = [];
+  const err: string[] = [];
+  const result = await runPair({
+    env: { TETHER_HOST: '127.0.0.1', TETHER_PORT: String(bridge.port), TETHER_TOKEN: 'pair-token' },
+    ...makeHome(t),
+    exec: noTailscale,
+    checkHealth: async () => false,
+    write: (line) => out.push(line),
+    warn: (line) => err.push(line),
+  });
+
+  assert.equal(result.bridgeUp, false);
+  assert.match(out.join('\n'), /the bridge is not running/);
+  assert.equal(err.join('\n'), '');
+  assert.deepEqual(bridge.seen.requests, []);
+});
+
+test('pair prints no token warning for a bridge with a Tailscale user allowlist (401 whatever the token)', { timeout: 10_000 }, async (t) => {
+  // The bridge has the allowlist, this pair run does not know: `/res/` answers the identity-less request 403.
+  const bridge = await fakeBridge(t, refusing(403));
+  const unaware = await pair(bridge.port, makeHome(t), { TETHER_TOKEN: 'pair-token' });
+  assert.equal(unaware.result.tokenRejected, false);
+  assert.equal(unaware.err, '');
+
+  // This pair run has the allowlist configured itself: it does not ask at all.
+  const before = bridge.seen.requests.length;
+  const aware = await pair(bridge.port, makeHome(t), { TETHER_TOKEN: 'pair-token', TETHER_TAILSCALE_USERS: 'me@example.com' });
+  assert.equal(aware.result.bridgeUp, true);
+  assert.equal(aware.err, '');
+  assert.deepEqual(bridge.seen.requests.slice(before).map((r) => r.url), ['/healthz']);
+});
+
+test('probeBridgeToken: a bridge that does not answer in time, or is gone, is unknown', { timeout: 10_000 }, async (t) => {
+  const hanging = await fakeBridge(t, () => { /* never answers */ });
+  const started = Date.now();
+  assert.equal(await probeBridgeToken(`http://127.0.0.1:${hanging.port}`, 'pair-token', 200), 'unknown');
+  assert.ok(Date.now() - started < 2000);
+
+  const gone = await fakeBridge(t, status(401));
+  const closed = new Promise<void>((resolve) => gone.close(resolve));
+  await closed;
+  assert.equal(await probeBridgeToken(`http://127.0.0.1:${gone.port}`, 'pair-token', 200), 'unknown');
+});
+
+test('probeBridgeToken: 404 accepted, 401 rejected, and a token HTTP cannot carry unchanged is not judged', { timeout: 10_000 }, async (t) => {
+  const accepting = await fakeBridge(t, status(404));
+  const refusingBridge = await fakeBridge(t, refusing(404));
+  assert.equal(await probeBridgeToken(`http://127.0.0.1:${accepting.port}`, 'pair-token'), 'accepted');
+  assert.equal(await probeBridgeToken(`http://127.0.0.1:${refusingBridge.port}`, 'pair-token'), 'rejected');
+
+  const before = refusingBridge.seen.requests.length;
+  assert.equal(await probeBridgeToken(`http://127.0.0.1:${refusingBridge.port}`, 'pair-token '), 'unknown');
+  assert.equal(await probeBridgeToken(`http://127.0.0.1:${refusingBridge.port}`, 'tok\nen'), 'unknown');
+  assert.equal(refusingBridge.seen.requests.length, before);
+});
+
+test('probeBridgeToken against the real bridge HTTP server: accepted, rejected, unknown behind an allowlist', { timeout: 10_000 }, async (t) => {
+  // No hub beyond its config: the probe must not reach anything that keeps state (a WebSocket would call hub.add).
+  const serve = async (allowedTailscaleUsers: string[]) => {
+    const logs: string[] = [];
+    const server = createBridgeServer({ cfg: { clientDist: '.', token: 'bridge-token', allowedTailscaleUsers } } as unknown as Hub, (m) => logs.push(m));
+    t.after(() => {
+      server.closeAllConnections();
+      server.close();
+    });
+    server.listen(0, '127.0.0.1');
+    await once(server, 'listening');
+    const address = server.address();
+    assert(address && typeof address === 'object');
+    return { origin: `http://127.0.0.1:${address.port}`, logs };
+  };
+
+  const open = await serve([]);
+  assert.equal(await probeBridgeToken(open.origin, 'bridge-token'), 'accepted');
+  assert.equal(await probeBridgeToken(open.origin, 'other-token'), 'rejected');
+  assert.deepEqual(open.logs, []);
+
+  const allowlisted = await serve(['me@example.com']);
+  assert.equal(await probeBridgeToken(allowlisted.origin, 'bridge-token'), 'unknown');
+  assert.equal(await probeBridgeToken(allowlisted.origin, 'other-token'), 'unknown');
+  assert.deepEqual(allowlisted.logs, []);
+});
