@@ -12,6 +12,9 @@ import { Hub } from './server/hub.ts';
 
 const defaultLog = (m: string) => console.log(`[aside-tether ${new Date().toISOString().slice(11, 19)}] ${m}`);
 
+/** How often a bridge that found another live owner of the PID file tries to claim the file again. */
+const PID_RECLAIM_MS = 5000;
+
 export function startBridge(cli: Cli, env: NodeJS.ProcessEnv = process.env, log: (m: string) => void = defaultLog): void {
   if (cli.help) {
     console.log(USAGE);
@@ -37,6 +40,25 @@ export function startBridge(cli: Cli, env: NodeJS.ProcessEnv = process.env, log:
       const claim = await claimPidFile(process.pid, { env });
       if (claim.ownerPid !== null) {
         log(`another bridge (pid ${claim.ownerPid}) already owns ${claim.file}; \`aside-tether stop\` will not stop this one (port ${cfg.port})`);
+        // That bridge may exit first and leave this one running with no PID file: keep trying to claim
+        // it, so that `aside-tether stop` finds this bridge once the owner is gone.
+        let claiming = false;
+        const reclaim = setInterval(async () => {
+          if (claiming) return;
+          claiming = true;
+          try {
+            const again = await claimPidFile(process.pid, { env });
+            if (again.ownerPid === null) {
+              clearInterval(reclaim);
+              log(`took over ${again.file}: \`aside-tether stop\` now stops this bridge (port ${cfg.port})`);
+            }
+          } catch {
+            // Non-fatal: try again on the next tick.
+          } finally {
+            claiming = false;
+          }
+        }, PID_RECLAIM_MS);
+        reclaim.unref();
       }
     } catch {
       // Non-fatal: bridge can still run without a PID file.
