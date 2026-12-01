@@ -45,6 +45,10 @@ type Pending = { resolve: (v: unknown) => void; reject: (e: Error) => void; time
 
 const PING_EVERY_MS = 10_000;
 const DEAD_AFTER_MS = 25_000;
+/** A new socket gets this long to be welcomed; a dead path can accept a connection and never answer it. */
+const CONNECT_TIMEOUT_MS = 10_000;
+/** On `online` / foreground, a socket that has been CONNECTING for longer than this is taken for dead. */
+const CONNECT_GRACE_MS = 3_000;
 const REQUEST_TIMEOUT_MS = 60_000;
 
 /**
@@ -77,6 +81,8 @@ export class BridgeConnection {
   private retry = 0;
   private retryTimer: number | undefined;
   private pingTimer: number | undefined;
+  private connectTimer: number | undefined;
+  private openedAt = 0;
   private lastSeen = 0;
   private stopped = false;
   private media = new Map<string, Promise<string>>();
@@ -177,7 +183,17 @@ export class BridgeConnection {
     const ws = new WebSocket(this.url);
     ws.binaryType = 'arraybuffer';
     this.ws = ws;
-    this.lastSeen = performance.now();
+    this.lastSeen = this.openedAt = performance.now();
+    // The heartbeat starts only at `welcome`: without this an attempt made into a dead path hangs
+    // in CONNECTING with no close event and no further retry.
+    clearTimeout(this.connectTimer);
+    this.connectTimer = window.setTimeout(() => {
+      if (this.ws !== ws) return;
+      this.detach();
+      ws.close();
+      if (this.stopped) this.setState('closed');
+      else this.scheduleRetry();
+    }, CONNECT_TIMEOUT_MS);
 
     ws.onopen = () => ws.send(JSON.stringify({ t: 'hello', protocol: PROTOCOL_VERSION, token: this.token, clientVersion: '0.1.0' } satisfies ClientEvent));
     ws.onmessage = (ev) => {
@@ -206,6 +222,7 @@ export class BridgeConnection {
   private detach(): void {
     this.ws = null;
     clearInterval(this.pingTimer);
+    clearTimeout(this.connectTimer);
     for (const p of this.pending.values()) {
       clearTimeout(p.timer);
       p.reject(new Error('connection lost'));
@@ -217,6 +234,7 @@ export class BridgeConnection {
     if (msg.t === 'welcome') {
       this.capabilities = msg.capabilities;
       this.retry = 0;
+      clearTimeout(this.connectTimer);
       this.lastSeen = performance.now();
       this.startPings();
       this.setState('open');
@@ -264,15 +282,18 @@ export class BridgeConnection {
   private reconnectNow = (): void => {
     if (this.stopped || this.state === 'unauthorized' || this.state === 'outdated') return;
     const ws = this.ws;
+    const now = performance.now();
     if (
       ws &&
       (ws.readyState === WebSocket.CLOSING ||
-        (ws.readyState === WebSocket.OPEN && performance.now() - this.lastSeen > DEAD_AFTER_MS))
+        (ws.readyState === WebSocket.OPEN && now - this.lastSeen > DEAD_AFTER_MS) ||
+        (ws.readyState === WebSocket.CONNECTING && now - this.openedAt > CONNECT_GRACE_MS))
     ) {
       // Half-open socket (silent past the dead timeout, or already sent close() by the heartbeat
-      // with no close event coming back): detach and replace it now instead of waiting for onclose.
+      // with no close event coming back), or an attempt made while the path was dead that still
+      // hangs in CONNECTING: detach and replace it now instead of waiting for onclose.
       this.detach();
-      if (ws.readyState === WebSocket.OPEN) ws.close();
+      if (ws.readyState !== WebSocket.CLOSING) ws.close();
     }
     if (!this.ws || this.ws.readyState === WebSocket.CLOSED) {
       this.retry = 0;

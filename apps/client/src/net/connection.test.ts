@@ -52,7 +52,8 @@ Object.defineProperty(globalThis, 'performance', { value: { now: () => clock }, 
 
 const { BridgeConnection, unauthorizedMessage } = await import('./connection.ts');
 
-function connected(t: TestContext) {
+/** connect() called, the first socket not answered yet. */
+function dialing(t: TestContext) {
   t.mock.timers.enable({ apis: ['setTimeout', 'setInterval'] });
   sockets.length = 0;
   clock = 1_000;
@@ -60,9 +61,14 @@ function connected(t: TestContext) {
   const states: string[] = [];
   conn.onState((s) => states.push(s));
   conn.connect();
-  sockets[0]!.accept();
   t.after(() => conn.close());
   return { conn, states };
+}
+
+function connected(t: TestContext) {
+  const c = dialing(t);
+  sockets[0]!.accept();
+  return c;
 }
 
 function foreground(): void {
@@ -311,4 +317,106 @@ test('B-029 the chat composer shows the size error and keeps the draft and @tab 
   assert.equal(sender.busy, false, 'the composer can send again once the text is shortened');
   assert.equal(conn.state, 'open');
   assert.equal(sockets.length, 1);
+});
+
+/** Fake time passes on both clocks (timers and performance.now) with nothing heard from the bridge. */
+function wait(t: TestContext, ms: number): void {
+  clock += ms;
+  t.mock.timers.tick(ms);
+}
+
+test('B-065 a reconnect attempt stuck in CONNECTING is given up after 10 s and retried until one opens', (t) => {
+  const { conn, states } = connected(t);
+  sockets[0]!.drop(1006); // outage: the path is dark, new connections are accepted but never answered
+  wait(t, 1_000);
+  assert.equal(sockets.length, 2, 'first retry');
+  assert.equal(sockets[1]!.readyState, FakeSocket.CONNECTING);
+  wait(t, 9_000);
+  assert.equal(sockets.length, 2, 'still inside the handshake timeout');
+  wait(t, 1_000);
+  assert.equal(sockets[1]!.readyState, FakeSocket.CLOSING, 'the stuck attempt is closed best-effort');
+  assert.equal(conn.state, 'reconnecting');
+  wait(t, 2_000); // backoff
+  assert.equal(sockets.length, 3, 'a new socket is attempted');
+  // That one hangs too: the timeout is per socket, so the retries go on.
+  wait(t, 10_000);
+  assert.equal(sockets[2]!.readyState, FakeSocket.CLOSING);
+  wait(t, 3_000); // backoff
+  assert.equal(sockets.length, 4);
+  // The path is back. A late event from an abandoned attempt changes nothing.
+  sockets[1]!.onopen?.();
+  sockets[1]!.drop(1006);
+  assert.equal(conn.state, 'reconnecting');
+  sockets[3]!.accept();
+  assert.equal(conn.state, 'open', 'leaves "reconnecting" once an attempt opens');
+  assert.equal(states.at(-1), 'open');
+  t.mock.timers.tick(30_000);
+  assert.equal(sockets.length, 4, 'no timer of an abandoned attempt opens another socket');
+  assert.equal(conn.state, 'open');
+});
+
+test('B-065 the very first connect has the same handshake timeout', (t) => {
+  const { conn, states } = dialing(t);
+  wait(t, 11_000);
+  assert.equal(sockets[0]!.readyState, FakeSocket.CLOSING);
+  assert.equal(conn.state, 'reconnecting');
+  wait(t, 1_000);
+  assert.equal(sockets.length, 2);
+  sockets[1]!.accept();
+  assert.deepEqual(states, ['connecting', 'reconnecting', 'open']);
+});
+
+test('B-065 a socket that opened but got no welcome within 10 s is given up too', (t) => {
+  const { conn } = dialing(t);
+  sockets[0]!.readyState = FakeSocket.OPEN;
+  sockets[0]!.onopen?.(); // hello sent, the path dies before the welcome
+  wait(t, 11_000);
+  assert.equal(sockets[0]!.readyState, FakeSocket.CLOSING);
+  assert.equal(conn.state, 'reconnecting');
+  wait(t, 1_000);
+  assert.equal(sockets.length, 2);
+});
+
+test('B-065 a closed connection is not reopened by its handshake timeout', (t) => {
+  const { conn } = dialing(t);
+  conn.close(); // the close event of a socket on a dead path never comes
+  wait(t, 30_000);
+  assert.equal(sockets.length, 1);
+  assert.notEqual(conn.state, 'reconnecting');
+});
+
+for (const [name, kick] of [['coming online', () => win.dispatchEvent(new Event('online'))], ['foregrounding', foreground]] as const) {
+  test(`B-065 ${name} replaces a socket that has been CONNECTING past the grace`, (t) => {
+    const { conn } = connected(t);
+    sockets[0]!.drop(1006);
+    wait(t, 1_000);
+    assert.equal(sockets.length, 2);
+    clock += 1_000;
+    kick();
+    assert.equal(sockets.length, 2, 'a handshake that just started is left alone');
+    clock += 4_000; // the path came back, but this attempt was made into the dead one
+    kick();
+    assert.equal(sockets.length, 3, 'replaced now, not at the handshake timeout');
+    assert.equal(sockets[1]!.readyState, FakeSocket.CLOSING);
+    kick();
+    assert.equal(sockets.length, 3, 'the fresh attempt is inside its grace');
+    sockets[2]!.accept();
+    assert.equal(conn.state, 'open');
+    sockets[1]!.drop(1006);
+    t.mock.timers.tick(30_000);
+    assert.equal(sockets.length, 3);
+    assert.equal(conn.state, 'open');
+  });
+}
+
+test('B-065 a slow but answered handshake is not cut: one socket, no reconnect', (t) => {
+  const { conn, states } = dialing(t);
+  wait(t, 8_000);
+  sockets[0]!.accept();
+  t.mock.timers.tick(12_000); // well past 10 s since the socket was created; the heartbeat has taken over
+  const ping = JSON.parse(sockets[0]!.sent.at(-1)!) as { t: string };
+  assert.equal(ping.t, 'ping');
+  assert.equal(sockets.length, 1);
+  assert.equal(conn.state, 'open');
+  assert.deepEqual(states, ['connecting', 'open']);
 });
