@@ -61,9 +61,10 @@ export function startBridge(cli: Cli, env: NodeJS.ProcessEnv = process.env, log:
   for (const sig of ['SIGINT', 'SIGTERM'] as const) {
     process.once(sig, async () => {
       log(`${sig}: shutting down`);
-      removePidFile(process.pid, { env });
       await hub.shutdown();
       server.close();
+      // Only now: while shutdown is still running `aside-tether stop` must be able to find this process.
+      removePidFile(process.pid, { env });
       process.exit(0);
     });
   }

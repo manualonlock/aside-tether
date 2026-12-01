@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readlinkSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readlinkSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test, type TestContext } from 'node:test';
@@ -725,6 +725,7 @@ test('stop command parses flags and stops launchd service + PID file without del
       }
       return { stdout: '', stderr: '' };
     }
+    if (file === 'ps') return { stdout: '   00:10\n', stderr: '' };
     throw new Error(`unexpected ${file}`);
   };
 
@@ -780,4 +781,296 @@ test('stop command parses flags and stops launchd service + PID file without del
   );
   assert.equal(code2, 0);
   assert.match(ui2.text(), /Aside Tether is not running/);
+});
+
+// ---------------------------------------------------------------------------
+// stop: PID ownership check (B-009) and launchd ownership guard (B-008)
+// ---------------------------------------------------------------------------
+
+function errnoError(code: string): NodeJS.ErrnoException {
+  const err = new Error(code) as NodeJS.ErrnoException;
+  err.code = code;
+  return err;
+}
+
+/** exec double: records launchctl + ps calls; `bootout` succeeds only while `loaded` is true. */
+function makeLifecycleExec(ps: () => string = () => { throw new Error('ps not expected'); }) {
+  const launchctlCalls: string[][] = [];
+  const psCalls: string[][] = [];
+  const state = { loaded: false };
+  const exec: ExecFn = async (file, args) => {
+    if (file === 'launchctl') {
+      launchctlCalls.push(args);
+      if (args[0] === 'bootout') {
+        if (!state.loaded) throw new Error('not loaded');
+        state.loaded = false;
+      }
+      return { stdout: '', stderr: '' };
+    }
+    if (file === 'ps') {
+      psCalls.push(args);
+      return { stdout: ps(), stderr: '' };
+    }
+    throw new Error(`unexpected ${file}`);
+  };
+  return { exec, launchctlCalls, psCalls, state };
+}
+
+/** killPid double: records every call, never signals anything; `probe` decides what `kill(pid, 0)` does. */
+function makeKillPid(probe: () => NodeJS.ErrnoException | null = () => null) {
+  const signals: Array<[number, NodeJS.Signals | 0 | undefined]> = [];
+  const killPid = (pid: number, sig?: NodeJS.Signals | 0) => {
+    signals.push([pid, sig]);
+    if (sig === 0) {
+      const err = probe();
+      if (err) throw err;
+    }
+  };
+  const terms = () => signals.filter(([, s]) => s === 'SIGTERM');
+  return { killPid, signals, terms };
+}
+
+async function installPlistFor(env: ReturnType<typeof makeTempEnv>, stateDir: string, exec: ExecFn): Promise<string> {
+  const res = await installLaunchdAgent({
+    nodePath: '/opt/homebrew/bin/node',
+    entryScript: join(stateDir, 'app', 'bin', 'aside-tether.mjs'),
+    workingDirectory: join(stateDir, 'app'),
+    stdoutPath: join(stateDir, 'logs', 'bridge.log'),
+    stderrPath: join(stateDir, 'logs', 'bridge.err.log'),
+    homeDir: env.homeDir,
+    stateDir,
+    launchAgentsDir: env.launchAgentsDir,
+    platform: 'darwin',
+    uid: 501,
+    exec,
+  });
+  return res.plistPath;
+}
+
+test('stop does not signal a PID that started after the PID file was written (stale file)', async (t) => {
+  const env = makeTempEnv(t);
+  const file = writePidFile(424242, { stateDir: env.stateDir });
+  const past = new Date(Date.now() - 60_000);
+  utimesSync(file, past, past);
+  const { exec, psCalls } = makeLifecycleExec(() => '   00:05\n');
+  const kill = makeKillPid();
+  const ui = mockIO();
+
+  const code = await runStop({ help: false }, { ...env, platform: 'darwin', uid: 501, io: ui.io, exec, killPid: kill.killPid, stopWaitMs: 200 });
+
+  assert.deepEqual(kill.terms(), []);
+  assert.deepEqual(psCalls, [['-o', 'etime=', '-p', '424242']]);
+  assert.match(ui.text(), /stale PID file/);
+  assert.doesNotMatch(ui.text(), /Stopped bridge process/);
+  assert.match(ui.text(), /Aside Tether is not running/);
+  assert.equal(existsSync(file), false);
+  assert.equal(code, 0);
+});
+
+test('stop reports a bridge that survives SIGTERM: exit 1, PID file kept', async (t) => {
+  const env = makeTempEnv(t);
+  const file = writePidFile(424242, { stateDir: env.stateDir });
+  const { exec } = makeLifecycleExec(() => '01:00\n');
+  const kill = makeKillPid();
+  const ui = mockIO();
+
+  const code = await runStop({ help: false }, { ...env, platform: 'darwin', uid: 501, io: ui.io, exec, killPid: kill.killPid, stopWaitMs: 200 });
+
+  assert.deepEqual(kill.terms(), [[424242, 'SIGTERM']]);
+  assert.match(ui.text(), /PID 424242\) is still running/);
+  assert.match(ui.text(), /kill -9 424242/);
+  assert.doesNotMatch(ui.text(), /Stopped bridge process/);
+  assert.doesNotMatch(ui.text(), /Aside Tether stopped/);
+  assert.equal(existsSync(file), true);
+  assert.equal(code, 1);
+});
+
+test('stop refuses to signal when the PID cannot be verified and names the PID file', async (t) => {
+  for (const ps of [() => { throw new Error('ps: command not found'); }, () => 'garbage\n']) {
+    const env = makeTempEnv(t);
+    const file = writePidFile(424242, { stateDir: env.stateDir });
+    const { exec } = makeLifecycleExec(ps);
+    const kill = makeKillPid();
+    const ui = mockIO();
+
+    const code = await runStop({ help: false }, { ...env, platform: 'darwin', uid: 501, io: ui.io, exec, killPid: kill.killPid, stopWaitMs: 200 });
+
+    assert.deepEqual(kill.terms(), []);
+    assert.ok(ui.text().includes('kill 424242'), ui.text());
+    assert.ok(ui.text().includes(file), ui.text());
+    assert.doesNotMatch(ui.text(), /Stopped bridge process/);
+    assert.equal(existsSync(file), true);
+    assert.equal(code, 1);
+  }
+});
+
+test('stop treats a PID file that disappears before it is checked as an already stopped bridge', async (t) => {
+  const env = makeTempEnv(t);
+  const file = writePidFile(424242, { stateDir: env.stateDir });
+  const { exec } = makeLifecycleExec(() => {
+    rmSync(file);
+    return '00:10\n';
+  });
+  const kill = makeKillPid();
+  const ui = mockIO();
+
+  const code = await runStop({ help: false }, { ...env, platform: 'darwin', uid: 501, io: ui.io, exec, killPid: kill.killPid, stopWaitMs: 200 });
+
+  assert.deepEqual(kill.terms(), []);
+  assert.doesNotMatch(ui.text(), /Stopped bridge process/);
+  assert.match(ui.text(), /Aside Tether is not running/);
+  assert.equal(code, 0);
+});
+
+test('stop treats EPERM from the liveness probe as a stale PID file (another user owns that PID)', async (t) => {
+  const env = makeTempEnv(t);
+  const file = writePidFile(424242, { stateDir: env.stateDir });
+  const { exec, psCalls } = makeLifecycleExec(() => '00:10\n');
+  const kill = makeKillPid(() => errnoError('EPERM'));
+  const ui = mockIO();
+
+  const code = await runStop({ help: false }, { ...env, platform: 'darwin', uid: 501, io: ui.io, exec, killPid: kill.killPid, stopWaitMs: 200 });
+
+  assert.deepEqual(kill.terms(), []);
+  assert.deepEqual(psCalls, []);
+  assert.match(ui.text(), /stale PID file/);
+  assert.match(ui.text(), /Aside Tether is not running/);
+  assert.equal(existsSync(file), false);
+  assert.equal(code, 0);
+});
+
+test('stop with a non-default state dir and no plist calls no launchctl', async (t) => {
+  const env = makeTempEnv(t);
+  const scratch = join(env.root, 'scratch');
+  const { exec, launchctlCalls } = makeLifecycleExec();
+  const ui = mockIO();
+
+  const code = await runStop({ help: false }, { ...env, stateDir: scratch, platform: 'darwin', uid: 501, io: ui.io, exec, killPid: makeKillPid().killPid });
+
+  assert.deepEqual(launchctlCalls, []);
+  assert.match(ui.text(), /Aside Tether is not running/);
+  assert.equal(code, 0);
+});
+
+test('stop with a scratch state dir leaves the main launchd service alone; its own service is still stopped', async (t) => {
+  const env = makeTempEnv(t);
+  const scratch = join(env.root, 'scratch');
+  const { exec, launchctlCalls, state } = makeLifecycleExec();
+
+  // Main service: plist written for the default state dir (no TETHER_HOME key).
+  const plist = await installPlistFor(env, env.stateDir, exec);
+  state.loaded = true;
+  launchctlCalls.length = 0;
+  const ui = mockIO();
+  const code = await runStop({ help: false }, { ...env, stateDir: scratch, platform: 'darwin', uid: 501, io: ui.io, exec, killPid: makeKillPid().killPid });
+  assert.deepEqual(launchctlCalls, []);
+  assert.equal(state.loaded, true);
+  assert.match(ui.text(), /belongs to another state dir/);
+  assert.doesNotMatch(ui.text(), /Stopped background service/);
+  assert.match(ui.text(), /Aside Tether is not running/);
+  assert.equal(existsSync(plist), true);
+  assert.equal(code, 0);
+
+  // The reverse: plist carries TETHER_HOME=<scratch>, stop from the default state dir must not touch it either.
+  await installPlistFor(env, scratch, exec);
+  state.loaded = true;
+  launchctlCalls.length = 0;
+  const uiDefault = mockIO();
+  await runStop({ help: false }, { ...env, platform: 'darwin', uid: 501, io: uiDefault.io, exec, killPid: makeKillPid().killPid });
+  assert.deepEqual(launchctlCalls, []);
+  assert.match(uiDefault.text(), /belongs to another state dir/);
+
+  // Positive control: the state dir named in the plist does stop it.
+  const uiOwn = mockIO();
+  const codeOwn = await runStop({ help: false }, { ...env, stateDir: scratch, platform: 'darwin', uid: 501, io: uiOwn.io, exec, killPid: makeKillPid().killPid });
+  assert.deepEqual(launchctlCalls, [['bootout', `gui/501/${LAUNCHD_LABEL}`]]);
+  assert.match(uiOwn.text(), /Stopped background service/);
+  assert.equal(existsSync(plist), true);
+  assert.equal(codeOwn, 0);
+});
+
+test('uninstall under a scratch state dir keeps the main launchd plist and service', async (t) => {
+  const env = makeTempEnv(t);
+  const scratch = join(env.root, 'scratch');
+  mkdirSync(scratch, { recursive: true });
+  const { exec, launchctlCalls, state } = makeLifecycleExec();
+  const plist = await installPlistFor(env, env.stateDir, exec);
+  state.loaded = true;
+  launchctlCalls.length = 0;
+  const ui = mockIO();
+
+  const code = await runUninstall(
+    { yes: true, help: false },
+    { ...env, stateDir: scratch, packageRoot: join(env.root, 'pkg'), platform: 'darwin', uid: 501, io: ui.io, exec },
+  );
+
+  assert.equal(code, 0);
+  assert.deepEqual(launchctlCalls, []);
+  assert.equal(existsSync(plist), true);
+  assert.match(ui.text(), /belongs to another state dir/);
+  assert.doesNotMatch(ui.text(), /Unloaded and removed/);
+  assert.equal(existsSync(scratch), false);
+});
+
+test('config --no-autostart under a scratch state dir keeps the main launchd plist and service', async (t) => {
+  const env = makeTempEnv(t);
+  const scratch = join(env.root, 'scratch');
+  writeSavedConfig({ version: 1, asideProfile: 'p1', frames: 'repl', tailscale: false, autostart: true, port: 8787 }, { stateDir: scratch });
+  const { exec, launchctlCalls, state } = makeLifecycleExec();
+  const plist = await installPlistFor(env, env.stateDir, exec);
+  state.loaded = true;
+  launchctlCalls.length = 0;
+  const ui = mockIO();
+
+  const code = await runConfig(
+    { command: 'config', show: false, yes: true, autostart: false, help: false },
+    { ...env, stateDir: scratch, packageRoot: join(env.root, 'pkg'), platform: 'darwin', uid: 501, io: ui.io, exec },
+  );
+
+  assert.equal(code, 0);
+  assert.deepEqual(launchctlCalls, []);
+  assert.equal(existsSync(plist), true);
+  assert.match(ui.text(), /belongs to another state dir/);
+  assert.doesNotMatch(ui.text(), /Stopped & removed/);
+  assert.equal(readSavedConfig({ stateDir: scratch })?.autostart, false);
+});
+
+test('setup with autostart off under a scratch state dir keeps the main launchd plist and service', async (t) => {
+  const env = makeTempEnv(t);
+  const scratch = join(env.root, 'scratch');
+  const pkg = join(env.root, 'repo');
+  createFakePackage(pkg);
+  const lifecycle = makeLifecycleExec();
+  const plist = await installPlistFor(env, env.stateDir, lifecycle.exec);
+  lifecycle.state.loaded = true;
+  lifecycle.launchctlCalls.length = 0;
+  const exec: ExecFn = async (file, args, opts) => {
+    if (file === 'aside') return { stdout: JSON.stringify({ profiles: [{ profileId: 'p1', label: 'A', connected: true }] }), stderr: '' };
+    if (file === 'launchctl') return lifecycle.exec(file, args, opts);
+    throw new Error('not available');
+  };
+  const ui = mockIO();
+
+  const code = await runSetup(
+    { command: 'setup', yes: true, autostart: false, tailscale: false, help: false },
+    {
+      ...env,
+      stateDir: scratch,
+      packageRoot: pkg,
+      env: { PATH: `${env.localBinDir}:/usr/bin` },
+      nodePath: '/opt/homebrew/bin/node',
+      platform: 'darwin',
+      uid: 501,
+      io: ui.io,
+      exec,
+      preflight: { nodeVersion: '24.10.1', exec, ffmpegHasH264: () => false, hasBrew: async () => true },
+      waitForBridge: async () => false,
+      renderQr: async () => '[QR]',
+    },
+  );
+
+  assert.equal(code, 0);
+  assert.deepEqual(lifecycle.launchctlCalls, []);
+  assert.equal(existsSync(plist), true);
+  assert.match(ui.text(), /belongs to another state dir/);
 });

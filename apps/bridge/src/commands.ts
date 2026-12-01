@@ -1,5 +1,5 @@
 import { execFile, spawn } from 'node:child_process';
-import { existsSync, rmSync } from 'node:fs';
+import { existsSync, rmSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
@@ -30,6 +30,7 @@ import { ensureTailscaleServe, pairingBase, pairingUrl, type ExecFn } from './pa
 import { checkAside, checkTailscale, runPreflight, type PreflightDeps, type PreflightResult } from './preflight.ts';
 import { createTerminalPromptIO, PromptPrinter, type PromptIO } from './prompt-ui.ts';
 import {
+  pidFilePath,
   readPidFile,
   readSavedConfig,
   removePidFile,
@@ -67,6 +68,8 @@ export interface CommandDeps {
   runUpdateCmd?: (cmd: string, args: string[]) => Promise<void>;
   /** Override `process.kill` for stop command (tests). */
   killPid?: (pid: number, signal?: NodeJS.Signals | 0) => void;
+  /** Override how long `stop` waits for the bridge to exit after SIGTERM (tests). */
+  stopWaitMs?: number;
 }
 
 function resolveCommon(deps: CommandDeps) {
@@ -81,6 +84,42 @@ function resolveCommon(deps: CommandDeps) {
   const exec = deps.exec ?? defaultExec;
   const ui = new PromptPrinter(deps.io ?? createTerminalPromptIO());
   return { env, homeDir, stateDir, localBinDir, launchAgentsDir, packageRoot, nodePath, platform, exec, ui };
+}
+
+const FOREIGN_SERVICE_NOTE = `Background service ${LAUNCHD_LABEL} belongs to another state dir; left running.`;
+
+/** Parses `ps -o etime=` output (`[[dd-]hh:]mm:ss`) into seconds; null when it is not in that format. */
+export function parseEtime(out: string): number | null {
+  const m = /^(?:(?:(\d+)-)?(\d+):)?(\d+):(\d+)$/.exec(out.trim());
+  if (!m) return null;
+  return (Number(m[1] ?? 0) * 24 + Number(m[2] ?? 0)) * 3600 + Number(m[3]) * 60 + Number(m[4]);
+}
+
+/**
+ * Is the process that holds `pid` now the bridge that wrote `pidFile`? A PID cannot be reused while its
+ * owner lives, so a process that started before the file was written is the writer; one that started
+ * later got a recycled PID.
+ *  - 'owned'   started at or before the file's mtime (2 s slack: etime is whole seconds)
+ *  - 'stale'   started after the file was written
+ *  - 'gone'    the PID file disappeared meanwhile (the bridge exited on its own)
+ *  - 'unknown' the start time could not be read
+ */
+async function verifyBridgePid(pid: number, pidFile: string, exec: ExecFn): Promise<'owned' | 'stale' | 'gone' | 'unknown'> {
+  let etime: number | null = null;
+  try {
+    const { stdout } = await exec('ps', ['-o', 'etime=', '-p', String(pid)], { timeout: 3000 });
+    etime = parseEtime(stdout);
+  } catch {
+    etime = null;
+  }
+  let mtimeMs: number;
+  try {
+    mtimeMs = statSync(pidFile).mtimeMs;
+  } catch {
+    return 'gone';
+  }
+  if (etime === null) return 'unknown';
+  return Date.now() - etime * 1000 <= mtimeMs + 2000 ? 'owned' : 'stale';
 }
 
 function displayPath(p: string, homeDir: string): string {
@@ -345,13 +384,15 @@ export async function runSetup(cmd: SetupCommand, deps: CommandDeps = {}): Promi
       ctx.ui.warn(ld.warning);
     }
   } else if (isLaunchdInstalled({ homeDir: ctx.homeDir, launchAgentsDir: ctx.launchAgentsDir })) {
-    await uninstallLaunchdAgent({
+    const ld = await uninstallLaunchdAgent({
       homeDir: ctx.homeDir,
+      stateDir: ctx.stateDir,
       launchAgentsDir: ctx.launchAgentsDir,
       platform: ctx.platform,
       uid: deps.uid,
       exec: ctx.exec,
     });
+    if (ld.skipped) ctx.ui.info(FOREIGN_SERVICE_NOTE);
   }
 
   const { base } = await pairingBase(host, port, ctx.env, ctx.exec);
@@ -513,14 +554,16 @@ export async function runConfig(cmd: ConfigCommand, deps: CommandDeps = {}): Pro
       if (ld.loaded) ctx.ui.ok(`Updated & restarted ${LAUNCHD_LABEL}`);
       else if (ld.warning) ctx.ui.warn(ld.warning);
     } else if (isLaunchdInstalled({ homeDir: ctx.homeDir, launchAgentsDir: ctx.launchAgentsDir })) {
-      await uninstallLaunchdAgent({
+      const ld = await uninstallLaunchdAgent({
         homeDir: ctx.homeDir,
+        stateDir: ctx.stateDir,
         launchAgentsDir: ctx.launchAgentsDir,
         platform: ctx.platform,
         uid: deps.uid,
         exec: ctx.exec,
       });
-      ctx.ui.ok(`Stopped & removed ${LAUNCHD_LABEL}`);
+      if (ld.skipped) ctx.ui.info(FOREIGN_SERVICE_NOTE);
+      else ctx.ui.ok(`Stopped & removed ${LAUNCHD_LABEL}`);
     }
   }
 
@@ -609,6 +652,7 @@ export async function runUninstall(cmd: { yes: boolean; help: boolean }, deps: C
 
   const ld = await uninstallLaunchdAgent({
     homeDir: ctx.homeDir,
+    stateDir: ctx.stateDir,
     launchAgentsDir: ctx.launchAgentsDir,
     platform: ctx.platform,
     uid: deps.uid,
@@ -616,6 +660,8 @@ export async function runUninstall(cmd: { yes: boolean; help: boolean }, deps: C
   });
   if (ld.removed || ld.unloaded) {
     ctx.ui.ok(`Unloaded and removed ${displayPath(ld.plistPath, ctx.homeDir)}`);
+  } else if (ld.skipped && existsSync(ld.plistPath)) {
+    ctx.ui.info(FOREIGN_SERVICE_NOTE);
   }
 
   const unlinked = unlinkBinaryIfOwned(ctx.localBinDir, [ctx.stateDir, ctx.packageRoot]);
@@ -649,6 +695,7 @@ export async function runStop(cmd: { help: boolean }, deps: CommandDeps = {}): P
 
   const ld = await stopLaunchdAgent({
     homeDir: ctx.homeDir,
+    stateDir: ctx.stateDir,
     launchAgentsDir: ctx.launchAgentsDir,
     platform: ctx.platform,
     uid: deps.uid,
@@ -657,45 +704,102 @@ export async function runStop(cmd: { help: boolean }, deps: CommandDeps = {}): P
   if (ld.stopped) {
     ctx.ui.ok(`Stopped background service (${LAUNCHD_LABEL})`);
     stoppedAny = true;
+  } else if (ld.skipped && ld.plistExists) {
+    ctx.ui.info(FOREIGN_SERVICE_NOTE);
   }
 
   const stateOpts = { env: ctx.env, homeDir: ctx.homeDir, stateDir: ctx.stateDir };
   const pid = readPidFile(stateOpts);
+  /** Set when a bridge may still be running: outro line, exit code 1, PID file kept. */
+  let notStopped: string | null = null;
   if (pid !== null && pid !== process.pid) {
-    let alive = false;
+    const pidFile = pidFilePath(stateOpts);
+    const isAlive = (): boolean => {
+      try {
+        killFn(pid, 0);
+        return true;
+      } catch {
+        return false;
+      }
+    };
+    const removeStale = (why: string): void => {
+      ctx.ui.info(`Removed stale PID file (PID ${pid} ${why}).`);
+      removePidFile(pid, stateOpts);
+    };
+
+    let probe: NodeJS.ErrnoException | null = null;
     try {
       killFn(pid, 0);
-      alive = true;
-    } catch {
-      alive = false;
+    } catch (e) {
+      probe = e as NodeJS.ErrnoException;
     }
 
-    if (alive) {
-      try {
-        killFn(pid, 'SIGTERM');
-        stoppedAny = true;
-        // Brief wait so the process can exit cleanly and remove its own PID file.
-        for (let i = 0; i < 10; i++) {
-          await sleep(100);
-          try {
-            killFn(pid, 0);
-          } catch {
-            break;
-          }
+    if (probe?.code === 'EPERM') {
+      // Another user's process: never this user's bridge, so the PID was reused.
+      removeStale('belongs to another user');
+    } else if (probe) {
+      // No such process (ESRCH): the bridge is gone and left its PID file behind.
+      removePidFile(pid, stateOpts);
+    } else {
+      // A process with this PID exists. Signal it only when it is the bridge that wrote the PID file.
+      const owner = await verifyBridgePid(pid, pidFile, ctx.exec);
+      if (owner === 'gone') {
+        // The bridge exited and removed its own PID file meanwhile: nothing left to stop.
+      } else if (owner === 'stale') {
+        removeStale('is not the bridge');
+      } else if (owner === 'unknown' && !isAlive()) {
+        removePidFile(pid, stateOpts);
+      } else if (owner === 'unknown') {
+        ctx.ui.warn(
+          `Could not verify that PID ${pid} is the bridge; not signalling it.\n` +
+            `If it is the bridge, stop it with: kill ${pid}\n` +
+            `If it is not, delete the stale PID file: ${pidFile}`,
+        );
+        notStopped = 'Aside Tether may still be running.';
+      } else {
+        let signalError: NodeJS.ErrnoException | null = null;
+        try {
+          killFn(pid, 'SIGTERM');
+        } catch (e) {
+          signalError = e as NodeJS.ErrnoException;
         }
-        ctx.ui.ok(`Stopped bridge process (PID ${pid})`);
-      } catch (e) {
-        const err = e as NodeJS.ErrnoException;
-        if (err.code !== 'ESRCH') {
-          ctx.ui.warn(`Could not stop PID ${pid}: ${err.message}`);
+        if (signalError?.code === 'ESRCH') {
+          removePidFile(pid, stateOpts);
+        } else if (signalError?.code === 'EPERM') {
+          removeStale('belongs to another user');
+        } else if (signalError) {
+          ctx.ui.warn(`Could not stop PID ${pid}: ${signalError.message}`);
+          notStopped = 'Aside Tether may still be running.';
+        } else {
+          // Wait for the bridge to shut down (it removes its own PID file as the last step).
+          const deadline = Date.now() + (deps.stopWaitMs ?? 5000);
+          let exited = !isAlive();
+          while (!exited && Date.now() < deadline) {
+            await sleep(100);
+            exited = !isAlive();
+          }
+          if (exited) {
+            ctx.ui.ok(`Stopped bridge process (PID ${pid})`);
+            stoppedAny = true;
+            removePidFile(pid, stateOpts);
+          } else {
+            ctx.ui.warn(
+              `Bridge process (PID ${pid}) is still running after SIGTERM.\n` +
+                `Run \`aside-tether stop\` again, or force it with: kill -9 ${pid}`,
+            );
+            notStopped = 'Aside Tether is still running.';
+          }
         }
       }
     }
-    removePidFile(pid, stateOpts);
   }
 
+  if (notStopped) {
+    ctx.ui.outro(notStopped);
+    return 1;
+  }
   if (stoppedAny) {
-    const notes = ld.plistExists
+    const notes = ld.plistExists && !ld.skipped
       ? ['Run `aside-tether start` to start manually, or `aside-tether config` to change autostart.']
       : [];
     ctx.ui.outro('Aside Tether stopped.', notes);

@@ -1,11 +1,12 @@
 import assert from 'node:assert/strict';
-import { spawnSync } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import { once } from 'node:events';
 import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
+import { setTimeout as sleep } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 
 test('bridge startup reports a busy port and preserves the existing PID file', { timeout: 10_000 }, async (t) => {
@@ -83,4 +84,60 @@ test('bridge startup reports any other listen error in one line', { timeout: 10_
   assert.doesNotMatch(child.stderr, /Unhandled 'error' event/);
   assert.match(child.stderr, /^aside-tether: listen EADDRNOTAVAIL[^\n]*\n$/);
   assert.equal(existsSync(join(home, 'bridge.pid')), false);
+});
+
+test('bridge keeps its PID file until shutdown has finished, then removes it', { timeout: 20_000 }, async (t) => {
+  const home = mkdtempSync(join(tmpdir(), 'tether-start-'));
+  t.after(() => rmSync(home, { recursive: true, force: true }));
+  // Reserve an ephemeral port number (--port=0 is rejected by the CLI), then free it for the bridge.
+  const listener = createServer();
+  listener.listen(0, '127.0.0.1');
+  await once(listener, 'listening');
+  const address = listener.address();
+  assert(address && typeof address === 'object');
+  listener.close();
+  await once(listener, 'close');
+
+  const pidFile = join(home, 'bridge.pid');
+  // Preload: report whether the PID file still exists at the moment the bridge closes its HTTP server,
+  // i.e. after hub.shutdown() has returned.
+  const preload = `data:text/javascript,${encodeURIComponent(`
+    import { Server } from 'node:http';
+    import { existsSync } from 'node:fs';
+    const close = Server.prototype.close;
+    Server.prototype.close = function (...args) {
+      console.log('pidfile-at-server-close=' + existsSync(${JSON.stringify(pidFile)}));
+      return close.apply(this, args);
+    };
+  `)}`;
+  const entry = fileURLToPath(new URL('./main.ts', import.meta.url));
+  const child = spawn(process.execPath, [
+    '--import', preload,
+    entry, `--port=${address.port}`, '--profile=fake', '--driver=repl', '--frames=repl', '--no-ts', '--no-h264',
+  ], {
+    env: {
+      TETHER_HOME: home,
+      TETHER_HOST: '127.0.0.1',
+      TETHER_TOKEN: 'test-token',
+      TETHER_ASIDE_BIN: join(home, 'fake-aside'),
+      TETHER_ASIDE_HOME: home,
+      TETHER_ASIDE_USER_DATA: home,
+    },
+    stdio: ['ignore', 'pipe', 'pipe'],
+  });
+  t.after(() => { child.kill('SIGKILL'); });
+  let out = '';
+  child.stdout.on('data', (d) => { out += d; });
+  child.stderr.on('data', (d) => { out += d; });
+  const exited = once(child, 'exit');
+
+  for (let i = 0; i < 100 && !existsSync(pidFile) && child.exitCode === null; i++) await sleep(50);
+  assert.equal(readFileSync(pidFile, 'utf8'), `${child.pid}\n`, out);
+
+  child.kill('SIGTERM');
+  const [code] = await exited;
+  assert.equal(code, 0, out);
+  assert.match(out, /SIGTERM: shutting down/);
+  assert.match(out, /pidfile-at-server-close=true/, out);
+  assert.equal(existsSync(pidFile), false);
 });
