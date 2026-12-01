@@ -6,7 +6,7 @@ import { loadConfig } from './config.ts';
 import { runLaunchWizard } from './launch.ts';
 import { renderQr } from './pair.ts';
 import { ensureTailscaleServe, localOrigin, pairingBase, pairingUrl } from './pairing.ts';
-import { readSavedConfig, removePidFile, resolveStateDir } from './saved-config.ts';
+import { mergeEnvWithSaved, readSavedConfig, removePidFile, resolveStateDir } from './saved-config.ts';
 import { createBridgeServer } from './server/http.ts';
 import { Hub } from './server/hub.ts';
 
@@ -85,8 +85,11 @@ export function startBridge(cli: Cli, env: NodeJS.ProcessEnv = process.env, log:
       const { base, via, expose, blocked } = await pairingBase(cfg.host, cfg.port, env);
       const url = pairingUrl(base, cfg.token);
       if (cli.interactive) await printQr(url);
-      // A bare `pair` looks at the saved port, else 8787: name this bridge's port when it is another one.
-      const pairCmd = `aside-tether pair${cfg.port === (saved?.port ?? 8787) ? '' : ` --port=${cfg.port}`}`;
+      // A bare `pair` in this environment looks at TETHER_PORT, else the saved port, else 8787 (loadConfig):
+      // name this bridge's port when that is another one.
+      const barePort = mergeEnvWithSaved(saved, env).TETHER_PORT;
+      const barePairPort = barePort && Number.isFinite(Number(barePort)) ? Math.trunc(Number(barePort)) : 8787;
+      const pairCmd = `aside-tether pair${cfg.port === barePairPort ? '' : ` --port=${cfg.port}`}`;
       log(`pair the phone once: ${url}${cli.interactive ? '' : ` (or run \`${pairCmd}\` for a QR code)`}`);
       if (via === 'tailnet' && !ts.error) log(`expose it on the tailnet (once): ${expose}`);
       if (via === 'local' && !ts.error) log(blocked ? `warning: this link only works on the laptop itself: ${blocked}` : 'warning: Tailscale not found; this link only works on the laptop itself.');

@@ -8,6 +8,7 @@ import { join } from 'node:path';
 import test from 'node:test';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
+import { runPair } from './pair.ts';
 
 test('bridge startup reports a busy port and preserves the existing PID file', { timeout: 10_000 }, async (t) => {
   const home = mkdtempSync(join(tmpdir(), 'tether-start-'));
@@ -330,6 +331,92 @@ test('start --ts on a non-default port names that port in the `aside-tether pair
   );
   assert.ok(out.includes(`expose it on the tailnet (once): tailscale serve --bg ${address.port}`), out);
   assert.doesNotMatch(out, /8787/);
+});
+
+test('start --ts names --port in the `aside-tether pair` hint exactly when the bare command would check another port (B-073)', { timeout: 30_000 }, async (t) => {
+  const home = mkdtempSync(join(tmpdir(), 'tether-start-'));
+  t.after(() => rmSync(home, { recursive: true, force: true }));
+  // Reserve two ephemeral port numbers (--port=0 is rejected by the CLI), then free them: one for the
+  // bridge, one that nothing listens on.
+  const listeners = [createServer(), createServer()];
+  const ports: number[] = [];
+  for (const listener of listeners) {
+    listener.listen(0, '127.0.0.1');
+    await once(listener, 'listening');
+    const address = listener.address();
+    assert(address && typeof address === 'object');
+    ports.push(address.port);
+  }
+  for (const listener of listeners) {
+    listener.close();
+    await once(listener, 'close');
+  }
+  const [bridgePort, otherPort] = ports as [number, number];
+
+  // A stub `tailscale`, the only thing on the bridge's PATH: the real CLI is never run.
+  const binDir = join(home, 'bin');
+  mkdirSync(binDir);
+  writeFileSync(join(binDir, 'tailscale'), [
+    '#!/bin/sh',
+    'if [ "$1 $2" = "status --json" ]; then echo \'{"Self":{"DNSName":"stub-host.tail0.ts.net."}}\'; exit 0; fi',
+    'if [ "$1 $2" = "serve status" ]; then echo \'{}\'; exit 0; fi',
+    'exit 0',
+    '',
+  ].join('\n'));
+  chmodSync(join(binDir, 'tailscale'), 0o755);
+
+  const entry = fileURLToPath(new URL('./main.ts', import.meta.url));
+  /** Start the bridge on `bridgePort`, read its pair hint, and run the hinted `pair` in the same environment. */
+  const hintFor = async (savedPort: number, envPort: number, flags: string[]) => {
+    writeFileSync(join(home, 'config.json'), JSON.stringify({ version: 1, port: savedPort }));
+    const env = {
+      TETHER_HOME: home,
+      TETHER_HOST: '127.0.0.1',
+      TETHER_PORT: String(envPort),
+      TETHER_TOKEN: 'test-token',
+      TETHER_ASIDE_BIN: join(home, 'fake-aside'),
+      TETHER_ASIDE_HOME: home,
+      TETHER_ASIDE_USER_DATA: home,
+    };
+    const child = spawn(process.execPath, [
+      entry, ...flags, '--profile=fake', '--driver=repl', '--frames=repl', '--ts', '--no-h264',
+    ], { env: { PATH: binDir, ...env }, stdio: ['ignore', 'pipe', 'pipe'] });
+    t.after(() => { child.kill('SIGKILL'); });
+    let out = '';
+    child.stdout.on('data', (d) => { out += d; });
+    child.stderr.on('data', (d) => { out += d; });
+    const exited = once(child, 'exit');
+    for (let i = 0; i < 200 && !out.includes('pair the phone once') && child.exitCode === null; i++) await sleep(50);
+
+    const hint = /\(or run `aside-tether pair( --port=(\d+))?` for a QR code\)/.exec(out);
+    assert.ok(hint, out);
+    // What the user gets from typing the hinted command in the shell the bridge was started from.
+    const lines: string[] = [];
+    const paired = await runPair({
+      ...(hint[2] !== undefined ? { port: Number(hint[2]) } : {}),
+      env,
+      exec: async () => { throw new Error('tailscale not installed'); },
+      write: (line) => lines.push(line),
+      warn: (line) => lines.push(line),
+    });
+    child.kill('SIGTERM');
+    await exited;
+    return { command: `aside-tether pair${hint[1] ?? ''}`, paired, out, pairOut: lines.slice(1).join('\n') };
+  };
+
+  // The saved port is this bridge's port, but TETHER_PORT is exported with another one: a bare `pair`
+  // takes TETHER_PORT first, so the hint has to name the port.
+  const exported = await hintFor(bridgePort, otherPort, [`--port=${bridgePort}`]);
+  assert.equal(exported.command, `aside-tether pair --port=${bridgePort}`, exported.out);
+  assert.equal(exported.paired.bridgeUp, true, exported.pairOut);
+  assert.equal(exported.paired.url, `http://127.0.0.1:${bridgePort}/#token=test-token`);
+
+  // The bridge runs on the exported TETHER_PORT (no --port flag) while another port is saved: the bare
+  // `pair` already checks this bridge.
+  const bare = await hintFor(otherPort, bridgePort, []);
+  assert.equal(bare.command, 'aside-tether pair', bare.out);
+  assert.equal(bare.paired.bridgeUp, true, bare.pairOut);
+  assert.equal(bare.paired.url, `http://127.0.0.1:${bridgePort}/#token=test-token`);
 });
 
 test('start --ts never replaces a foreign `tailscale serve` :443 entry (B-071)', { timeout: 40_000 }, async (t) => {
