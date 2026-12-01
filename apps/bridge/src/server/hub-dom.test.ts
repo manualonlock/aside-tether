@@ -71,11 +71,11 @@ function testHub(t: TestContext, dom = true) {
     await hub.shutdown();
     rmSync(asideHome, { recursive: true, force: true });
   });
-  const phone = (): Phone => {
+  const phone = (ackTimeoutMs?: number): Phone => {
     const sent: ServerMessage[] = [];
     const bins: Uint8Array[] = [];
     const doms: Uint8Array[] = [];
-    const domPump = new FramePump({ send: (b) => doms.push(b), bufferedAmount: () => 0 }, { maxInFlight: 4 });
+    const domPump = new FramePump({ send: (b) => doms.push(b), bufferedAmount: () => 0 }, { maxInFlight: 4, ackTimeoutMs });
     domPump.setKeyed(true);
     const s = {
       authed: true,
@@ -561,4 +561,107 @@ test('B-002 a full ack window stops the takes but keeps the mirror: no release w
   (hub as unknown as { refreshDemand(): void }).refreshDemand();
   assert.equal(driver.domDemand, false, 'no capacity: no takes');
   assert.equal(driver.releases, 0, 'but the phone still mirrors');
+});
+
+/**
+ * B-057: two HTML phones mirror one page, then `b` stops acking (a hidden page: its socket stays
+ * open). `round` plays one second of a busy page: five patches, each acked by `a` only, and the
+ * snapshot the hub asked for, if it asked. `b`'s window (4) is full and its lost-ack timeout has
+ * passed when this returns, unless `alone`: then `b` is the only viewer. `mute`: `a` stops acking too.
+ */
+async function withSilentDomPeer(t: TestContext, alone = false) {
+  t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
+  const { hub, driver, phone, flush } = testHub(t);
+  const a = alone ? null : phone(30);
+  const b = phone(30);
+  let streamId = 0;
+  for (const p of [a, b]) if (p) ({ streamId } = await hub.handlers['view.start'](p, { tabId: 'A', viewport, mode: 'dom' }));
+  const kinds = (p: Phone, from = 0) => p.doms.slice(from).map((x) => (decodeFrame(x).header.kind === BinKind.DomSnapshot ? 'snap' : 'patch'));
+  const ackAll = (p: Phone) => hub.onEvent(p, { t: 'dom.ack', streamId, seq: decodeFrame(p.doms.at(-1)!).header.seq });
+  let acking = true;
+  const take = async (d: RawDom) => {
+    driver.emit('dom', d);
+    await flush();
+    if (a && acking) await ackAll(a);
+  };
+  /** One second of the page; returns how many snapshots the hub asked the driver for in it. */
+  const round = async (): Promise<number> => {
+    t.mock.timers.tick(1100);
+    const asked = driver.snapshots;
+    for (let k = 0; k < 5; k++) await take(patch(7, `v${k}`));
+    const n = driver.snapshots - asked;
+    if (n) await take(snap());
+    return n;
+  };
+  await take(snap());
+  for (let k = 0; k < 3; k++) await take(patch(7, `w${k}`));
+  assert.equal(b.doms.length, 4, "b's window of 4 is full");
+  const asked = driver.snapshots;
+  await take(patch(7, 'dropped'));
+  assert.equal(driver.snapshots, asked + 1, 'b may only be slow: its dropped patch asks for a snapshot');
+  await take(snap());
+  return { driver, a, b, kinds, ackAll, take, round, mute: () => void (acking = false) };
+}
+
+test('B-057 a viewer that stops acking does not cost a healthy HTML viewer a snapshot a second', async (t) => {
+  const { driver, a, b, kinds, round } = await withSilentDomPeer(t);
+  const from = a!.doms.length;
+  let asked = 0;
+  for (let i = 0; i < 10; i++) asked += await round();
+  assert.equal(b.domPump.stalled, true, "b's lost-ack timeout fired");
+  assert.equal(asked, 0, `snapshots asked for in 10 s with a silent second viewer: ${asked}`);
+  assert.deepEqual(kinds(a!, from), Array<string>(50).fill('patch'), 'the healthy viewer got every patch and no snapshot');
+  assert.equal(a!.domPump.needKey, false, 'and its chain never broke');
+  assert.equal(driver.domDemand, true, 'nor do the takes wait for the silent one');
+});
+
+test('B-057 a stalled HTML viewer gets a snapshot when it acks again, and patches after it', async (t) => {
+  const { driver, b, kinds, ackAll, take, round } = await withSilentDomPeer(t);
+  for (let i = 0; i < 3; i++) await round();
+  assert.equal(b.domPump.needKey, true, 'it dropped patches meanwhile');
+  const asked = driver.snapshots;
+  const from = b.doms.length;
+  // The page stands still now: no patch comes that would ask on its behalf.
+  await ackAll(b);
+  assert.equal(b.domPump.stalled, false);
+  assert.equal(driver.snapshots, asked + 1, 'a snapshot for it at once');
+  await take(patch(7, 'meanwhile'));
+  assert.equal(driver.snapshots, asked + 1, 'asked once, not again for the patch it drops while that snapshot is taken');
+  await take(snap());
+  await ackAll(b);
+  await take(patch(7, 'after'));
+  assert.deepEqual(kinds(b, from), ['snap', 'patch'], 'it mirrors again from the snapshot on');
+  assert.equal(driver.snapshots, asked + 1);
+});
+
+test('B-057 an ack from a stalled HTML viewer whose chain is whole asks for no snapshot', async (t) => {
+  const { driver, b, ackAll, take } = await withSilentDomPeer(t);
+  // The snapshot b was owed is parked behind its full window; the timeout passes and a patch takes both out.
+  t.mock.timers.tick(40);
+  await take(patch(7, 'next'));
+  assert.equal(b.domPump.stalled, true);
+  assert.equal(b.domPump.needKey, false, 'snapshot and patch were sent: nothing dropped since');
+  const asked = driver.snapshots;
+  await ackAll(b);
+  assert.equal(b.domPump.stalled, false);
+  assert.equal(driver.snapshots, asked);
+});
+
+test('B-057 a lone stalled HTML viewer is still resynced as before: a snapshot, at most once a second', async (t) => {
+  const { b, kinds, round } = await withSilentDomPeer(t, true);
+  const from = b.doms.length;
+  const asked: number[] = [];
+  for (let i = 0; i < 5; i++) asked.push(await round());
+  assert.equal(b.domPump.stalled, true);
+  assert.deepEqual(asked, [1, 1, 1, 1, 1], 'nobody else to protect: one snapshot per second of drops');
+  assert.ok(kinds(b, from).filter((k) => k === 'snap').length >= 4, `snapshots sent to it: ${kinds(b, from).join(' ')}`);
+});
+
+test('B-057 two HTML viewers that both stopped acking are resynced as a lone one', async (t) => {
+  const { a, b, round, mute } = await withSilentDomPeer(t);
+  mute();
+  const asked: number[] = [];
+  for (let i = 0; i < 5; i++) asked.push(await round());
+  assert.deepEqual([a!.domPump.stalled, b.domPump.stalled], [true, true]);
+  assert.deepEqual(asked.slice(1), [1, 1, 1, 1], 'no viewer answers: one snapshot per second of drops, as for one');
 });

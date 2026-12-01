@@ -793,11 +793,20 @@ export class Hub {
         this.refreshDemand();
         return;
       }
-      case 'dom.ack':
+      case 'dom.ack': {
         if (s.mode !== 'dom') return;
+        const wasStalled = s.domPump.stalled;
         s.domPump.ack(msg.streamId, msg.seq);
+        // A viewer no snapshot was asked for while its acks had stopped is back and missed patches:
+        // a snapshot now (a still page sends no further patch that would ask for one). Counted as
+        // a resync, so the patch it drops while that snapshot is taken does not ask again.
+        if (wasStalled && s.domPump.needKey && domViewer(s) && this.streamTabId !== null) {
+          this.domResyncAt = Date.now();
+          this.driver?.requestDomSnapshot?.();
+        }
         this.refreshDemand();
         return;
+      }
       case 'dom.tap': {
         // HTML mode: answered either way, so the phone can say a refused tap did nothing.
         const tabId = this.streamTabId;
@@ -1428,6 +1437,8 @@ export class Hub {
       gz,
     );
     let starved = false;
+    let starvedStalled = false;
+    let answering = false;
     for (const s of this.sessions) {
       if (!domViewer(s)) continue;
       if (key && !s.domLive) {
@@ -1435,10 +1446,16 @@ export class Hub {
         s.send({ t: 'dom.state', streamId, status: 'live' });
       }
       s.domPump.offer(streamId, seq, bytes, key);
-      if (s.domPump.needKey) starved = true;
+      if (!s.domPump.stalled) answering = true;
+      if (!s.domPump.needKey) continue;
+      if (s.domPump.stalled) starvedStalled = true;
+      else starved = true;
     }
     // A viewer had to drop a patch (or still waits for its first snapshot): a new snapshot, at most once a second.
-    if (starved) this.resyncDom(true);
+    // Not for a viewer whose acks stopped (`stalled`) while another one answers: it would cost that
+    // one a snapshot a second. It gets its snapshot when it acks again (`dom.ack`). When every
+    // viewer is stalled there is nobody to protect, and they are resynced as a single one is.
+    if (starved || (starvedStalled && !answering)) this.resyncDom(true);
     this.refreshDemand();
   }
 
