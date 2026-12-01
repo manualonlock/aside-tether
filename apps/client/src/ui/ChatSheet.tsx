@@ -5,7 +5,7 @@ import type { RunState } from '../state/agent-events.ts';
 import { LATEST, LATEST_SETTLE_MS, compose, createSender, groupRuns, openChat, pinFor, recordUntrackedStop, resolveChat, runOutcome, settleSend, showUntrackedStopped, stopTarget, syncUntrackedStop, type ChatSel, type Composer, type SendMode, type Sendable, type UntrackedStop } from '../state/chat.ts';
 import { applyPage, beginLoad, failLoad, reconcile, type HistoryState } from '../state/history.ts';
 import { HANDBACK_NOTE_MAX, handBackOffered, handBackParams, singleFlight } from '../state/handback.ts';
-import { beginStop, isStopping, nextStopExpiry, pruneStops, settleStop, type PendingStops } from '../state/stopping.ts';
+import { beginStop, isStopping, nextStopExpiry, pruneStops, settleStop, trackUserStop, type PendingStops } from '../state/stopping.ts';
 import { findModel, profileLabel, sessionToRunMeta, type RunPrefs } from '../state/options.ts';
 import { addReceipt, liveReceipts, liveRunOf, receiptsFor, type Receipt } from '../state/receipts.ts';
 import { HistoryTurns, ImageViewer, Markdown, UserMessage } from './History.tsx';
@@ -281,8 +281,7 @@ export function ChatSheet({ conn, events, runState, online, opts, prefs, onPrefs
     const ownRuns = runs.filter((r) => r.sessionId === sid);
     const liveLocal = ownRuns.filter((r) => !r.done).map((r) => r.runId);
     if (liveLocal.length) {
-      setUserStopped((s) => new Set([...s, ...liveLocal]));
-      void requestStop({ sessionId: sid });
+      void trackUserStop(setUserStopped, liveLocal, requestStop({ sessionId: sid }));
       return;
     }
     const beforeRun = ownRuns[ownRuns.length - 1] ?? null;

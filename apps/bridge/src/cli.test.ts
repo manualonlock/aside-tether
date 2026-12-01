@@ -1,9 +1,12 @@
 import assert from 'node:assert/strict';
-import { spawn } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
+import { readFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
+import { fileURLToPath } from 'node:url';
 import { fakeRepl, waitFor } from './browser/fake-repl-testkit.ts';
-import { CliError, describeVideo, parseCli, parseCommand } from './cli.ts';
+import { CLI_USAGE, CliError, describeVideo, PAIR_USAGE, parseCli, parseCommand } from './cli.ts';
 import { loadConfig } from './config.ts';
 
 const base = { TETHER_TOKEN: 'test-token' };
@@ -11,6 +14,26 @@ const configFor = (argv: string[], env: NodeJS.ProcessEnv = {}) => {
   const cli = parseCli(argv);
   return { cli, cfg: loadConfig({ ...base, ...env, ...cli.env }) };
 };
+
+test('the README opens with an install quick start using the installed CLI', () => {
+  const readme = readFileSync(new URL('../../../README.md', import.meta.url), 'utf8');
+  const [, install, development] = readme.split(/^## /m);
+  assert.match(install ?? '', /^Install\n/);
+  assert.match(development ?? '', /^Development\n/);
+  const commands = Array.from(install!.matchAll(/```bash\n([\s\S]*?)```/g), ([, code]) => code!.trim().split('\n')).flat();
+  assert.equal(commands.shift(), 'npm i -g aside-tether');
+  const parsed = commands.map((line) => {
+    const [executable, ...args] = line.split(' ');
+    assert.equal(executable, 'aside-tether');
+    return parseCommand(args).command;
+  });
+  // On macOS `setup` (autostart: default yes) installs a login service that already runs the bridge, so a
+  // `start` right after it exits with "port … is already in use". The block goes from `setup` to `pair`.
+  assert.deepEqual(parsed, ['setup', 'pair']);
+  const prose = install!.replace(/```[\s\S]*?```/g, '');
+  assert.match(prose, /`setup`[^.]*\blogin service\b[^.]*\balready runs the bridge\b/, 'says that setup already started the bridge');
+  assert.match(prose, /\bdeclined\b[^.]*`aside-tether start`[^.]*\bforeground\b/, 'says when `start` is the step to run');
+});
 
 test('defaults: REPL frames and the REPL driver, H.264 auto-enabled unless --no-h264', () => {
   const { cfg, cli } = configFor([]);
@@ -152,6 +175,27 @@ test('parseCommand routes all aside-tether subcommands and flags', () => {
   assert.throws(() => parseCommand(['pair', '--bogus']), CliError);
 });
 
+test('pair takes --port=N, validated like the --port of start (G-013)', () => {
+  assert.deepEqual(parseCommand(['pair', '--port=47141', '--copy']), { command: 'pair', copy: true, port: 47141, help: false });
+  assert.deepEqual(parseCommand(['pair', '--port', '47141']), { command: 'pair', copy: false, port: 47141, help: false });
+  // No --port: no `port` key, so the saved/TETHER_PORT port keeps applying.
+  assert.deepEqual(parseCommand(['pair']), { command: 'pair', copy: false, help: false });
+
+  for (const bad of ['0', '65536', 'abc', '8787.5', '']) {
+    const sameError = (e: Error) =>
+      e instanceof CliError && e.message === `--port must be a whole number from 1 to 65535, got "${bad}"`;
+    assert.throws(() => parseCommand(['pair', `--port=${bad}`]), sameError, `pair --port=${bad}`);
+    assert.throws(() => parseCommand(['start', `--port=${bad}`]), sameError, `start --port=${bad}`);
+  }
+});
+
+test('the help lists --port for pair (G-013)', () => {
+  assert.match(CLI_USAGE, /^  pair  .*--port=N/m);
+  assert.match(PAIR_USAGE, /^Usage: aside-tether pair \[--copy\] \[--port=N\]$/m);
+  assert.match(PAIR_USAGE, /^  --port=N .*start --port=N/m);
+  assert.match(PAIR_USAGE, /^  --copy /m);
+});
+
 const main = join(import.meta.dirname, 'main.ts');
 
 function runMain(args: string[], env: NodeJS.ProcessEnv) {
@@ -201,4 +245,33 @@ test('main: --frames=cdp logs the frame source and why CDP is not connected, REP
   assert.match(out, /REPL screenshots, next try in 10 s/);
   run.child.kill('SIGTERM');
   await run.exited;
+});
+
+test('the launcher refuses Node < 24 with one line, before it imports anything that needs Node 24 (B-048)', () => {
+  // Preload: pose as Node 22.12, where `node:sqlite` (imported by the bridge) does not exist.
+  const preload = `data:text/javascript,${encodeURIComponent(`
+    import { registerHooks } from 'node:module';
+    Object.defineProperty(process, 'versions', { value: { ...process.versions, node: '22.12.0' } });
+    registerHooks({
+      resolve(specifier, context, nextResolve) {
+        if (specifier === 'node:sqlite') {
+          throw Object.assign(new Error('No such built-in module: node:sqlite'), { code: 'ERR_UNKNOWN_BUILTIN_MODULE' });
+        }
+        return nextResolve(specifier, context);
+      },
+    });
+  `)}`;
+  const bin = fileURLToPath(new URL('../../../bin/aside-tether.mjs', import.meta.url));
+  for (const args of [['--version'], ['--help'], ['setup', '--help']]) {
+    const run = spawnSync(process.execPath, ['--import', preload, bin, ...args], {
+      env: { PATH: process.env.PATH, TETHER_HOME: join(tmpdir(), 'tether-no-such-home') },
+      encoding: 'utf8',
+      timeout: 10_000,
+      killSignal: 'SIGKILL',
+    });
+    assert.ifError(run.error);
+    assert.equal(run.stderr, 'aside-tether: requires Node.js >= 24 (you have 22.12.0)\n', args.join(' '));
+    assert.equal(run.stdout, '', args.join(' '));
+    assert.equal(run.status, 1, args.join(' '));
+  }
 });

@@ -148,6 +148,9 @@ svg { display: block; flex: none; }
 @keyframes overlay-in { from { opacity: 0; } to { opacity: 1; } }
 .overlay { position: absolute; inset: 0; display: grid; place-items: center; color: var(--muted); background: color-mix(in srgb, var(--bg) 75%, transparent); pointer-events: none; padding: 24px; text-align: center; }
 .overlay-row { display: inline-flex; align-items: center; gap: 8px; }
+/* A message with a way out. The overlay lets touches through to the stream; its button takes them. */
+.overlay-action { display: grid; justify-items: center; gap: 16px; max-width: 420px; }
+.overlay-action .pill { pointer-events: auto; }
 .spinner { width: 14px; height: 14px; border-radius: 50%; border: 2px solid currentColor; border-right-color: transparent; display: inline-block; flex: none; animation: spin 0.7s linear infinite; }
 @keyframes spin { to { transform: rotate(360deg); } }
 /* Aside paused on a prompt only the Mac can answer. Above the chat sheet (10), below sheets/scrims (20). */
@@ -176,6 +179,8 @@ svg { display: block; flex: none; }
   box-shadow: var(--sheet-shadow);
   z-index: 10;
 }
+/* With the approval banner up (top 58px, about 60px for two lines) a full-height sheet ends below it: the banner must not cover the header (Stop). */
+.approval-banner ~ .chat { max-height: calc(100dvh - 124px - env(safe-area-inset-top)); }
 .chat.peek { height: calc(var(--peek) + env(safe-area-inset-bottom)); }
 .chat.dragging { transition: none; }
 .chat.peek .log, .chat.peek .sessions, .chat.peek .composer { display: none; }
@@ -558,6 +563,8 @@ a.pill { text-decoration: none; }
     left: calc(var(--rail) + env(safe-area-inset-left) + 8px);
     right: calc(var(--peek) + env(safe-area-inset-right) + 8px);
   }
+  /* The side panel keeps its full height: the banner is beside it here, not above it. */
+  .approval-banner ~ .chat { max-height: none; }
   .toast {
     left: calc(var(--rail) + env(safe-area-inset-left) + 16px);
     right: calc(var(--peek) + env(safe-area-inset-right) + 16px);

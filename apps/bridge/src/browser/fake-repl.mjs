@@ -50,7 +50,7 @@ function domTake(tab, arg) {
     d.pending = 0;
     d.rev++;
     trace(`dom patch ${tab.targetId} doc ${d.doc} rev ${d.rev}`);
-    return JSON.stringify({ k: 'patch', doc: d.doc, rev: d.rev, ops: [{ o: 'text', i: 4, v: `changed ${++d.changes}` }] });
+    return JSON.stringify({ k: 'patch', doc: d.doc, rev: d.rev, base: tab.url + '/pushed/', url: `${tab.url}/pushed/${d.changes + 1}`, ops: [{ o: 'text', i: 4, v: `changed ${++d.changes}` }] });
   }
   trace(`dom none ${tab.targetId}`);
   return JSON.stringify({ k: 'none', doc: d.doc, rev: d.rev });
@@ -78,25 +78,35 @@ let resetAfterSetup = false;
 let dialogOnShot = false;
 let failShot = false;
 let slowShotMs = 0;
+// The tools/call being served (0 between calls). The real REPL lets go of whatever a call left
+// open when it returned; the slow mouse of nav-stuck does the same.
+let liveCall = 0;
+let callSeq = 0;
 
 function newIsolate() {
   const pages = tabs.map((tab) => Object.assign(new EventEmitter(), {
     targetId: tab.targetId,
     pending: false,
     url: () => tab.url,
+    main: {},
+    mainFrame() { return this.main; },
     async title() {
-      if (tab.hang) return new Promise(() => {});
+      if (tab.hang || tab.nav?.uncommitted) return new Promise(() => {});
       if (this.pending) throw new Error('page.title timed out');
       return tab.title;
     },
     size: null,
     viewportSize() { return this.size; },
     async setViewportSize(size) {
+      // nav-uncommitted: a resize does not answer either until the page commits (seen live).
+      if (tab.nav?.uncommitted) return new Promise(() => {});
       if (this.pending) throw new Error('page.setViewportSize timed out');
       this.size = size;
       trace(`viewport ${this.targetId} ${size.width}x${size.height}`);
     },
     async screenshot(opts = {}) {
+      // nav-uncommitted: the capture neither answers nor honours its timeout until the page commits.
+      if (tab.nav?.uncommitted) return new Promise(() => {});
       if (dialogOnShot) {
         dialogOnShot = false;
         openDialog(this);
@@ -119,9 +129,30 @@ function newIsolate() {
         trace(`png ${this.targetId} ${size} full=${!!opts.fullPage} clip=${clip}`);
       }
       trace('picture ' + this.targetId);
+      // A page with a scripted height (page-tall, page-long): its full-page shot is a PNG header of
+      // that size at 2x, cut at 16384 px the way the browser cuts it.
+      if (opts?.type === 'png' && opts.fullPage && tab.pageHeight) {
+        const png = Buffer.alloc(32);
+        Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]).copy(png, 0);
+        png.writeUInt32BE(13, 8);
+        png.write('IHDR', 12, 'ascii');
+        png.writeUInt32BE((opts.clip?.width ?? this.size?.width ?? 1520) * 2, 16);
+        png.writeUInt32BE(Math.min(16384, (opts.clip?.height ?? tab.pageHeight) * 2), 20);
+        return png;
+      }
       return Buffer.from(`${this.targetId} ${size}`);
     },
     async evaluate(fn, arg) {
+      // Before a navigation commits, nothing that runs in the page answers (Stop included).
+      if (tab.nav?.uncommitted) return new Promise(() => {});
+      // Stop: a navigation still on its way ends with ERR_ABORTED.
+      if (typeof fn === 'function' && String(fn).includes('window.stop')) {
+        trace('stop ' + tab.targetId);
+        const nav = tab.nav;
+        tab.nav = null;
+        nav?.reject(new Error('net::ERR_ABORTED'));
+        return undefined;
+      }
       if (typeof fn === 'function' && fn.name === 'tetherDomTap') {
         if (tab.hang || tab.domHang) return new Promise(() => {});
         return domTap(tab, arg);
@@ -129,6 +160,27 @@ function newIsolate() {
       if (typeof fn === 'function' && fn.name === 'tetherDomScroll') {
         trace(`domscroll ${tab.targetId} doc ${arg.doc} ${arg.items.map((it) => `${it.node}:${it.x},${it.y}`).join(' ')}`);
         return arg.doc === tab.dom.doc ? 'ok' : 'stale';
+      }
+      // Leaving HTML mode: the helper state is dropped, so the next take starts over with another doc id.
+      if (typeof fn === 'function' && fn.name === 'tetherDomRelease') {
+        if (tab.hang || tab.domHang) return new Promise(() => {});
+        if (this.pending) throw new Error('page.evaluate timed out');
+        Object.assign(tab.dom, { doc: ++docSeq, rev: 0, fresh: true, pending: 0 });
+        trace('dom-release ' + tab.targetId);
+        return true;
+      }
+      // Site patches (applyPatch / removePatch in the REPL helper): what the page looks like afterwards.
+      if (typeof fn === 'string' && fn.includes('data-tether-phone')) {
+        if (tab.hang) return new Promise(() => {});
+        if (this.pending) throw new Error('page.evaluate timed out');
+        trace('patch on ' + tab.targetId);
+        return undefined;
+      }
+      if (typeof fn === 'function' && String(fn).includes('__tetherSheet')) {
+        if (tab.hang) return new Promise(() => {});
+        if (this.pending) throw new Error('page.evaluate timed out');
+        trace('patch off ' + tab.targetId);
+        return undefined;
       }
       if (typeof fn === 'function' && String(fn).includes('__tetherDom')) {
         if (tab.hang || tab.domHang) return new Promise(() => {});
@@ -144,12 +196,22 @@ function newIsolate() {
       // A page may define its own global `navigation` (a classic-script `var navigation = ...`).
       const navigation = tab.foreignNavigation ? { mine: true } : { canGoBack: index > 0, canGoForward: index < length - 1, entries: () => Array.from({ length }) };
       // Unemulated, the page is the laptop window's content area (1520x1008).
-      return runInNewContext(`(${fn})()`, { history: { length }, navigation, window: {}, innerWidth: this.size?.width ?? 1520, innerHeight: this.size?.height ?? 1008 });
+      // A page with a scripted height also answers for its document size, at 2x.
+      const doc = tab.pageHeight ? { document: { documentElement: { scrollWidth: this.size?.width ?? 1520, scrollHeight: tab.pageHeight } }, devicePixelRatio: 2 } : {};
+      return runInNewContext(`(${fn})()`, { history: { length }, navigation, window: {}, innerWidth: this.size?.width ?? 1520, innerHeight: this.size?.height ?? 1008, ...doc });
     },
     keyboard: { press: async (key) => trace('key ' + key), insertText: async (text) => trace('text ' + text) },
     mouse: {
       at: '',
-      async move(x, y) { this.at = `${x},${y}`; },
+      async move(x, y) {
+        if (tab.nav?.uncommitted) return new Promise(() => {});
+        if (tab.nav?.stuck) {
+          const mine = liveCall;
+          await sleep(900);
+          if (liveCall !== mine) return new Promise(() => {});
+        }
+        this.at = `${x},${y}`;
+      },
       down: async () => {},
       async up() { trace(`click ${tab.targetId} ${this.at}`); },
       wheel: async () => trace('wheel'),
@@ -158,11 +220,51 @@ function newIsolate() {
       trace('reload ' + this.targetId);
       if (this.pending) throw new Error('page.reload timed out');
     },
+    // Like Aside's goto: it settles only when the page is "interactive", or fails after its own waits.
+    goto(url) {
+      trace(`goto ${this.targetId} ${url}`);
+      const mode = tab.navMode;
+      tab.navMode = null;
+      if (mode === 'fail') return Promise.reject(new Error('net::ERR_NAME_NOT_RESOLVED'));
+      if (mode === 'invalid') return Promise.reject(new Error('Protocol error (Page.navigate): Cannot navigate to invalid URL'));
+      // A download or a 204: the document never changes and the wait never ends, but the old page
+      // lives on (its mouse is slow: 900 ms a move).
+      if (mode === 'stuck') return new Promise((_, reject) => { tab.nav = { stuck: true, reject }; });
+      // `loaded` false: the new document is there and answers, DOMContentLoaded has not come yet.
+      const commit = (loaded = true) => {
+        Object.assign(tab, { url, history: { length: tab.history.length + 1, index: tab.history.length }, dom: newDocument() });
+        this.emit('framenavigated', this.mainFrame());
+        if (loaded) this.emit('domcontentloaded');
+      };
+      // The server has not answered: the old page stays, and the wait ends only with a Stop that never comes.
+      // (nav-commit: the server answers after all and the page commits.)
+      if (mode === 'uncommitted') return new Promise((_, reject) => { tab.nav = { uncommitted: true, reject, commit }; });
+      commit();
+      // The page is there but never "interactive" for Aside: at once, or only after a long wait.
+      const unready = new Error('NavigationReadinessTimeoutError: Timed out waiting for interactive page after 30000ms');
+      if (mode === 'unready') return Promise.reject(unready);
+      if (mode === 'hang') {
+        return new Promise((_, reject) => {
+          const nav = tab.nav = { reject };
+          setTimeout(() => { if (tab.nav === nav) tab.nav = null; reject(unready); }, 4000);
+        });
+      }
+      return Promise.resolve();
+    },
   }));
   return createContext({
     console: { log: (line) => output.push(String(line)) },
     setTimeout,
     clearTimeout,
+    // matchSitePatch (site-patches.ts) parses the tab's URL.
+    URL,
+    btoa,
+    // The REPL's own fetch (fetchResource): a URL with "never" in it does not answer.
+    fetch: (url) => {
+      trace('fetch ' + url);
+      if (String(url).includes('never')) return new Promise(() => {});
+      return Promise.resolve({ status: 200, url, headers: { get: () => 'text/css' }, arrayBuffer: async () => new TextEncoder().encode('body{}').buffer });
+    },
     listBrowserTabs: async () => tabs,
     attachBrowserTab: async (id) => {
       const pg = pages.find((page) => page.targetId === id);
@@ -216,6 +318,34 @@ for await (const line of createInterface({ input: process.stdin })) {
       // The streamed tab moves to another document and history reads fail there.
       if (command === 'navigate-eval-fails') Object.assign(current, { url: current.url + '/next', evalFails: true });
       if (command === 'hang') current.hang = true;
+      // The streamed page is 30000 px high (more than one picture holds) or 3000 px (fits).
+      if (command === 'page-tall') current.pageHeight = 30000;
+      if (command === 'page-long') current.pageHeight = 3000;
+      // The next goto of the streamed tab: commits but is never "interactive" (rejects 4 s later),
+      // rejects for that at once, fails to resolve the name, or gets no answer from the server.
+      if (command === 'nav-hang') current.navMode = 'hang';
+      if (command === 'nav-unready') current.navMode = 'unready';
+      if (command === 'nav-fail') current.navMode = 'fail';
+      if (command === 'nav-uncommitted') current.navMode = 'uncommitted';
+      // The server answers the navigation it had left open: the page commits.
+      if (command === 'nav-commit' && current.nav?.uncommitted) {
+        const nav = current.nav;
+        current.nav = null;
+        nav.commit();
+      }
+      // ... and commits, but the new document is still loading (no DOMContentLoaded).
+      if (command === 'nav-commit-loading' && current.nav?.uncommitted) {
+        const nav = current.nav;
+        current.nav = null;
+        nav.commit(false);
+      }
+      // An iframe of the streamed page navigates.
+      if (command === 'nav-subframe') context.__tether.pg.emit('framenavigated', {});
+      // ... is refused as an invalid URL, or never commits on a page that stays alive.
+      if (command === 'nav-invalid') current.navMode = 'invalid';
+      if (command === 'nav-stuck') current.navMode = 'stuck';
+      // A minute passes for the navigation the phone asked for (the helper's own clock reading).
+      if (command === 'nav-aged') runInContext('if (globalThis.__tether?.nav) __tether.nav.at -= 61_000', context);
       // HTML mode: the streamed page changes, loads another document, loads a document too big to
       // mirror, or stops answering DOM takes.
       if (command === 'dom-mutate') current.dom.pending++;
@@ -230,6 +360,7 @@ for await (const line of createInterface({ input: process.stdin })) {
       if (command === 'dom-cover') current.dom.covered = true;
     }
     output = [];
+    liveCall = ++callSeq;
     try {
       if (broken && title === 'Aside Tether bridge setup') throw new Error('setup failed');
       await runInContext(`(async () => { ${code}\n })()`, context);
@@ -239,6 +370,7 @@ for await (const line of createInterface({ input: process.stdin })) {
       const error = err.name === 'ReferenceError' ? `ReferenceError: '${err.message.split(' ')[0]}' is not defined` : `Error: ${err.message}`;
       result = { isError: true, content: [{ type: 'text', text: error }] };
     }
+    liveCall = 0;
   }
   process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id, result }) + '\n');
 }

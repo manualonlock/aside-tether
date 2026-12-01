@@ -43,7 +43,7 @@ Commands:
   setup       Interactive installer & configuration wizard (supports --yes)
   start       Start the bridge in the foreground (-i: choose options first)
   stop        Stop the running bridge (launchd background service or process)
-  pair        Show the phone pairing QR code and URL (--copy to copy URL)
+  pair        Show the phone pairing QR code and URL (--copy to copy URL, --port=N for a bridge on another port)
   config      View or change profile, capture mode, Tailscale, or autostart
   update      Update aside-tether to the latest version (keeps config & token)
   uninstall   Stop background service and remove installed files & token
@@ -53,6 +53,16 @@ Options:
   -v, --version  Show version
 
 Run \`aside-tether <command> --help\` for command-specific options.`;
+
+export const PAIR_USAGE = `Usage: aside-tether pair [--copy] [--port=N]
+
+Print the phone pairing QR code and URL.
+
+Options:
+  --copy                  Also copy the URL to the clipboard
+  --port=N                Port of the running bridge, when it was started with \`aside-tether start --port=N\`
+                          (default: TETHER_PORT, else the saved port, else 8787)
+  -h, --help              Show this help`;
 
 export interface Cli {
   /** TETHER_* values set by flags; they win over the environment. */
@@ -95,7 +105,7 @@ export type ParsedCommand =
   | SetupCommand
   | { command: 'start'; cli: Cli }
   | { command: 'stop'; help: boolean }
-  | { command: 'pair'; copy: boolean; help: boolean }
+  | { command: 'pair'; copy: boolean; port?: number; help: boolean }
   | ConfigCommand
   | { command: 'update'; yes: boolean; help: boolean }
   | { command: 'uninstall'; yes: boolean; help: boolean }
@@ -274,7 +284,7 @@ function parseConfigArgs(argv: string[]): ConfigCommand {
   };
 }
 
-function parsePairArgs(argv: string[]): { command: 'pair'; copy: boolean; help: boolean } {
+function parsePairArgs(argv: string[]): { command: 'pair'; copy: boolean; port?: number; help: boolean } {
   let values;
   try {
     ({ values } = parseArgs({
@@ -283,13 +293,19 @@ function parsePairArgs(argv: string[]): { command: 'pair'; copy: boolean; help: 
       allowPositionals: false,
       options: {
         copy: { type: 'boolean' },
+        port: { type: 'string' },
         help: { type: 'boolean', short: 'h' },
       },
     }));
   } catch (e) {
     throw new CliError((e as Error).message);
   }
-  return { command: 'pair', copy: !!values.copy, help: !!values.help };
+  return {
+    command: 'pair',
+    copy: !!values.copy,
+    ...(values.port !== undefined ? { port: parseIntRange('--port', values.port, 1, 65535) } : {}),
+    help: !!values.help,
+  };
 }
 
 function parseSimpleYesArgs<T extends 'update' | 'uninstall'>(

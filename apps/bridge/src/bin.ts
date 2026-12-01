@@ -1,6 +1,6 @@
 import { dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { CLI_USAGE, CliError, parseCommand, USAGE } from './cli.ts';
+import { CLI_USAGE, CliError, PAIR_USAGE, parseCommand, USAGE } from './cli.ts';
 import { runConfig, runSetup, runStop, runUninstall, runUpdate } from './commands.ts';
 import { findPackageRoot, readPackageVersion } from './install.ts';
 import { runLaunchWizard } from './launch.ts';
@@ -39,10 +39,10 @@ export async function runCli(argv: string[] = process.argv.slice(2)): Promise<nu
       return runStop(parsed);
     case 'pair':
       if (parsed.help) {
-        console.log('Usage: aside-tether pair [--copy]\n\nPrint the phone pairing QR code and URL.');
+        console.log(PAIR_USAGE);
         return 0;
       }
-      await runPair({ copy: parsed.copy });
+      await runPair({ copy: parsed.copy, port: parsed.port });
       return 0;
     case 'setup':
       return runSetup(parsed);

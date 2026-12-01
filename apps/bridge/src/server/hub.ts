@@ -50,7 +50,7 @@ export interface HubDeps {
   rtc?: RtcFactory;
 }
 
-/** WebRTC (--rtc): peers per bridge, time to connect after the answer, and grace for a `disconnected` peer. */
+/** WebRTC (--rtc): peers per bridge, time to connect after the offer and again after the answer, and grace for a `disconnected` peer. */
 const MAX_RTC_PEERS = 4;
 const RTC_CONNECT_MS = 6_000;
 const RTC_DISCONNECTED_MS = 2_000;
@@ -129,6 +129,8 @@ export class Hub {
   private keyboardStreamId = 0;
   private keyboardReady = false;
   private demandTimer: NodeJS.Timeout | undefined;
+  /** HTML mode: a DOM viewer existed at the last refreshDemand (the driver is told when the last one leaves). */
+  private domHeld = false;
   /** Set when H.264 is available (ffmpeg with libx264 unless disabled via --no-h264, or a test encoder). */
   private makeEncoder: EncoderFactory | null;
   private checkFfmpeg: (bin: string) => boolean;
@@ -161,6 +163,8 @@ export class Hub {
   private lostView = new WeakSet<ClientSession>();
   /** Sessions that asked for the view and did not stop it since: only for these a pending start counts. */
   private wantsView = new WeakSet<ClientSession>();
+  /** One entry per view.start that is attaching the browser; resolved when that start is over (also when it failed). */
+  private starting = new Set<Promise<void>>();
 
   constructor(cfg: Config, log: (m: string) => void, deps: HubDeps = {}) {
     this.cfg = cfg;
@@ -333,13 +337,22 @@ export class Hub {
 
   readonly handlers: Handlers = this.withInputTransitions({
     'view.start': async (s, p) => {
-      const d = this.mustDriver();
+      let d = this.mustDriver();
       const codec = this.pickCodec(p.codec ?? s.codec);
       const mode = p.mode === undefined ? s.mode : this.pickMode(p.mode, false);
       const codecReply = { ...(p.codec !== undefined ? { codec } : {}), ...(p.mode !== undefined ? { mode } : {}) };
       const viewport = sanitizeViewport(p.viewport);
       s.viewport = viewport;
       this.wantsView.add(s);
+      if (p.join && this.starting.size) {
+        // Another start is attaching the browser, and nobody counts as viewing until it is done. An
+        // automatic start waits for it and then joins what it started, instead of attaching a second
+        // time and moving the stream under the first phone.
+        while (this.starting.size) await Promise.all(this.starting);
+        // The phone stopped or left while it waited: it stays stopped.
+        if (!this.wantsView.has(s)) return { streamId: this.streamId, tabId: this.streamTabId ?? p.tabId ?? '', ...codecReply };
+        d = this.mustDriver();
+      }
       if (p.join && this.streamTabId !== null && this.viewport && [...this.sessions].some((x) => x !== s && x.viewing)) {
         // An automatic start (reconnect, wake) does not take the stream from a phone that views it:
         // it joins that stream as it is (tab and viewport).
@@ -356,37 +369,45 @@ export class Hub {
         this.syncEncoder();
         return { streamId: this.streamId, tabId: this.streamTabId, joined: true, ...codecReply };
       }
-      let tabId: string;
+      let release!: () => void;
+      const gate = new Promise<void>((r) => (release = r));
+      this.starting.add(gate);
       try {
-        // Exactly the tab that was asked for. Only a start without tabId means "the active tab";
-        // a tab that is gone (closed, other profile, bridge restarted) is never replaced by another.
-        ({ tabId } = await d.startStream({
-          tabId: p.tabId,
-          viewport,
-          quality: clampInt(p.quality ?? this.cfg.jpegQuality, 30, 90),
-          maxFps: clampInt(p.maxFps ?? this.cfg.maxFps, 1, this.cfg.maxFps),
-        }));
-      } catch (e) {
-        throw p.tabId ? tabGone(e) : e;
-      }
-      // Only a start that succeeded decides the viewport and who is watching: starts can overlap,
-      // and one that fails must leave what another one set (or is about to set) alone.
-      this.viewport = viewport;
-      if (!this.wantsView.has(s)) {
-        // The phone stopped (went to the background, or is gone) while the tab was attaching: it
-        // stays stopped. Phones that still watch follow the shared stream; for nobody it is stopped.
-        if ([...this.sessions].some((x) => x.viewing)) this.beginStream(tabId);
-        else await d.stopStream().catch(() => {});
+        let tabId: string;
+        try {
+          // Exactly the tab that was asked for. Only a start without tabId means "the active tab";
+          // a tab that is gone (closed, other profile, bridge restarted) is never replaced by another.
+          ({ tabId } = await d.startStream({
+            tabId: p.tabId,
+            viewport,
+            quality: clampInt(p.quality ?? this.cfg.jpegQuality, 30, 90),
+            maxFps: clampInt(p.maxFps ?? this.cfg.maxFps, 1, this.cfg.maxFps),
+          }));
+        } catch (e) {
+          throw p.tabId ? tabGone(e) : e;
+        }
+        // Only a start that succeeded decides the viewport and who is watching: starts can overlap,
+        // and one that fails must leave what another one set (or is about to set) alone.
+        this.viewport = viewport;
+        if (!this.wantsView.has(s)) {
+          // The phone stopped (went to the background, or is gone) while the tab was attaching: it
+          // stays stopped. Phones that still watch follow the shared stream; for nobody it is stopped.
+          if ([...this.sessions].some((x) => x.viewing)) this.beginStream(tabId);
+          else await d.stopStream().catch(() => {});
+          return { streamId: this.streamId, tabId, ...codecReply };
+        }
+        s.viewing = true;
+        this.lostView.delete(s);
+        this.viewportOwner = s;
+        this.setCodec(s, codec);
+        this.enterMode(s, mode);
+        this.beginStream(tabId, s);
+        this.syncEncoder();
         return { streamId: this.streamId, tabId, ...codecReply };
+      } finally {
+        this.starting.delete(gate);
+        release();
       }
-      s.viewing = true;
-      this.lostView.delete(s);
-      this.viewportOwner = s;
-      this.setCodec(s, codec);
-      this.enterMode(s, mode);
-      this.beginStream(tabId, s);
-      this.syncEncoder();
-      return { streamId: this.streamId, tabId, ...codecReply };
     },
     'view.codec': async (s, p) => {
       if (p.codec !== 'jpeg' && p.codec !== 'h264') throw new RequestError('bad_request', 'codec must be jpeg or h264');
@@ -445,6 +466,10 @@ export class Hub {
         throw new RequestError('bad_request', 'WebRTC was stopped while it started');
       }
       slot.peer = peer;
+      // An offer that never gets its answer must not keep the peer's UDP socket and slot; rtc.answer re-arms this.
+      slot.timer = setTimeout(() => {
+        if (s.rtc === slot && !slot.live) this.closeRtc(s, 'not connected within 6 s');
+      }, RTC_CONNECT_MS);
       this.log(`rtc ${peer.pcId}: offer sent`);
       return { pcId: peer.pcId, sdp };
     },
@@ -534,7 +559,16 @@ export class Hub {
         .captureScreenshot({ targetId, viewport: p.viewport, clip, fullPage: p.fullPage })
         .catch((e) => Promise.reject(targetId ? tabGone(e) : e));
       const id = this.screenshots.put(shot.data);
-      return { id, mime: 'image/png', width: shot.width, height: shot.height, viewport: shot.viewport, tabId: shot.tabId };
+      return {
+        id,
+        mime: 'image/png',
+        width: shot.width,
+        height: shot.height,
+        viewport: shot.viewport,
+        tabId: shot.tabId,
+        // The picture holds only the top of a very tall page: the phone says so (B-042).
+        ...(shot.truncated ? { truncated: true as const, capturedHeight: shot.truncated.capturedHeight, totalHeight: shot.truncated.totalHeight } : {}),
+      };
     },
     'agent.run': async (_s, p) => {
       validatePrompt(p.prompt);
@@ -721,11 +755,20 @@ export class Hub {
     switch (msg.t) {
       case 'view.resize': {
         const viewport = sanitizeViewport(msg.viewport);
-        s.viewport = viewport;
         // Another phone owns the viewport: this size is kept for when it is handed over. A Display
         // switch (phone <-> desktop) is a choice, not a size: the phone that makes it takes the viewport.
-        const modeSwitch = !!viewport.desktop !== !!this.viewport?.desktop;
-        if (!d || !s.viewing || (!modeSwitch && this.viewportOwner?.viewing && this.viewportOwner !== s)) return;
+        // A switch is this phone changing its own mode, not its mode differing from the stream's:
+        // after another phone switched, every plain resize here still carries this phone's old mode.
+        const modeSwitch = !!s.viewport && !!viewport.desktop !== !!s.viewport.desktop;
+        s.viewport = viewport;
+        // An owner whose frame acks stopped (`stalled`) may be gone though its socket still answers
+        // pings: as for pacing, nobody waits for it, and the phone that resizes takes the viewport.
+        const owner = this.viewportOwner;
+        const ownerSilent = !!owner && frameViewer(owner) && !owner.rtc?.live && owner.pump.stalled;
+        if (!d || !s.viewing || (!modeSwitch && owner?.viewing && owner !== s && !ownerSilent)) return;
+        // The owner reports the size the stream already has (a phone reports its stage once right
+        // after it started): nothing to resize, no new stream.
+        if (this.viewportOwner === s && sameViewport(viewport, this.viewport)) return;
         this.viewportOwner = s;
         await this.pauseInput(async () => {
           this.viewport = viewport;
@@ -747,23 +790,41 @@ export class Hub {
         else await this.handOverViewport(s);
         this.refreshDemand();
         return;
-      case 'frame.ack':
+      case 'frame.ack': {
+        const wasStalled = s.pump.stalled;
         s.pump.ack(msg.streamId, msg.seq);
-        if (s.codec === 'h264') this.feedEncoder();
+        // A viewer nobody waited for while its acks had stopped is back and missed frames: a keyframe
+        // now, of the latest frame, as for a viewer that joins (a still page sends no further one).
+        // Also when the ack is for a stream that ended while it was silent: it has no frame of the
+        // new one to ack, and onUnit asks for no keyframe on behalf of a stalled viewer.
+        if (wasStalled && !s.pump.stalled && s.pump.needKey && s.codec === 'h264' && frameViewer(s)) this.kickEncoder('viewer acked again');
+        else if (s.codec === 'h264') this.feedEncoder();
         this.refreshDemand();
         return;
-      case 'dom.ack':
+      }
+      case 'dom.ack': {
         if (s.mode !== 'dom') return;
+        const wasStalled = s.domPump.stalled;
         s.domPump.ack(msg.streamId, msg.seq);
+        // A viewer no snapshot was asked for while its acks had stopped is back and missed patches:
+        // a snapshot now (a still page sends no further patch that would ask for one). Counted as
+        // a resync, so the patch it drops while that snapshot is taken does not ask again.
+        if (wasStalled && s.domPump.needKey && domViewer(s) && this.streamTabId !== null) {
+          this.domResyncAt = Date.now();
+          this.driver?.requestDomSnapshot?.();
+        }
         this.refreshDemand();
         return;
+      }
       case 'dom.tap': {
         // HTML mode: answered either way, so the phone can say a refused tap did nothing.
         const tabId = this.streamTabId;
         const tap = domTapOf(msg);
+        // The phone's own id for this tap, echoed so it knows which tap an answer is for (they can overtake).
+        const echo = Number.isSafeInteger(msg.tap) && (msg.tap as number) >= 0 ? { tap: msg.tap as number } : {};
         if (!d?.domTap || !tap || !domViewer(s) || tabId === null || !this.acceptsInput(s, msg.streamId)) {
           this.log(`html: tap refused on arrival (${this.tapRefusal(s, msg.streamId, !!d?.domTap, !!tap)})`);
-          if (typeof msg.streamId === 'number') s.send({ t: 'dom.tapped', streamId: msg.streamId, ok: false, reason: 'stale' });
+          if (typeof msg.streamId === 'number') s.send({ t: 'dom.tapped', streamId: msg.streamId, ok: false, reason: 'stale', ...echo });
           return;
         }
         const t0 = Date.now();
@@ -776,7 +837,7 @@ export class Hub {
         }
         // One line per tap (human pace): what reached the laptop and what did not, and why.
         this.log(r.ok ? `html: tap clicked (${Date.now() - t0} ms)` : `html: tap refused (${r.reason}${r.detail ? `: ${r.detail}` : ''})`);
-        s.send(r.ok ? { t: 'dom.tapped', streamId: msg.streamId, ok: true } : { t: 'dom.tapped', streamId: msg.streamId, ok: false, reason: r.reason });
+        s.send(r.ok ? { t: 'dom.tapped', streamId: msg.streamId, ok: true, ...echo } : { t: 'dom.tapped', streamId: msg.streamId, ok: false, reason: r.reason, ...echo });
         return;
       }
       case 'dom.scroll': {
@@ -1094,9 +1155,21 @@ export class Hub {
     // capture goes in (latest-wins and the rate cap pace it), and a WebSocket viewer without room
     // drops deltas until a keyframe, as it would after any loss.
     const onTrack = [...this.sessions].some((s) => s.viewing && s.rtc?.live);
+    // Nor do the other WebSocket viewers wait for one whose acks stopped (`stalled`, set by `slots`
+    // when its lost-ack timeout fires): slow is paced, silent is not. When every one of them is
+    // stalled there is nobody to protect, and the window paces the encoder as for a single viewer.
+    let waitFor = false;
+    let waitForStalled = false;
+    let answering = false;
     for (const s of this.sessions) {
-      if (!onTrack && frameViewer(s) && s.codec === 'h264' && s.pump.slots(now) <= inside) return;
+      if (!frameViewer(s) || s.codec !== 'h264') continue;
+      const room = s.pump.slots(now) > inside;
+      if (!s.pump.stalled) answering = true;
+      if (room) continue;
+      if (s.pump.stalled) waitForStalled = true;
+      else waitFor = true;
     }
+    if (!onTrack && (waitFor || (waitForStalled && !answering))) return;
     this.h264Held = null;
     this.encoder.push(held.jpeg, held.meta);
   }
@@ -1161,7 +1234,8 @@ export class Hub {
       const before = s.pump.state;
       const wasSynced = !s.pump.needKey;
       s.pump.offer(m.streamId, m.seq, bytes, u.key);
-      if (!s.pump.needKey) continue;
+      // No restart for a viewer whose acks stopped: it would cost every viewer a keyframe a second.
+      if (!s.pump.needKey || s.pump.stalled) continue;
       starved = true;
       const now = Date.now();
       if (wasSynced && now - this.dropLoggedAt > 1000) {
@@ -1325,6 +1399,11 @@ export class Hub {
     if (d.kind === 'snap') this.domDoc = { doc: d.doc, base: d.base || d.url, url: d.url, tags: new Map() };
     const doc = this.domDoc;
     if (!doc || doc.doc !== d.doc) return this.resyncDom(false); // a patch of a document the phones never got
+    if (d.kind === 'patch') {
+      // pushState or a new <base> since the last take: this patch's URLs resolve against the page as it is now.
+      if (d.base) doc.base = d.base;
+      if (d.url) doc.url = d.url;
+    }
     const ctx: RewriteCtx = {
       base: doc.base,
       register: (url, kind) => this.resources.register(url, kind, doc.url),
@@ -1367,6 +1446,8 @@ export class Hub {
       gz,
     );
     let starved = false;
+    let starvedStalled = false;
+    let answering = false;
     for (const s of this.sessions) {
       if (!domViewer(s)) continue;
       if (key && !s.domLive) {
@@ -1374,10 +1455,16 @@ export class Hub {
         s.send({ t: 'dom.state', streamId, status: 'live' });
       }
       s.domPump.offer(streamId, seq, bytes, key);
-      if (s.domPump.needKey) starved = true;
+      if (!s.domPump.stalled) answering = true;
+      if (!s.domPump.needKey) continue;
+      if (s.domPump.stalled) starvedStalled = true;
+      else starved = true;
     }
     // A viewer had to drop a patch (or still waits for its first snapshot): a new snapshot, at most once a second.
-    if (starved) this.resyncDom(true);
+    // Not for a viewer whose acks stopped (`stalled`) while another one answers: it would cost that
+    // one a snapshot a second. It gets its snapshot when it acks again (`dom.ack`). When every
+    // viewer is stalled there is nobody to protect, and they are resynced as a single one is.
+    if (starved || (starvedStalled && !answering)) this.resyncDom(true);
     this.refreshDemand();
   }
 
@@ -1424,6 +1511,11 @@ export class Hub {
     const domWanted = domViewers.some((s) => s.domPump.hasCapacity(now));
     d.setFrameDemand(wanted);
     d.setDomDemand?.(domWanted);
+    // The last DOM viewer left (mode switch, stop, disconnect, page not mirrorable): the laptop tab
+    // gets its page back. Never tied to `domWanted`, which also drops on every full ack window.
+    const held = domViewers.length > 0;
+    if (this.domHeld && !held) void d.releaseDom?.().catch(() => {});
+    this.domHeld = held;
     if (d.kind !== 'repl' || !this.streamTabId) return;
 
     // A paused pull driver gets no further frames to trigger an ACK-window or socket check.
@@ -1512,7 +1604,8 @@ const agentStateKey = (s: { runningSessionIds: string[]; activeRunIds: string[];
 /** A driver error that means "this tab id does not exist (any more)" becomes `not_found`; others pass through. */
 function tabGone(e: unknown): unknown {
   // "has been closed": the REPL still held the page object of a tab that was closed on the laptop.
-  return /No open browser tab found|No target with given id|No tab with (given )?id|(Tab|Target) not found|not found for targetId|Target page, context or browser has been closed/i.test((e as Error)?.message ?? '')
+  // "Session with given id not found": the same for a tab closed outside the REPL session.
+  return /No open browser tab found|No target with given id|No tab with (given )?id|(Tab|Target) not found|not found for targetId|Target page, context or browser has been closed|Session with given id not found/i.test((e as Error)?.message ?? '')
     ? new RequestError('not_found', 'That tab is no longer open.')
     : e;
 }

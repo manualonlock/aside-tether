@@ -60,9 +60,10 @@ export function readPidFile(opts: StateDirOptions = {}): number | null {
   }
 }
 
-export function writePidFile(pid: number = process.pid, opts: StateDirOptions = {}): string {
+/** `createDir: false` fails with ENOENT instead of creating a state dir that is not there (it was removed). */
+export function writePidFile(pid: number = process.pid, opts: StateDirOptions = {}, write: { createDir?: boolean } = {}): string {
   const file = pidFilePath(opts);
-  mkdirSync(dirname(file), { recursive: true, mode: 0o700 });
+  if (write.createDir !== false) mkdirSync(dirname(file), { recursive: true, mode: 0o700 });
   writeFileSync(file, `${pid}\n`, { mode: 0o600 });
   return file;
 }

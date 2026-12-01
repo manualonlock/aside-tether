@@ -13,6 +13,8 @@ export interface RawFrame {
 /**
  * HTML mode (M16): one DOM take of the streamed tab. `snap` is the whole document (a keyframe);
  * `patch` applies on top of the take before it. URLs are still the page's own (the hub rewrites them).
+ * A patch's `base` and `url` are the page's at that take (pushState or a new `<base>` changed them
+ * since the snapshot); missing: as in the take before.
  */
 export type RawDom =
   | {
@@ -27,7 +29,7 @@ export type RawDom =
       viewport: { width: number; height: number };
       ts: number;
     }
-  | { kind: 'patch'; doc: number; ops: DomOp[]; viewport: { width: number; height: number }; ts: number };
+  | { kind: 'patch'; doc: number; base?: string; url?: string; ops: DomOp[]; viewport: { width: number; height: number }; ts: number };
 
 /** HTML mode: a phone tap on mirrored node `node` of document `doc` in tab `tabId` (see `dom.tap`). */
 export interface DomTap {
@@ -72,6 +74,31 @@ export interface CapturedScreenshot {
   height: number;
   viewport: { width: number; height: number };
   tabId: string;
+  /** A full-page shot that holds only the top of the page (see shotTruncation); absent when it holds all of it. */
+  truncated?: ShotTruncation;
+}
+
+/** In PNG pixels: the height in the picture, and the height the whole area asked for would take. */
+export interface ShotTruncation {
+  capturedHeight: number;
+  totalHeight: number;
+}
+
+/**
+ * A browser puts only so much of a tall page in one picture (16384 px in Chromium) and says nothing
+ * about the rest. `asked` is the area that was shot, in CSS px, with the page's pixel ratio (0 =
+ * unknown); `png` is what came back. The scale is the smaller of the pixel ratio and what the PNG's
+ * width shows, so a picture taken at another scale than expected is never called cut. Null = the
+ * picture holds everything, or it cannot be told (not a PNG, no size).
+ */
+export function shotTruncation(png: Buffer, asked: { width: number; height: number; dpr: number }): ShotTruncation | null {
+  const { width, height } = pngDimensions(png, { width: 0, height: 0 });
+  if (!width || !height || !(asked.width > 0) || !(asked.height > 0)) return null;
+  const scale = Math.min(asked.dpr > 0 ? asked.dpr : Infinity, width / asked.width);
+  const totalHeight = Math.round(asked.height * scale);
+  // Two CSS px of slack: page heights and pixel ratios are fractions, pictures are whole pixels.
+  if (height + Math.ceil(2 * scale) >= totalHeight) return null;
+  return { capturedHeight: height, totalHeight };
 }
 
 const PNG_SIG = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
@@ -162,6 +189,11 @@ export interface BrowserDriver extends EventEmitter<DriverEvents> {
   setDomDemand?(wanted: boolean): void;
   /** HTML mode: the next take is a full snapshot (a viewer joined or had to drop a patch). */
   requestDomSnapshot?(): void;
+  /**
+   * HTML mode: no DOM viewer is left (not merely "no capacity"), so the mirrored page gets back
+   * what the helper put into it (observer, state, scrollbar sheet). A later take starts over.
+   */
+  releaseDom?(): Promise<void>;
   /** HTML mode: fetch a page resource with the browser profile's cookies (low priority). */
   fetchResource?(url: string): Promise<BrowserResource | null>;
   /**
@@ -179,12 +211,62 @@ export interface BrowserDriver extends EventEmitter<DriverEvents> {
   captureScreenshot(opts: ScreenshotOptions): Promise<CapturedScreenshot>;
 }
 
+/**
+ * A host on this machine or on a private network: localhost and *.localhost, 127.0.0.0/8, [::1],
+ * 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, 169.254.0.0/16 and *.local.
+ */
+function isLocalAddress(address: string): boolean {
+  let host: string;
+  try {
+    host = new URL(`http://${address}`).hostname;
+  } catch {
+    return false;
+  }
+  if (host === 'localhost' || host === '[::1]' || /\.(localhost|local)$/.test(host)) return true;
+  const ip = /^(\d+)\.(\d+)\.\d+\.\d+$/.exec(host);
+  if (!ip) return false;
+  const [a, b] = [Number(ip[1]), Number(ip[2])];
+  return a === 127 || a === 10 || (a === 172 && b >= 16 && b <= 31) || (a === 192 && b === 168) || (a === 169 && b === 254);
+}
+
+/**
+ * A typed address without a scheme. Local hosts get http: a dev server there speaks plain http, and
+ * the bridge cannot fall back from https to http as the browser's address bar does.
+ */
+function withScheme(address: string): string {
+  return `${isLocalAddress(address) ? 'http' : 'https'}://${address}`;
+}
+
 /** Turn what the user typed in the URL bar into a navigable URL. */
 export function normalizeUrl(input: string): string {
   const s = input.trim();
+  // `host:port` (localhost or a dotted host name) is an address, not a URL scheme.
+  if (/^(localhost|[a-z0-9-]+(\.[a-z0-9-]+)+):\d{1,5}([/?#].*)?$/i.test(s)) return withScheme(s);
   if (/^[a-z][a-z0-9+.-]*:/i.test(s)) return s;
-  if (/^[^\s]+\.[^\s]{2,}(\/.*)?$/.test(s) || /^localhost(:\d+)?/.test(s)) return `https://${s}`;
+  if (/^[^\s]+\.[^\s]{2,}(\/.*)?$/.test(s) || /^localhost(:\d+)?/.test(s) || /^\[::1\](:\d{1,5})?([/?#].*)?$/.test(s)) return withScheme(s);
   return `https://www.google.com/search?q=${encodeURIComponent(s)}`;
+}
+
+/**
+ * What to tell the phone when a navigation failed right away; null when it did not fail at all.
+ * Aside's goto also waits for an "interactive" page (NavigationReadinessTimeoutError) and for the
+ * server's first answer (CDP command timeout: Page.navigate): the page is there, or still on its way,
+ * when either gives up. "Operation aborted" is the REPL letting go of a wait when its call returns.
+ * Only the timeout of Page.navigate is that: every goto error names the method ("Protocol error
+ * (Page.navigate): Cannot navigate to invalid URL", "... Target closed"), and a network error is a
+ * failure whatever else the text says. The raw text never goes to the phone.
+ */
+export function navFailure(raw: string, url: string): string | null {
+  const net = /net::ERR_([A-Z0-9_]+)/.exec(raw);
+  if (!net && /NavigationReadinessTimeoutError|waiting for interactive page|tim(?:e|ed) ?out[^\n]*Page\.navigate|Page\.navigate[^\n]*tim(?:e|ed) ?out|operation (was )?aborted|interrupted by another navigation/i.test(raw)) return null;
+  let host = url;
+  try {
+    host = new URL(url).hostname || url;
+  } catch {
+    /* not a URL: say it as typed */
+  }
+  const where = `Couldn't open ${host.slice(0, 80)}`;
+  return net ? `${where}: ${net[1]!.toLowerCase().replace(/_/g, ' ')}` : where;
 }
 
 export const KEY_CODES: Record<KeyName, { code: string; keyCode: number; text?: string }> = {

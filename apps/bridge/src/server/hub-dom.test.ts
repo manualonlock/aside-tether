@@ -40,6 +40,10 @@ class FakeDriver extends EventEmitter<DriverEvents> {
   requestDomSnapshot(): void {
     this.snapshots++;
   }
+  releases = 0;
+  async releaseDom(): Promise<void> {
+    this.releases++;
+  }
   taps: DomTap[] = [];
   tapResult: DomTapResult = { ok: true };
   async domTap(tap: DomTap): Promise<DomTapResult> {
@@ -67,11 +71,11 @@ function testHub(t: TestContext, dom = true) {
     await hub.shutdown();
     rmSync(asideHome, { recursive: true, force: true });
   });
-  const phone = (): Phone => {
+  const phone = (ackTimeoutMs?: number): Phone => {
     const sent: ServerMessage[] = [];
     const bins: Uint8Array[] = [];
     const doms: Uint8Array[] = [];
-    const domPump = new FramePump({ send: (b) => doms.push(b), bufferedAmount: () => 0 }, { maxInFlight: 4 });
+    const domPump = new FramePump({ send: (b) => doms.push(b), bufferedAmount: () => 0 }, { maxInFlight: 4, ackTimeoutMs });
     domPump.setKeyed(true);
     const s = {
       authed: true,
@@ -328,6 +332,68 @@ test('M16 view.mode dom on a socket that mirrors already asks for a fresh snapsh
   assert.equal(p.doms.length, 2);
 });
 
+test('B-031 a patch taken after the page base changed (pushState, <base>) resolves its URLs against the new base', async (t) => {
+  const { hub, driver, phone, flush } = testHub(t);
+  const p = phone();
+  const { streamId } = await hub.handlers['view.start'](p, { tabId: 'A', viewport, mode: 'dom' });
+  driver.emit('dom', snap());
+  await flush();
+  const key = hub.resources.runKey;
+  const entry = (path: string) => hub.resources.lookup(key, path.split('/')[3]!);
+  const s = payload<DomSnapshot>(p.doms[0]!);
+  const oldImg = s.root.c![1]!.c![0]!.a!.src!;
+  assert.equal(entry(oldImg)?.url, 'https://site.test/a/img/x.png');
+  const added = (i: number): RawDom => ({
+    kind: 'patch',
+    doc: 7,
+    ops: [
+      { o: 'kids', i: 4, ids: [5, 6, i, i + 1], add: [{ i, n: 'img', a: { src: 'img/x.png', srcset: 'img/x2.png 2x', style: 'background: url(tile.png)' } }, { i: i + 1, n: 'link', a: { rel: 'stylesheet', href: 's.css' } }] },
+      { o: 'attr', i: 5, k: 'src', v: 'pic.svg' },
+      { o: 'css', i: 3, v: 'a { background: url(bg.png) }' },
+      { o: 'styles', v: ['b { background: url(adopted.png) }'] },
+    ],
+    viewport: { width: 390, height: 700 },
+    ts: 2000,
+  });
+  type Ops = { ops: [{ add: { a: Record<string, string> }[] }, { v: string }, { v: string }, { v: string[] }] };
+  const cssUrl = (css: string) => entry(/url\("([^"]+)"\)/.exec(css)![1]!)?.url;
+  const urls = (bytes: Uint8Array) => {
+    const [kids, attr, css, styles] = payload<Ops>(bytes).ops;
+    const img = kids.add[0]!.a;
+    return [entry(img.src!)?.url, entry(img.srcset!.split(' ')[0]!)?.url, cssUrl(img.style!), entry(kids.add[1]!.a.href!)?.url, entry(attr.v)?.url, cssUrl(css.v), cssUrl(styles.v[0]!)];
+  };
+  const under = (dir: string) => ['img/x.png', 'img/x2.png', 'tile.png', 's.css', 'pic.svg', 'bg.png', 'adopted.png'].map((f) => `https://site.test/${dir}/${f}`);
+
+  // The page went to /two/page with history.pushState: same document, no snapshot, a new base.
+  driver.emit('dom', { ...added(9), base: 'https://site.test/two/page', url: 'https://site.test/two/page' } as RawDom);
+  await flush();
+  assert.equal(p.doms.length, 2);
+  assert.equal(decodeFrame(p.doms[1]!).header.kind, BinKind.DomPatch);
+  assert.deepEqual(urls(p.doms[1]!), under('two'));
+  const newImg = payload<Ops>(p.doms[1]!).ops[0].add[0]!.a.src!;
+  assert.notEqual(newImg, oldImg, 'not the image of the old directory');
+  assert.equal(entry(newImg)?.referer, 'https://site.test/two/page', 'fetched as the page it is now');
+  const sent = payload<{ base?: string; url?: string }>(p.doms[1]!);
+  assert.equal(sent.base, undefined, 'the phone gets no page base');
+  assert.equal(sent.url, undefined);
+
+  // A patch that names no base (an older helper still in the page) keeps the last one known.
+  driver.emit('dom', added(11));
+  await flush();
+  assert.deepEqual(urls(p.doms[2]!), under('two'));
+  hub.onEvent(p, { t: 'dom.ack', streamId, seq: 3 });
+
+  // A snapshot brings its own base, as before, and patches without one resolve against it.
+  driver.emit('dom', snap(7, { url: 'https://site.test/three/page', base: 'https://site.test/three/page' }));
+  await flush();
+  const again = payload<DomSnapshot>(p.doms[3]!);
+  assert.equal(entry(again.root.c![1]!.c![0]!.a!.src!)?.url, 'https://site.test/three/img/x.png');
+  driver.emit('dom', added(13));
+  await flush();
+  assert.deepEqual(urls(p.doms[4]!), under('three'));
+  assert.equal(driver.snapshots, 1, 'a changed base asks for no snapshot');
+});
+
 // ---------------------------------------------------------------- Phase 2: interaction
 
 const tapped = (p: Phone) => p.sent.filter((m): m is Extract<ServerMessage, { t: 'dom.tapped' }> => m.t === 'dom.tapped');
@@ -353,6 +419,51 @@ test('M16b dom.tap reaches the driver with the streamed tab and is answered; ref
     await hub.onEvent(p, { t: 'dom.tap', streamId, doc: 7, node: 6, fx: 0.5, fy: 0.5, ...bad } as never);
   }
   assert.equal(driver.taps.length, n);
+});
+
+test('B-032 dom.tapped names the tap it answers (answers can overtake each other); no id, none echoed', async (t) => {
+  const { hub, driver, phone, flush } = testHub(t);
+  const p = phone();
+  const first = await hub.handlers['view.start'](p, { tabId: 'A', viewport, mode: 'dom' });
+  driver.emit('dom', snap());
+  await flush();
+  const streamId = first.streamId;
+  const tap = { t: 'dom.tap', streamId, doc: 7, node: 6, fx: 0.5, fy: 0.5 } as const;
+  await hub.onEvent(p, { ...tap, tap: 41 });
+  assert.deepEqual(tapped(p).at(-1), { t: 'dom.tapped', streamId, ok: true, tap: 41 });
+  driver.tapResult = { ok: false, reason: 'changed' };
+  await hub.onEvent(p, { ...tap, tap: 42 });
+  assert.deepEqual(tapped(p).at(-1), { t: 'dom.tapped', streamId, ok: false, reason: 'changed', tap: 42 });
+  assert.deepEqual(driver.taps.at(-1), { tabId: 'A', doc: 7, node: 6, fx: 0.5, fy: 0.5 }, 'the id is the phone\'s own business, not the driver\'s');
+  // A slow refusal of tap 1 is overtaken by tap 2's answer: each still says which tap it is for.
+  let refuse!: (r: DomTapResult) => void;
+  driver.domTap = async (tp) => {
+    driver.taps.push(tp);
+    return tp.node === 5 ? new Promise<DomTapResult>((res) => (refuse = res)) : { ok: true };
+  };
+  const slow = hub.onEvent(p, { ...tap, node: 5, tap: 1 });
+  await hub.onEvent(p, { ...tap, tap: 2 });
+  refuse({ ok: false, reason: 'changed' });
+  await slow;
+  assert.deepEqual(tapped(p).slice(-2), [
+    { t: 'dom.tapped', streamId, ok: true, tap: 2 },
+    { t: 'dom.tapped', streamId, ok: false, reason: 'changed', tap: 1 },
+  ]);
+  // An id that is no non-negative integer is not echoed, and the tap is clicked all the same.
+  const n = driver.taps.length;
+  for (const bad of ['x', 1.5, -1, null, 2 ** 53]) {
+    await hub.onEvent(p, { ...tap, tap: bad } as never);
+    assert.deepEqual(tapped(p).at(-1), { t: 'dom.tapped', streamId, ok: true });
+  }
+  assert.equal(driver.taps.length, n + 5);
+  // Refused on arrival (a tap for the stream before this one): the id comes back too.
+  const second = await hub.handlers['view.start'](p, { tabId: 'B', viewport, mode: 'dom' });
+  driver.emit('dom', snap(8));
+  await flush();
+  await hub.onEvent(p, { ...tap, tap: 43 });
+  assert.deepEqual(tapped(p).at(-1), { t: 'dom.tapped', streamId, ok: false, reason: 'stale', tap: 43 });
+  assert.notEqual(second.streamId, streamId);
+  assert.equal(driver.taps.length, n + 5);
 });
 
 test('M16b a tap for another tab or an older stream is refused on arrival (wrong-tab rejection)', async (t) => {
@@ -401,4 +512,156 @@ test('M16b element scroll positions of a snapshot reach the phone', async (t) =>
   driver.emit('dom', snap(7, { scrolls: [{ i: 4, x: 0, y: 250 }] }));
   await flush();
   assert.deepEqual(payload<DomSnapshot>(p.doms[0]!).scrolls, [{ i: 4, x: 0, y: 250 }]);
+});
+
+test('B-002 the last HTML viewer leaving releases the page: mode switch, view.stop, disconnect, unavailable', async (t) => {
+  const { hub, driver, phone } = testHub(t);
+  const p = phone();
+  await hub.handlers['view.start'](p, { tabId: 'A', viewport, mode: 'dom' });
+  assert.equal(driver.releases, 0);
+  await hub.handlers['view.mode'](p, { mode: 'frames' });
+  assert.equal(driver.releases, 1, 'HTML -> pictures with the phone still viewing');
+  await hub.handlers['view.mode'](p, { mode: 'dom' });
+  await hub.onEvent(p, { t: 'view.stop' });
+  assert.equal(driver.releases, 2, 'view.stop');
+  await hub.handlers['view.start'](p, { tabId: 'A', viewport, mode: 'dom' });
+  hub.remove(p);
+  assert.equal(driver.releases, 3, 'socket closed');
+  const q = phone();
+  await hub.handlers['view.start'](q, { tabId: 'A', viewport, mode: 'dom' });
+  driver.emit('domFail', 'timeout', 'timeout');
+  assert.equal(driver.releases, 4, 'the page cannot be mirrored: nobody mirrors it any more');
+});
+
+test('B-002 two HTML phones: the page is released only when the second one leaves; a picture viewer keeps its frames', async (t) => {
+  const { hub, driver, phone } = testHub(t);
+  const a = phone();
+  const b = phone();
+  const pic = phone();
+  await hub.handlers['view.start'](a, { tabId: 'A', viewport, mode: 'dom' });
+  await hub.handlers['view.start'](b, { tabId: 'A', viewport, mode: 'dom' });
+  await hub.handlers['view.start'](pic, { tabId: 'A', viewport });
+  await hub.handlers['view.mode'](a, { mode: 'frames' });
+  assert.equal(driver.releases, 0, 'b still mirrors');
+  assert.equal(driver.domDemand, true);
+  hub.remove(b);
+  assert.equal(driver.releases, 1);
+  assert.equal(driver.domDemand, false);
+  assert.equal(driver.frameDemand, true, 'pictures go on');
+});
+
+test('B-002 a full ack window stops the takes but keeps the mirror: no release while the viewer is there', async (t) => {
+  const { hub, driver, phone, flush } = testHub(t);
+  const p = phone();
+  await hub.handlers['view.start'](p, { tabId: 'A', viewport, mode: 'dom' });
+  driver.emit('dom', snap());
+  for (let k = 0; k < 3; k++) driver.emit('dom', patch(7, `v${k}`));
+  await flush();
+  assert.equal(p.doms.length, 4, 'the window of 4 is full');
+  (hub as unknown as { refreshDemand(): void }).refreshDemand();
+  assert.equal(driver.domDemand, false, 'no capacity: no takes');
+  assert.equal(driver.releases, 0, 'but the phone still mirrors');
+});
+
+/**
+ * B-057: two HTML phones mirror one page, then `b` stops acking (a hidden page: its socket stays
+ * open). `round` plays one second of a busy page: five patches, each acked by `a` only, and the
+ * snapshot the hub asked for, if it asked. `b`'s window (4) is full and its lost-ack timeout has
+ * passed when this returns, unless `alone`: then `b` is the only viewer. `mute`: `a` stops acking too.
+ */
+async function withSilentDomPeer(t: TestContext, alone = false) {
+  t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
+  const { hub, driver, phone, flush } = testHub(t);
+  const a = alone ? null : phone(30);
+  const b = phone(30);
+  let streamId = 0;
+  for (const p of [a, b]) if (p) ({ streamId } = await hub.handlers['view.start'](p, { tabId: 'A', viewport, mode: 'dom' }));
+  const kinds = (p: Phone, from = 0) => p.doms.slice(from).map((x) => (decodeFrame(x).header.kind === BinKind.DomSnapshot ? 'snap' : 'patch'));
+  const ackAll = (p: Phone) => hub.onEvent(p, { t: 'dom.ack', streamId, seq: decodeFrame(p.doms.at(-1)!).header.seq });
+  let acking = true;
+  const take = async (d: RawDom) => {
+    driver.emit('dom', d);
+    await flush();
+    if (a && acking) await ackAll(a);
+  };
+  /** One second of the page; returns how many snapshots the hub asked the driver for in it. */
+  const round = async (): Promise<number> => {
+    t.mock.timers.tick(1100);
+    const asked = driver.snapshots;
+    for (let k = 0; k < 5; k++) await take(patch(7, `v${k}`));
+    const n = driver.snapshots - asked;
+    if (n) await take(snap());
+    return n;
+  };
+  await take(snap());
+  for (let k = 0; k < 3; k++) await take(patch(7, `w${k}`));
+  assert.equal(b.doms.length, 4, "b's window of 4 is full");
+  const asked = driver.snapshots;
+  await take(patch(7, 'dropped'));
+  assert.equal(driver.snapshots, asked + 1, 'b may only be slow: its dropped patch asks for a snapshot');
+  await take(snap());
+  return { driver, a, b, kinds, ackAll, take, round, mute: () => void (acking = false) };
+}
+
+test('B-057 a viewer that stops acking does not cost a healthy HTML viewer a snapshot a second', async (t) => {
+  const { driver, a, b, kinds, round } = await withSilentDomPeer(t);
+  const from = a!.doms.length;
+  let asked = 0;
+  for (let i = 0; i < 10; i++) asked += await round();
+  assert.equal(b.domPump.stalled, true, "b's lost-ack timeout fired");
+  assert.equal(asked, 0, `snapshots asked for in 10 s with a silent second viewer: ${asked}`);
+  assert.deepEqual(kinds(a!, from), Array<string>(50).fill('patch'), 'the healthy viewer got every patch and no snapshot');
+  assert.equal(a!.domPump.needKey, false, 'and its chain never broke');
+  assert.equal(driver.domDemand, true, 'nor do the takes wait for the silent one');
+});
+
+test('B-057 a stalled HTML viewer gets a snapshot when it acks again, and patches after it', async (t) => {
+  const { driver, b, kinds, ackAll, take, round } = await withSilentDomPeer(t);
+  for (let i = 0; i < 3; i++) await round();
+  assert.equal(b.domPump.needKey, true, 'it dropped patches meanwhile');
+  const asked = driver.snapshots;
+  const from = b.doms.length;
+  // The page stands still now: no patch comes that would ask on its behalf.
+  await ackAll(b);
+  assert.equal(b.domPump.stalled, false);
+  assert.equal(driver.snapshots, asked + 1, 'a snapshot for it at once');
+  await take(patch(7, 'meanwhile'));
+  assert.equal(driver.snapshots, asked + 1, 'asked once, not again for the patch it drops while that snapshot is taken');
+  await take(snap());
+  await ackAll(b);
+  await take(patch(7, 'after'));
+  assert.deepEqual(kinds(b, from), ['snap', 'patch'], 'it mirrors again from the snapshot on');
+  assert.equal(driver.snapshots, asked + 1);
+});
+
+test('B-057 an ack from a stalled HTML viewer whose chain is whole asks for no snapshot', async (t) => {
+  const { driver, b, ackAll, take } = await withSilentDomPeer(t);
+  // The snapshot b was owed is parked behind its full window; the timeout passes and a patch takes both out.
+  t.mock.timers.tick(40);
+  await take(patch(7, 'next'));
+  assert.equal(b.domPump.stalled, true);
+  assert.equal(b.domPump.needKey, false, 'snapshot and patch were sent: nothing dropped since');
+  const asked = driver.snapshots;
+  await ackAll(b);
+  assert.equal(b.domPump.stalled, false);
+  assert.equal(driver.snapshots, asked);
+});
+
+test('B-057 a lone stalled HTML viewer is still resynced as before: a snapshot, at most once a second', async (t) => {
+  const { b, kinds, round } = await withSilentDomPeer(t, true);
+  const from = b.doms.length;
+  const asked: number[] = [];
+  for (let i = 0; i < 5; i++) asked.push(await round());
+  assert.equal(b.domPump.stalled, true);
+  assert.deepEqual(asked, [1, 1, 1, 1, 1], 'nobody else to protect: one snapshot per second of drops');
+  assert.ok(kinds(b, from).filter((k) => k === 'snap').length >= 4, `snapshots sent to it: ${kinds(b, from).join(' ')}`);
+});
+
+test('B-057 two HTML viewers that both stopped acking are resynced as a lone one', async (t) => {
+  const { a, b, round, mute } = await withSilentDomPeer(t);
+  mute();
+  const asked: number[] = [];
+  for (let i = 0; i < 5; i++) asked.push(await round());
+  assert.deepEqual([a!.domPump.stalled, b.domPump.stalled], [true, true]);
+  assert.deepEqual(asked.slice(1), [1, 1, 1, 1], 'no viewer answers: one snapshot per second of drops, as for one');
 });

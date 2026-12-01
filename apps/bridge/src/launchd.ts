@@ -1,5 +1,5 @@
 import { execFile } from 'node:child_process';
-import { existsSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { promisify } from 'node:util';
@@ -32,6 +32,8 @@ export interface LaunchdInstallOptions extends LaunchdPlistOptions {
 export interface LaunchdUninstallOptions {
   label?: string;
   homeDir?: string;
+  /** State dir of the caller. When set, the agent is only touched if its plist belongs to this state dir. */
+  stateDir?: string;
   launchAgentsDir?: string;
   platform?: NodeJS.Platform;
   uid?: number;
@@ -133,6 +135,23 @@ ${envXml}
 `;
 }
 
+/**
+ * Whether the launchd agent described by `file` belongs to `stateDir`. Mirror of `buildLaunchdPlist`,
+ * which writes TETHER_HOME only for a non-default state dir: a plist without that key (or no plist at
+ * all) belongs to the default state dir of `homeDir`.
+ */
+export function launchdPlistOwnedBy(file: string, stateDir: string, homeDir: string): boolean {
+  const isDefault = stateDir === join(homeDir, '.aside-tether');
+  let xml: string;
+  try {
+    xml = readFileSync(file, 'utf8');
+  } catch {
+    return isDefault;
+  }
+  const m = /<key>TETHER_HOME<\/key>\s*<string>([^<]*)<\/string>/.exec(xml);
+  return m ? m[1] === escapeXml(stateDir) : isDefault;
+}
+
 export async function installLaunchdAgent(
   opts: LaunchdInstallOptions,
 ): Promise<{ plistPath: string; loaded: boolean; warning?: string }> {
@@ -175,12 +194,17 @@ export async function installLaunchdAgent(
 
 export async function stopLaunchdAgent(
   opts: LaunchdUninstallOptions = {},
-): Promise<{ plistPath: string; stopped: boolean; plistExists: boolean }> {
+): Promise<{ plistPath: string; stopped: boolean; plistExists: boolean; skipped: boolean }> {
   const label = opts.label ?? LAUNCHD_LABEL;
   const platform = opts.platform ?? process.platform;
   const file = launchdPlistPath(opts);
   const plistExists = existsSync(file);
   let stopped = false;
+
+  // The label is global per user: never stop a service that belongs to another state dir.
+  if (opts.stateDir !== undefined && !launchdPlistOwnedBy(file, opts.stateDir, opts.homeDir ?? homedir())) {
+    return { plistPath: file, stopped, plistExists, skipped: true };
+  }
 
   if (platform === 'darwin') {
     const exec = opts.exec ?? defaultExec;
@@ -193,16 +217,21 @@ export async function stopLaunchdAgent(
     }
   }
 
-  return { plistPath: file, stopped, plistExists };
+  return { plistPath: file, stopped, plistExists, skipped: false };
 }
 
 export async function uninstallLaunchdAgent(
   opts: LaunchdUninstallOptions = {},
-): Promise<{ plistPath: string; removed: boolean; unloaded: boolean }> {
+): Promise<{ plistPath: string; removed: boolean; unloaded: boolean; skipped: boolean }> {
   const label = opts.label ?? LAUNCHD_LABEL;
   const platform = opts.platform ?? process.platform;
   const file = launchdPlistPath(opts);
   let unloaded = false;
+
+  // The label is global per user: never unload or delete a service that belongs to another state dir.
+  if (opts.stateDir !== undefined && !launchdPlistOwnedBy(file, opts.stateDir, opts.homeDir ?? homedir())) {
+    return { plistPath: file, removed: false, unloaded, skipped: true };
+  }
 
   if (platform === 'darwin') {
     const exec = opts.exec ?? defaultExec;
@@ -217,7 +246,7 @@ export async function uninstallLaunchdAgent(
 
   const existed = existsSync(file);
   if (existed) rmSync(file, { force: true });
-  return { plistPath: file, removed: existed, unloaded };
+  return { plistPath: file, removed: existed, unloaded, skipped: false };
 }
 
 export async function restartLaunchdAgent(

@@ -1,6 +1,5 @@
 import { CloseCode, PROTOCOL_VERSION, isRequestType, type ClientEvent, type ErrorCode, type RequestMessage, type ServerMessage, type VideoCodec, type ViewMode, type Viewport } from '@aside-tether/protocol';
 import WebSocket from 'ws';
-import type { Config } from '../config.ts';
 import { tokenMatches } from './auth.ts';
 import { FramePump } from './frame-pump.ts';
 import type { Hub } from './hub.ts';
@@ -30,6 +29,13 @@ export class RequestError extends Error {
 }
 
 const HELLO_TIMEOUT_MS = 5000;
+/**
+ * A phone that vanished without closing (out of range, battery, a proxy that keeps its own leg open)
+ * never produces a close event. The bridge sends a WebSocket ping frame at this interval; a socket
+ * that sent nothing at all (no pong, no message) for a whole interval is destroyed: gone in 20-40 s.
+ * The browser answers ping frames in its network stack, so a hidden or throttled page still answers.
+ */
+const LIVENESS_MS = 20_000;
 /** Unacked frames per socket: ~2 per round trip is ~30 fps at 60 ms; H.264 frames are small enough for 3. */
 const JPEG_WINDOW = 2;
 const H264_WINDOW = 3;
@@ -37,11 +43,9 @@ const H264_WINDOW = 3;
 const DOM_WINDOW = 4;
 const DOM_BUFFER = 1024 * 1024;
 
-/** Close reason for a rejected token, naming where the bridge read its token from. */
-export function unauthorizedCloseReason(source: Config['tokenSource'] | undefined): string {
-  if (source === 'env') return 'bad token; source: TETHER_TOKEN in .env';
-  if (source === 'file' || source === 'generated') return 'bad token; source: ~/.aside-tether/token';
-  return 'bad token';
+/** Close reason for a rejected token (a WebSocket close reason holds at most 123 bytes). */
+export function unauthorizedCloseReason(): string {
+  return 'bad token; run "aside-tether pair" on the laptop for a new link';
 }
 
 /** Turn driver/CLI failures into messages a phone user can act on. */
@@ -51,6 +55,9 @@ export function toRequestError(e: unknown): RequestError {
     return new RequestError('driver_unavailable', 'No Aside window is open in this profile. Open Aside on the laptop or switch profile.');
   }
   if (/TAB_NOT_CLOSABLE/.test(msg)) return new RequestError('unsupported', 'Chrome kept this tab open (it has back history or is asleep). Close it on the laptop.');
+  // A navigation that failed right away: the driver already put it in plain words (driver.ts navFailure).
+  const nav = /NAV_FAILED: ([^\n]+)/.exec(msg);
+  if (nav) return new RequestError('internal', nav[1]!.slice(0, 200));
   const timeout = /MCP (\S+) timed out after (\d+)ms/.exec(msg);
   if (timeout) return new RequestError('timeout', `Aside didn't respond within ${Math.round(Number(timeout[2]) / 1000)} s. Try again.`);
   if (/aside mcp (is not running|not connected|exited)/.test(msg)) return new RequestError('driver_unavailable', 'The browser connection is restarting. Try again in a moment.');
@@ -80,8 +87,11 @@ export class ClientSession {
   private ws: WebSocket;
   private hub: Hub;
   private helloTimer: NodeJS.Timeout;
+  private liveTimer: NodeJS.Timeout;
+  /** A pong or a message arrived since the last liveness tick. */
+  private heard = true;
 
-  constructor(ws: WebSocket, hub: Hub, user: string | null) {
+  constructor(ws: WebSocket, hub: Hub, user: string | null, livenessMs = LIVENESS_MS) {
     this.ws = ws;
     this.hub = hub;
     this.user = user;
@@ -90,14 +100,26 @@ export class ClientSession {
     this.domPump = new FramePump(sink, { maxInFlight: DOM_WINDOW, maxBuffered: DOM_BUFFER, ackTimeoutMs: 3000 });
     this.domPump.setKeyed(true);
     this.helloTimer = setTimeout(() => ws.close(CloseCode.HelloTimeout, 'hello timeout'), HELLO_TIMEOUT_MS);
+    this.liveTimer = setInterval(() => {
+      // terminate, not close: a close handshake with a peer that is gone would wait for its timeout.
+      if (!this.heard) return void ws.terminate();
+      this.heard = false;
+      if (ws.readyState === WebSocket.OPEN) ws.ping();
+    }, livenessMs);
+    this.liveTimer.unref();
+    ws.on('pong', () => {
+      this.heard = true;
+    });
     // ws closes the connection on protocol errors; the close listener handles cleanup.
     ws.on('error', () => {});
     ws.on('message', (data, isBinary) => {
+      this.heard = true;
       if (isBinary) return void ws.close(CloseCode.BadMessage, 'binary not accepted');
       void this.onText(data.toString());
     });
     ws.on('close', () => {
       clearTimeout(this.helloTimer);
+      clearInterval(this.liveTimer);
       hub.remove(this);
     });
     hub.add(this);
@@ -156,7 +178,7 @@ export class ClientSession {
   private onHello(hello: Extract<ClientEvent, { t: 'hello' }>): void {
     if (hello.protocol !== PROTOCOL_VERSION) return void this.ws.close(CloseCode.ProtocolMismatch, `server speaks protocol ${PROTOCOL_VERSION}`);
     if (!tokenMatches(hello.token, this.hub.cfg.token)) {
-      return void this.ws.close(CloseCode.Unauthorized, unauthorizedCloseReason(this.hub.cfg.tokenSource));
+      return void this.ws.close(CloseCode.Unauthorized, unauthorizedCloseReason());
     }
     clearTimeout(this.helloTimer);
     this.authed = true;

@@ -7,6 +7,12 @@
 
 export const PROTOCOL_VERSION = 1;
 
+/**
+ * Largest client → bridge message, in bytes (a text frame's UTF-8 size). The bridge closes a
+ * socket that sends more (1009) before any handler runs, so the client refuses to send it.
+ */
+export const MAX_CLIENT_MESSAGE_BYTES = 256 * 1024;
+
 /** WebSocket close codes used by the bridge (4000-4999 is the app range). */
 export const CloseCode = {
   Unauthorized: 4001,
@@ -374,6 +380,14 @@ export interface ScreenshotResult {
   viewport: { width: number; height: number };
   /** Tab that was captured. */
   tabId: string;
+  /**
+   * Full page only: the page is taller than the browser puts in one picture, so the PNG holds only
+   * the top of it. Absent when the PNG holds everything that was asked for.
+   */
+  truncated?: true;
+  /** With `truncated`, in PNG pixels like `height`: the height in the picture, and the height all of the page would take. */
+  capturedHeight?: number;
+  totalHeight?: number;
 }
 
 export type KeyName =
@@ -523,9 +537,10 @@ export type ClientEvent =
   /**
    * HTML mode: a tap on mirrored node `node` of document `doc`, at (fx, fy) as fractions of the
    * node's box. `text`: the node's text as the phone shows it (`domTextKey`); the bridge refuses the
-   * tap when the laptop's differs. Answered by `dom.tapped`.
+   * tap when the laptop's differs. Answered by `dom.tapped`. `tap`: the phone's id for this tap (a
+   * non-negative integer), echoed in the answer.
    */
-  | { t: 'dom.tap'; streamId: number; doc: number; node: number; fx: number; fy: number; text?: string }
+  | { t: 'dom.tap'; streamId: number; doc: number; node: number; fx: number; fy: number; text?: string; tap?: number }
   /** HTML mode: the phone scrolled the window (node 0) or an element to x, y (CSS px); latest wins. */
   | { t: 'dom.scroll'; streamId: number; doc: number; node: number; x: number; y: number }
   /** Touch phases. Moves are throttled client-side (~33 ms, latest wins). */
@@ -606,8 +621,12 @@ export type ServerMessage =
    * pictures (`view.mode`).
    */
   | { t: 'dom.state'; streamId: number; status: 'live' | 'unavailable'; reason?: 'too_large' | 'churn' | 'timeout' | 'error' }
-  /** HTML mode: what became of this socket's `dom.tap` (`ok`: the laptop clicked it). */
-  | { t: 'dom.tapped'; streamId: number; ok: boolean; reason?: DomTapRefusal };
+  /**
+   * HTML mode: what became of this socket's `dom.tap` (`ok`: the laptop clicked it). `tap`: the id
+   * that tap carried (answers do not come in tap order); missing when it had none (older bridges:
+   * always missing).
+   */
+  | { t: 'dom.tapped'; streamId: number; ok: boolean; reason?: DomTapRefusal; tap?: number };
 
 export type ServerMessageType = ServerMessage['t'];
 export type ServerMessageOf<T extends ServerMessageType> = Extract<ServerMessage, { t: T }>;

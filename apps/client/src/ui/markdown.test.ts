@@ -64,3 +64,13 @@ test('NUL-delimited text stays literal instead of copying rendered fragments', (
   const repeated = Array(32).fill(markdown).join('\n\n');
   assert.equal(renderMarkdown(repeated), renderMarkdown(expected).repeat(32));
 });
+
+test('B-067 a blank line between list items does not end the list', () => {
+  assert.equal(renderMarkdown('1. one\n\n2. two\n\n3. three'), '<ol><li>one</li><li>two</li><li>three</li></ol>');
+  assert.equal(renderMarkdown('- a\n\n- b'), '<ul><li>a</li><li>b</li></ul>');
+});
+
+test('B-067 a paragraph or another kind of list still ends a list after a blank line', () => {
+  assert.equal(renderMarkdown('1. one\n\ntext\n\n- a'), '<ol><li>one</li></ol><p>text</p><ul><li>a</li></ul>');
+  assert.equal(renderMarkdown('intro\n\n1. one\n\n- a'), '<p>intro</p><ol><li>one</li></ol><ul><li>a</li></ul>');
+});

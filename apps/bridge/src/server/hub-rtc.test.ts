@@ -297,6 +297,97 @@ test('not connected within 6 s of the answer: closed, the WebSocket never stoppe
   assert.match(msgs(p, 'rtc.state').at(-1)!.reason!, /not connected/);
 });
 
+test('an offer that never gets an answer: closed after 6 s, its slot freed, one closed event, the WebSocket never stopped', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const { hub, phone, frame, peers, encoder } = testHub(t);
+  const slots = () => [...(hub as unknown as { sessions: Set<ClientSession> }).sessions].filter((x) => x.rtc).length;
+  const offered: { p: Phone; pcId: string }[] = [];
+  for (let i = 0; i < 4; i++) {
+    const p = phone();
+    await hub.handlers['view.start'](p, i === 0 ? { tabId: '1', viewport: vpA, codec: 'h264' } : { viewport: vpA, join: true, codec: 'h264' });
+    offered.push({ p, pcId: (await hub.handlers['rtc.start'](p, {})).pcId });
+  }
+  assert.equal(slots(), 4);
+  const late = phone();
+  await hub.handlers['view.start'](late, { viewport: vpA, join: true, codec: 'h264' });
+  await assert.rejects(hub.handlers['rtc.start'](late, {}), { code: 'unsupported' }, 'the unanswered offers hold every slot');
+
+  t.mock.timers.tick(5999);
+  assert.equal(slots(), 4, 'not before the deadline');
+  assert.deepEqual(peers.map((x) => x.closed), [0, 0, 0, 0]);
+  t.mock.timers.tick(2);
+  assert.equal(slots(), 0);
+  assert.deepEqual(peers.map((x) => x.closed), [1, 1, 1, 1], 'every peer (and its UDP socket) is closed');
+  for (const { p, pcId } of offered) {
+    assert.equal(p.rtc, null);
+    assert.deepEqual(msgs(p, 'rtc.state'), [{ t: 'rtc.state', pcId, state: 'closed', reason: 'not connected within 6 s' }]);
+  }
+  await assert.rejects(hub.handlers['rtc.answer'](offered[0]!.p, { pcId: offered[0]!.pcId, sdp: 'late' }), { code: 'not_found' });
+
+  // The phone never left the WebSocket: its H.264 goes on, and nothing asks for a "back from rtc" keyframe.
+  const first = offered[0]!.p;
+  frame();
+  const enc = encoder();
+  enc.unit(enc.pushes.at(-1)!, true);
+  assert.equal(decodeFrame(first.frames.at(-1)!).header.codec, Codec.H264);
+  assert.equal(enc.keyRequests.some((r) => r.includes('back from rtc')), false);
+
+  t.mock.timers.tick(20_000);
+  assert.equal(msgs(first, 'rtc.state').length, 1, 'closed once');
+  assert.equal(peers[0]!.closed, 1);
+  const again = await hub.handlers['rtc.start'](late, {});
+  assert.equal(again.pcId, 'pc5', 'the freed slots take new peers');
+});
+
+test('an answer before the offer deadline: the 6 s run from the answer, and a connected peer stays', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const { hub, phone, peers } = testHub(t);
+  const a = phone();
+  await hub.handlers['view.start'](a, { tabId: '1', viewport: vpA, codec: 'h264' });
+  const first = await hub.handlers['rtc.start'](a, {});
+  t.mock.timers.tick(4000);
+  await hub.handlers['rtc.answer'](a, { pcId: first.pcId, sdp: 'a' });
+  t.mock.timers.tick(5999); // 9999 ms after the offer, 5999 ms after the answer
+  assert.ok(a.rtc, 'the offer deadline does not cut a peer that was answered');
+  assert.equal(peers[0]!.closed, 0);
+  t.mock.timers.tick(2);
+  assert.equal(a.rtc, null);
+  assert.equal(peers[0]!.closed, 1);
+  assert.deepEqual(msgs(a, 'rtc.state'), [{ t: 'rtc.state', pcId: first.pcId, state: 'closed', reason: 'not connected within 6 s' }]);
+
+  const b = phone();
+  await hub.handlers['view.start'](b, { viewport: vpA, join: true, codec: 'h264' });
+  const second = await hub.handlers['rtc.start'](b, {});
+  t.mock.timers.tick(4000);
+  await hub.handlers['rtc.answer'](b, { pcId: second.pcId, sdp: 'a' });
+  t.mock.timers.tick(1000);
+  peers[1]!.events.onState('connected');
+  t.mock.timers.tick(60_000);
+  assert.equal(b.rtc?.live, true);
+  assert.equal(peers[1]!.closed, 0);
+  assert.deepEqual(msgs(b, 'rtc.state'), [{ t: 'rtc.state', pcId: second.pcId, state: 'live' }]);
+});
+
+test('an offer replaced or stopped before its deadline leaves no timer behind', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const { hub, phone, peers } = testHub(t);
+  const p = phone();
+  await hub.handlers['view.start'](p, { tabId: '1', viewport: vpA, codec: 'h264' });
+  await hub.handlers['rtc.start'](p, {});
+  t.mock.timers.tick(4000);
+  const second = await hub.handlers['rtc.start'](p, {}); // replaces the first offer
+  assert.equal(peers[0]!.closed, 1);
+  t.mock.timers.tick(3000); // the first offer's deadline has passed: it must not close the second peer
+  assert.equal(p.rtc?.peer?.pcId, second.pcId);
+  assert.equal(peers[1]!.closed, 0);
+  await hub.handlers['rtc.stop'](p, {});
+  assert.equal(peers[1]!.closed, 1);
+  const closed = msgs(p, 'rtc.state').length;
+  t.mock.timers.tick(10_000);
+  assert.equal(msgs(p, 'rtc.state').length, closed, 'no late close for a stopped peer');
+  assert.equal(peers[1]!.closed, 1);
+});
+
 test('bridge candidates trickled after the offer go to the phone with their pcId', async (t) => {
   const { livePhone } = testHub(t);
   const { p, peer } = await livePhone();

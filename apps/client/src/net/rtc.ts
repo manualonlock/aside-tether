@@ -8,6 +8,11 @@ const CONNECT_MS = 8_000;
  * may not complete (NACKs lost too) until the encoder's next one, up to a GOP (~3 s) later.
  */
 const FIRST_PICTURE_MS = 6_000;
+/**
+ * `disconnected` this long without coming back: give up. The browser itself only says `failed`
+ * many seconds later, and until then the picture is frozen while the WebSocket could carry it.
+ */
+const DISCONNECTED_MS = 2_000;
 
 export interface RtcLinkEvents {
   /** The bridge sends video over the track now, not the WebSocket. */
@@ -51,6 +56,8 @@ export class RtcLink {
   private pendingIce: RTCIceCandidateInit[] = [];
   private offs: (() => void)[] = [];
   private timer: number | undefined;
+  /** Runs while the peer is `disconnected`. */
+  private iceTimer: number | undefined;
   private done = false;
   private live = false;
 
@@ -99,6 +106,12 @@ export class RtcLink {
       // No candidates go to the bridge: it never dials the phone, it answers this side's checks.
       pc.onconnectionstatechange = () => {
         if (pc.connectionState === 'failed') this.stop('ICE failed');
+        else if (pc.connectionState === 'disconnected') {
+          this.iceTimer ??= window.setTimeout(() => this.stop('ICE disconnected'), DISCONNECTED_MS);
+        } else if (pc.connectionState === 'connected') {
+          clearTimeout(this.iceTimer);
+          this.iceTimer = undefined;
+        }
       };
       await pc.setRemoteDescription({ type: 'offer', sdp });
       this.remoteSet = true;
@@ -147,6 +160,7 @@ export class RtcLink {
     if (this.done) return;
     this.done = true;
     clearTimeout(this.timer);
+    clearTimeout(this.iceTimer);
     clearInterval(this.sampler);
     this.offs.forEach((off) => off());
     this.offs = [];

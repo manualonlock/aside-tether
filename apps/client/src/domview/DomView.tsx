@@ -4,7 +4,7 @@ import type { BridgeConnection } from '../net/connection.ts';
 import { idleStats, noStats, STATS_IDLE_MS, type VideoStats } from '../state/video.ts';
 import { FrameGate, type FrameStream } from '../viewport/frame-gate.ts';
 import { DomMirror, FOCUS_ATTR } from './dom-apply.ts';
-import { ScrollSync, isEditable, refusalText, tapTarget, type ScrollPos } from './dom-input.ts';
+import { ScrollSync, TapLedger, isEditable, refusalText, tapTarget, type ScrollPos } from './dom-input.ts';
 
 interface Props {
   conn: BridgeConnection;
@@ -100,8 +100,8 @@ export function DomView({ conn, onStats, onFirstFrame, onShowPicture, onKeyboard
       reported = { ...reported, codec: 'html', tapMs };
       statsRef.current?.(reported);
     };
-    /** The keyboard was opened by the last tap (closed again if the laptop refuses that tap). */
-    let keyboardByTap = false;
+    /** Which tap opened the keyboard (closed again if the laptop refuses that tap, not an older one). */
+    const taps = new TapLedger();
 
     const win = () => iframe.contentWindow;
     /** Laptop scroll positions on screen (node 0: the window). */
@@ -164,11 +164,11 @@ export function DomView({ conn, onStats, onFirstFrame, onShowPicture, onKeyboard
       if (sel) return void noticeRef.current?.("Drop-down lists don't work in HTML mode yet.");
       const target = tapTarget(e.composedPath(), mirror, e.clientX, e.clientY);
       if (!target) return;
-      conn.send({ t: 'dom.tap', streamId, doc, node: target.node, fx: target.fx, fy: target.fy, text: target.text });
+      const editable = isEditable(target.el);
+      conn.send({ t: 'dom.tap', streamId, doc, node: target.node, fx: target.fx, fy: target.fy, text: target.text, tap: taps.sent(editable) });
       tappedAt = performance.now();
       tapWaits = tappedAt;
-      keyboardByTap = isEditable(target.el);
-      if (keyboardByTap) keyboardRef.current?.(true);
+      if (editable) keyboardRef.current?.(true);
     };
 
     const ready = new Promise<void>((resolve) => {
@@ -329,11 +329,12 @@ export function DomView({ conn, onStats, onFirstFrame, onShowPicture, onKeyboard
       }),
       conn.on('dom.tapped', (m) => {
         if (m.ok) return;
-        tapWaits = null;
+        // The answer may be for an older tap than the last one (answers can overtake each other).
+        const was = taps.refused(m.tap);
+        if (was.latest) tapWaits = null;
         noticeRef.current?.(refusalText(m.reason));
         // The field was not focused on the laptop: typing would go somewhere else.
-        if (keyboardByTap) keyboardRef.current?.(false);
-        keyboardByTap = false;
+        if (was.keyboard) keyboardRef.current?.(false);
       }),
     ];
     // A still page sends no batches: report 0 per second once instead of the last rate.

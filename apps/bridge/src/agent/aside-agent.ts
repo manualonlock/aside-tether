@@ -23,6 +23,8 @@ interface Run {
 /** Upper bound for a running-set `session list --json` fallback; a stubborn child is SIGKILLed after a grace. */
 const FALLBACK_TIMEOUT_MS = 5_000;
 const KILL_GRACE_MS = 1_000;
+/** Upper bound for every other CLI call (steer, queue, stop, list, inspect). */
+const CLI_TIMEOUT_MS = 30_000;
 /** After a successful Stop, how long a still-alive run is watched for a turn that started late (Aside drops a Stop before it). */
 const STOP_WATCH_MS = 10_000;
 const STOP_WATCH_POLL_MS = 500;
@@ -59,15 +61,18 @@ export class AsideAgent extends EventEmitter<{ event: [AgentEvent]; state: [] }>
   /** stopEpoch at the start of the newest applied successful read, and per session the epoch its last Stop completed at. */
   private externalReadEpoch = 0;
   private sessionStopEpoch = new Map<string, number>();
+  /** Cancels of every CLI call in flight (lookups, steer, queue, stop, list, inspect): shutdown runs them all. */
   private fallbackCancels = new Set<() => void>();
-  /** Cancelled lookup children that have not exited yet (SIGTERM sent, SIGKILL scheduled): shutdown waits for them. */
+  /** Cancelled CLI children that have not exited yet (SIGTERM sent, SIGKILL scheduled): shutdown waits for them. */
   private terminating = new Set<Promise<void>>();
   private closed = false;
+  private cliTimeoutMs: number;
 
-  constructor(opts: { asideBin: string; profile: string | null; asideHome: string }) {
+  constructor(opts: { asideBin: string; profile: string | null; asideHome: string; cliTimeoutMs?: number }) {
     super();
     this.bin = opts.asideBin;
     this.profile = opts.profile;
+    this.cliTimeoutMs = opts.cliTimeoutMs ?? CLI_TIMEOUT_MS;
     this.store = new SessionStore(opts.asideHome);
   }
 
@@ -364,7 +369,7 @@ export class AsideAgent extends EventEmitter<{ event: [AgentEvent]; state: [] }>
     return [...this.history];
   }
 
-  /** Resolves once every cancelled lookup child has exited (SIGTERM, SIGKILL after the grace). */
+  /** Resolves once every cancelled CLI child has exited (SIGTERM, SIGKILL after the grace). */
   async shutdown(): Promise<void> {
     this.closed = true;
     for (const cancel of [...this.fallbackCancels]) cancel();
@@ -426,10 +431,11 @@ export class AsideAgent extends EventEmitter<{ event: [AgentEvent]; state: [] }>
   }
 
   /**
-   * Runs one CLI command. `cancellable` commands (running-set lookups) settle as soon as they
-   * time out, are aborted or the agent shuts down; their child gets SIGTERM, then SIGKILL.
+   * Runs one CLI command. Every command settles as soon as it times out or the agent shuts down,
+   * even if the child never closes its stdio; the child gets SIGTERM, then SIGKILL after a grace.
+   * `cancellable` commands (running-set lookups) are also ended by `signal` and never keep the process alive.
    */
-  private cli(args: string[], timeoutMs = 30_000, signal?: AbortSignal, cancellable = false): Promise<string> {
+  private cli(args: string[], timeoutMs = this.cliTimeoutMs, signal?: AbortSignal, cancellable = false): Promise<string> {
     return new Promise((resolve, reject) => {
       const child = spawn(this.bin, args, { stdio: ['ignore', 'pipe', 'pipe'], env: { ...process.env, NO_COLOR: '1', NO_UPDATE_NOTIFIER: '1', CI: '1' } });
       let out = '';
@@ -449,13 +455,14 @@ export class AsideAgent extends EventEmitter<{ event: [AgentEvent]; state: [] }>
         killTimer = setTimeout(() => child.kill('SIGKILL'), KILL_GRACE_MS);
         killTimer.unref();
         this.trackTermination(child);
-        reject(new Error(`aside ${args.join(' ')} ${reason}`));
+        // Command name only: steer/queue args carry the user's prompt.
+        reject(new Error(`aside ${args.slice(0, 2).join(' ')} ${reason}`));
       };
       const onAbort = () => cancel('cancelled');
-      const timer = setTimeout(() => (cancellable ? cancel('timed out') : child.kill('SIGTERM')), timeoutMs);
+      const timer = setTimeout(() => cancel('timed out'), timeoutMs);
+      this.fallbackCancels.add(onAbort);
       if (cancellable) {
         timer.unref();
-        this.fallbackCancels.add(onAbort);
         signal?.addEventListener('abort', onAbort, { once: true });
       }
       child.stdout.on('data', (d) => (out += d));

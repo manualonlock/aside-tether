@@ -1,6 +1,7 @@
 import type { KeyName } from '@aside-tether/protocol';
 import { useEffect, useRef } from 'preact/hooks';
 import type { BridgeConnection } from '../net/connection.ts';
+import { sendKeyboardText } from './keyboard-text.ts';
 
 const SENTINEL = '​';
 const KEYS = new Set<string>(['Enter', 'Tab', 'Escape', 'ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight', 'Home', 'End', 'PageUp', 'PageDown', 'Delete']);
@@ -11,12 +12,14 @@ const KEYS = new Set<string>(['Enter', 'Tab', 'Escape', 'ArrowUp', 'ArrowDown', 
  * `beforeinput` / `compositionend`, and forward it as input.text (sent via CDP insertText, so
  * Cyrillic and emoji arrive intact). Deletes map to Backspace.
  */
-export function KeyboardProxy({ conn, open, focusKey = 0, onClose }: { conn: BridgeConnection; open: boolean; focusKey?: number; onClose: () => void }) {
+export function KeyboardProxy({ conn, open, focusKey = 0, onClose, onError }: { conn: BridgeConnection; open: boolean; focusKey?: number; onClose: () => void; onError?: (message: string) => void }) {
   const ref = useRef<HTMLTextAreaElement>(null);
   // Read through a ref: a new onClose on every parent render must not re-attach the listeners,
   // which would reset `composing` mid-composition and send the composed text twice.
   const onCloseRef = useRef(onClose);
   onCloseRef.current = onClose;
+  const onErrorRef = useRef(onError);
+  onErrorRef.current = onError;
 
   useEffect(() => {
     const ta = ref.current!;
@@ -40,7 +43,9 @@ export function KeyboardProxy({ conn, open, focusKey = 0, onClose }: { conn: Bri
     };
     const text = (value: string) => {
       const streamId = conn.keyboard.id;
-      if (streamId !== null) conn.send({ t: 'input.text', streamId, text: value });
+      if (streamId === null) return;
+      const refused = sendKeyboardText(conn, streamId, value);
+      if (refused) onErrorRef.current?.(refused);
     };
 
     const onBeforeInput = (e: InputEvent) => {

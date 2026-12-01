@@ -1,6 +1,7 @@
 import {
   BinKind,
   CloseCode,
+  MAX_CLIENT_MESSAGE_BYTES,
   PROTOCOL_VERSION,
   decodeFrame,
   type Capabilities,
@@ -26,15 +27,9 @@ export function connMessage(s: ConnState): string {
   return s === 'reconnecting' ? 'Reconnecting…' : 'Connecting…';
 }
 
-/** Pairing error when the bridge rejects the token (names the source file so it isn't confused with an older path). */
-export function unauthorizedMessage(reason?: string): string {
-  if (reason?.includes('TETHER_TOKEN')) {
-    return 'The bridge rejected this token. It is reading TETHER_TOKEN from .env (not ~/.aside-tether/token). Run "npm run pair" on the laptop.';
-  }
-  if (reason?.includes('~/.aside-tether/token')) {
-    return 'The bridge rejected this token. Check ~/.aside-tether/token on the laptop, or run "npm run pair".';
-  }
-  return 'The bridge rejected this token. Check ~/.aside-tether/token (or TETHER_TOKEN in .env, if set), or run "npm run pair" on the laptop.';
+/** Pairing error when the bridge rejects the token: wherever the bridge reads its token from, a new link fixes it. */
+export function unauthorizedMessage(): string {
+  return 'The bridge rejected this token: its token changed, or this link is old. Run "aside-tether pair" on the laptop for a new link.';
 }
 
 export class RequestFailed extends Error {
@@ -50,6 +45,10 @@ type Pending = { resolve: (v: unknown) => void; reject: (e: Error) => void; time
 
 const PING_EVERY_MS = 10_000;
 const DEAD_AFTER_MS = 25_000;
+/** A new socket gets this long to be welcomed; a dead path can accept a connection and never answer it. */
+const CONNECT_TIMEOUT_MS = 10_000;
+/** On `online` / foreground, a socket that has been CONNECTING for longer than this is taken for dead. */
+const CONNECT_GRACE_MS = 3_000;
 const REQUEST_TIMEOUT_MS = 60_000;
 
 /**
@@ -82,6 +81,8 @@ export class BridgeConnection {
   private retry = 0;
   private retryTimer: number | undefined;
   private pingTimer: number | undefined;
+  private connectTimer: number | undefined;
+  private openedAt = 0;
   private lastSeen = 0;
   private stopped = false;
   private media = new Map<string, Promise<string>>();
@@ -122,23 +123,34 @@ export class BridgeConnection {
     return () => this.inputListeners.delete(fn);
   }
 
-  /** Fire-and-forget (input, acks). Dropped silently while disconnected: stale input is worse than none. */
-  send(msg: ClientEvent): void {
-    if (this.ws?.readyState !== WebSocket.OPEN || this.state !== 'open') return;
-    this.ws.send(JSON.stringify(msg));
+  /**
+   * Fire-and-forget (input, acks). Dropped silently while disconnected: stale input is worse than none.
+   * A message over the bridge's size limit is not sent either (see `tooLong`): the returned text says
+   * so, for a caller that can show it. Otherwise null.
+   */
+  send(msg: ClientEvent): string | null {
+    if (this.ws?.readyState !== WebSocket.OPEN || this.state !== 'open') return null;
+    const frame = JSON.stringify(msg);
+    const refused = tooLong(frame);
+    if (refused) return refused;
+    this.ws.send(frame);
     if (isPageInput(msg)) this.inputListeners.forEach((fn) => fn());
+    return null;
   }
 
   request<T extends RequestType>(t: T, params: RequestParams<T>): Promise<RequestResult<T>> {
     if (this.state !== 'open' || !this.ws) return Promise.reject(new Error('not connected'));
     const id = String(this.nextId++);
+    const frame = JSON.stringify({ ...params, t, id });
+    const refused = tooLong(frame);
+    if (refused) return Promise.reject(new Error(refused));
     return new Promise((resolve, reject) => {
       const timer = window.setTimeout(() => {
         this.pending.delete(id);
         reject(new Error(`${t} timed out`));
       }, REQUEST_TIMEOUT_MS);
       this.pending.set(id, { resolve: resolve as (v: unknown) => void, reject, timer });
-      this.ws!.send(JSON.stringify({ ...params, t, id }));
+      this.ws!.send(frame);
     });
   }
 
@@ -175,7 +187,17 @@ export class BridgeConnection {
     const ws = new WebSocket(this.url);
     ws.binaryType = 'arraybuffer';
     this.ws = ws;
-    this.lastSeen = performance.now();
+    this.lastSeen = this.openedAt = performance.now();
+    // The heartbeat starts only at `welcome`: without this an attempt made into a dead path hangs
+    // in CONNECTING with no close event and no further retry.
+    clearTimeout(this.connectTimer);
+    this.connectTimer = window.setTimeout(() => {
+      if (this.ws !== ws) return;
+      this.detach();
+      ws.close();
+      if (this.stopped) this.setState('closed');
+      else this.scheduleRetry();
+    }, CONNECT_TIMEOUT_MS);
 
     ws.onopen = () => ws.send(JSON.stringify({ t: 'hello', protocol: PROTOCOL_VERSION, token: this.token, clientVersion: '0.1.0' } satisfies ClientEvent));
     ws.onmessage = (ev) => {
@@ -204,6 +226,7 @@ export class BridgeConnection {
   private detach(): void {
     this.ws = null;
     clearInterval(this.pingTimer);
+    clearTimeout(this.connectTimer);
     for (const p of this.pending.values()) {
       clearTimeout(p.timer);
       p.reject(new Error('connection lost'));
@@ -215,6 +238,7 @@ export class BridgeConnection {
     if (msg.t === 'welcome') {
       this.capabilities = msg.capabilities;
       this.retry = 0;
+      clearTimeout(this.connectTimer);
       this.lastSeen = performance.now();
       this.startPings();
       this.setState('open');
@@ -239,7 +263,13 @@ export class BridgeConnection {
     clearInterval(this.pingTimer);
     this.pingTimer = window.setInterval(() => {
       if (performance.now() - this.lastSeen > DEAD_AFTER_MS) {
-        this.ws?.close(); // half-open socket (phone switched networks): force a reconnect
+        // Half-open socket (bridge frozen or asleep, phone switched networks): its close() gets no
+        // answer for about a minute, so give it up now instead of waiting for the close event.
+        const ws = this.ws;
+        this.detach();
+        ws?.close();
+        if (this.stopped) this.setState('closed');
+        else this.scheduleRetry();
         return;
       }
       this.send({ t: 'ping', ts: performance.now() });
@@ -256,15 +286,18 @@ export class BridgeConnection {
   private reconnectNow = (): void => {
     if (this.stopped || this.state === 'unauthorized' || this.state === 'outdated') return;
     const ws = this.ws;
+    const now = performance.now();
     if (
       ws &&
       (ws.readyState === WebSocket.CLOSING ||
-        (ws.readyState === WebSocket.OPEN && performance.now() - this.lastSeen > DEAD_AFTER_MS))
+        (ws.readyState === WebSocket.OPEN && now - this.lastSeen > DEAD_AFTER_MS) ||
+        (ws.readyState === WebSocket.CONNECTING && now - this.openedAt > CONNECT_GRACE_MS))
     ) {
       // Half-open socket (silent past the dead timeout, or already sent close() by the heartbeat
-      // with no close event coming back): detach and replace it now instead of waiting for onclose.
+      // with no close event coming back), or an attempt made while the path was dead that still
+      // hangs in CONNECTING: detach and replace it now instead of waiting for onclose.
       this.detach();
-      if (ws.readyState === WebSocket.OPEN) ws.close();
+      if (ws.readyState !== WebSocket.CLOSING) ws.close();
     }
     if (!this.ws || this.ws.readyState === WebSocket.CLOSED) {
       this.retry = 0;
@@ -277,6 +310,20 @@ export class BridgeConnection {
     this.state = s;
     this.stateListeners.forEach((fn) => fn(s));
   }
+}
+
+/**
+ * The bridge closes the socket on a message over its limit (1009) and cannot answer it: such a frame
+ * is refused here, so the socket and everything else on it survive and the caller can say why.
+ */
+function tooLong(frame: string): string | null {
+  const bytes = messageBytes(frame);
+  return bytes > MAX_CLIENT_MESSAGE_BYTES ? `Too long to send (${Math.ceil(bytes / 1024)} KB, max ${MAX_CLIENT_MESSAGE_BYTES / 1024} KB)` : null;
+}
+
+/** UTF-8 size of a text frame. A UTF-16 unit is at most 3 bytes, so a short frame is under the limit without encoding it: its length stands in. */
+function messageBytes(frame: string): number {
+  return frame.length * 3 <= MAX_CLIENT_MESSAGE_BYTES ? frame.length : new TextEncoder().encode(frame).length;
 }
 
 function defaultUrl(): string {

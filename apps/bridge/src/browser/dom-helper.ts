@@ -4,7 +4,9 @@
  * `tetherDomTake` runs INSIDE the page through `pg.evaluate(fn, arg)` (the REPL serialises it with
  * toString()), so it must stay self-contained: no imports, no closures over module scope, no
  * TypeScript that needs more than type stripping. Its state lives on `window.__tetherDom` and dies
- * with the document; a new document starts over with a new `doc` id and a snapshot.
+ * with the document; a new document starts over with a new `doc` id and a snapshot. When nobody
+ * mirrors the page any more (the last HTML viewer left, another tab, bridge shutdown)
+ * `tetherDomRelease` takes the state, the observer and the scrollbar sheet out of the page again.
  *
  * The MutationObserver only fills dirty sets. A take reads the DOM as it is now and emits one `kids`
  * op per dirty parent (its ordered child ids plus the subtrees the phone does not have), so storms
@@ -13,9 +15,11 @@
  *
  * Returns a JSON string, one of:
  *   {k:'snap', doc, rev, url, base, root, styles, scroll}   keyframe (DomSnapshot + `base`)
- *   {k:'patch', doc, rev, ops}                             delta on top of rev - 1 (DomPatch)
+ *   {k:'patch', doc, rev, url, base, ops}                  delta on top of rev - 1 (DomPatch + `url`, `base`)
  *   {k:'none', doc, rev}                                   nothing changed
  * Any doubt (no state, another document, `snap`, `ack` that is not the last rev) gives a snapshot.
+ * A patch names `url` and `base` as they are now: history.pushState and a new `<base href>` change
+ * what the URLs in its ops resolve against, in the same document and so without a snapshot.
  *
  * Browser extensions change pages in ways the page cannot see: their UI (a host whose shadow root
  * loads `chrome-extension://` styles, or any element pointing at an extension URL) is left out, and
@@ -381,6 +385,12 @@ export function tetherDomTake(arg: DomTakeArg): string {
     clearDirty();
     S.removed = new WeakSet();
     S.styles.clear();
+    // Roots still on the page get the listener back when the snapshot walks them.
+    for (const sr of S.shadows) {
+      try {
+        sr.removeEventListener('scroll', S.onScroll, true);
+      } catch {}
+    }
     S.shadows.clear();
     S.hosts.clear();
     S.rev++;
@@ -502,8 +512,12 @@ export function tetherDomTake(arg: DomTakeArg): string {
     else if (has(st) && st.sheet && ruleCount(st.sheet) !== S.sig.get(st)) cssOp(st);
   }
   for (const sr of S.shadows) {
-    if (!connected(sr)) S.shadows.delete(sr);
-    else if (has(sr)) {
+    if (!connected(sr)) {
+      S.shadows.delete(sr);
+      try {
+        sr.removeEventListener('scroll', S.onScroll, true);
+      } catch {}
+    } else if (has(sr)) {
       const sig = adoptedSig(sr);
       if (sig !== S.sig.get(sr)) {
         S.sig.set(sr, sig);
@@ -566,7 +580,7 @@ export function tetherDomTake(arg: DomTakeArg): string {
   }
   if (!ops.length) return JSON.stringify({ k: 'none', doc: S.doc, rev: S.rev });
   S.rev++;
-  return JSON.stringify({ k: 'patch', doc: S.doc, rev: S.rev, ops, ms: Math.round(performance.now() - t0) });
+  return JSON.stringify({ k: 'patch', doc: S.doc, rev: S.rev, url: location.href, base: document.baseURI, ops, ms: Math.round(performance.now() - t0) });
 }
 
 export interface DomTapArg {
@@ -581,6 +595,40 @@ export interface DomTapArg {
 
 /** Where to click (viewport CSS px), or why not. */
 export type DomTapPlace = { ok: true; x: number; y: number } | { ok: false; why: 'stale' | 'gone' | 'changed' | 'covered'; by?: string };
+
+/**
+ * HTML mode is over for this page: give it back as it was (in the page, self-contained like the
+ * take). The observer and the capture scroll listeners (document and shadow roots) come off, the
+ * dirty sets are emptied, the state is dropped and the scrollbar sheet is taken out of
+ * `adoptedStyleSheets` (the site's own sheets stay). Safe to call twice or on a page that was never
+ * mirrored; the next take starts over with a new `doc` id and a snapshot.
+ */
+export function tetherDomRelease(): boolean {
+  const W = window;
+  const S = W.__tetherDom;
+  if (S) {
+    try {
+      S.mo?.disconnect();
+    } catch {}
+    try {
+      S.d?.removeEventListener('scroll', S.onScroll, true);
+      for (const sr of S.shadows ?? []) sr.removeEventListener('scroll', S.onScroll, true);
+    } catch {}
+    // Whatever still holds the old state (a listener on a detached root) must not hold the nodes.
+    for (const k of ['kids', 'attrs', 'texts', 'styles', 'shadows', 'hosts', 'scrollers', 'marked', 'byId']) {
+      try {
+        S[k]?.clear?.();
+      } catch {}
+    }
+    S.focus = null;
+  }
+  W.__tetherDom = undefined;
+  try {
+    const bars = W.__tetherNoScrollbars;
+    if (bars && document.adoptedStyleSheets.includes(bars)) document.adoptedStyleSheets = document.adoptedStyleSheets.filter((x: any) => x !== bars);
+  } catch {}
+  return true;
+}
 
 /**
  * HTML mode: find the point to click for a phone tap, in the page (like `tetherDomTake`, it runs

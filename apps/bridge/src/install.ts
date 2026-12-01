@@ -222,8 +222,35 @@ export function syncUpdatedApp(appDir: string): boolean {
     mkdirSync(dirname(to), { recursive: true });
     cpSync(from, to, { recursive: true });
   }
+  syncRootPackageJson(appDir, installedPkg);
   ensureExecutable(join(appDir, 'bin', 'aside-tether.mjs'));
   return true;
+}
+
+/**
+ * `--version` reads `<appDir>/package.json`, the lean file written once at install time. Move its
+ * `version` (and `dependencies`, `optionalDependencies`: `update` installs against them) to the updated
+ * package's; every other field stays as it is.
+ */
+function syncRootPackageJson(appDir: string, installedPkg: string): void {
+  const rootPkgPath = join(appDir, 'package.json');
+  try {
+    const next = JSON.parse(readFileSync(join(installedPkg, 'package.json'), 'utf8')) as Record<string, unknown>;
+    const root = JSON.parse(readFileSync(rootPkgPath, 'utf8')) as Record<string, unknown>;
+    if (typeof next.version !== 'string') return;
+    root.version = next.version;
+    if ('dependencies' in root) {
+      // npm saves the package itself into the root dependencies on update: keep that entry.
+      const self = (root.dependencies as Record<string, unknown> | null)?.['aside-tether'];
+      root.dependencies = { ...((next.dependencies as Record<string, unknown> | undefined) ?? {}), ...(self === undefined ? {} : { 'aside-tether': self }) };
+    }
+    if ('optionalDependencies' in root || next.optionalDependencies !== undefined) {
+      root.optionalDependencies = (next.optionalDependencies as Record<string, unknown> | undefined) ?? {};
+    }
+    writeFileSync(rootPkgPath, JSON.stringify(root, null, 2) + '\n', 'utf8');
+  } catch {
+    // Missing or unreadable package.json: keep the root file as it is.
+  }
 }
 
 export function unlinkBinaryIfOwned(localBinDir: string, ownedRoots: string[]): boolean {

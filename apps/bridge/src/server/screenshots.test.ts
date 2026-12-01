@@ -7,7 +7,7 @@ import { test, type TestContext } from 'node:test';
 import type { Capabilities, Viewport } from '@aside-tether/protocol';
 import type { CdpConnection } from '../browser/cdp-client.ts';
 import { CdpDriver } from '../browser/cdp-driver.ts';
-import { clipToCssRect, pngDimensions, type CapturedScreenshot, type DriverEvents, type ScreenshotOptions } from '../browser/driver.ts';
+import { clipToCssRect, pngDimensions, shotTruncation, type CapturedScreenshot, type DriverEvents, type ScreenshotOptions } from '../browser/driver.ts';
 import { fakeRepl, viewport as phoneViewport } from '../browser/fake-repl-testkit.ts';
 import { ReplDriver } from '../browser/repl-driver.ts';
 import type { Config } from '../config.ts';
@@ -245,4 +245,100 @@ test('CdpDriver.captureScreenshot during a desktop-mode stream: a phone shot use
   assert.equal(set?.params?.width, 744);
   assert.equal(set?.params?.height, 390);
   assert.equal(set?.params?.mobile, true);
+});
+
+function shotHub(t: TestContext): Hub {
+  const dir = mkdtempSync(join(tmpdir(), 'tether-shot-hub-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  return new Hub({ clientDist: dir, token: 'unit-test', allowedTailscaleUsers: [], driver: 'repl', asideBin: 'aside', asideProfile: null, asideHome: dir, asideUserData: dir, jpegQuality: 60, maxFps: 15, h264: false, rtc: false, ffmpegBin: 'ffmpeg' } as unknown as Config, () => {});
+}
+
+test('B-042 a full-page screenshot of a page taller than one picture holds says it was cut, with both heights (REPL)', { timeout: 5000 }, async (t: TestContext) => {
+  const fake = fakeRepl();
+  const driver = new ReplDriver({ asideBin: fake.asideBin, profile: null, maxFps: 15 });
+  t.after(async () => {
+    await driver.close();
+    fake.cleanup();
+  });
+  await driver.connect();
+  await driver.startStream({ tabId: 'a', viewport: phoneViewport, quality: 60, maxFps: 15 });
+  const hub = shotHub(t);
+  Object.assign(hub, { driver, driverStatus: 'ready', streamTabId: 'a' });
+
+  // 30000 CSS px at 2x would be 60000 px of picture; the browser stops at 16384.
+  fake.command('page-tall');
+  const res = await hub.handlers['tab.screenshot']({} as ClientSession, { viewport: 'phone', fullPage: true });
+  assert.equal(res.width, phoneViewport.width * 2);
+  assert.equal(res.height, 16384, 'the cut picture is still returned');
+  assert.equal(res.truncated, true);
+  assert.equal(res.capturedHeight, 16384);
+  assert.equal(res.totalHeight, 60000);
+  assert.equal(hub.screenshots.get(res.id)?.readUInt32BE(20), 16384);
+
+  // The visible area of the same page is all there.
+  const visible = await hub.handlers['tab.screenshot']({} as ClientSession, { viewport: 'phone' });
+  assert.equal('truncated' in visible, false);
+});
+
+test('B-042 a full-page screenshot that holds the whole page carries no cut flag (REPL)', { timeout: 5000 }, async (t: TestContext) => {
+  const fake = fakeRepl();
+  const driver = new ReplDriver({ asideBin: fake.asideBin, profile: null, maxFps: 15 });
+  t.after(async () => {
+    await driver.close();
+    fake.cleanup();
+  });
+  await driver.connect();
+  await driver.startStream({ tabId: 'a', viewport: phoneViewport, quality: 60, maxFps: 15 });
+  const hub = shotHub(t);
+  Object.assign(hub, { driver, driverStatus: 'ready', streamTabId: 'a' });
+
+  // A page that cannot be measured: nothing is claimed about it.
+  const unknown = await hub.handlers['tab.screenshot']({} as ClientSession, { viewport: 'phone', fullPage: true });
+  assert.deepEqual(Object.keys(unknown).sort(), ['height', 'id', 'mime', 'tabId', 'viewport', 'width']);
+
+  fake.command('page-long');
+  const res = await hub.handlers['tab.screenshot']({} as ClientSession, { viewport: 'phone', fullPage: true });
+  assert.equal(res.height, 6000, '3000 CSS px at 2x, all of it');
+  assert.deepEqual(Object.keys(res).sort(), ['height', 'id', 'mime', 'tabId', 'viewport', 'width']);
+});
+
+test('B-042 CdpDriver.captureScreenshot marks a full-page shot that is shorter than the page', async () => {
+  let content = { width: 390, height: 30000 };
+  let png = fakePng(780, 16384);
+  const cdp = {
+    async send(method: string) {
+      if (method === 'Page.getLayoutMetrics') return { cssLayoutViewport: { clientWidth: 390, clientHeight: 700 }, cssContentSize: content };
+      if (method === 'Page.captureScreenshot') return { data: png.toString('base64') };
+      return {};
+    },
+  } as unknown as CdpConnection;
+  const driver = new CdpDriver({ cdpUrl: 'unused', maxFps: 24 });
+  Object.assign(driver, { cdp, session: { targetId: 'T1', sessionId: 'S1', viewport: { width: 390, height: 700, dpr: 2, mobile: true }, quality: 60, maxFps: 24, mobileUa: false } });
+
+  const cut = await driver.captureScreenshot({ viewport: 'phone', fullPage: true });
+  assert.equal(cut.height, 16384);
+  assert.deepEqual(cut.truncated, { capturedHeight: 16384, totalHeight: 60000 });
+
+  content = { width: 390, height: 2200 };
+  png = fakePng(780, 4400);
+  const whole = await driver.captureScreenshot({ viewport: 'phone', fullPage: true });
+  assert.equal(whole.truncated, undefined);
+  assert.equal((await driver.captureScreenshot({ viewport: 'phone' })).truncated, undefined);
+});
+
+test('B-042 shotTruncation compares the picture with the area asked for, at the scale the picture was taken at', () => {
+  // 30000 CSS px at 2x cut at 16384 px of picture.
+  assert.deepEqual(shotTruncation(fakePng(780, 16384), { width: 390, height: 30000, dpr: 2 }), { capturedHeight: 16384, totalHeight: 60000 });
+  // Pixel ratio unknown: the width of the picture gives the scale.
+  assert.deepEqual(shotTruncation(fakePng(780, 16384), { width: 390, height: 30000, dpr: 0 }), { capturedHeight: 16384, totalHeight: 60000 });
+  // The whole page, also when its height rounds a pixel or two away from the picture's.
+  assert.equal(shotTruncation(fakePng(750, 6074), { width: 375, height: 3037, dpr: 2 }), null);
+  assert.equal(shotTruncation(fakePng(750, 6071), { width: 375, height: 3037, dpr: 2 }), null);
+  assert.deepEqual(shotTruncation(fakePng(750, 6064), { width: 375, height: 3037, dpr: 2 }), { capturedHeight: 6064, totalHeight: 6074 });
+  // A picture taken at 1x on a 2x screen holds the whole page in half the pixels: not cut.
+  assert.equal(shotTruncation(fakePng(375, 3037), { width: 375, height: 3037, dpr: 2 }), null);
+  // Not a PNG, or no size to compare with: nothing is claimed.
+  assert.equal(shotTruncation(Buffer.from('a 390x700'), { width: 390, height: 30000, dpr: 2 }), null);
+  assert.equal(shotTruncation(fakePng(780, 16384), { width: 0, height: 30000, dpr: 2 }), null);
+  assert.equal(shotTruncation(fakePng(780, 16384), { width: 390, height: 0, dpr: 2 }), null);
 });

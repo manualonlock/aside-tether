@@ -5,8 +5,8 @@ import { appendAgentEvent, applyAgentState, approvalBanner, approvalKey, type Ru
 import { useAgentOptions, useRunPrefs } from './state/options.ts';
 import { caughtUp, noSwitch, passingThrough, sessionProfilePlan, switchTo, type ProfileSwitches } from './state/profile.ts';
 import { BookmarkMemory, type TabSheetMode } from './state/bookmarks.ts';
-import { agentTab } from './state/tab-sheet.ts';
-import { tokenFromHash } from './state/token.ts';
+import { agentTab, openTab } from './state/tab-sheet.ts';
+import { forgetToken, tokenFromHash } from './state/token.ts';
 import { fpsOverlay, loadDisplay, loadSharpness, loadShowFps, loadView, saveDisplay, saveSharpness, saveShowFps, saveView, streamDpr, streamStats, videoSetting, viewMode, viewSetting, type Display, type Sharpness, type ViewPref } from './state/settings.ts';
 import { chooseCodec, chooseTransport, deviceDecodesH264, deviceDoesRtc, effectiveCodec, h264Offered, loadVideoPref, noStats, rtcOffered, saveVideoPref, startCodec, statsLine, type Transport, type VideoPref, type VideoStats } from './state/video.ts';
 import { afterActivate, applied, asking, autoStart, bump, choose, failed, initialView, profileSeen, reduceDialogs, retryAfterClose, sessionAnchor, startFor, started, stopped, switchRefused, unasked, type StartKind, type ViewIntent } from './state/view.ts';
@@ -23,20 +23,33 @@ import { KeyboardProxy } from './viewport/KeyboardProxy.tsx';
 
 const TOKEN_KEY = 'tether.token';
 
-function readToken(): string | null {
+/** The token of a `#token=` pairing link: stored, and taken out of the URL. Null when the hash carries none. */
+function takeHashToken(): string | null {
   const { found, token: t } = tokenFromHash(location.hash);
   if (found) history.replaceState(null, '', location.pathname + location.search); // keep the secret out of history
-  if (t) {
-    safe(() => localStorage.setItem(TOKEN_KEY, t));
-    return t;
-  }
+  if (t) safe(() => localStorage.setItem(TOKEN_KEY, t));
+  return t;
+}
+
+function readToken(): string | null {
   // A malformed hash token is ignored: fall back to the stored one (or the pair screen).
-  return safe(() => localStorage.getItem(TOKEN_KEY)) ?? null;
+  return takeHashToken() ?? safe(() => localStorage.getItem(TOKEN_KEY)) ?? null;
 }
 
 export function App() {
   const [token, setToken] = useState(readToken);
   const [pairError, setPairError] = useState<string>();
+  // A pairing link opened in a tab that already runs the app only changes the hash: the page does not load again.
+  useEffect(() => {
+    const onHash = () => {
+      const t = takeHashToken();
+      if (!t) return;
+      setPairError(undefined);
+      setToken(t);
+    };
+    window.addEventListener('hashchange', onHash);
+    return () => window.removeEventListener('hashchange', onHash);
+  }, []);
   if (!token) {
     return (
       <PairScreen
@@ -50,10 +63,14 @@ export function App() {
   }
   return (
     <Remote
+      key={token} // a new pairing link starts over, as a page load with it would
       token={token}
-      onUnauthorized={(reason) => {
-        safe(() => localStorage.removeItem(TOKEN_KEY));
-        setPairError(unauthorizedMessage(reason));
+      onUnauthorized={() => {
+        // Another tab may have paired again meanwhile: its token stays stored and this tab uses it.
+        // That one being rejected too ends here: it is the stored token then, and it is removed.
+        const newer = safe(() => forgetToken(localStorage, TOKEN_KEY, token));
+        if (newer) return setToken(newer);
+        setPairError(unauthorizedMessage());
         setToken(null);
       }}
     />
@@ -86,6 +103,8 @@ function Remote({ token, onUnauthorized }: { token: string; onUnauthorized: (rea
   const switches = useRef<ProfileSwitches>(noSwitch);
   /** What a refused switch goes back to: the intent and bridge profile from before the pending switches. */
   const switchBase = useRef<{ before: ViewIntent; from: string | null } | null>(null);
+  /** Choice number of this phone's latest new-tab open; null = none is on its way. */
+  const opens = useRef<number | null>(null);
   const driverReady = useRef(false);
   /** `gen` of a profile switch of ours that settled while its tab had not been asked for (`unasked`). */
   const [owedStart, setOwedStart] = useState(-1);
@@ -145,9 +164,12 @@ function Remote({ token, onUnauthorized }: { token: string; onUnauthorized: (rea
   const [toast, setToast] = useState<string | null>(null);
   const stageRef = useRef<HTMLDivElement>(null);
 
+  /** The pending removal of the notice on screen: showing a notice again restarts its five seconds. */
+  const toastTimer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
   const notify = useCallback((msg: string) => {
     setToast(msg);
-    setTimeout(() => setToast((t) => (t === msg ? null : t)), 5000);
+    clearTimeout(toastTimer.current);
+    toastTimer.current = setTimeout(() => setToast((t) => (t === msg ? null : t)), 5000);
   }, []);
 
   const setVideo = (p: VideoPref) => {
@@ -269,6 +291,9 @@ function Remote({ token, onUnauthorized }: { token: string; onUnauthorized: (rea
   /** `gen` ties the start to the user choice it belongs to; automatic restarts use the current one. */
   const startView = useCallback(
     async (tabId?: string, gen = view.current.gen, kind: StartKind = 'explicit') => {
+      // Nobody is looking (reconnect, driver recovery or a retry in the background): a start nobody
+      // asked for waits. The visibility handler below restarts the view when the page is shown.
+      if (kind === 'auto' && document.visibilityState === 'hidden') return;
       try {
         setView(asking(view.current, gen));
         // Not sent at all once the user chose something else (a New tab that opened too late).
@@ -490,22 +515,17 @@ function Remote({ token, onUnauthorized }: { token: string; onUnauthorized: (rea
     // redirects): close the sheet and say "Opening tab…" at once, as a tab switch does.
     setShowTabs(false);
     setSwitching({ tabId: '', streamId: null });
-    void conn
-      .request('tabs.create', url ? { url } : {})
-      .then(
-        (t) => {
-          if (gen !== view.current.gen) return;
-          setSwitching({ tabId: t.id, streamId: null });
-          return startView(t.id, gen);
-        },
-        (e) => {
-          setSwitching((w) => (w && w.tabId === '' ? null : w));
-          notify((e as Error).message);
-        },
-      )
-      .finally(() => {
-        setBusy(null);
-      });
+    void openTab((t, p) => conn.request(t, p), opens, () => view.current.gen, gen, url, {
+      start: (t) => {
+        setSwitching({ tabId: t.id, streamId: null });
+        return startView(t.id, gen);
+      },
+      failed: (e) => {
+        setSwitching((w) => (w && w.tabId === '' ? null : w));
+        if (e) notify(e.message);
+      },
+      done: () => setBusy(null),
+    });
   };
 
   const approval = approvalBanner(runState?.pendingApprovals);
@@ -601,7 +621,17 @@ function Remote({ token, onUnauthorized }: { token: string; onUnauthorized: (rea
           </div>
         )}
         {needPick && !switching && conState === 'open' && driver.status === 'ready' && <div class="overlay">That tab was closed. Pick a tab.</div>}
-        {conState !== 'open' && <div class="overlay">{connMessage(conState)}</div>}
+        {conState !== 'open' && conState !== 'outdated' && <div class="overlay">{connMessage(conState)}</div>}
+        {conState === 'outdated' && (
+          <div class="overlay">
+            <div class="overlay-action">
+              <span>{connMessage(conState)}</span>
+              <button type="button" class="pill" onClick={() => location.reload()}>
+                Reload
+              </button>
+            </div>
+          </div>
+        )}
         {conState === 'open' && driver.status !== 'ready' && <div class="overlay">{status.label}</div>}
       </div>
       {conState === 'open' && approval && approvalId !== dismissedApproval && (
@@ -629,6 +659,7 @@ function Remote({ token, onUnauthorized }: { token: string; onUnauthorized: (rea
         open={kbd}
         focusKey={kbdFocus}
         onClose={() => setKbd(false)}
+        onError={notify}
       />
       {showTabs && (
         <TabSheet

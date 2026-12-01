@@ -27,10 +27,23 @@ export class FramePump {
   private inFlight: number[] = [];
   private parked: { seq: number; bytes: Uint8Array } | null = null;
   private lastSentAt = 0;
+  private lastAckAt = 0;
+  /** The newest frame sent, until the peer acks it: while set, the peer still has an ack to send. */
+  private owed: { streamId: number; seq: number } | null = null;
   private streamId = -1;
   private keyed = false;
   /** Keyed mode: the chain is broken (or not started); deltas are dropped until a keyframe. */
   needKey = true;
+  /**
+   * The lost-ack timeout fired and no ack has come since: the peer may be gone. Other viewers stop
+   * waiting for it. A new stream does not clear it (`reset`), only the peer's next ack does: any
+   * ack, also one for a stream that ended meanwhile (the only kind it can send when it missed the
+   * new stream's frames). Also set when nothing is in flight but the socket buffer has stayed full
+   * for a whole timeout since the last send or ack: an ack that came while it was full proves
+   * nothing about now. Never for a peer that has acked all it was sent: it has no ack left to
+   * clear this with.
+   */
+  stalled = false;
   dropped = 0;
   private sent = { frames: 0, bytes: 0, dropped: 0 };
 
@@ -67,7 +80,19 @@ export class FramePump {
 
   hasCapacity(now = Date.now()): boolean {
     // A lost ack must not wedge the stream forever.
-    if (this.inFlight.length > 0 && now - this.lastSentAt > this.ackTimeoutMs) this.inFlight = [];
+    if (this.inFlight.length > 0 && now - this.lastSentAt > this.ackTimeoutMs) {
+      this.inFlight = [];
+      this.stalled = true;
+    } else if (
+      // No frame is owed an ack, so the branch above cannot fire, yet the socket takes nothing.
+      !this.stalled &&
+      this.owed !== null &&
+      this.inFlight.length === 0 &&
+      this.sink.bufferedAmount() >= this.maxBuffered &&
+      now - Math.max(this.lastSentAt, this.lastAckAt) > this.ackTimeoutMs
+    ) {
+      this.stalled = true;
+    }
     return this.inFlight.length < this.maxInFlight && this.sink.bufferedAmount() < this.maxBuffered;
   }
 
@@ -124,6 +149,10 @@ export class FramePump {
   }
 
   ack(streamId: number, seq: number): void {
+    // Any ack shows the peer is alive. One for an old stream counts for nothing else.
+    this.stalled = false;
+    this.lastAckAt = Date.now();
+    if (this.owed && streamId === this.owed.streamId && seq >= this.owed.seq) this.owed = null;
     if (streamId !== this.streamId) return;
     this.inFlight = this.inFlight.filter((s) => s > seq);
     if (this.parked && this.hasCapacity()) {
@@ -144,6 +173,7 @@ export class FramePump {
     this.sent.frames++;
     this.sent.bytes += bytes.byteLength;
     this.inFlight.push(seq);
+    this.owed = { streamId: this.streamId, seq };
     this.lastSentAt = Date.now();
     this.sink.send(bytes);
   }
