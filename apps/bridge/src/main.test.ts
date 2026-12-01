@@ -400,3 +400,82 @@ test('a second bridge takes over the PID file once the first bridge is gone, so 
   assert.equal(bCode, 0, b.log.out);
   assert.equal(existsSync(pidFile), false);
 });
+
+test('a second bridge never re-creates a state dir that was removed, e.g. by `uninstall` (B-070)', { timeout: 40_000 }, async (t) => {
+  const home = mkdtempSync(join(tmpdir(), 'tether-start-'));
+  t.after(() => rmSync(home, { recursive: true, force: true }));
+  // The state dir is a directory of its own: nothing but the bridges' PID file handling writes into it.
+  const stateDir = join(home, 'state');
+  // Reserve two ephemeral port numbers (--port=0 is rejected by the CLI), then free them for the bridges.
+  const ports: number[] = [];
+  const listeners = [createServer(), createServer()];
+  for (const listener of listeners) {
+    listener.listen(0, '127.0.0.1');
+    await once(listener, 'listening');
+    const address = listener.address();
+    assert(address && typeof address === 'object');
+    ports.push(address.port);
+  }
+  for (const listener of listeners) {
+    listener.close();
+    await once(listener, 'close');
+  }
+
+  const pidFile = join(stateDir, 'bridge.pid');
+  const entry = fileURLToPath(new URL('./main.ts', import.meta.url));
+  const start = (port: number) => {
+    const child = spawn(process.execPath, [
+      entry, `--port=${port}`, '--profile=fake', '--driver=repl', '--frames=repl', '--no-ts', '--no-h264',
+    ], {
+      env: {
+        TETHER_HOME: stateDir,
+        TETHER_HOST: '127.0.0.1',
+        TETHER_TOKEN: 'test-token',
+        TETHER_ASIDE_BIN: join(home, 'fake-aside'),
+        TETHER_ASIDE_HOME: home,
+        TETHER_ASIDE_USER_DATA: home,
+      },
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+    t.after(() => { child.kill('SIGKILL'); });
+    const log = { out: '' };
+    child.stdout.on('data', (d) => { log.out += d; });
+    child.stderr.on('data', (d) => { log.out += d; });
+    return { child, log, exited: once(child, 'exit') };
+  };
+  const listening = async (b: ReturnType<typeof start>) => {
+    for (let i = 0; i < 200 && !b.log.out.includes('bridge listening on') && b.child.exitCode === null; i++) await sleep(50);
+    assert.match(b.log.out, /bridge listening on/, b.log.out);
+  };
+  const healthy = async (port: number) => (await fetch(`http://127.0.0.1:${port}/healthz`, { signal: AbortSignal.timeout(2000) })).ok;
+
+  const a = start(ports[0]!);
+  await listening(a);
+  const b = start(ports[1]!);
+  await listening(b);
+  assert.equal(readFileSync(pidFile, 'utf8'), `${a.child.pid}\n`, b.log.out);
+
+  // What `uninstall` does: stop the bridge of the PID file, then remove the state dir. The second bridge still serves.
+  a.child.kill('SIGTERM');
+  const [aCode] = await a.exited;
+  assert.equal(aCode, 0, a.log.out);
+  rmSync(stateDir, { recursive: true, force: true });
+  assert.equal(existsSync(stateDir), false);
+
+  // Longer than one re-claim period (5 s): the removed dir must stay removed.
+  for (let i = 0; i < 65; i++) {
+    await sleep(100);
+    assert.equal(existsSync(stateDir), false, `the state dir is back after ${(i + 1) * 100} ms\n${b.log.out}`);
+  }
+  assert.equal(await healthy(ports[1]!), true);
+  // A tick in the few ms between the first bridge's exit and the removal takes the PID file over and ends the loop there.
+  if (!b.log.out.includes(`took over ${pidFile}`)) {
+    const line = `state dir ${stateDir} was removed; this bridge (pid ${b.child.pid}, port ${ports[1]}) is no longer tracked — stop it with Ctrl-C or kill ${b.child.pid}`;
+    assert.equal(b.log.out.split(line).length - 1, 1, b.log.out);
+  }
+
+  b.child.kill('SIGTERM');
+  const [bCode] = await b.exited;
+  assert.equal(bCode, 0, b.log.out);
+  assert.equal(existsSync(stateDir), false);
+});

@@ -1,4 +1,4 @@
-import { realpathSync } from 'node:fs';
+import { existsSync, realpathSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { CliError, describeVideo, parseCli, USAGE, type Cli } from './cli.ts';
 import { claimPidFile } from './commands.ts';
@@ -6,7 +6,7 @@ import { loadConfig } from './config.ts';
 import { runLaunchWizard } from './launch.ts';
 import { renderQr } from './pair.ts';
 import { ensureTailscaleServe, localOrigin, pairingBase, pairingUrl } from './pairing.ts';
-import { readSavedConfig, removePidFile } from './saved-config.ts';
+import { readSavedConfig, removePidFile, resolveStateDir } from './saved-config.ts';
 import { createBridgeServer } from './server/http.ts';
 import { Hub } from './server/hub.ts';
 
@@ -43,17 +43,29 @@ export function startBridge(cli: Cli, env: NodeJS.ProcessEnv = process.env, log:
         // That bridge may exit first and leave this one running with no PID file: keep trying to claim
         // it, so that `aside-tether stop` finds this bridge once the owner is gone.
         let claiming = false;
+        // A removed state dir (`aside-tether uninstall`, or by hand) stays removed: the loop ends there for
+        // good and never creates the dir again.
+        const stateDir = resolveStateDir({ env });
+        const stateDirRemoved = (): boolean => {
+          if (existsSync(stateDir)) return false;
+          clearInterval(reclaim);
+          log(`state dir ${stateDir} was removed; this bridge (pid ${process.pid}, port ${cfg.port}) is no longer tracked — stop it with Ctrl-C or kill ${process.pid}`);
+          return true;
+        };
         const reclaim = setInterval(async () => {
           if (claiming) return;
           claiming = true;
           try {
-            const again = await claimPidFile(process.pid, { env });
+            if (stateDirRemoved()) return;
+            // createDir: false — the dir may also go away while the claim is checking the current owner.
+            const again = await claimPidFile(process.pid, { env }, {}, { createDir: false });
             if (again.ownerPid === null) {
               clearInterval(reclaim);
               log(`took over ${again.file}: \`aside-tether stop\` now stops this bridge (port ${cfg.port})`);
             }
           } catch {
-            // Non-fatal: try again on the next tick.
+            // Non-fatal: try again on the next tick, unless the state dir went away under the claim.
+            stateDirRemoved();
           } finally {
             claiming = false;
           }

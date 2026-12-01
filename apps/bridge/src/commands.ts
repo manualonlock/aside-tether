@@ -164,11 +164,13 @@ export interface PidClaim {
  * Write a starting bridge's PID file, unless the file names another live bridge of the same state dir.
  * That first bridge stays the one `aside-tether stop` stops: a second bridge (another port) must not take
  * the file over, and then delete it when it exits. A dead, recycled or unverifiable PID is overwritten.
+ * `write.createDir: false` (a later re-claim) rejects with ENOENT rather than re-create a removed state dir.
  */
 export async function claimPidFile(
   pid: number,
   opts: StateDirOptions = {},
   deps: Pick<CommandDeps, 'exec' | 'killPid'> = {},
+  write: { createDir?: boolean } = {},
 ): Promise<PidClaim> {
   const file = pidFilePath(opts);
   const owner = readPidFile(opts);
@@ -183,7 +185,7 @@ export async function claimPidFile(
     }
     if (alive && (await verifyBridgePid(owner, file, deps.exec ?? defaultExec)) === 'owned') return { file, ownerPid: owner };
   }
-  writePidFile(pid, opts);
+  writePidFile(pid, opts, write);
   return { file, ownerPid: null };
 }
 

@@ -1419,6 +1419,29 @@ test('claimPidFile writes the PID file when there is none or it already names th
   assert.deepEqual(kill.signals, []);
 });
 
+test('claimPidFile with createDir: false never re-creates a removed state dir (B-070)', async (t) => {
+  const env = makeTempEnv(t);
+  const { exec } = makeLifecycleExec();
+  const kill = makeKillPid();
+  const file = pidFilePath({ stateDir: env.stateDir });
+
+  // The state dir is gone (`uninstall` removed it): the claim fails and leaves nothing behind.
+  assert.equal(existsSync(env.stateDir), false);
+  await assert.rejects(
+    claimPidFile(515151, { stateDir: env.stateDir }, { exec, killPid: kill.killPid }, { createDir: false }),
+    { code: 'ENOENT' },
+  );
+  assert.equal(existsSync(env.stateDir), false);
+
+  // The state dir is there: the claim works as usual.
+  mkdirSync(env.stateDir, { recursive: true });
+  assert.deepEqual(
+    await claimPidFile(515151, { stateDir: env.stateDir }, { exec, killPid: kill.killPid }, { createDir: false }),
+    { file, ownerPid: null },
+  );
+  assert.equal(readFileSync(file, 'utf8'), '515151\n');
+});
+
 test('stop with a non-default state dir and no plist calls no launchctl', async (t) => {
   const env = makeTempEnv(t);
   const scratch = join(env.root, 'scratch');
