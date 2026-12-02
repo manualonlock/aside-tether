@@ -7,7 +7,7 @@ import { join } from 'node:path';
 import { test, type TestContext } from 'node:test';
 import { promisify } from 'node:util';
 import { parseCommand } from './cli.ts';
-import { claimPidFile, runConfig, runSetup, runStop, runUninstall, runUpdate, type CommandDeps } from './commands.ts';
+import { claimPidFile, pruneDeadPidFiles, runConfig, runSetup, runStop, runUninstall, runUpdate, type CommandDeps } from './commands.ts';
 import { loadConfig, resolveClientDist } from './config.ts';
 import {
   installStableApp,
@@ -30,8 +30,11 @@ import { checkAside, checkFfmpeg, checkNode, checkTailscale, runPreflight } from
 import type { PromptIO } from './prompt-ui.ts';
 import {
   configFilePath,
+  listPidFiles,
   pidFilePath,
+  readPidFile,
   readSavedConfig,
+  removePidFile,
   resolveOrCreateToken,
   tokenFilePath,
   writePidFile,
@@ -1153,11 +1156,12 @@ const BRIDGE_COMMAND = '/opt/homebrew/bin/node /Users/alice/.aside-tether/app/bi
 
 /**
  * exec double: records launchctl + ps calls; `bootout` succeeds only while `loaded` is true.
- * `ps` answers `ps -o etime=`, `command` answers `ps -o command=` (a bridge unless told otherwise).
+ * `ps` answers `ps -o etime=`, `command` answers `ps -o command=` (a bridge unless told otherwise);
+ * both get the PID that was asked about.
  */
 function makeLifecycleExec(
-  ps: () => string = () => { throw new Error('ps not expected'); },
-  command: () => string = () => BRIDGE_COMMAND,
+  ps: (pid: number) => string = () => { throw new Error('ps not expected'); },
+  command: (pid: number) => string = () => BRIDGE_COMMAND,
 ) {
   const launchctlCalls: string[][] = [];
   const psCalls: string[][] = [];
@@ -1173,7 +1177,8 @@ function makeLifecycleExec(
     }
     if (file === 'ps') {
       psCalls.push(args);
-      return { stdout: args.includes('command=') ? command() : ps(), stderr: '' };
+      const pid = Number(args.at(-1));
+      return { stdout: args.includes('command=') ? command(pid) : ps(pid), stderr: '' };
     }
     throw new Error(`unexpected ${file}`);
   };
@@ -1192,6 +1197,25 @@ function makeKillPid(probe: () => NodeJS.ErrnoException | null = () => null) {
   };
   const terms = () => signals.filter(([, s]) => s === 'SIGTERM');
   return { killPid, signals, terms };
+}
+
+/**
+ * killPid double for several bridges: the PIDs in `alive` answer the probe, any other PID is ESRCH.
+ * SIGTERM ends a PID, unless it is in `immortal`. `onTerm` runs when a PID gets SIGTERM.
+ */
+function makeBridgesKill(alive: number[], immortal: number[] = [], onTerm: (pid: number) => void = () => {}) {
+  const live = new Set(alive);
+  const signals: Array<[number, NodeJS.Signals | 0 | undefined]> = [];
+  const killPid = (pid: number, sig?: NodeJS.Signals | 0) => {
+    signals.push([pid, sig]);
+    if (!live.has(pid)) throw errnoError('ESRCH');
+    if (sig === 'SIGTERM') {
+      if (!immortal.includes(pid)) live.delete(pid);
+      onTerm(pid);
+    }
+  };
+  const terms = () => signals.filter(([, s]) => s === 'SIGTERM').map(([pid]) => pid);
+  return { killPid, signals, terms, live };
 }
 
 async function installPlistFor(env: ReturnType<typeof makeTempEnv>, stateDir: string, exec: ExecFn): Promise<string> {
@@ -1371,15 +1395,16 @@ test('stop does not signal a live PID whose command line is not an aside-tether 
     assert.equal(existsSync(file), false);
     assert.equal(code, 0);
 
-    // A starting bridge does not take such a process for the owner of the PID file either.
+    // A starting bridge does not take such a process for the owner of its port's PID file either.
     const claimEnv = makeTempEnv(t);
-    const claimFile = writePidFile(424242, { stateDir: claimEnv.stateDir });
+    const claimFile = writePidFile(424242, { stateDir: claimEnv.stateDir }, 47140);
     const claimExec = makeLifecycleExec(() => '   00:10\n', () => command);
     assert.deepEqual(
-      await claimPidFile(515151, { stateDir: claimEnv.stateDir }, { exec: claimExec.exec, killPid: makeKillPid().killPid }),
+      await claimPidFile(515151, 47140, { stateDir: claimEnv.stateDir }, { exec: claimExec.exec, killPid: makeKillPid().killPid }),
       { file: claimFile, ownerPid: null },
       command,
     );
+    assert.equal(readFileSync(claimFile, 'utf8'), '515151\n', command);
   }
 });
 
@@ -1468,30 +1493,366 @@ test('stop reads the real `ps` command line: it stops a bridge it started, never
   }
 });
 
-test('claimPidFile keeps the PID file of another live bridge of the same state dir', async (t) => {
+// ---------------------------------------------------------------------------
+// stop / uninstall: every bridge of the state dir (B-072, B-070)
+// ---------------------------------------------------------------------------
+
+test('stop stops every bridge of the state dir and names each with PID and port (B-072)', async (t) => {
+  const env = makeTempEnv(t);
+  const fileA = writePidFile(424242, { stateDir: env.stateDir }, 47140);
+  const fileB = writePidFile(424243, { stateDir: env.stateDir }, 47141);
+  const { exec } = makeLifecycleExec(() => '   00:10\n');
+  const kill = makeBridgesKill([424242, 424243]);
+  const ui = mockIO();
+
+  const code = await runStop({ help: false }, { ...env, platform: 'darwin', uid: 501, io: ui.io, exec, killPid: kill.killPid, stopWaitMs: 200 });
+
+  assert.deepEqual(kill.terms(), [424242, 424243], ui.text());
+  assert.ok(ui.text().includes('Stopped bridge process (PID 424242, port 47140)'), ui.text());
+  assert.ok(ui.text().includes('Stopped bridge process (PID 424243, port 47141)'), ui.text());
+  assert.match(ui.text(), /Aside Tether stopped/);
+  assert.equal(existsSync(fileA), false);
+  assert.equal(existsSync(fileB), false);
+  assert.equal(code, 0);
+
+  // Nothing is left behind for a second `stop` to find (it used to find the second bridge 5 s later).
+  const again = mockIO();
+  const codeAgain = await runStop({ help: false }, { ...env, platform: 'darwin', uid: 501, io: again.io, exec, killPid: kill.killPid, stopWaitMs: 200 });
+  assert.deepEqual(kill.terms(), [424242, 424243]);
+  assert.match(again.text(), /Aside Tether is not running/);
+  assert.equal(codeAgain, 0);
+});
+
+test('stop finds a v0.5.0 bridge (`bridge.pid`) next to the per-port files; the same PID in two files is signalled once', async (t) => {
+  const env = makeTempEnv(t);
+  const legacy = writePidFile(424242, { stateDir: env.stateDir });
+  const fileB = writePidFile(424243, { stateDir: env.stateDir }, 47141);
+  // The same bridge under its other name (same port on another host).
+  const fileB2 = writePidFile(424243, { stateDir: env.stateDir }, 47141, true);
+  const { exec } = makeLifecycleExec(() => '   00:10\n');
+  const kill = makeBridgesKill([424242, 424243]);
+  const ui = mockIO();
+
+  const code = await runStop({ help: false }, { ...env, platform: 'darwin', uid: 501, io: ui.io, exec, killPid: kill.killPid, stopWaitMs: 200 });
+
+  assert.deepEqual(kill.terms(), [424242, 424243], ui.text());
+  // The legacy file does not say which port its bridge serves.
+  assert.ok(ui.text().includes('Stopped bridge process (PID 424242)'), ui.text());
+  assert.ok(ui.text().includes('Stopped bridge process (PID 424243, port 47141)'), ui.text());
+  assert.equal(ui.text().split('Stopped bridge process').length - 1, 2, ui.text());
+  assert.deepEqual([legacy, fileB, fileB2].map((file) => existsSync(file)), [false, false, false]);
+  assert.match(ui.text(), /Aside Tether stopped/);
+  assert.equal(code, 0);
+});
+
+test('stop with one bridge that survives SIGTERM: exit 1 names its PID and port, the others are stopped', async (t) => {
+  const env = makeTempEnv(t);
+  const fileA = writePidFile(424242, { stateDir: env.stateDir }, 47140);
+  const fileB = writePidFile(424243, { stateDir: env.stateDir }, 47141);
+  const fileC = writePidFile(424244, { stateDir: env.stateDir }, 47142);
+  const { exec } = makeLifecycleExec(() => '   00:10\n');
+  const kill = makeBridgesKill([424242, 424243, 424244], [424243]);
+  const ui = mockIO();
+
+  const code = await runStop({ help: false }, { ...env, platform: 'darwin', uid: 501, io: ui.io, exec, killPid: kill.killPid, stopWaitMs: 200 });
+
+  // The survivor gets one SIGTERM: the second look at the PID files does not signal it again.
+  assert.deepEqual(kill.terms(), [424242, 424243, 424244], ui.text());
+  assert.ok(ui.text().includes('Stopped bridge process (PID 424242, port 47140)'), ui.text());
+  assert.ok(ui.text().includes('Stopped bridge process (PID 424244, port 47142)'), ui.text());
+  assert.ok(ui.text().includes('Bridge process (PID 424243, port 47141) is still running after SIGTERM.'), ui.text());
+  assert.match(ui.text(), /kill -9 424243/);
+  assert.ok(ui.text().includes('Aside Tether is still running (PID 424243, port 47141).'), ui.text());
+  assert.doesNotMatch(ui.text(), /Aside Tether stopped/);
+  assert.deepEqual([fileA, fileB, fileC].map((file) => existsSync(file)), [false, true, false]);
+  assert.equal(code, 1);
+});
+
+test('stop signals all bridges first and waits for them together: one deadline, not one per bridge', async (t) => {
+  const env = makeTempEnv(t);
+  const pids = [424242, 424243, 424244, 424245];
+  pids.forEach((pid, i) => writePidFile(pid, { stateDir: env.stateDir }, 47140 + i));
+  const { exec } = makeLifecycleExec(() => '   00:10\n');
+  // None of them exits: the worst case for the wait.
+  const kill = makeBridgesKill(pids, pids);
+  const ui = mockIO();
+
+  const started = Date.now();
+  const code = await runStop({ help: false }, { ...env, platform: 'darwin', uid: 501, io: ui.io, exec, killPid: kill.killPid, stopWaitMs: 300 });
+  const elapsed = Date.now() - started;
+
+  assert.deepEqual(kill.terms(), pids, ui.text());
+  // Every SIGTERM is sent before the first "has it exited yet?" probe of the wait.
+  const lastTerm = kill.signals.findLastIndex(([, sig]) => sig === 'SIGTERM');
+  assert.deepEqual(kill.signals.slice(0, lastTerm + 1).filter(([, sig]) => sig === 0).map(([pid]) => pid), pids);
+  // Four waits of 300 ms one after another would take 1200 ms.
+  assert.ok(elapsed >= 250 && elapsed < 800, `stop took ${elapsed} ms`);
+  for (const [i, pid] of pids.entries()) assert.ok(ui.text().includes(`(PID ${pid}, port ${47140 + i}) is still running`), ui.text());
+  assert.ok(ui.text().includes('Aside Tether is still running (PID 424242, port 47140; PID 424243, port 47141; PID 424244, port 47142; PID 424245, port 47143).'), ui.text());
+  assert.equal(listPidFiles({ stateDir: env.stateDir }).length, 4);
+  assert.equal(code, 1);
+});
+
+test('stop never signals a PID that is not a bridge of this state dir, whatever the other PID files say', async (t) => {
+  const env = makeTempEnv(t);
+  const bridge = writePidFile(424242, { stateDir: env.stateDir }, 47140);
+  // A live process that is not a bridge (the PID was reused), a dead PID, a recycled PID that started ten
+  // minutes after its file was written, this very process, and a file with no PID in it.
+  const foreign = writePidFile(424243, { stateDir: env.stateDir }, 47141);
+  const dead = writePidFile(424244, { stateDir: env.stateDir }, 47142);
+  const recycled = writePidFile(424245, { stateDir: env.stateDir }, 47143);
+  const past = new Date(Date.now() - 600_000);
+  utimesSync(recycled, past, past);
+  const self = writePidFile(process.pid, { stateDir: env.stateDir }, 47144);
+  const garbage = pidFilePath({ stateDir: env.stateDir }, 47145);
+  writeFileSync(garbage, 'not a pid\n');
+  const { exec } = makeLifecycleExec(
+    (pid) => (pid === 424245 ? '   00:05\n' : '   00:10\n'),
+    (pid) => (pid === 424243 ? 'sleep 300\n' : BRIDGE_COMMAND),
+  );
+  const kill = makeBridgesKill([424242, 424243, 424245, process.pid]);
+  const ui = mockIO();
+
+  const code = await runStop({ help: false }, { ...env, platform: 'darwin', uid: 501, io: ui.io, exec, killPid: kill.killPid, stopWaitMs: 200 });
+
+  assert.deepEqual(kill.terms(), [424242], ui.text());
+  assert.equal(kill.signals.some(([pid]) => pid === process.pid), false);
+  assert.ok(ui.text().includes('Stopped bridge process (PID 424242, port 47140)'), ui.text());
+  assert.ok(ui.text().includes('Removed stale PID file (PID 424243 is not the bridge)'), ui.text());
+  assert.ok(ui.text().includes('Removed stale PID file (PID 424245 is not the bridge)'), ui.text());
+  assert.equal(kill.live.has(424243), true);
+  assert.equal(kill.live.has(424245), true);
+  assert.deepEqual([bridge, foreign, dead, recycled, self, garbage].map((file) => existsSync(file)), [false, false, false, false, true, true]);
+  assert.match(ui.text(), /Aside Tether stopped/);
+  assert.equal(code, 0);
+});
+
+test('stop with a PID it cannot verify next to a bridge: the bridge is stopped, exit 1 names the other PID and its file', async (t) => {
+  const env = makeTempEnv(t);
+  const fileA = writePidFile(424242, { stateDir: env.stateDir }, 47140);
+  const fileB = writePidFile(424243, { stateDir: env.stateDir }, 47141);
+  const { exec } = makeLifecycleExec((pid) => {
+    if (pid === 424243) throw new Error('ps: operation not permitted');
+    return '   00:10\n';
+  });
+  const kill = makeBridgesKill([424242, 424243]);
+  const ui = mockIO();
+
+  const code = await runStop({ help: false }, { ...env, platform: 'darwin', uid: 501, io: ui.io, exec, killPid: kill.killPid, stopWaitMs: 200 });
+
+  assert.deepEqual(kill.terms(), [424242], ui.text());
+  assert.ok(ui.text().includes('Stopped bridge process (PID 424242, port 47140)'), ui.text());
+  assert.ok(ui.text().includes('Could not verify that PID 424243 (port 47141) is the bridge; not signalling it.'), ui.text());
+  assert.equal(ui.text().split('Could not verify').length - 1, 1, ui.text());
+  assert.ok(ui.text().includes(fileB), ui.text());
+  assert.match(ui.text(), /Aside Tether may still be running/);
+  assert.deepEqual([fileA, fileB].map((file) => existsSync(file)), [false, true]);
+  assert.equal(code, 1);
+});
+
+test('stop looks at the PID files once more after the wait: a bridge that started or was restarted meanwhile is stopped too', async (t) => {
+  // 1. A third bridge writes its PID file while `stop` waits for the first two.
+  const env = makeTempEnv(t);
+  writePidFile(424242, { stateDir: env.stateDir }, 47140);
+  writePidFile(424243, { stateDir: env.stateDir }, 47141);
+  const { exec } = makeLifecycleExec(() => '   00:00\n');
+  const kill: ReturnType<typeof makeBridgesKill> = makeBridgesKill([424242, 424243], [], (pid) => {
+    if (pid !== 424243) return;
+    kill.live.add(424246);
+    writePidFile(424246, { stateDir: env.stateDir }, 47142);
+  });
+  const ui = mockIO();
+
+  const code = await runStop({ help: false }, { ...env, platform: 'darwin', uid: 501, io: ui.io, exec, killPid: kill.killPid, stopWaitMs: 200 });
+
+  assert.deepEqual(kill.terms(), [424242, 424243, 424246], ui.text());
+  assert.ok(ui.text().includes('Stopped bridge process (PID 424246, port 47142)'), ui.text());
+  assert.deepEqual(listPidFiles({ stateDir: env.stateDir }), []);
+  assert.match(ui.text(), /Aside Tether stopped/);
+  assert.equal(code, 0);
+
+  // 2. The bridge comes back on its port with a new PID (a service manager restarted it): its PID file is
+  //    not removed with the old PID, and the second look stops the new process once. It is not a loop.
+  const again = makeTempEnv(t);
+  const file = writePidFile(424242, { stateDir: again.stateDir }, 47140);
+  let restarts = 0;
+  const respawn: ReturnType<typeof makeBridgesKill> = makeBridgesKill([424242], [], (pid) => {
+    restarts++;
+    respawn.live.add(pid + 10);
+    writePidFile(pid + 10, { stateDir: again.stateDir }, 47140);
+  });
+  const againUi = mockIO();
+
+  await runStop({ help: false }, { ...again, platform: 'darwin', uid: 501, io: againUi.io, exec, killPid: respawn.killPid, stopWaitMs: 200 });
+
+  assert.deepEqual(respawn.terms(), [424242, 424252], againUi.text());
+  assert.equal(restarts, 2);
+  assert.equal(readPidFile(file), 424262);
+});
+
+test('stop unloads the launchd service before it signals any bridge (KeepAlive would restart a signalled service bridge)', async (t) => {
+  const env = makeTempEnv(t);
+  const events: string[] = [];
+  const lifecycle = makeLifecycleExec(() => '   00:10\n');
+  const exec: ExecFn = async (file, args, options) => {
+    if (file === 'launchctl') events.push(`launchctl ${args[0]}`);
+    return lifecycle.exec(file, args, options);
+  };
+  await installPlistFor(env, env.stateDir, exec);
+  lifecycle.state.loaded = true;
+  events.length = 0;
+  writePidFile(424242, { stateDir: env.stateDir }, 8787);
+  writePidFile(424243, { stateDir: env.stateDir }, 47141);
+  const kill = makeBridgesKill([424242, 424243], [], (pid) => events.push(`SIGTERM ${pid}`));
+  const ui = mockIO();
+
+  for (const run of ['stop', 'uninstall'] as const) {
+    const code = run === 'stop'
+      ? await runStop({ help: false }, { ...env, platform: 'darwin', uid: 501, io: ui.io, exec, killPid: kill.killPid, stopWaitMs: 200 })
+      : await runUninstall({ yes: true, help: false }, { ...env, packageRoot: join(env.root, 'pkg'), platform: 'darwin', uid: 501, io: ui.io, exec, killPid: kill.killPid, stopWaitMs: 200 });
+    assert.equal(code, 0, ui.text());
+    assert.deepEqual(events, ['launchctl bootout', 'SIGTERM 424242', 'SIGTERM 424243'], run);
+
+    // Again for `uninstall`: the service is loaded and both bridges run.
+    events.length = 0;
+    lifecycle.state.loaded = true;
+    kill.live.add(424242).add(424243);
+    writePidFile(424242, { stateDir: env.stateDir }, 8787);
+    writePidFile(424243, { stateDir: env.stateDir }, 47141);
+  }
+});
+
+test('uninstall stops every bridge of the state dir before it removes the state dir (B-070)', async (t) => {
+  const env = makeTempEnv(t);
+  writePidFile(424242, { stateDir: env.stateDir }, 47140);
+  writePidFile(424243, { stateDir: env.stateDir }, 47141);
+  resolveOrCreateToken(undefined, { stateDir: env.stateDir });
+  const { exec } = makeLifecycleExec(() => '01:00\n');
+  // What was still on disk when each bridge got its SIGTERM.
+  const atSigterm: boolean[] = [];
+  const kill = makeBridgesKill([424242, 424243], [], () => atSigterm.push(existsSync(tokenFilePath({ stateDir: env.stateDir }))));
+  const ui = mockIO();
+
+  const code = await runUninstall(
+    { yes: true, help: false },
+    { ...env, packageRoot: join(env.root, 'pkg'), platform: 'darwin', uid: 501, io: ui.io, exec, killPid: kill.killPid, stopWaitMs: 200 },
+  );
+
+  assert.deepEqual(kill.terms(), [424242, 424243], ui.text());
+  assert.deepEqual(atSigterm, [true, true]);
+  assert.ok(ui.text().includes('Stopped bridge process (PID 424242, port 47140)'), ui.text());
+  assert.ok(ui.text().includes('Stopped bridge process (PID 424243, port 47141)'), ui.text());
+  assert.match(ui.text(), /Aside Tether uninstalled/);
+  assert.equal(existsSync(env.stateDir), false);
+  assert.equal(code, 0);
+});
+
+test('uninstall keeps the state dir while any of its bridges is still running: exit 1 names PID and port (B-070)', async (t) => {
+  const env = makeTempEnv(t);
+  const fileA = writePidFile(424242, { stateDir: env.stateDir }, 47140);
+  const fileB = writePidFile(424243, { stateDir: env.stateDir }, 47141);
+  const { token } = resolveOrCreateToken(undefined, { stateDir: env.stateDir });
+  const { exec } = makeLifecycleExec(() => '01:00\n');
+  const kill = makeBridgesKill([424242, 424243], [424243]);
+  const ui = mockIO();
+
+  const code = await runUninstall(
+    { yes: true, help: false },
+    { ...env, packageRoot: join(env.root, 'pkg'), platform: 'darwin', uid: 501, io: ui.io, exec, killPid: kill.killPid, stopWaitMs: 200 },
+  );
+
+  assert.deepEqual(kill.terms(), [424242, 424243], ui.text());
+  assert.ok(ui.text().includes('Stopped bridge process (PID 424242, port 47140)'), ui.text());
+  assert.ok(ui.text().includes('Bridge process (PID 424243, port 47141) is still running after SIGTERM.'), ui.text());
+  assert.match(ui.text(), /kill -9 424243/);
+  assert.match(ui.text(), /Uninstall not finished/);
+  assert.doesNotMatch(ui.text(), /Aside Tether uninstalled/);
+  // A second `uninstall` (or `stop`) still finds the survivor, and its token is still the one on disk.
+  assert.deepEqual([fileA, fileB].map((file) => existsSync(file)), [false, true]);
+  assert.equal(resolveOrCreateToken(undefined, { stateDir: env.stateDir }).token, token);
+  assert.equal(code, 1);
+});
+
+test('uninstall also stops a bridge that wrote its PID file while the others were being stopped', async (t) => {
+  const env = makeTempEnv(t);
+  writePidFile(424242, { stateDir: env.stateDir }, 47140);
+  const { exec } = makeLifecycleExec(() => '   00:00\n');
+  const kill: ReturnType<typeof makeBridgesKill> = makeBridgesKill([424242], [], (pid) => {
+    if (pid !== 424242) return;
+    kill.live.add(424246);
+    writePidFile(424246, { stateDir: env.stateDir }, 47142);
+  });
+  const ui = mockIO();
+
+  const code = await runUninstall(
+    { yes: true, help: false },
+    { ...env, packageRoot: join(env.root, 'pkg'), platform: 'darwin', uid: 501, io: ui.io, exec, killPid: kill.killPid, stopWaitMs: 200 },
+  );
+
+  assert.deepEqual(kill.terms(), [424242, 424246], ui.text());
+  assert.equal(kill.live.size, 0);
+  assert.match(ui.text(), /Aside Tether uninstalled/);
+  assert.equal(existsSync(env.stateDir), false);
+  assert.equal(code, 0);
+});
+
+// ---------------------------------------------------------------------------
+// A starting bridge: its own PID file, and the files dead bridges left behind
+// ---------------------------------------------------------------------------
+
+test('claimPidFile gives every bridge of a state dir its own PID file, named after its port', async (t) => {
+  const env = makeTempEnv(t);
+  const { exec, psCalls } = makeLifecycleExec();
+  const kill = makeKillPid();
+  // A v0.5.0 bridge still runs on this state dir: its `bridge.pid` is not this bridge's business.
+  const legacy = writePidFile(424242, { stateDir: env.stateDir });
+
+  const first = await claimPidFile(515151, 47140, { stateDir: env.stateDir }, { exec, killPid: kill.killPid });
+  const second = await claimPidFile(616161, 47141, { stateDir: env.stateDir }, { exec, killPid: kill.killPid });
+
+  assert.deepEqual(first, { file: pidFilePath({ stateDir: env.stateDir }, 47140), ownerPid: null });
+  assert.deepEqual(second, { file: pidFilePath({ stateDir: env.stateDir }, 47141), ownerPid: null });
+  assert.equal(readFileSync(first.file, 'utf8'), '515151\n');
+  assert.equal(readFileSync(second.file, 'utf8'), '616161\n');
+  assert.equal(statSync(first.file).mode & 0o777, 0o600);
+  assert.equal(readFileSync(legacy, 'utf8'), '424242\n');
+
+  // The file already names this process: written again, nobody is asked anything.
+  assert.deepEqual(await claimPidFile(515151, 47140, { stateDir: env.stateDir }, { exec, killPid: kill.killPid }), first);
+  assert.equal(readFileSync(first.file, 'utf8'), '515151\n');
+  assert.deepEqual(psCalls, []);
+  assert.deepEqual(kill.signals, []);
+});
+
+test('claimPidFile keeps the PID file of another live bridge on the same port and writes its own next to it', async (t) => {
   const env = makeTempEnv(t);
   // PID 424242 has been running for ten minutes and the file was written just now: it is the writer.
-  const file = writePidFile(424242, { stateDir: env.stateDir });
+  // It serves the same port on another host (e.g. 127.0.0.1 and ::1), so both bridges are running.
+  const file = writePidFile(424242, { stateDir: env.stateDir }, 47140);
   const { exec, psCalls } = makeLifecycleExec(() => '   10:00\n');
   const kill = makeKillPid();
 
-  const claim = await claimPidFile(515151, { stateDir: env.stateDir }, { exec, killPid: kill.killPid });
+  const claim = await claimPidFile(515151, 47140, { stateDir: env.stateDir }, { exec, killPid: kill.killPid });
 
-  assert.deepEqual(claim, { file, ownerPid: 424242 });
+  const own = join(env.stateDir, 'bridge-47140-515151.pid');
+  assert.deepEqual(claim, { file: own, ownerPid: 424242 });
   assert.equal(readFileSync(file, 'utf8'), '424242\n');
+  assert.equal(readFileSync(own, 'utf8'), '515151\n');
   assert.deepEqual(psCalls, [['-o', 'etime=', '-p', '424242'], ['-ww', '-o', 'command=', '-p', '424242']]);
   assert.deepEqual(kill.signals, [[424242, 0]]);
+  // `stop` finds both.
+  assert.deepEqual(listPidFiles({ stateDir: env.stateDir }).map((e) => [e.port, e.pid]), [[47140, 424242], [47140, 515151]]);
 });
 
-test('claimPidFile overwrites a stale, dead or unverifiable PID file', async (t) => {
+test('claimPidFile overwrites a stale, dead or unverifiable PID file of its port', async (t) => {
   // Stale: the process holding the PID started ten minutes after the file was written (recycled PID).
   const stale = makeTempEnv(t);
-  const staleFile = writePidFile(424242, { stateDir: stale.stateDir });
+  const staleFile = writePidFile(424242, { stateDir: stale.stateDir }, 47140);
   const past = new Date(Date.now() - 600_000);
   utimesSync(staleFile, past, past);
   const staleExec = makeLifecycleExec(() => '   00:05\n');
   assert.deepEqual(
-    await claimPidFile(515151, { stateDir: stale.stateDir }, { exec: staleExec.exec, killPid: makeKillPid().killPid }),
+    await claimPidFile(515151, 47140, { stateDir: stale.stateDir }, { exec: staleExec.exec, killPid: makeKillPid().killPid }),
     { file: staleFile, ownerPid: null },
   );
   assert.equal(readFileSync(staleFile, 'utf8'), '515151\n');
@@ -1499,59 +1860,79 @@ test('claimPidFile overwrites a stale, dead or unverifiable PID file', async (t)
   // Dead (ESRCH) or another user's process (EPERM): no `ps` needed.
   for (const code of ['ESRCH', 'EPERM']) {
     const dead = makeTempEnv(t);
-    const deadFile = writePidFile(424242, { stateDir: dead.stateDir });
+    const deadFile = writePidFile(424242, { stateDir: dead.stateDir }, 47140);
     const deadExec = makeLifecycleExec();
-    const claim = await claimPidFile(515151, { stateDir: dead.stateDir }, { exec: deadExec.exec, killPid: makeKillPid(() => errnoError(code)).killPid });
-    assert.equal(claim.ownerPid, null, code);
+    const claim = await claimPidFile(515151, 47140, { stateDir: dead.stateDir }, { exec: deadExec.exec, killPid: makeKillPid(() => errnoError(code)).killPid });
+    assert.deepEqual(claim, { file: deadFile, ownerPid: null }, code);
     assert.equal(readFileSync(deadFile, 'utf8'), '515151\n', code);
     assert.deepEqual(deadExec.psCalls, [], code);
   }
 
   // Unverifiable: `ps` gives nothing usable, so nothing shows the PID is a bridge. Overwrite, as before.
   const unknown = makeTempEnv(t);
-  const unknownFile = writePidFile(424242, { stateDir: unknown.stateDir });
+  const unknownFile = writePidFile(424242, { stateDir: unknown.stateDir }, 47140);
   const unknownExec = makeLifecycleExec(() => '');
-  const claim = await claimPidFile(515151, { stateDir: unknown.stateDir }, { exec: unknownExec.exec, killPid: makeKillPid().killPid });
-  assert.equal(claim.ownerPid, null);
+  const claim = await claimPidFile(515151, 47140, { stateDir: unknown.stateDir }, { exec: unknownExec.exec, killPid: makeKillPid().killPid });
+  assert.deepEqual(claim, { file: unknownFile, ownerPid: null });
   assert.equal(readFileSync(unknownFile, 'utf8'), '515151\n');
 });
 
-test('claimPidFile writes the PID file when there is none or it already names this process', async (t) => {
+test('a starting bridge removes the per-port PID files dead bridges left behind, never the file of a live process', async (t) => {
   const env = makeTempEnv(t);
-  const { exec, psCalls } = makeLifecycleExec();
-  const kill = makeKillPid();
-  const file = pidFilePath({ stateDir: env.stateDir });
+  const opts = { stateDir: env.stateDir };
+  // Killed with SIGKILL or crashed: no such process any more.
+  const dead = writePidFile(424241, opts, 47141);
+  // Another user's process holds the PID now.
+  const otherUser = writePidFile(424242, opts, 47142);
+  // Live processes of this user: a bridge, and a PID file ten minutes older than anything running (a
+  // recycled PID, or a bridge whose start time reads wrong). Telling them apart is `stop`'s job: both stay.
+  const live = writePidFile(424243, opts, 47143);
+  const old = writePidFile(424244, opts, 47144);
+  const past = new Date(Date.now() - 600_000);
+  utimesSync(old, past, past);
+  // The starting bridge itself, a file with no PID, and a v0.5.0 `bridge.pid` whose bridge is gone.
+  const own = writePidFile(515151, opts, 47140);
+  const garbage = pidFilePath(opts, 47145);
+  writeFileSync(garbage, 'not a pid\n');
+  const legacy = writePidFile(424247, opts);
+  const signals: Array<[number, NodeJS.Signals | 0 | undefined]> = [];
+  const killPid = (pid: number, sig?: NodeJS.Signals | 0) => {
+    signals.push([pid, sig]);
+    if (pid === 424241 || pid === 424247) throw errnoError('ESRCH');
+    if (pid === 424242) throw errnoError('EPERM');
+  };
 
-  assert.deepEqual(await claimPidFile(515151, { stateDir: env.stateDir }, { exec, killPid: kill.killPid }), { file, ownerPid: null });
-  assert.equal(readFileSync(file, 'utf8'), '515151\n');
-  assert.equal(statSync(file).mode & 0o777, 0o600);
+  const removed = pruneDeadPidFiles(515151, opts, { killPid });
 
-  assert.deepEqual(await claimPidFile(515151, { stateDir: env.stateDir }, { exec, killPid: kill.killPid }), { file, ownerPid: null });
-  assert.equal(readFileSync(file, 'utf8'), '515151\n');
-  assert.deepEqual(psCalls, []);
-  assert.deepEqual(kill.signals, []);
+  assert.deepEqual(removed, [dead, otherUser]);
+  assert.deepEqual(
+    [dead, otherUser, live, old, own, garbage, legacy].map((file) => existsSync(file)),
+    [false, false, true, true, true, true, true],
+  );
+  // Probes only: nothing is signalled, and neither this bridge nor the legacy file's PID is asked about.
+  assert.deepEqual(signals, [[424241, 0], [424242, 0], [424243, 0], [424244, 0]]);
 });
 
-test('claimPidFile with createDir: false never re-creates a removed state dir (B-070)', async (t) => {
+test('nothing but a starting bridge creates the state dir: a removed one stays removed (B-070)', async (t) => {
   const env = makeTempEnv(t);
-  const { exec } = makeLifecycleExec();
+  const opts = { stateDir: env.stateDir };
+  const { exec } = makeLifecycleExec(() => '   10:00\n');
   const kill = makeKillPid();
-  const file = pidFilePath({ stateDir: env.stateDir });
+  const file = writePidFile(515151, opts, 47140);
 
-  // The state dir is gone (`uninstall` removed it): the claim fails and leaves nothing behind.
-  assert.equal(existsSync(env.stateDir), false);
-  await assert.rejects(
-    claimPidFile(515151, { stateDir: env.stateDir }, { exec, killPid: kill.killPid }, { createDir: false }),
-    { code: 'ENOENT' },
-  );
+  // `uninstall`, or the user, removed the state dir while this bridge runs. What a running bridge and
+  // `stop` do with PID files later (clean up, look, remove their own on exit) leaves it removed.
+  rmSync(env.stateDir, { recursive: true, force: true });
+  assert.deepEqual(pruneDeadPidFiles(515151, opts, { killPid: kill.killPid }), []);
+  assert.deepEqual(listPidFiles(opts), []);
+  removePidFile(file, 515151);
+  const ui = mockIO();
+  assert.equal(await runStop({ help: false }, { ...env, platform: 'linux', io: ui.io, exec, killPid: kill.killPid, stopWaitMs: 200 }), 0);
+  assert.match(ui.text(), /Aside Tether is not running/);
   assert.equal(existsSync(env.stateDir), false);
 
-  // The state dir is there: the claim works as usual.
-  mkdirSync(env.stateDir, { recursive: true });
-  assert.deepEqual(
-    await claimPidFile(515151, { stateDir: env.stateDir }, { exec, killPid: kill.killPid }, { createDir: false }),
-    { file, ownerPid: null },
-  );
+  // Only a start writes there again.
+  assert.deepEqual(await claimPidFile(515151, 47140, opts, { exec, killPid: kill.killPid }), { file, ownerPid: null });
   assert.equal(readFileSync(file, 'utf8'), '515151\n');
 });
 

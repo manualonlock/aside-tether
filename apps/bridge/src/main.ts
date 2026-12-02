@@ -1,19 +1,16 @@
-import { existsSync, realpathSync } from 'node:fs';
+import { realpathSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { CliError, describeVideo, parseCli, USAGE, type Cli } from './cli.ts';
-import { claimPidFile } from './commands.ts';
+import { claimPidFile, pruneDeadPidFiles } from './commands.ts';
 import { loadConfig } from './config.ts';
 import { runLaunchWizard } from './launch.ts';
 import { renderQr } from './pair.ts';
 import { ensureTailscaleServe, localOrigin, pairingBase, pairingUrl, urlHost } from './pairing.ts';
-import { mergeEnvWithSaved, readSavedConfig, removePidFile, resolveStateDir } from './saved-config.ts';
+import { mergeEnvWithSaved, readSavedConfig, removePidFile } from './saved-config.ts';
 import { createBridgeServer } from './server/http.ts';
 import { Hub } from './server/hub.ts';
 
 const defaultLog = (m: string) => console.log(`[aside-tether ${new Date().toISOString().slice(11, 19)}] ${m}`);
-
-/** How often a bridge that found another live owner of the PID file tries to claim the file again. */
-const PID_RECLAIM_MS = 5000;
 
 export function startBridge(cli: Cli, env: NodeJS.ProcessEnv = process.env, log: (m: string) => void = defaultLog): void {
   if (cli.help) {
@@ -34,44 +31,16 @@ export function startBridge(cli: Cli, env: NodeJS.ProcessEnv = process.env, log:
     process.exit(1);
   };
   server.once('error', onListenError);
+  /** The PID file this bridge wrote; null until `listen` succeeded. */
+  let pidFile: string | null = null;
   server.listen(cfg.port, cfg.host, async () => {
     server.off('error', onListenError);
     try {
-      const claim = await claimPidFile(process.pid, { env });
-      if (claim.ownerPid !== null) {
-        log(`another bridge (pid ${claim.ownerPid}) already owns ${claim.file}; \`aside-tether stop\` will not stop this one (port ${cfg.port})`);
-        // That bridge may exit first and leave this one running with no PID file: keep trying to claim
-        // it, so that `aside-tether stop` finds this bridge once the owner is gone.
-        let claiming = false;
-        // A removed state dir (`aside-tether uninstall`, or by hand) stays removed: the loop ends there for
-        // good and never creates the dir again.
-        const stateDir = resolveStateDir({ env });
-        const stateDirRemoved = (): boolean => {
-          if (existsSync(stateDir)) return false;
-          clearInterval(reclaim);
-          log(`state dir ${stateDir} was removed; this bridge (pid ${process.pid}, port ${cfg.port}) is no longer tracked — stop it with Ctrl-C or kill ${process.pid}`);
-          return true;
-        };
-        const reclaim = setInterval(async () => {
-          if (claiming) return;
-          claiming = true;
-          try {
-            if (stateDirRemoved()) return;
-            // createDir: false — the dir may also go away while the claim is checking the current owner.
-            const again = await claimPidFile(process.pid, { env }, {}, { createDir: false });
-            if (again.ownerPid === null) {
-              clearInterval(reclaim);
-              log(`took over ${again.file}: \`aside-tether stop\` now stops this bridge (port ${cfg.port})`);
-            }
-          } catch {
-            // Non-fatal: try again on the next tick, unless the state dir went away under the claim.
-            stateDirRemoved();
-          } finally {
-            claiming = false;
-          }
-        }, PID_RECLAIM_MS);
-        reclaim.unref();
-      }
+      // This bridge's own PID file, written once: `aside-tether stop` and `uninstall` stop every bridge
+      // that has one in the state dir. Never written again, so a removed state dir stays removed.
+      pidFile = (await claimPidFile(process.pid, cfg.port, { env })).file;
+      // Bridges that were killed or crashed left theirs behind.
+      pruneDeadPidFiles(process.pid, { env });
     } catch {
       // Non-fatal: bridge can still run without a PID file.
     }
@@ -111,7 +80,7 @@ export function startBridge(cli: Cli, env: NodeJS.ProcessEnv = process.env, log:
     await hub.shutdown();
     server.close();
     // Only now: while shutdown is still running `aside-tether stop` must be able to find this process.
-    removePidFile(process.pid, { env });
+    if (pidFile) removePidFile(pidFile, process.pid);
     process.exit(0);
   };
   process.once('SIGINT', () => void shutdown('SIGINT'));

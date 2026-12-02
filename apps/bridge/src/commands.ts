@@ -30,6 +30,7 @@ import { ensureTailscaleServe, localOrigin, pairingBase, pairingUrl, type ExecFn
 import { checkAside, checkTailscale, runPreflight, type PreflightDeps, type PreflightResult } from './preflight.ts';
 import { createTerminalPromptIO, PromptPrinter, type PromptIO } from './prompt-ui.ts';
 import {
+  listPidFiles,
   pidFilePath,
   readPidFile,
   readSavedConfig,
@@ -38,6 +39,7 @@ import {
   resolveStateDir,
   writePidFile,
   writeSavedConfig,
+  type PidFileEntry,
   type SavedConfig,
   type StateDirOptions,
 } from './saved-config.ts';
@@ -155,25 +157,28 @@ async function verifyBridgePid(pid: number, pidFile: string, exec: ExecFn): Prom
 }
 
 export interface PidClaim {
+  /** The PID file this process wrote. */
   file: string;
-  /** The live bridge that keeps the PID file; null when this process wrote it. */
+  /** The live bridge that keeps `bridge-<port>.pid`; null when this process wrote that file. */
   ownerPid: number | null;
 }
 
 /**
- * Write a starting bridge's PID file, unless the file names another live bridge of the same state dir.
- * That first bridge stays the one `aside-tether stop` stops: a second bridge (another port) must not take
- * the file over, and then delete it when it exits. A dead, recycled or unverifiable PID is overwritten.
- * `write.createDir: false` (a later re-claim) rejects with ENOENT rather than re-create a removed state dir.
+ * Write a starting bridge's own PID file, `bridge-<port>.pid`: `aside-tether stop` and `uninstall` stop
+ * every bridge that has one in the state dir. Call it once, after `listen` succeeded: the port is this
+ * process's then, so a file of that name is left over from a dead bridge (a dead, recycled or
+ * unverifiable PID) and is overwritten.
+ * The exception is another live bridge on the same port of another host (127.0.0.1 and ::1): its file is
+ * kept and this bridge writes `bridge-<port>-<pid>.pid` next to it.
  */
 export async function claimPidFile(
   pid: number,
+  port: number,
   opts: StateDirOptions = {},
   deps: Pick<CommandDeps, 'exec' | 'killPid'> = {},
-  write: { createDir?: boolean } = {},
 ): Promise<PidClaim> {
-  const file = pidFilePath(opts);
-  const owner = readPidFile(opts);
+  const file = pidFilePath(opts, port);
+  const owner = readPidFile(file);
   if (owner !== null && owner !== pid) {
     const killFn = deps.killPid ?? ((p: number, sig?: NodeJS.Signals | 0) => process.kill(p, sig));
     let alive = true;
@@ -183,10 +188,37 @@ export async function claimPidFile(
       // ESRCH: gone. EPERM: another user's process, so not this user's bridge.
       alive = false;
     }
-    if (alive && (await verifyBridgePid(owner, file, deps.exec ?? defaultExec)) === 'owned') return { file, ownerPid: owner };
+    if (alive && (await verifyBridgePid(owner, file, deps.exec ?? defaultExec)) === 'owned') {
+      return { file: writePidFile(pid, opts, port, true), ownerPid: owner };
+    }
   }
-  writePidFile(pid, opts, write);
+  writePidFile(pid, opts, port);
   return { file, ownerPid: null };
+}
+
+/**
+ * Remove the per-port PID files that dead bridges left behind (SIGKILL, a crash): a starting bridge calls
+ * it, so they do not pile up. Dead is what it is for `claimPidFile`: no such process, or a process of
+ * another user. The file of any process this user runs is kept, bridge or not (`stop` checks those), and
+ * so are the file of `selfPid` and the legacy `bridge.pid` (a v0.5.0 bridge looks after it).
+ * Returns the removed files. Never signals anything and never creates the state dir.
+ */
+export function pruneDeadPidFiles(selfPid: number, opts: StateDirOptions = {}, deps: Pick<CommandDeps, 'killPid'> = {}): string[] {
+  const killFn = deps.killPid ?? ((p: number, sig?: NodeJS.Signals | 0) => process.kill(p, sig));
+  const removed: string[] = [];
+  for (const { file, port, pid } of listPidFiles(opts)) {
+    if (port === null || pid === null || pid === selfPid) continue;
+    try {
+      killFn(pid, 0);
+      continue;
+    } catch {
+      // ESRCH: gone. EPERM: another user's process, so not this user's bridge.
+    }
+    // Only while the file still names that PID: a bridge may have started on that port meanwhile.
+    removePidFile(file, pid);
+    if (readPidFile(file) !== pid) removed.push(file);
+  }
+  return removed;
 }
 
 function displayPath(p: string, homeDir: string): string {
@@ -717,32 +749,41 @@ export async function runUpdate(cmd: { yes: boolean; help: boolean }, deps: Comm
   return 0;
 }
 
-/** What became of the bridge named in the PID file (see `stopPidFileBridge`). */
-type PidFileBridgeStop =
-  /** No PID file, or it named a dead or recycled PID (the stale file is removed). */
-  | { state: 'none' }
+/** What became of one bridge of the state dir (see `stopBridges`). `port` is null for the legacy `bridge.pid`. */
+type BridgeStop =
   /** The bridge got SIGTERM and exited; its PID file is removed. */
-  | { state: 'stopped'; pid: number }
+  | { state: 'stopped'; pid: number; port: number | null }
   /** A process with this PID runs, but it could not be told whether it is the bridge: not signalled. */
-  | { state: 'unverified'; pid: number; pidFile: string }
+  | { state: 'unverified'; pid: number; port: number | null; pidFile: string }
   /** SIGTERM could not be sent. */
-  | { state: 'signal-failed'; pid: number; message: string }
+  | { state: 'signal-failed'; pid: number; port: number | null; message: string }
   /** The bridge is still running after SIGTERM and the wait. */
-  | { state: 'survived'; pid: number };
+  | { state: 'survived'; pid: number; port: number | null };
+
+/** "PID 123, port 8787"; the legacy `bridge.pid` does not say which port its bridge serves. */
+function bridgeLabel(b: { pid: number; port: number | null }): string {
+  return b.port === null ? `PID ${b.pid}` : `PID ${b.pid}, port ${b.port}`;
+}
+
+/** "PID 123 (port 8787)", for the line that says a PID could not be verified. */
+function unverifiedLabel(b: { pid: number; port: number | null }): string {
+  return b.port === null ? `PID ${b.pid}` : `PID ${b.pid} (port ${b.port})`;
+}
 
 /**
- * Stop the bridge named in the PID file of this state dir (`stop`, `uninstall`). Only a process verified
- * to be that bridge is signalled. Reports stale PID files and a stopped bridge itself; the cases where a
- * bridge may still be running are left to the caller, and the PID file is kept for them.
+ * Stop every bridge that has a PID file in this state dir (`stop`, `uninstall`): the per-port files and
+ * the legacy `bridge.pid` of a v0.5.0 bridge. Only a process verified to be the bridge that wrote its file
+ * is signalled. All of them get SIGTERM first and are then waited for together, with one deadline.
+ * After the wait the PID files are looked at once more: a bridge that was starting, or was restarted,
+ * meanwhile is stopped the same way (once; this is not a loop).
+ * Reports stale PID files and each stopped bridge itself. A file with no PID, a dead or recycled PID is
+ * not in the result; the cases where a bridge may still be running are left to the caller, and their PID
+ * files are kept.
  */
-async function stopPidFileBridge(ctx: ReturnType<typeof resolveCommon>, deps: CommandDeps): Promise<PidFileBridgeStop> {
+async function stopBridges(ctx: ReturnType<typeof resolveCommon>, deps: CommandDeps): Promise<BridgeStop[]> {
   const killFn = deps.killPid ?? ((pid: number, sig?: NodeJS.Signals | 0) => process.kill(pid, sig));
   const stateOpts = { env: ctx.env, homeDir: ctx.homeDir, stateDir: ctx.stateDir };
-  const pid = readPidFile(stateOpts);
-  if (pid === null || pid === process.pid) return { state: 'none' };
-
-  const pidFile = pidFilePath(stateOpts);
-  const isAlive = (): boolean => {
+  const isAlive = (pid: number): boolean => {
     try {
       killFn(pid, 0);
       return true;
@@ -750,78 +791,119 @@ async function stopPidFileBridge(ctx: ReturnType<typeof resolveCommon>, deps: Co
       return false;
     }
   };
-  const removeStale = (why: string): void => {
-    ctx.ui.info(`Removed stale PID file (PID ${pid} ${why}).`);
-    removePidFile(pid, stateOpts);
+
+  const results: BridgeStop[] = [];
+  /** PIDs that got SIGTERM, with every PID file that names them; never signalled twice. */
+  const signalled = new Map<number, { pid: number; port: number | null; files: string[] }>();
+  /** PIDs that were not signalled and are reported: not looked at again. */
+  const reported = new Set<number>();
+
+  /** Probe, verify and SIGTERM the bridge of one PID file. */
+  const signalEntry = async ({ file: pidFile, port, pid }: PidFileEntry): Promise<void> => {
+    if (pid === null || pid === process.pid || reported.has(pid)) return;
+    const known = signalled.get(pid);
+    if (known) {
+      // The same bridge under another name: one SIGTERM, and this file goes with the bridge.
+      if (!known.files.includes(pidFile)) known.files.push(pidFile);
+      return;
+    }
+    const removeStale = (why: string): void => {
+      ctx.ui.info(`Removed stale PID file (PID ${pid} ${why}).`);
+      removePidFile(pidFile, pid);
+    };
+
+    let probe: NodeJS.ErrnoException | null = null;
+    try {
+      killFn(pid, 0);
+    } catch (e) {
+      probe = e as NodeJS.ErrnoException;
+    }
+
+    if (probe?.code === 'EPERM') {
+      // Another user's process: never this user's bridge, so the PID was reused.
+      removeStale('belongs to another user');
+      return;
+    }
+    if (probe) {
+      // No such process (ESRCH): the bridge is gone and left its PID file behind.
+      removePidFile(pidFile, pid);
+      return;
+    }
+
+    // A process with this PID exists. Signal it only when it is the bridge that wrote the PID file.
+    const owner = await verifyBridgePid(pid, pidFile, ctx.exec);
+    if (owner === 'gone') {
+      // The bridge exited and removed its own PID file meanwhile: nothing left to stop.
+      return;
+    }
+    if (owner === 'stale') {
+      removeStale('is not the bridge');
+      return;
+    }
+    if (owner === 'unknown') {
+      if (isAlive(pid)) {
+        reported.add(pid);
+        results.push({ state: 'unverified', pid, port, pidFile });
+      } else {
+        removePidFile(pidFile, pid);
+      }
+      return;
+    }
+
+    let signalError: NodeJS.ErrnoException | null = null;
+    try {
+      killFn(pid, 'SIGTERM');
+    } catch (e) {
+      signalError = e as NodeJS.ErrnoException;
+    }
+    if (signalError?.code === 'ESRCH') {
+      removePidFile(pidFile, pid);
+      return;
+    }
+    if (signalError?.code === 'EPERM') {
+      removeStale('belongs to another user');
+      return;
+    }
+    if (signalError) {
+      reported.add(pid);
+      results.push({ state: 'signal-failed', pid, port, message: signalError.message });
+      return;
+    }
+    signalled.set(pid, { pid, port, files: [pidFile] });
   };
 
-  let probe: NodeJS.ErrnoException | null = null;
-  try {
-    killFn(pid, 0);
-  } catch (e) {
-    probe = e as NodeJS.ErrnoException;
-  }
+  // Two rounds: the bridges that have a PID file now, then the ones that wrote theirs during the wait.
+  for (let round = 0; round < 2; round++) {
+    const before = new Set(signalled.keys());
+    for (const entry of listPidFiles(stateOpts)) await signalEntry(entry);
+    const waiting = [...signalled.values()].filter((b) => !before.has(b.pid));
+    if (waiting.length === 0) continue;
 
-  if (probe?.code === 'EPERM') {
-    // Another user's process: never this user's bridge, so the PID was reused.
-    removeStale('belongs to another user');
-    return { state: 'none' };
+    // Wait for the bridges to shut down (each removes its own PID file as the last step): one deadline for all.
+    const deadline = Date.now() + (deps.stopWaitMs ?? 5000);
+    let running = waiting.filter((b) => isAlive(b.pid));
+    while (running.length > 0 && Date.now() < deadline) {
+      await sleep(100);
+      running = running.filter((b) => isAlive(b.pid));
+    }
+    for (const b of waiting) {
+      if (running.includes(b)) {
+        results.push({ state: 'survived', pid: b.pid, port: b.port });
+        continue;
+      }
+      ctx.ui.ok(`Stopped bridge process (${bridgeLabel(b)})`);
+      // Only while a file still names that PID: a restarted bridge may have written its own there.
+      for (const file of b.files) removePidFile(file, b.pid);
+      results.push({ state: 'stopped', pid: b.pid, port: b.port });
+    }
   }
-  if (probe) {
-    // No such process (ESRCH): the bridge is gone and left its PID file behind.
-    removePidFile(pid, stateOpts);
-    return { state: 'none' };
-  }
-
-  // A process with this PID exists. Signal it only when it is the bridge that wrote the PID file.
-  const owner = await verifyBridgePid(pid, pidFile, ctx.exec);
-  if (owner === 'gone') {
-    // The bridge exited and removed its own PID file meanwhile: nothing left to stop.
-    return { state: 'none' };
-  }
-  if (owner === 'stale') {
-    removeStale('is not the bridge');
-    return { state: 'none' };
-  }
-  if (owner === 'unknown') {
-    if (isAlive()) return { state: 'unverified', pid, pidFile };
-    removePidFile(pid, stateOpts);
-    return { state: 'none' };
-  }
-
-  let signalError: NodeJS.ErrnoException | null = null;
-  try {
-    killFn(pid, 'SIGTERM');
-  } catch (e) {
-    signalError = e as NodeJS.ErrnoException;
-  }
-  if (signalError?.code === 'ESRCH') {
-    removePidFile(pid, stateOpts);
-    return { state: 'none' };
-  }
-  if (signalError?.code === 'EPERM') {
-    removeStale('belongs to another user');
-    return { state: 'none' };
-  }
-  if (signalError) return { state: 'signal-failed', pid, message: signalError.message };
-
-  // Wait for the bridge to shut down (it removes its own PID file as the last step).
-  const deadline = Date.now() + (deps.stopWaitMs ?? 5000);
-  let exited = !isAlive();
-  while (!exited && Date.now() < deadline) {
-    await sleep(100);
-    exited = !isAlive();
-  }
-  if (!exited) return { state: 'survived', pid };
-  ctx.ui.ok(`Stopped bridge process (PID ${pid})`);
-  removePidFile(pid, stateOpts);
-  return { state: 'stopped', pid };
+  return results;
 }
 
 export async function runUninstall(cmd: { yes: boolean; help: boolean }, deps: CommandDeps = {}): Promise<number> {
   const ctx = resolveCommon(deps);
   if (cmd.help) {
-    ctx.ui.info('Usage: aside-tether uninstall [--yes]\n\nUnload launchd agent and remove installed files, config, and token.');
+    ctx.ui.info('Usage: aside-tether uninstall [--yes]\n\nUnload launchd agent, stop every bridge started with this state dir, and remove installed files, config, and token.');
     return 0;
   }
 
@@ -854,24 +936,31 @@ export async function runUninstall(cmd: { yes: boolean; help: boolean }, deps: C
     ctx.ui.info(FOREIGN_SERVICE_NOTE);
   }
 
-  // A bridge started by hand (`aside-tether start`) is not the launchd service: stop it through its PID
-  // file while that file and the command are still there. Once the state dir is gone, `stop` finds nothing.
-  const bridge = await stopPidFileBridge(ctx, deps);
-  if (bridge.state === 'survived' || bridge.state === 'signal-failed') {
-    ctx.ui.warn(
-      (bridge.state === 'survived'
-        ? `Bridge process (PID ${bridge.pid}) is still running after SIGTERM.\n`
-        : `Could not stop PID ${bridge.pid}: ${bridge.message}\n`) +
-        `Run \`aside-tether uninstall\` again, or force it with: kill -9 ${bridge.pid}`,
-    );
-    ctx.ui.outro(`Uninstall not finished: the bridge is still running. ${displayPath(ctx.stateDir, ctx.homeDir)} was kept.`);
-    return 1;
+  // A bridge started by hand (`aside-tether start`) is not the launchd service: stop every bridge of this
+  // state dir through its PID file while those files and the command are still there. Once the state dir
+  // is gone, `stop` finds nothing. The launchd service is unloaded first (above): KeepAlive would start a
+  // signalled service bridge again.
+  const bridges = await stopBridges(ctx, deps);
+  let running = 0;
+  for (const bridge of bridges) {
+    if (bridge.state === 'survived' || bridge.state === 'signal-failed') {
+      running++;
+      ctx.ui.warn(
+        (bridge.state === 'survived'
+          ? `Bridge process (${bridgeLabel(bridge)}) is still running after SIGTERM.\n`
+          : `Could not stop bridge process (${bridgeLabel(bridge)}): ${bridge.message}\n`) +
+          `Run \`aside-tether uninstall\` again, or force it with: kill -9 ${bridge.pid}`,
+      );
+    } else if (bridge.state === 'unverified') {
+      ctx.ui.warn(
+        `Could not verify that ${unverifiedLabel(bridge)} is the bridge; not signalling it.\n` +
+          `If it is the bridge, stop it with: kill ${bridge.pid}`,
+      );
+    }
   }
-  if (bridge.state === 'unverified') {
-    ctx.ui.warn(
-      `Could not verify that PID ${bridge.pid} is the bridge; not signalling it.\n` +
-        `If it is the bridge, stop it with: kill ${bridge.pid}`,
-    );
+  if (running > 0) {
+    ctx.ui.outro(`Uninstall not finished: ${running === 1 ? 'the bridge is' : `${running} bridges are`} still running. ${displayPath(ctx.stateDir, ctx.homeDir)} was kept.`);
+    return 1;
   }
 
   const unlinked = unlinkBinaryIfOwned(ctx.localBinDir, [ctx.stateDir, ctx.packageRoot]);
@@ -895,7 +984,7 @@ export async function runUninstall(cmd: { yes: boolean; help: boolean }, deps: C
 export async function runStop(cmd: { help: boolean }, deps: CommandDeps = {}): Promise<number> {
   const ctx = resolveCommon(deps);
   if (cmd.help) {
-    ctx.ui.info('Usage: aside-tether stop\n\nStop the running bridge (unloads the launchd background service without removing its plist, and stops any foreground bridge process).');
+    ctx.ui.info('Usage: aside-tether stop\n\nStop every bridge started with this state dir (unloads the launchd background service without removing its plist, and stops every foreground bridge process, whatever its port).');
     return 0;
   }
 
@@ -917,31 +1006,40 @@ export async function runStop(cmd: { help: boolean }, deps: CommandDeps = {}): P
     ctx.ui.info(FOREIGN_SERVICE_NOTE);
   }
 
-  /** Set when a bridge may still be running: outro line, exit code 1, PID file kept. */
-  let notStopped: string | null = null;
-  const bridge = await stopPidFileBridge(ctx, deps);
-  if (bridge.state === 'stopped') {
-    stoppedAny = true;
-  } else if (bridge.state === 'unverified') {
-    ctx.ui.warn(
-      `Could not verify that PID ${bridge.pid} is the bridge; not signalling it.\n` +
-        `If it is the bridge, stop it with: kill ${bridge.pid}\n` +
-        `If it is not, delete the stale PID file: ${bridge.pidFile}`,
-    );
-    notStopped = 'Aside Tether may still be running.';
-  } else if (bridge.state === 'signal-failed') {
-    ctx.ui.warn(`Could not stop PID ${bridge.pid}: ${bridge.message}`);
-    notStopped = 'Aside Tether may still be running.';
-  } else if (bridge.state === 'survived') {
-    ctx.ui.warn(
-      `Bridge process (PID ${bridge.pid}) is still running after SIGTERM.\n` +
-        `Run \`aside-tether stop\` again, or force it with: kill -9 ${bridge.pid}`,
-    );
-    notStopped = 'Aside Tether is still running.';
+  // Every bridge of this state dir, after the launchd service is unloaded: KeepAlive would start a
+  // signalled service bridge again.
+  /** Set when a bridge may still be running: exit code 1, PID file kept. */
+  let mayRun = false;
+  /** The bridges that are still running after SIGTERM, for the outro line. */
+  const survivors: string[] = [];
+  for (const bridge of await stopBridges(ctx, deps)) {
+    if (bridge.state === 'stopped') {
+      stoppedAny = true;
+    } else if (bridge.state === 'unverified') {
+      ctx.ui.warn(
+        `Could not verify that ${unverifiedLabel(bridge)} is the bridge; not signalling it.\n` +
+          `If it is the bridge, stop it with: kill ${bridge.pid}\n` +
+          `If it is not, delete the stale PID file: ${bridge.pidFile}`,
+      );
+      mayRun = true;
+    } else if (bridge.state === 'signal-failed') {
+      ctx.ui.warn(`Could not stop bridge process (${bridgeLabel(bridge)}): ${bridge.message}`);
+      mayRun = true;
+    } else if (bridge.state === 'survived') {
+      ctx.ui.warn(
+        `Bridge process (${bridgeLabel(bridge)}) is still running after SIGTERM.\n` +
+          `Run \`aside-tether stop\` again, or force it with: kill -9 ${bridge.pid}`,
+      );
+      survivors.push(bridgeLabel(bridge));
+    }
   }
 
-  if (notStopped) {
-    ctx.ui.outro(notStopped);
+  if (survivors.length > 0) {
+    ctx.ui.outro(`Aside Tether is still running (${survivors.join('; ')}).`);
+    return 1;
+  }
+  if (mayRun) {
+    ctx.ui.outro('Aside Tether may still be running.');
     return 1;
   }
   if (stoppedAny) {

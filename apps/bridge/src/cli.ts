@@ -42,11 +42,11 @@ export const CLI_USAGE = `Usage: aside-tether <command> [options]
 Commands:
   setup       Interactive installer & configuration wizard (supports --yes)
   start       Start the bridge in the foreground (-i: choose options first)
-  stop        Stop the running bridge (launchd background service or process)
+  stop        Stop every bridge started with this state dir (background service and foreground processes)
   pair        Show the phone pairing QR code and URL (--copy to copy URL, --port=N for a bridge on another port)
   config      View or change profile, capture mode, Tailscale, or autostart
   update      Update aside-tether to the latest version (keeps config & token)
-  uninstall   Stop background service and remove installed files & token
+  uninstall   Stop every bridge started with this state dir, remove installed files & token
 
 Options:
   -h, --help     Show help
