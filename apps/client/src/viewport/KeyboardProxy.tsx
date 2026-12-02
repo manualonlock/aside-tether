@@ -33,6 +33,8 @@ export function KeyboardProxy({ conn, open, focusKey = 0, onClose, onError }: { 
   useEffect(() => {
     const ta = ref.current!;
     let composing = false;
+    // A paste already sent from its `paste` event: its `beforeinput`, if one still comes, is not sent again.
+    let pasteSent = false;
     const reset = () => {
       ta.value = SENTINEL;
       ta.setSelectionRange(1, 1);
@@ -56,6 +58,14 @@ export function KeyboardProxy({ conn, open, focusKey = 0, onClose, onError }: { 
         case 'insertReplacementText':
           if (e.data) text(e.data);
           break;
+        case 'insertFromPaste':
+        case 'insertFromDrop': {
+          // A textarea gives the text in `data`, an editable element in `dataTransfer`.
+          const value = e.data ?? e.dataTransfer?.getData('text/plain') ?? '';
+          if (e.inputType === 'insertFromPaste' && pasteSent) pasteSent = false;
+          else if (value) text(value);
+          break;
+        }
         case 'insertLineBreak':
         case 'insertParagraph':
           key('Enter');
@@ -76,6 +86,18 @@ export function KeyboardProxy({ conn, open, focusKey = 0, onClose, onError }: { 
       if (e.data) text(e.data);
       reset();
     };
+    // Some Android keyboards paste with a `paste` event and no `beforeinput`: the text would land in
+    // the proxy and never reach the page. Cancelling the event also stops the browser's own insert.
+    const onPaste = (e: ClipboardEvent) => {
+      if (composing) return;
+      const value = e.clipboardData?.getData('text/plain');
+      if (!value) return; // nothing readable here: left to `beforeinput`
+      e.preventDefault();
+      text(value);
+      reset();
+      pasteSent = true;
+      setTimeout(() => (pasteSent = false), 0);
+    };
     const onKeyDown = (e: KeyboardEvent) => {
       if (composing) return;
       if (KEYS.has(e.key)) {
@@ -92,12 +114,14 @@ export function KeyboardProxy({ conn, open, focusKey = 0, onClose, onError }: { 
     ta.addEventListener('beforeinput', onBeforeInput);
     ta.addEventListener('compositionstart', onCompStart);
     ta.addEventListener('compositionend', onCompEnd);
+    ta.addEventListener('paste', onPaste);
     ta.addEventListener('keydown', onKeyDown);
     ta.addEventListener('blur', onBlur);
     return () => {
       ta.removeEventListener('beforeinput', onBeforeInput);
       ta.removeEventListener('compositionstart', onCompStart);
       ta.removeEventListener('compositionend', onCompEnd);
+      ta.removeEventListener('paste', onPaste);
       ta.removeEventListener('keydown', onKeyDown);
       ta.removeEventListener('blur', onBlur);
     };
