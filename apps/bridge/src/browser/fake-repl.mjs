@@ -84,6 +84,9 @@ const NATIVE_DPR = 2;
 // handles have no private channel at all (an Aside that renamed it).
 let failCapture = false;
 let noCdp = false;
+// The private channel takes a capture and never answers it (plain screenshot() still works),
+// until told otherwise.
+let hangCapture = false;
 let context = newIsolate();
 let broken = false;
 let resetAfterSetup = false;
@@ -119,7 +122,10 @@ function newIsolate() {
     },
     async screenshot(opts = {}) {
       // nav-uncommitted: the capture neither answers nor honours its timeout until the page commits.
-      if (tab.nav?.uncommitted) return new Promise(() => {});
+      if (tab.nav?.uncommitted) {
+        trace('shot unanswered ' + this.targetId);
+        return new Promise(() => {});
+      }
       if (dialogOnShot) {
         dialogOnShot = false;
         openDialog(this);
@@ -173,6 +179,10 @@ function newIsolate() {
         failCapture = false;
         trace('capture refused ' + this.targetId);
         throw new Error('Protocol error (Page.captureScreenshot): synthetic refusal');
+      }
+      if (hangCapture) {
+        trace('capture hung ' + this.targetId);
+        return new Promise(() => {});
       }
       const { width, height, scale } = params.clip;
       trace(`capture ${this.targetId} ${width}x${height} scale=${scale} ${params.format} q${params.quality}`);
@@ -364,6 +374,8 @@ for await (const line of createInterface({ input: process.stdin })) {
       if (command === 'timeout-shot') timeoutShot = true;
       if (command === 'slow-shot') slowShotMs = 300;
       if (command === 'fail-capture') failCapture = true;
+      if (command === 'hang-capture') hangCapture = true;
+      if (command === 'hang-capture-off') hangCapture = false;
       if (command === 'no-cdp') {
         noCdp = true;
         for (const pg of live) delete pg._sendToTarget;

@@ -19,12 +19,24 @@ const TAB_POLL_MS = 3000;
  */
 const SHOT_TIMEOUT_MS = 3000;
 /**
- * A frame is captured at the phone's dpr (Sharp 2x, Fast 1.3x), up to this dpr and this many pixels
- * (390x780 at 3x). Measured on a live Aside at 390x780: 1.3x 91 KB a frame, 2x 186 KB, 3x 430 KB
- * and 6.6 fps; 4x (4.9 MP) drops to 5.5 fps.
+ * A frame is captured at the phone's dpr (Sharp 2x, Fast 1.3x), up to this dpr. Above
+ * UNCUT_CAPTURE_DPR it is also held to this many pixels (390x780 at 3x). Measured on a live Aside
+ * at 390x780: 1.3x 91 KB a frame, 2x 186 KB, 3x 430 KB and 6.6 fps; 4x (4.9 MP) drops to 5.5 fps.
  */
 const MAX_CAPTURE_DPR = 3;
 const MAX_CAPTURE_PIXELS = 2_800_000;
+/**
+ * Up to here the pixel limit never cuts: 2x is the laptop screen's own scale, what the plain
+ * screenshot gave before frames were captured at the phone's dpr, whatever the size of the page.
+ */
+const UNCUT_CAPTURE_DPR = 2;
+/**
+ * A scaled capture that has not answered by now is given up, and the plain screenshot is taken in
+ * the time left of SHOT_TIMEOUT_MS (a live capture takes 50-160 ms). The page then gets plain
+ * screenshots for the back-off, after which the scaled capture is tried again.
+ */
+const CAPTURE_ANSWER_MS = 1200;
+const CAPTURE_BACKOFF_MS = 10_000;
 /**
  * Page for "+ New" without a URL. openTab() waits until the page is interactive, and in Aside
  * about:blank takes 5-30 s to get there (it timed out in testing); a real page takes about 0.6 s.
@@ -239,6 +251,12 @@ __tether.orSkip = async (run, ms) => {
 // without it, or without a \`dpr\`, this is the plain screenshot. A capture that fails otherwise
 // than by a timeout is taken once more as a plain screenshot and noted for the log (captureErr):
 // a change in Aside must not stop the stream. Runs inside the bounded call of __tether.shot.
+// One that does not answer at all is given up after ${CAPTURE_ANSWER_MS} ms, well before the bound
+// of __tether.shot: a private channel that hangs is not a tab that does not draw, as long as the
+// plain screenshot answers. The page then gets plain screenshots for the back-off (captureOff: the
+// time until which), so that not every frame waits for the channel again.
+// \`maxScale\` (desktop mode: 1) keeps the capture at or under the screen's own scale.
+__tether.captureOff ??= new WeakMap();
 __tether.nativeDpr ??= new WeakMap();
 // The screen's scale as the page sees it (setViewportSize leaves it alone). Read once per page; a
 // page that does not answer is asked again two seconds later, and gets plain screenshots meanwhile.
@@ -251,20 +269,25 @@ __tether.nativeScale = async (pg) => {
   __tether.nativeDpr.set(pg, dpr > 0 ? { dpr } : { retryAt: Date.now() + 2000 });
   return dpr > 0 ? dpr : 0;
 };
-__tether.capture = async (pg, opts) => {
-  const { dpr, ...plain } = opts;
-  if (!dpr || typeof pg._sendToTarget !== 'function') return pg.screenshot(plain);
+__tether.capture = async (pg, opts, call) => {
+  const { dpr, maxScale, backoff, ...plain } = opts;
+  if (!dpr || typeof pg._sendToTarget !== 'function' || Date.now() < (__tether.captureOff.get(pg) ?? 0)) return pg.screenshot(plain);
   try {
     const size = pg.viewportSize?.();
     const native = size?.width && size?.height ? await __tether.nativeScale(pg) : 0;
     if (!native) return await pg.screenshot(plain);
-    const view = (await pg._sendToTarget('Page.getLayoutMetrics'))?.cssVisualViewport;
-    const shot = await pg._sendToTarget('Page.captureScreenshot', {
-      format: 'jpeg', quality: plain.quality,
-      clip: { x: view?.pageX ?? 0, y: view?.pageY ?? 0, width: size.width, height: size.height, scale: dpr / native },
-    });
-    if (!shot?.data || typeof shot.data !== 'string') throw new Error('Page.captureScreenshot returned no picture');
-    return Buffer.from(shot.data, 'base64');
+    const scale = maxScale ? Math.min(maxScale, dpr / native) : dpr / native;
+    const shot = await __tether.orSkip(async () => {
+      const view = (await pg._sendToTarget('Page.getLayoutMetrics'))?.cssVisualViewport;
+      return (await pg._sendToTarget('Page.captureScreenshot', {
+        format: 'jpeg', quality: plain.quality,
+        clip: { x: view?.pageX ?? 0, y: view?.pageY ?? 0, width: size.width, height: size.height, scale },
+      })) ?? null;
+    }, ${CAPTURE_ANSWER_MS});
+    if (shot !== undefined) {
+      if (!shot?.data || typeof shot.data !== 'string') throw new Error('Page.captureScreenshot returned no picture');
+      return Buffer.from(shot.data, 'base64');
+    }
   } catch (e) {
     const why = String(e?.message ?? e);
     // A timeout is a tab that does not draw (the frame loop's check), a dialog is the caller's.
@@ -273,6 +296,18 @@ __tether.capture = async (pg, opts) => {
     __tether.captureErr = why.slice(0, 200);
     return picture;
   }
+  // No answer. Nobody waits for the picture any more (a navigation on its way: __tether.shot gave
+  // up first): no second capture is asked of the page.
+  if (call?.over) return undefined;
+  // A tab that does not draw answers this one neither: __tether.shot then fails as a timeout, as before.
+  const picture = await pg.screenshot(plain);
+  // Only a plain screenshot that came in time says it was the channel; an open dialog holds both.
+  if (!call?.over && !__tether.hasDialog(pg)) {
+    const off = backoff > 0 ? backoff : ${CAPTURE_BACKOFF_MS};
+    __tether.captureOff.set(pg, Date.now() + off);
+    __tether.captureErr = 'no answer in ${CAPTURE_ANSWER_MS} ms: plain screenshots for ' + Math.round(off / 1000) + ' s, then it is tried again';
+  }
+  return picture;
 };
 // The frame loop's screenshot. One that answers nothing must not hold the REPL (Playwright's own
 // timeout is not always honoured): during a navigation it is given up without a picture; otherwise
@@ -284,11 +319,13 @@ __tether.shot = async (pg, opts) => {
   // page, standing still) until the page commits.
   if (nav?.noShot) return undefined;
   let timer;
+  // For the capture: this call has returned (with a picture, without one, or as a timeout).
+  const call = { over: false };
   try {
-    return await Promise.race([__tether.capture(pg, opts), new Promise((resolve, reject) => {
+    return await Promise.race([__tether.capture(pg, opts, call), new Promise((resolve, reject) => {
       timer = setTimeout(() => { if (nav) { nav.noShot = true; resolve(undefined); } else reject(new Error('page.screenshot timed out')); }, nav ? ${NAV_BUSY_SHOT_MS} : opts.timeout + 500);
     })]);
-  } finally { clearTimeout(timer); }
+  } finally { clearTimeout(timer); call.over = true; }
 };
 // History is re-read only when forced (attach, after navigate), on a URL change, or when the last read
 // is older than 1 s; title() and the history read share one 500 ms bound. A value read for another URL
@@ -586,6 +623,8 @@ export class ReplDriver extends EventEmitter<DriverEvents> implements BrowserDri
   private helperRestarts = 0;
   /** A scaled capture that failed has been logged (once: it would repeat with every frame). */
   private captureWarned = false;
+  /** How long a page gets plain screenshots after a scaled capture that did not answer. */
+  private captureBackoffMs: number;
   private domTakeMs: number;
   /** A take was sent to a page since the last release: there is helper state to remove (dom-helper.ts). */
   private domUsed = false;
@@ -604,10 +643,11 @@ export class ReplDriver extends EventEmitter<DriverEvents> implements BrowserDri
   /** Bridge log, for REPL calls slow enough to hold up input. */
   private log: ((m: string) => void) | null;
 
-  constructor(opts: { asideBin: string; profile: string | null; maxFps: number; frames?: CdpFrames | null; sitePatchesDir?: string | null; dom?: boolean; domTakeMs?: number; closeCleanupMs?: number; log?: (m: string) => void }) {
+  constructor(opts: { asideBin: string; profile: string | null; maxFps: number; frames?: CdpFrames | null; sitePatchesDir?: string | null; dom?: boolean; domTakeMs?: number; closeCleanupMs?: number; captureBackoffMs?: number; log?: (m: string) => void }) {
     super();
     this.log = opts.log ?? null;
     this.domTakeMs = opts.domTakeMs ?? DOM_TAKE_MS;
+    this.captureBackoffMs = opts.captureBackoffMs ?? CAPTURE_BACKOFF_MS;
     this.closeCleanupMs = Math.min(opts.closeCleanupMs ?? CLOSE_CLEANUP_MS, CLOSE_CLEANUP_MS);
     this.sitePatchesDir = opts.sitePatchesDir ?? null;
     this.bin = opts.asideBin;
@@ -1378,7 +1418,7 @@ export class ReplDriver extends EventEmitter<DriverEvents> implements BrowserDri
                await __tether.prepareViewport(pg, { width: ${vp.width}, height: ${vp.height} });
                await __tether.refreshPatch(pg);
                if (${shoot} && !__tether.hasDialog(pg)) {
-                 try { b = await __tether.shot(pg, { type: 'jpeg', quality: ${s.quality}, timeout: ${SHOT_TIMEOUT_MS}, dpr: ${dpr} }); }
+                 try { b = await __tether.shot(pg, { type: 'jpeg', quality: ${s.quality}, timeout: ${SHOT_TIMEOUT_MS}, dpr: ${dpr}, maxScale: ${vp.desktop ? 1 : 0}, backoff: ${this.captureBackoffMs} }); }
                  catch (e) { if (!__tether.hasDialog(pg)) throw e; }
                }
                const dom = ${domArg ? `await __tether.domTake(pg, ${JSON.stringify(domArg)}, ${this.domTakeMs})` : 'undefined'};
@@ -1552,7 +1592,7 @@ export class ReplDriver extends EventEmitter<DriverEvents> implements BrowserDri
 
   /** The dpr the stream's next frame is captured at: beside a screencast its scale, otherwise what the phone asked for. */
   private frameDpr(s: NonNullable<ReplDriver['stream']>, cast: boolean): number {
-    return captureDpr(s.viewport, cast ? s.viewport.dpr : s.dpr);
+    return captureDpr(s.viewport, cast ? s.viewport.dpr : s.dpr, !!s.viewport.desktop);
   }
 
   /** Point the screencast at the current stream (tab and size). */
@@ -1738,12 +1778,17 @@ export function resolvedViewport(asked: Viewport, vp: { width: number; height: n
 
 /**
  * The dpr a frame of this css size is captured at: the one asked for, between 1 and
- * MAX_CAPTURE_DPR, cut so that the picture stays within MAX_CAPTURE_PIXELS (never under the css
- * size). 0 when none is given: the plain screenshot, at the laptop screen's own scale.
+ * MAX_CAPTURE_DPR. Above UNCUT_CAPTURE_DPR it is cut so that the picture stays within
+ * MAX_CAPTURE_PIXELS, but not under UNCUT_CAPTURE_DPR: Sharp is never smaller than the plain
+ * screenshot was. Desktop mode has no pixel limit: there the capture itself stays at or under the
+ * screen's own scale (`maxScale` of __tether.capture), which is the size of the plain screenshot.
+ * 0 when no dpr is given: the plain screenshot, at the laptop screen's own scale.
  */
-export function captureDpr(size: { width: number; height: number }, dpr: number | undefined): number {
+export function captureDpr(size: { width: number; height: number }, dpr: number | undefined, desktop = false): number {
   if (!dpr || !Number.isFinite(dpr) || dpr < 0 || !(size.width > 0) || !(size.height > 0)) return 0;
-  const most = Math.min(MAX_CAPTURE_DPR, Math.sqrt(MAX_CAPTURE_PIXELS / (size.width * size.height)));
+  if (desktop) return Math.max(1, Math.min(dpr, MAX_CAPTURE_DPR));
+  const fits = Math.min(MAX_CAPTURE_DPR, Math.sqrt(MAX_CAPTURE_PIXELS / (size.width * size.height)));
+  const most = Math.max(Math.min(dpr, UNCUT_CAPTURE_DPR), fits);
   // What is asked for as it is; a cut is rounded down, so that it never lands over the pixel limit.
   return Math.max(1, dpr <= most ? dpr : Math.floor(most * 1000) / 1000);
 }
