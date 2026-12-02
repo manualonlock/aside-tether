@@ -62,19 +62,107 @@ function testHub(t: TestContext): { hub: Hub; driver: FakeDriver; phone: () => P
 const started = (p: Phone) => p.sent.filter((m) => m.t === 'view.started') as Extract<ServerMessage, { t: 'view.started' }>[];
 const tick = () => new Promise((r) => setImmediate(r));
 
-test('B-031 a second phone that starts automatically joins the stream: the first keeps its tab and viewport', async (t) => {
+test('B-031 a second phone that starts automatically joins the stream: the first keeps its tab', async (t) => {
   const { hub, driver, phone } = testHub(t);
   const a = phone();
   const b = phone();
   await hub.handlers['view.start'](a, { tabId: '1', viewport: vpA });
-  const r = await hub.handlers['view.start'](b, { tabId: '2', viewport: vpB, join: true });
+  const r = await hub.handlers['view.start'](b, { tabId: '2', viewport: { ...vpA }, join: true });
 
   assert.deepEqual(r, { streamId: 1, tabId: '1', joined: true });
   assert.equal(driver.starts.length, 1, 'the joining phone does not re-attach the browser');
-  assert.deepEqual(driver.viewports, [], 'nor change the viewport');
+  assert.deepEqual(driver.viewports, [], 'the same viewport: nothing to change');
   assert.equal(started(a).length, 1, 'the first phone gets no new view.started');
   assert.equal(b.viewing, true);
   assert.deepEqual(started(b), [{ t: 'view.started', streamId: 1, tabId: '1', viewport: vpA }]);
+});
+
+test('G-020 a phone that joins with another viewport takes the stream over: same tab, one resize, everyone is told', async (t) => {
+  const { hub, driver, phone } = testHub(t);
+  const a = phone();
+  const b = phone();
+  const desk: Viewport = { ...vpB, mobile: false, desktop: true };
+  await hub.handlers['view.start'](a, { tabId: '1', viewport: vpA });
+  const r = await hub.handlers['view.start'](b, { tabId: '2', viewport: desk, join: true });
+
+  assert.deepEqual(r, { streamId: 2, tabId: '1', joined: true });
+  assert.equal(driver.starts.length, 1, 'the joining phone does not re-attach the browser');
+  assert.deepEqual(driver.viewports, [desk], 'one viewport change');
+  assert.deepEqual(started(a).at(-1), { t: 'view.started', streamId: 2, tabId: '1', viewport: desk }, 'the first phone learns the new mode, without a tab notice');
+  assert.deepEqual(started(b), [{ t: 'view.started', streamId: 2, tabId: '1', viewport: desk }], 'the joiner gets exactly one view.started');
+
+  // The joiner owns the viewport now: its plain resizes apply, the first phone's do not.
+  await hub.onEvent(a, { t: 'view.resize', viewport: { ...vpA, height: 600 } });
+  assert.equal(driver.viewports.length, 1);
+  await hub.onEvent(b, { t: 'view.resize', viewport: { ...desk, height: 500 } });
+  assert.deepEqual(driver.viewports.at(-1), { ...desk, height: 500 });
+});
+
+test('G-020 a join with the same viewport starts no new stream, and the joiner still becomes the owner', async (t) => {
+  const { hub, driver, phone } = testHub(t);
+  const a = phone();
+  const b = phone();
+  await hub.handlers['view.start'](a, { tabId: '1', viewport: vpA });
+  const r = await hub.handlers['view.start'](b, { viewport: { ...vpA }, join: true });
+  assert.deepEqual(r, { streamId: 1, tabId: '1', joined: true });
+  assert.deepEqual(driver.viewports, []);
+  assert.equal(started(a).length, 1);
+
+  await hub.onEvent(a, { t: 'view.resize', viewport: { ...vpA, height: 600 } });
+  assert.deepEqual(driver.viewports, [], 'the first phone no longer owns the viewport');
+  await hub.onEvent(b, { t: 'view.resize', viewport: { ...vpA, height: 500 } });
+  assert.deepEqual(driver.viewports, [{ ...vpA, height: 500 }], "the joiner's resize applies");
+});
+
+test('G-020 a dpr-only difference (Sharp/Fast) is another viewport: the joiner takes over', async (t) => {
+  const { hub, driver, phone } = testHub(t);
+  const a = phone();
+  const b = phone();
+  await hub.handlers['view.start'](a, { tabId: '1', viewport: vpA });
+  const fast = { ...vpA, dpr: 1.3 };
+  await hub.handlers['view.start'](b, { viewport: fast, join: true });
+  assert.deepEqual(driver.viewports, [fast]);
+  assert.equal(started(a).at(-1)?.viewport.dpr, 1.3);
+});
+
+test('G-020 when the viewport change of a join fails, the phone joins the stream as it is', async (t) => {
+  const { hub, driver, phone } = testHub(t);
+  const a = phone();
+  const b = phone();
+  await hub.handlers['view.start'](a, { tabId: '1', viewport: vpA });
+  driver.emit('frame', { data: Buffer.from('still image'), codec: Codec.Jpeg, viewport: vpA, ts: Date.now() });
+  driver.updateViewport = async () => {
+    throw new Error('resize failed');
+  };
+  const r = await hub.handlers['view.start'](b, { viewport: vpB, join: true });
+
+  assert.deepEqual(r, { streamId: 1, tabId: '1', joined: true }, 'the request resolves');
+  assert.equal(b.viewing, true);
+  assert.deepEqual(started(b), [{ t: 'view.started', streamId: 1, tabId: '1', viewport: vpA }]);
+  assert.equal(started(a).length, 1, 'the first phone is not disturbed');
+  assert.equal(b.frames.length, 1, 'the joiner gets the latest frame, as for any join');
+
+  // The first phone still owns the viewport.
+  delete (driver as { updateViewport?: unknown }).updateViewport;
+  await hub.onEvent(a, { t: 'view.resize', viewport: { ...vpA, height: 600 } });
+  assert.deepEqual(driver.viewports, [{ ...vpA, height: 600 }]);
+});
+
+test('G-020 two phones that join a running stream at the same moment with other viewports: the later one decides', async (t) => {
+  const { hub, driver, phone } = testHub(t);
+  const a = phone();
+  const b = phone();
+  const c = phone();
+  await hub.handlers['view.start'](a, { tabId: '1', viewport: vpA });
+  const vpC: Viewport = { width: 412, height: 800, dpr: 2, mobile: true };
+  const [rb, rc] = await Promise.all([
+    hub.handlers['view.start'](b, { viewport: vpB, join: true }),
+    hub.handlers['view.start'](c, { viewport: vpC, join: true }),
+  ]);
+  assert.equal(rb.joined && rc.joined, true);
+  assert.equal(driver.starts.length, 1);
+  assert.deepEqual(driver.viewports, [vpB, vpC]);
+  for (const p of [a, b, c]) assert.deepEqual(started(p).at(-1)?.viewport, vpC, 'everyone ends on the latest phone');
 });
 
 /** Holds the driver's next `startStream` calls open until the returned function is called (`fail` rejects the first). */
@@ -195,7 +283,7 @@ test('B-040 when the start in flight fails, the waiting phones start one stream 
 
   // Nothing is left waiting: a later automatic start joins at once.
   const d = phone();
-  assert.deepEqual(await hub.handlers['view.start'](d, { viewport: vpA, join: true }), { streamId: 1, tabId: '1', joined: true });
+  assert.deepEqual(await hub.handlers['view.start'](d, { viewport: vpB, join: true }), { streamId: 1, tabId: '1', joined: true });
 });
 
 test('B-040 an explicit start does not wait for a start in flight: it takes the stream', async (t) => {
@@ -228,7 +316,7 @@ test('B-031 a phone joining a static stream receives the last frame without a re
   driver.emit('frame', { data: Buffer.from('still image'), codec: Codec.Jpeg, viewport: vpA, ts: Date.now() });
   assert.equal(a.frames.length, 1);
 
-  await hub.handlers['view.start'](b, { tabId: '2', viewport: vpB, join: true });
+  await hub.handlers['view.start'](b, { tabId: '2', viewport: { ...vpA }, join: true });
   assert.equal(b.frames.length, 1, 'the joiner receives a frame before the driver emits another');
   assert.deepEqual(b.frames[0], a.frames[0]);
   assert.equal(a.frames.length, 1, 'the original viewer receives no duplicate');
@@ -242,7 +330,7 @@ test('B-031 joining a new stream before its first frame does not replay the old 
   driver.emit('frame', { data: Buffer.from('old tab'), codec: Codec.Jpeg, viewport: vpA, ts: Date.now() });
   await hub.handlers['view.start'](a, { tabId: '2', viewport: vpA });
 
-  await hub.handlers['view.start'](b, { tabId: '2', viewport: vpB, join: true });
+  await hub.handlers['view.start'](b, { tabId: '2', viewport: { ...vpA }, join: true });
   assert.deepEqual(b.frames, []);
   driver.emit('frame', { data: Buffer.from('new tab'), codec: Codec.Jpeg, viewport: vpA, ts: Date.now() });
   assert.deepEqual(b.frames, [a.frames[1]]);
@@ -253,7 +341,7 @@ test('B-031 an explicit start moves the shared stream and tells the other phone'
   const a = phone();
   const b = phone();
   await hub.handlers['view.start'](a, { tabId: '1', viewport: vpA });
-  await hub.handlers['view.start'](b, { tabId: '1', viewport: vpB, join: true });
+  await hub.handlers['view.start'](b, { tabId: '1', viewport: { ...vpA }, join: true });
   const r = await hub.handlers['view.start'](b, { tabId: '2', viewport: vpB });
 
   assert.deepEqual(r, { streamId: 2, tabId: '2' });
@@ -279,31 +367,93 @@ test('B-031 only the phone that owns the viewport resizes the stream', async (t)
   const b = phone();
   await hub.handlers['view.start'](a, { tabId: '1', viewport: vpA });
   await hub.handlers['view.start'](b, { tabId: '1', viewport: vpB, join: true });
+  assert.deepEqual(driver.viewports, [vpB], 'the latest phone owns the viewport (G-020)');
 
-  await hub.onEvent(b, { t: 'view.resize', viewport: { ...vpB, height: 500 } });
-  assert.deepEqual(driver.viewports, [], 'a resize of the joined phone does not change the stream');
+  // Layout resizes (rotation, keyboard): with `take: false` from the current PWA, without `take` from an older one.
+  await hub.onEvent(a, { t: 'view.resize', viewport: { ...vpA, height: 500 } });
+  await hub.onEvent(a, { t: 'view.resize', viewport: { ...vpA, height: 520 }, take: false });
+  assert.deepEqual(driver.viewports, [vpB], 'a resize of the phone that does not own it does not change the stream');
 
-  const rotated = { ...vpA, width: 700, height: 390 };
-  await hub.onEvent(a, { t: 'view.resize', viewport: rotated });
-  assert.deepEqual(driver.viewports, [rotated]);
+  const rotated = { ...vpB, width: 640, height: 360 };
+  await hub.onEvent(b, { t: 'view.resize', viewport: rotated, take: false });
+  assert.deepEqual(driver.viewports, [vpB, rotated]);
+});
+
+test('B-077 a Sharp/Fast tap (take) on the phone that does not own the viewport applies and tells every phone', async (t) => {
+  const { hub, driver, phone } = testHub(t);
+  const a = phone();
+  const b = phone();
+  await hub.handlers['view.start'](a, { tabId: '1', viewport: vpA });
+  await hub.handlers['view.start'](b, { tabId: '1', viewport: { ...vpA }, join: true });
+
+  // Without `take` a dpr-only change of the phone that does not own the viewport is no choice.
+  const fast = { ...vpA, dpr: 1.3 };
+  await hub.onEvent(a, { t: 'view.resize', viewport: fast });
+  assert.deepEqual(driver.viewports, []);
+
+  await hub.onEvent(a, { t: 'view.resize', viewport: fast, take: true });
+  assert.deepEqual(driver.viewports, [fast]);
+  assert.deepEqual(started(a).at(-1), { t: 'view.started', streamId: 2, tabId: '1', viewport: fast });
+  assert.deepEqual(started(b).at(-1), { t: 'view.started', streamId: 2, tabId: '1', viewport: fast });
+
+  // The phone that tapped owns the viewport now.
+  await hub.onEvent(b, { t: 'view.resize', viewport: { ...vpA, height: 500 }, take: false });
+  assert.equal(driver.viewports.length, 1);
+  await hub.onEvent(a, { t: 'view.resize', viewport: { ...fast, height: 500 }, take: false });
+  assert.deepEqual(driver.viewports.at(-1), { ...fast, height: 500 });
+});
+
+test('G-020 a take with the viewport the stream already has starts no new stream, and the ownership still moves', async (t) => {
+  const { hub, driver, phone } = testHub(t);
+  const a = phone();
+  const b = phone();
+  await hub.handlers['view.start'](a, { tabId: '1', viewport: vpA });
+  await hub.handlers['view.start'](b, { tabId: '1', viewport: { ...vpA }, join: true });
+
+  await hub.onEvent(a, { t: 'view.resize', viewport: { ...vpA }, take: true });
+  assert.deepEqual(driver.viewports, []);
+  assert.deepEqual(started(a).map((m) => m.streamId), [1]);
+  assert.deepEqual(started(b).map((m) => m.streamId), [1]);
+
+  await hub.onEvent(b, { t: 'view.resize', viewport: { ...vpA, height: 500 }, take: false });
+  assert.deepEqual(driver.viewports, [], 'b no longer owns the viewport');
+  await hub.onEvent(a, { t: 'view.resize', viewport: { ...vpA, height: 600 }, take: false });
+  assert.deepEqual(driver.viewports, [{ ...vpA, height: 600 }]);
+});
+
+test('G-020 a layout resize (take: false) never takes the viewport, also when its Display differs from the last report', async (t) => {
+  // A phone that shows the stream's Display (set by the other phone) reports it with its next layout resize.
+  const { hub, driver, phone } = testHub(t);
+  const a = phone();
+  const b = phone();
+  const desk: Viewport = { ...vpB, mobile: false, desktop: true };
+  await hub.handlers['view.start'](a, { tabId: '1', viewport: vpA });
+  await hub.handlers['view.start'](b, { tabId: '1', viewport: desk, join: true });
+  const { streamId } = started(a).at(-1)!;
+
+  for (let i = 0; i < 5; i++) await hub.onEvent(a, { t: 'view.resize', viewport: { ...vpA, mobile: false, desktop: true, height: 600 + i }, take: false });
+  assert.deepEqual(driver.viewports, [desk]);
+  assert.equal(started(b).at(-1)?.streamId, streamId, 'no new stream');
 });
 
 test('M15 a Display switch on a joined phone takes the viewport (a plain resize does not)', async (t) => {
   const { hub, driver, phone } = testHub(t);
   const a = phone();
   const b = phone();
+  // An older PWA sends no `take`: there a change of its own Display is still read as the choice it is.
   const desk = { ...vpA, mobile: false, desktop: true };
-  await hub.handlers['view.start'](a, { tabId: '1', viewport: desk });
-  await hub.handlers['view.start'](b, { tabId: '1', viewport: { ...vpB, mobile: false, desktop: true }, join: true });
+  await hub.handlers['view.start'](b, { tabId: '1', viewport: { ...vpB, mobile: false, desktop: true } });
+  await hub.handlers['view.start'](a, { tabId: '1', viewport: desk, join: true });
+  assert.deepEqual(driver.viewports, [desk], 'a joined last and owns the viewport');
 
   await hub.onEvent(b, { t: 'view.resize', viewport: vpB });
-  assert.deepEqual(driver.viewports, [vpB], 'b switched the stream back to phone');
+  assert.deepEqual(driver.viewports, [desk, vpB], 'b switched the stream back to phone');
 
   // b owns it now: its resizes apply, a's (same mode) do not.
   await hub.onEvent(b, { t: 'view.resize', viewport: { ...vpB, height: 500 } });
   assert.deepEqual(driver.viewports.at(-1), { ...vpB, height: 500 });
   await hub.onEvent(a, { t: 'view.resize', viewport: { ...desk, height: 600 } });
-  assert.equal(driver.viewports.length, 2, "a plain resize of the phone that lost the viewport is kept for later");
+  assert.equal(driver.viewports.length, 3, "a plain resize of the phone that lost the viewport is kept for later");
 });
 
 test('B-001 a plain resize of a phone whose Display differs from the stream does not take the viewport', async (t) => {
@@ -316,27 +466,31 @@ test('B-001 a plain resize of a phone whose Display differs from the stream does
     const a = phone();
     const b = phone();
     const switched: Viewport = theirs.desktop ? vpB : { ...vpB, mobile: false, desktop: true };
-    await hub.handlers['view.start'](a, { tabId: '1', viewport: mine });
-    await hub.handlers['view.start'](b, { tabId: '1', viewport: theirs, join: true });
+    await hub.handlers['view.start'](b, { tabId: '1', viewport: theirs });
+    await hub.handlers['view.start'](a, { tabId: '1', viewport: mine, join: true });
     await hub.onEvent(b, { t: 'view.resize', viewport: switched });
-    assert.deepEqual(driver.viewports, [switched], 'b switched Display and took the viewport');
+    assert.deepEqual(driver.viewports, [mine, switched], 'b switched Display and took the viewport');
 
     await hub.onEvent(a, { t: 'view.resize', viewport: { ...mine, height: 600 } });
-    assert.equal(driver.viewports.length, 1, "a's resize in its own unchanged mode is not a Display switch");
+    assert.equal(driver.viewports.length, 2, "a's resize in its own unchanged mode is not a Display switch");
     assert.deepEqual(started(b).at(-1)?.viewport, switched);
   }
 });
 
-test('B-001 a joiner with another saved Display does not take the viewport by resizing', async (t) => {
+test('B-001 a joiner with another saved Display takes the stream when it joins, not again with its first resize report', async (t) => {
   const { hub, driver, phone } = testHub(t);
   const a = phone();
   const b = phone();
   const desk = { ...vpB, mobile: false, desktop: true };
   await hub.handlers['view.start'](a, { tabId: '1', viewport: vpA });
   await hub.handlers['view.start'](b, { tabId: '1', viewport: desk, join: true });
+  assert.deepEqual(driver.viewports, [desk], 'the latest phone decides Display (G-020)');
+  assert.equal(started(a).at(-1)?.viewport.desktop, true);
 
-  await hub.onEvent(b, { t: 'view.resize', viewport: { ...desk, height: 500 } });
-  assert.deepEqual(driver.viewports, [], 'the first resize after joining is not a Display switch');
+  // A phone reports its stage once right after it started: the same viewport, no second stream.
+  await hub.onEvent(b, { t: 'view.resize', viewport: { ...desk } });
+  assert.deepEqual(driver.viewports, [desk]);
+  assert.deepEqual(started(a).map((m) => m.streamId), [1, 2]);
 });
 
 test('B-023 a resize to the size the stream already has does not restart it', async (t) => {
@@ -376,51 +530,86 @@ test('B-023 a Display switch to the size the stream has still hands the viewport
   const { hub, driver, phone } = testHub(t);
   const a = phone();
   const b = phone();
-  await hub.handlers['view.start'](a, { tabId: '1', viewport: vpA });
-  await hub.handlers['view.start'](b, { tabId: '1', viewport: { ...vpA, mobile: false, desktop: true }, join: true });
+  // (An older PWA, no `take`.) b showed Desktop before; a joined last with Phone and owns the viewport.
+  await hub.handlers['view.start'](b, { tabId: '1', viewport: { ...vpA, mobile: false, desktop: true } });
+  await hub.handlers['view.start'](a, { tabId: '1', viewport: vpA, join: true });
+  assert.deepEqual(driver.viewports, [vpA]);
 
   await hub.onEvent(b, { t: 'view.resize', viewport: vpA });
-  assert.deepEqual(driver.viewports, [vpA]);
+  assert.deepEqual(driver.viewports, [vpA, vpA]);
   await hub.onEvent(a, { t: 'view.resize', viewport: { ...vpA, height: 500 } });
-  assert.equal(driver.viewports.length, 1, 'b owns the viewport now');
+  assert.equal(driver.viewports.length, 2, 'b owns the viewport now');
 });
 
 test('B-031 when the owner leaves, the viewport goes to a phone that still watches', async (t) => {
   const { hub, driver, phone } = testHub(t);
   const a = phone();
   const b = phone();
-  await hub.handlers['view.start'](a, { tabId: '1', viewport: vpA });
-  await hub.handlers['view.start'](b, { tabId: '1', viewport: vpB, join: true });
+  await hub.handlers['view.start'](b, { tabId: '1', viewport: vpB });
+  await hub.handlers['view.start'](a, { tabId: '1', viewport: vpA, join: true });
   const resized = { ...vpB, height: 500 };
-  await hub.onEvent(b, { t: 'view.resize', viewport: resized });
+  await hub.onEvent(b, { t: 'view.resize', viewport: resized, take: false });
+  assert.deepEqual(driver.viewports, [vpA], 'a joined last and owns the viewport; the resize of b is kept for later');
 
   hub.remove(a);
   await tick();
-  assert.deepEqual(driver.viewports, [resized], "the remaining phone's last reported size");
-  assert.deepEqual(started(b).at(-1), { t: 'view.started', streamId: 2, tabId: '1', viewport: resized });
+  assert.deepEqual(driver.viewports, [vpA, resized], "the remaining phone's last reported size");
+  assert.deepEqual(started(b).at(-1), { t: 'view.started', streamId: 3, tabId: '1', viewport: resized });
   assert.equal(driver.stops, 0);
 
   // b owns it now: its resizes apply.
-  await hub.onEvent(b, { t: 'view.resize', viewport: vpB });
-  assert.deepEqual(driver.viewports, [resized, vpB]);
+  await hub.onEvent(b, { t: 'view.resize', viewport: vpB, take: false });
+  assert.deepEqual(driver.viewports, [vpA, resized, vpB]);
 });
 
 test('B-031 when the owner goes to the background (view.stop), the viewport goes to the other phone', async (t) => {
   const { hub, driver, phone } = testHub(t);
   const a = phone();
   const b = phone();
-  await hub.handlers['view.start'](a, { tabId: '1', viewport: vpA });
-  await hub.handlers['view.start'](b, { tabId: '1', viewport: vpB, join: true });
+  await hub.handlers['view.start'](b, { tabId: '1', viewport: vpB });
+  await hub.handlers['view.start'](a, { tabId: '1', viewport: vpA, join: true });
 
   await hub.onEvent(a, { t: 'view.stop' });
-  assert.deepEqual(driver.viewports, [vpB]);
-  assert.deepEqual(started(b).at(-1), { t: 'view.started', streamId: 2, tabId: '1', viewport: vpB });
+  assert.deepEqual(driver.viewports, [vpA, vpB]);
+  assert.deepEqual(started(b).at(-1), { t: 'view.started', streamId: 3, tabId: '1', viewport: vpB });
 
-  // a wakes up: it joins b's stream instead of taking it back.
+  // a wakes up: it joins the stream (nothing is re-attached) and, as the latest phone, takes the viewport again (G-020).
   const r = await hub.handlers['view.start'](a, { tabId: '1', viewport: vpA, join: true });
   assert.equal(r.joined, true);
-  assert.deepEqual(driver.viewports, [vpB]);
+  assert.deepEqual(driver.viewports, [vpA, vpB, vpA]);
   assert.equal(driver.starts.length, 1);
+});
+
+test('G-020 when the owner stops viewing, the stream keeps its Display and Sharp: only the size follows the remaining phone', async (t) => {
+  const { hub, driver, phone } = testHub(t);
+  const a = phone();
+  const b = phone();
+  // b views Phone/Sharp; a joins last with Desktop/Fast and decides the stream.
+  const deskFast: Viewport = { ...vpA, dpr: 1.3, mobile: false, desktop: true };
+  await hub.handlers['view.start'](b, { tabId: '1', viewport: vpB });
+  await hub.handlers['view.start'](a, { tabId: '1', viewport: deskFast, join: true });
+
+  await hub.onEvent(a, { t: 'view.stop' });
+  const kept: Viewport = { ...deskFast, width: vpB.width, height: vpB.height };
+  assert.deepEqual(driver.viewports, [deskFast, kept], "b's size, the stream's Display and Sharp");
+  assert.deepEqual(started(b).at(-1), { t: 'view.started', streamId: 3, tabId: '1', viewport: kept });
+
+  // b owns the viewport now.
+  await hub.onEvent(b, { t: 'view.resize', viewport: { ...kept, height: 500 }, take: false });
+  assert.deepEqual(driver.viewports.at(-1), { ...kept, height: 500 });
+});
+
+test('G-020 a hand-over to a phone of the same size starts no new stream', async (t) => {
+  const { hub, driver, phone } = testHub(t);
+  const a = phone();
+  const b = phone();
+  const desk: Viewport = { ...vpA, mobile: false, desktop: true };
+  await hub.handlers['view.start'](b, { tabId: '1', viewport: vpA });
+  await hub.handlers['view.start'](a, { tabId: '1', viewport: desk, join: true });
+  hub.remove(a);
+  await tick();
+  assert.deepEqual(driver.viewports, [desk], "b's own Display (Phone) does not come back");
+  assert.deepEqual(started(b).map((m) => m.streamId), [1, 2]);
 });
 
 test('B-031 after a tab closes the phone that resumes can resize its view', async (t) => {
@@ -436,13 +625,14 @@ test('B-031 after a tab closes the phone that resumes can resize its view', asyn
   assert.equal(b.viewing, true);
   const resized = { ...vpB, height: 500 };
   await hub.onEvent(b, { t: 'view.resize', viewport: resized });
-  assert.deepEqual(driver.viewports, [resized]);
+  assert.deepEqual(driver.viewports, [vpB, resized], 'its join (the latest phone) and its resize after the resume');
   assert.deepEqual(driver.starts.at(-1), { tabId: '2', viewport: vpB });
   assert.equal(started(b).at(-1)?.viewport.height, resized.height);
 });
 
 /**
- * B-059: `a` owns the viewport and `b` joined. A frame goes to both; `b` acks it, `a` does not.
+ * B-059: `b` started the stream and `a` joined last (same viewport, so no new stream): `a` owns the
+ * viewport. A frame goes to both; `b` acks it, `a` does not.
  * `silent()` lets a's lost-ack timeout pass and sends the next frame, which is when the pump notices.
  */
 async function withJoinedPhones(t: TestContext) {
@@ -450,8 +640,8 @@ async function withJoinedPhones(t: TestContext) {
   const { hub, driver, phone } = testHub(t);
   const a = phone();
   const b = phone();
-  await hub.handlers['view.start'](a, { tabId: '1', viewport: vpA });
-  await hub.handlers['view.start'](b, { tabId: '1', viewport: vpB, join: true });
+  await hub.handlers['view.start'](b, { tabId: '1', viewport: vpA });
+  await hub.handlers['view.start'](a, { tabId: '1', viewport: { ...vpA }, join: true });
   let seq = 0;
   const frame = async () => {
     driver.emit('frame', { data: Buffer.from('jpeg'), codec: Codec.Jpeg, viewport: vpA, ts: Date.now() });

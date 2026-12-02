@@ -89,9 +89,10 @@ const DOM_RESYNC_MS = 1000;
 /**
  * Process-wide state: one browser driver, one agent wrapper, many phone sockets.
  * All viewers share the single stream. An explicit view.start moves it; an automatic one (`join`)
- * joins a stream another phone views. The viewport belongs to the phone that last started it
- * explicitly and passes to a remaining viewer when that phone stops viewing;
- * each socket gets its own FramePump so one slow phone cannot slow the others.
+ * joins a stream another phone views. The viewport belongs to the latest phone: the one that last
+ * started or joined the stream, or last chose Display/Sharp (`view.resize` with `take`). It passes
+ * to a remaining viewer when that phone stops viewing; the stream then keeps its Display and Sharp.
+ * Each socket gets its own FramePump so one slow phone cannot slow the others.
  * Each socket also picks its codec: JPEG frames go out as captured; H.264 sockets share one
  * encoder that runs only while at least one of them views, and get the same stream, seq and viewport.
  */
@@ -131,7 +132,7 @@ export class Hub {
   /** Latest encoded frame of this stream, for a join that may not trigger a repaint. */
   private lastFrame: Uint8Array | null = null;
   private viewport: Viewport | null = null;
-  /** Phone whose size `viewport` is; only its resizes apply. */
+  /** Phone whose size `viewport` is (the latest phone); only its layout resizes apply. */
   private viewportOwner: ClientSession | null = null;
   private frameViewport = { width: 0, height: 0 };
   /** Sub-pixel scroll left over from earlier input.scroll messages (CSS px). */
@@ -359,7 +360,9 @@ export class Hub {
       const viewport = sanitizeViewport(p.viewport);
       s.viewport = viewport;
       this.wantsView.add(s);
-      if (p.join && this.starting.size) {
+      // A start that waited for another one joins what that one started, as it is.
+      const waited = !!p.join && this.starting.size > 0;
+      if (waited) {
         // Another start is attaching the browser, and nobody counts as viewing until it is done. An
         // automatic start waits for it and then joins what it started, instead of attaching a second
         // time and moving the stream under the first phone.
@@ -368,19 +371,52 @@ export class Hub {
         if (!this.wantsView.has(s)) return { streamId: this.streamId, tabId: this.streamTabId ?? p.tabId ?? '', ...codecReply };
         d = this.mustDriver();
       }
-      if (p.join && this.streamTabId !== null && this.viewport && [...this.sessions].some((x) => x !== s && x.viewing)) {
-        // An automatic start (reconnect, wake) does not take the stream from a phone that views it:
-        // it joins that stream as it is (tab and viewport).
+      const joinable = (): boolean => !!p.join && this.streamTabId !== null && !!this.viewport && [...this.sessions].some((x) => x !== s && x.viewing);
+      // The latest phone decides the viewport (size, Display, Sharp): a joiner whose viewport differs
+      // from the stream's resizes the stream, on the same tab and without attaching again.
+      let resized = false;
+      let latest = !waited;
+      if (joinable() && !waited && !sameViewport(viewport, this.viewport)) {
+        const before = { viewport: this.viewport, owner: this.viewportOwner };
+        this.viewport = viewport;
+        this.viewportOwner = s;
+        try {
+          await d.updateViewport(viewport);
+          resized = true;
+        } catch (e) {
+          // A join must not fail because the resize did: the phone joins the stream as it is.
+          this.log(`join: the viewport change failed (${(e as Error).message}); joining the stream as it is`);
+          if (this.viewport === viewport) this.viewport = before.viewport;
+          if (this.viewportOwner === s) this.viewportOwner = before.owner;
+          latest = false;
+        }
+        if (!this.wantsView.has(s)) {
+          // The phone stopped or left while the tab was resizing: it stays stopped. The phones that
+          // still watch are told the size the tab has now.
+          if (resized && this.streamTabId !== null && [...this.sessions].some((x) => x.viewing)) this.beginStream(this.streamTabId);
+          return { streamId: this.streamId, tabId: this.streamTabId ?? p.tabId ?? '', ...codecReply };
+        }
+        if (!joinable()) d = this.mustDriver(); // the stream ended meanwhile: start one, below
+      }
+      if (joinable() && this.streamTabId !== null && this.viewport) {
+        // An automatic start (reconnect, wake) does not take the tab from a phone that views it: it
+        // joins that stream (same tab, nothing attached again).
         s.viewing = true;
         this.lostView.delete(s);
+        if (latest) this.viewportOwner = s;
         this.setCodec(s, codec);
         this.enterMode(s, mode);
-        s.pump.reset(this.streamId);
-        s.send({ t: 'view.started', streamId: this.streamId, tabId: this.streamTabId, viewport: this.viewport });
-        if (mode === 'dom') this.driver?.requestDomSnapshot?.();
-        else if (codec === 'h264') this.kickEncoder('viewer joined');
-        else if (this.lastFrame) s.pump.offer(this.streamId, this.seq, this.lastFrame);
-        this.refreshDemand();
+        if (resized) {
+          // The new stream's `view.started` tells every viewer, this phone included, the viewport.
+          this.beginStream(this.streamTabId);
+        } else {
+          s.pump.reset(this.streamId);
+          s.send({ t: 'view.started', streamId: this.streamId, tabId: this.streamTabId, viewport: this.viewport });
+          if (mode === 'dom') this.driver?.requestDomSnapshot?.();
+          else if (codec === 'h264') this.kickEncoder('viewer joined');
+          else if (this.lastFrame) s.pump.offer(this.streamId, this.seq, this.lastFrame);
+          this.refreshDemand();
+        }
         this.syncEncoder();
         return { streamId: this.streamId, tabId: this.streamTabId, joined: true, ...codecReply };
       }
@@ -771,19 +807,26 @@ export class Hub {
       case 'view.resize': {
         const viewport = sanitizeViewport(msg.viewport);
         // Another phone owns the viewport: this size is kept for when it is handed over. A Display
-        // switch (phone <-> desktop) is a choice, not a size: the phone that makes it takes the viewport.
-        // A switch is this phone changing its own mode, not its mode differing from the stream's:
-        // after another phone switched, every plain resize here still carries this phone's old mode.
-        const modeSwitch = !!s.viewport && !!viewport.desktop !== !!s.viewport.desktop;
+        // or Sharp tap (`take: true`) is a choice, not a size: the phone that makes it takes the
+        // viewport. A layout resize (`take: false`) never is one.
+        const take = msg.take === true;
+        // A PWA from before `take` sends neither: there a Display switch (phone <-> desktop) is read
+        // as the choice. A switch is this phone changing its own mode, not its mode differing from the
+        // stream's: after another phone switched, every plain resize here still carries this phone's old mode.
+        const modeSwitch = msg.take === undefined && !!s.viewport && !!viewport.desktop !== !!s.viewport.desktop;
         s.viewport = viewport;
         // An owner whose frame acks stopped (`stalled`) may be gone though its socket still answers
         // pings: as for pacing, nobody waits for it, and the phone that resizes takes the viewport.
         const owner = this.viewportOwner;
         const ownerSilent = !!owner && frameViewer(owner) && !owner.rtc?.live && owner.pump.stalled;
-        if (!d || !s.viewing || (!modeSwitch && owner?.viewing && owner !== s && !ownerSilent)) return;
+        if (!d || !s.viewing || (!take && !modeSwitch && owner?.viewing && owner !== s && !ownerSilent)) return;
         // The owner reports the size the stream already has (a phone reports its stage once right
-        // after it started): nothing to resize, no new stream.
-        if (this.viewportOwner === s && sameViewport(viewport, this.viewport)) return;
+        // after it started), or a tap chose what the stream already shows: nothing to resize, no
+        // new stream. The phone that tapped owns the viewport from here on.
+        if ((take || this.viewportOwner === s) && sameViewport(viewport, this.viewport)) {
+          this.viewportOwner = s;
+          return;
+        }
         this.viewportOwner = s;
         await this.pauseInput(async () => {
           this.viewport = viewport;
@@ -1077,16 +1120,18 @@ export class Hub {
   }
 
   /**
-   * `left` stopped viewing. If it owned the viewport, a phone that still watches gets it (its last
-   * reported size) and the stream restarts at that size.
+   * `left` stopped viewing. If it owned the viewport, a phone that still watches gets it: the stream
+   * keeps its Display and Sharp (nobody chose another) and restarts at that phone's last reported
+   * size when it differs.
    */
   private async handOverViewport(left: ClientSession): Promise<void> {
     if (this.viewportOwner !== left) return;
     const next = [...this.sessions].find((x) => x.viewing && x.viewport);
     this.viewportOwner = next ?? null;
     const d = this.driver;
-    if (!next?.viewport || !d || this.streamTabId === null || sameViewport(next.viewport, this.viewport)) return;
-    const viewport = next.viewport;
+    if (!next?.viewport || !d || this.streamTabId === null || !this.viewport) return;
+    const viewport: Viewport = { ...this.viewport, width: next.viewport.width, height: next.viewport.height };
+    if (sameViewport(viewport, this.viewport)) return;
     await this.pauseInput(async () => {
       this.viewport = viewport;
       await d.updateViewport(viewport);

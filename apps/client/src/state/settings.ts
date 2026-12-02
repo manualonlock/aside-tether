@@ -1,4 +1,4 @@
-import type { VideoCodec, ViewMode } from '@aside-tether/protocol';
+import type { VideoCodec, ViewMode, Viewport } from '@aside-tether/protocol';
 import { h264Offered, rtcOffered, statsLine, type Transport, type VideoStats } from './video.ts';
 
 /**
@@ -161,6 +161,58 @@ export const FAST_DPR = 1.3;
 export function streamDpr(v: Sharpness, deviceDpr: number): number {
   const sharp = Math.min(SHARP_MAX_DPR, Math.max(1, deviceDpr || 1));
   return v === 'sharp' ? sharp : Math.min(sharp, FAST_DPR);
+}
+
+/** The Display and Sharp of a stream. Every phone that views the shared stream gets the same. */
+export interface StreamChoice {
+  display: Display;
+  sharpness: Sharpness;
+}
+
+/** What a stream shows, read from its viewport (`view.started`). */
+export function streamChoice(v: Viewport): StreamChoice {
+  return { display: v.desktop ? 'desktop' : 'phone', sharpness: v.dpr <= FAST_DPR ? 'fast' : 'sharp' };
+}
+
+/**
+ * Display and Sharp on this phone. `saved`: its own choice (what it tapped; stored). `stream`: what
+ * the shared stream shows while this phone views it: the latest phone decides that for everyone,
+ * so it can differ from `saved`. It is never stored: this phone's next start uses `saved` again.
+ */
+export interface ViewChoice {
+  saved: StreamChoice;
+  stream: StreamChoice | null;
+}
+
+/** What Settings shows and what this phone's viewport reports: the stream's choice while it views one. */
+export function effectiveChoice(c: ViewChoice): StreamChoice {
+  return c.stream ?? c.saved;
+}
+
+/**
+ * `view.started`: the phone shows the stream's Display and Sharp. `notice` is set when that is not
+ * what it showed before, so another phone chose it (this phone's own tap is shown at once by
+ * `tapChoice`, and its own start reports what it shows).
+ */
+export function adoptStream(c: ViewChoice, viewport: Viewport, deviceDpr: number): { choice: ViewChoice; notice: string | null } {
+  const was = effectiveChoice(c);
+  const read = streamChoice(viewport);
+  // On a low-density screen Sharp and Fast give the same dpr: a stream at the dpr of the label shown keeps it.
+  const stream: StreamChoice = { display: read.display, sharpness: viewport.dpr === streamDpr(was.sharpness, deviceDpr) ? was.sharpness : read.sharpness };
+  const same = stream.display === was.display && stream.sharpness === was.sharpness;
+  if (same && c.stream) return { choice: c, notice: null };
+  const notice = same ? null : `Another phone changed the view to ${stream.display === 'desktop' ? 'Desktop' : 'Phone'}/${stream.sharpness === 'fast' ? 'Fast' : 'Sharp'}.`;
+  return { choice: { saved: c.saved, stream }, notice };
+}
+
+/** The stream ended for this phone (`view.stopped`, connection lost): its own choice counts again. */
+export function leaveStream(c: ViewChoice): ViewChoice {
+  return c.stream ? { saved: c.saved, stream: null } : c;
+}
+
+/** The user tapped Display or Sharp: that is this phone's choice, and what the stream it views is asked to show. */
+export function tapChoice(c: ViewChoice, tap: Partial<StreamChoice>): ViewChoice {
+  return { saved: { ...c.saved, ...tap }, stream: c.stream && { ...c.stream, ...tap } };
 }
 
 export type H264LockReason = 'missing-ffmpeg' | 'browser-unsupported';

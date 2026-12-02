@@ -7,7 +7,7 @@ import { caughtUp, noSwitch, passingThrough, sessionProfilePlan, switchTo, type 
 import { BookmarkMemory, type TabSheetMode } from './state/bookmarks.ts';
 import { agentTab, openTab } from './state/tab-sheet.ts';
 import { pairWithLink, rejected, tokenFromHash, unpaired, welcomed, type Pairing } from './state/token.ts';
-import { fpsOverlay, htmlBlockedFor, loadDisplay, loadSharpness, loadShowFps, loadView, saveDisplay, saveSharpness, saveShowFps, saveView, streamDpr, streamStats, videoSetting, viewMode, viewSetting, type Display, type Sharpness, type ViewPref } from './state/settings.ts';
+import { adoptStream, effectiveChoice, fpsOverlay, htmlBlockedFor, leaveStream, loadDisplay, loadSharpness, loadShowFps, loadView, saveDisplay, saveSharpness, saveShowFps, saveView, streamDpr, streamStats, tapChoice, videoSetting, viewMode, viewSetting, type Display, type Sharpness, type ViewChoice, type ViewPref } from './state/settings.ts';
 import { chooseCodec, chooseTransport, deviceDecodesH264, deviceDoesRtc, effectiveCodec, h264Offered, loadVideoPref, noStats, rtcOffered, saveVideoPref, startCodec, statsLine, type Transport, type VideoPref, type VideoStats } from './state/video.ts';
 import { afterActivate, applied, asking, autoStart, bump, choose, failed, initialView, profileSeen, reduceDialogs, retryAfterClose, sessionAnchor, startFor, started, stopped, switchRefused, unasked, type StartKind, type ViewIntent } from './state/view.ts';
 import { ChatSheet } from './ui/ChatSheet.tsx';
@@ -170,12 +170,23 @@ function Remote({ token, notice, onWelcome, onUnauthorized, onUnpair }: RemotePr
   const [showSettings, setShowSettings] = useState(false);
   const [screenshotVp, setScreenshotVp] = useState<ScreenshotViewport | null>(null);
   const [showFps, setShowFps] = useState(loadShowFps);
+  // Display and Sharp as shown and reported: this phone's saved choice, or the shared stream's while it views one.
   const [sharpness, setSharpness] = useState(loadSharpness);
   const sharpRef = useRef(sharpness);
   sharpRef.current = sharpness;
   const [display, setDisplay] = useState(loadDisplay);
   const displayRef = useRef(display);
   displayRef.current = display;
+  /** The saved choice and the stream's (G-020): the latest phone decides Display/Sharp for every viewer. */
+  const choice = useRef<ViewChoice>({ saved: { display, sharpness }, stream: null });
+  const showChoice = (c: ViewChoice) => {
+    choice.current = c;
+    const shown = effectiveChoice(c);
+    sharpRef.current = shown.sharpness;
+    displayRef.current = shown.display;
+    setSharpness(shown.sharpness);
+    setDisplay(shown.display);
+  };
   // HTML mode (M16): Picture or HTML. A tab the bridge cannot mirror shows pictures; the choice stays.
   const [viewPref, setViewPref] = useState<ViewPref>(loadView);
   const [htmlBlocked, setHtmlBlocked] = useState<string | null>(null);
@@ -226,19 +237,17 @@ function Remote({ token, notice, onWelcome, onUnauthorized, onUnpair }: RemotePr
   const chooseSharpness = (v: Sharpness) => {
     if (v === sharpRef.current) return;
     saveSharpness(v);
-    setSharpness(v);
-    sharpRef.current = v;
-    // Same size, new dpr: the bridge re-renders and re-casts the tab at it.
-    if (conn.state === 'open' && stageRef.current) conn.send({ t: 'view.resize', viewport: viewport() });
+    showChoice(tapChoice(choice.current, { sharpness: v }));
+    // Same size, new dpr: the bridge re-renders and re-casts the tab at it. `take`: a choice, for every viewer.
+    if (conn.state === 'open' && stageRef.current) conn.send({ t: 'view.resize', viewport: viewport(), take: true });
   };
 
   const chooseDisplay = (v: Display) => {
     if (v === displayRef.current) return;
     saveDisplay(v);
-    setDisplay(v);
-    displayRef.current = v;
+    showChoice(tapChoice(choice.current, { display: v }));
     // Phone: the bridge resizes the tab to the stage. Desktop: it gives the tab its laptop size back.
-    if (conn.state === 'open' && stageRef.current) conn.send({ t: 'view.resize', viewport: viewport() });
+    if (conn.state === 'open' && stageRef.current) conn.send({ t: 'view.resize', viewport: viewport(), take: true });
   };
 
   const chooseView = (v: ViewPref) => {
@@ -363,7 +372,10 @@ function Remote({ token, notice, onWelcome, onUnauthorized, onUnpair }: RemotePr
           bridgeMode.current = 'frames';
           setDialogs((d) => reduceDialogs(d, { type: 'connected' }));
           onWelcome();
-        } else setView(stopped(view.current));
+        } else {
+          setView(stopped(view.current));
+          showChoice(leaveStream(choice.current));
+        }
         if (s === 'unauthorized') onUnauthorized(conn.closeReason);
       }),
       conn.on('driver.state', (m) => {
@@ -384,11 +396,16 @@ function Remote({ token, notice, onWelcome, onUnauthorized, onUnpair }: RemotePr
       conn.on('view.started', (m) => {
         setView(started(view.current, m.tabId, profileRef.current));
         setStreamTab(m.tabId);
+        // The stream's Display and Sharp are what this phone shows now; its saved choice is not touched.
+        const adopted = adoptStream(choice.current, m.viewport, window.devicePixelRatio || 1);
+        showChoice(adopted.choice);
+        if (adopted.notice) notify(adopted.notice);
         if (m.byOther) notify('Another device switched the tab.');
         setSwitching((w) => (w ? { ...w, streamId: m.streamId } : w));
       }),
       conn.on('view.stopped', (m) => {
         setView(stopped(view.current));
+        showChoice(leaveStream(choice.current));
         if (m.reason === 'client' || m.reason === 'driver_lost' || document.visibilityState !== 'visible') return;
         // The streamed tab went away: try the same tab once more. A tab the user picks meanwhile wins.
         const gen = view.current.gen;
@@ -469,7 +486,7 @@ function Remote({ token, notice, onWelcome, onUnauthorized, onUnpair }: RemotePr
     let t: number | undefined;
     const ro = new ResizeObserver(() => {
       clearTimeout(t);
-      t = window.setTimeout(() => conn.send({ t: 'view.resize', viewport: viewport() }), 300);
+      t = window.setTimeout(() => conn.send({ t: 'view.resize', viewport: viewport(), take: false }), 300);
     });
     ro.observe(stageRef.current!);
     return () => {

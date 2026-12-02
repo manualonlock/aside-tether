@@ -476,6 +476,38 @@ test('B-033 a notice shown again restarts its five seconds, and a different noti
   assert.equal(shown(), null);
 });
 
+test("G-020 another phone's Display/Sharp is announced once and never stored; this phone's own start gives no notice", (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout', 'setInterval'] });
+  const app = mountApp(t, '#token=t');
+  const ws = app.sockets[0]!;
+  ws.accept();
+  const shown = () => app.root.querySelector('.toast')?.textContent ?? null;
+  const stored = () => [localStorage.getItem('tether.display.v1'), localStorage.getItem('tether.sharpness.v1')];
+  const phone = { width: 390, height: 700, dpr: 2, mobile: true };
+  const desktopFast = { width: 390, height: 700, dpr: 1.3, mobile: false, desktop: true };
+
+  // Its own stream (Phone/Sharp, the defaults): nothing to announce.
+  ws.receive({ t: 'view.started', streamId: 1, tabId: 'example', viewport: phone });
+  assert.equal(shown(), null);
+
+  // Another phone joined with Desktop/Fast.
+  ws.receive({ t: 'view.started', streamId: 2, tabId: 'example', viewport: desktopFast });
+  assert.equal(shown(), 'Another phone changed the view to Desktop/Fast.');
+  assert.deepEqual(stored(), [null, null], 'the choice of the other phone is not saved here');
+  act(() => t.mock.timers.tick(5_100));
+  assert.equal(shown(), null);
+
+  // The same view again (the other phone rotated): no second notice.
+  ws.receive({ t: 'view.started', streamId: 3, tabId: 'example', viewport: { ...desktopFast, width: 700, height: 390 } });
+  assert.equal(shown(), null);
+
+  // The stream ended for this phone; its next start reports its own saved choice again.
+  ws.receive({ t: 'view.stopped', streamId: 3, reason: 'tab_closed' });
+  act(() => t.mock.timers.tick(1_000));
+  const retry = app.starts().at(-1);
+  assert.deepEqual([retry.join, retry.viewport.desktop, retry.viewport.mobile], [true, undefined, true]);
+});
+
 test('G-007 the outdated overlay has a Reload button that reloads the page', (t) => {
   const app = mountApp(t, '#token=t');
   let reloads = 0;

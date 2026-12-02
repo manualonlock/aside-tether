@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { fpsOverlay, htmlBlockedFor, parseDisplay, parseSharpness, parseShowFps, parseView, streamDpr, streamStats, videoSetting, viewMode, viewSetting } from './settings.ts';
+import type { Viewport } from '@aside-tether/protocol';
+import { adoptStream, effectiveChoice, fpsOverlay, htmlBlockedFor, leaveStream, parseDisplay, parseSharpness, parseShowFps, parseView, saveDisplay, saveSharpness, streamChoice, streamDpr, streamStats, tapChoice, videoSetting, viewMode, viewSetting, type ViewChoice } from './settings.ts';
 
 const s = { fps: 15, latencyMs: 55, kbps: 714, codec: 'h264' as const };
 
@@ -166,4 +167,102 @@ test('G-012 View: the blocked note is only for HTML that was chosen and can be s
 test('M16 the stats line names HTML', async () => {
   const { statsLine } = await import('./video.ts');
   assert.equal(statsLine({ fps: 4, latencyMs: 90, kbps: 12, codec: 'html' }), 'HTML · 4 fps · 90 ms · 12 kbit/s');
+});
+
+const phoneVp = (dpr: number): Viewport => ({ width: 390, height: 700, dpr, mobile: true });
+const deskVp = (dpr: number): Viewport => ({ width: 390, height: 700, dpr, mobile: false, desktop: true });
+const own = (display: 'phone' | 'desktop', sharpness: 'sharp' | 'fast'): ViewChoice => ({ saved: { display, sharpness }, stream: null });
+
+test("G-020 streamChoice: a stream's Display and Sharp, read from its viewport", () => {
+  for (const [vp, display, sharpness] of [
+    [phoneVp(2), 'phone', 'sharp'],
+    [phoneVp(1.5), 'phone', 'sharp'],
+    [phoneVp(3), 'phone', 'sharp'],
+    [phoneVp(1.3), 'phone', 'fast'],
+    [phoneVp(1), 'phone', 'fast'],
+    [deskVp(2), 'desktop', 'sharp'],
+    [deskVp(1.5), 'desktop', 'sharp'],
+    [deskVp(1.3), 'desktop', 'fast'],
+    [deskVp(1), 'desktop', 'fast'],
+  ] as const) {
+    assert.deepEqual(streamChoice(vp), { display, sharpness }, JSON.stringify(vp));
+  }
+});
+
+test('G-020 view.started: the phone shows the Display and Sharp of the stream, its saved choice stays', (t) => {
+  const writes: string[] = [];
+  const had = Object.getOwnPropertyDescriptor(globalThis, 'localStorage');
+  Object.defineProperty(globalThis, 'localStorage', { configurable: true, value: { getItem: () => null, setItem: (k: string, v: string) => void writes.push(`${k}=${v}`) } });
+  t.after(() => (had ? Object.defineProperty(globalThis, 'localStorage', had) : delete (globalThis as { localStorage?: unknown }).localStorage));
+
+  const mine = own('phone', 'sharp');
+  const a = adoptStream(mine, deskVp(1.3), 2);
+  assert.deepEqual(effectiveChoice(a.choice), { display: 'desktop', sharpness: 'fast' }, 'what Settings shows and the next resize reports');
+  assert.deepEqual(a.choice.saved, { display: 'phone', sharpness: 'sharp' });
+  assert.equal(a.notice, 'Another phone changed the view to Desktop/Fast.');
+
+  const b = adoptStream(a.choice, phoneVp(1.3), 2);
+  assert.deepEqual(effectiveChoice(b.choice), { display: 'phone', sharpness: 'fast' });
+  assert.equal(b.notice, 'Another phone changed the view to Phone/Fast.');
+
+  // The stream ended for this phone (view.stopped, connection lost): its own choice counts again.
+  const left = leaveStream(b.choice);
+  assert.deepEqual(effectiveChoice(left), { display: 'phone', sharpness: 'sharp' });
+  assert.equal(leaveStream(left), left);
+  assert.deepEqual(writes, [], 'what another phone chose is never saved here');
+
+  // Only this phone's own taps are saved.
+  saveDisplay('desktop');
+  saveSharpness('fast');
+  assert.deepEqual(writes, ['tether.display.v1=desktop', 'tether.sharpness.v1=fast']);
+});
+
+test('G-020 view.started without a change of Display or Sharp gives no notice', () => {
+  // The stream this phone started or joined with its own choice.
+  assert.equal(adoptStream(own('phone', 'sharp'), phoneVp(2), 3).notice, null);
+  assert.equal(adoptStream(own('desktop', 'fast'), deskVp(1.3), 2.625).notice, null);
+  // Only the size changed (the owner rotated, or the viewport was handed over).
+  const viewing = adoptStream(own('phone', 'sharp'), deskVp(2), 2).choice;
+  const again = adoptStream(viewing, { ...deskVp(2), width: 700, height: 390 }, 2);
+  assert.equal(again.notice, null);
+  assert.deepEqual(again.choice, viewing);
+});
+
+test("G-020 a tap is this phone's choice: saved, shown at once, and its own echo gives no notice", () => {
+  // While it shows another phone's Desktop/Fast, the user taps Sharp.
+  const viewing = adoptStream(own('phone', 'sharp'), deskVp(1.3), 2).choice;
+  const tapped = tapChoice(viewing, { sharpness: 'sharp' });
+  assert.deepEqual(effectiveChoice(tapped), { display: 'desktop', sharpness: 'sharp' }, "the other phone's Display stays");
+  assert.deepEqual(tapped.saved, { display: 'phone', sharpness: 'sharp' }, 'Display was not tapped: the saved one stays');
+  const echo = adoptStream(tapped, deskVp(2), 2);
+  assert.equal(echo.notice, null);
+  assert.deepEqual(echo.choice, tapped);
+
+  const display = tapChoice(tapped, { display: 'phone' });
+  assert.deepEqual(effectiveChoice(display), { display: 'phone', sharpness: 'sharp' });
+  assert.equal(adoptStream(display, phoneVp(2), 2).notice, null);
+
+  // Not viewing (offline, no tab): the tap only changes the saved choice.
+  assert.deepEqual(tapChoice(own('phone', 'sharp'), { display: 'desktop' }), own('desktop', 'sharp'));
+});
+
+test('G-020 on a screen where Sharp and Fast give the same dpr, the stream at that dpr keeps the label shown', () => {
+  // deviceDpr 1: Sharp = Fast = 1x. The phone's own Sharp stream is not announced as another phone's Fast.
+  const mine = adoptStream(own('phone', 'sharp'), phoneVp(1), 1);
+  assert.equal(mine.notice, null);
+  assert.deepEqual(effectiveChoice(mine.choice), { display: 'phone', sharpness: 'sharp' });
+  // Another phone's real Sharp (2x) or Fast (1.3x) is still read from the viewport.
+  assert.equal(adoptStream(own('phone', 'fast'), phoneVp(2), 1).notice, 'Another phone changed the view to Phone/Sharp.');
+  assert.equal(adoptStream(own('phone', 'sharp'), phoneVp(1.3), 1).notice, 'Another phone changed the view to Phone/Fast.');
+});
+
+test("G-020 HTML mode follows the Display shown: another phone's Desktop gives pictures, back to Phone gives HTML again", () => {
+  const mine = own('phone', 'sharp');
+  assert.equal(viewMode('html', true, effectiveChoice(mine).display, false), 'dom');
+  const desktop = adoptStream(mine, deskVp(2), 2).choice;
+  assert.equal(viewMode('html', true, effectiveChoice(desktop).display, false), 'frames');
+  assert.match(viewSetting('html', true, effectiveChoice(desktop).display).lockHint ?? '', /Display: Phone/);
+  const phone = adoptStream(desktop, phoneVp(2), 2).choice;
+  assert.equal(viewMode('html', true, effectiveChoice(phone).display, false), 'dom');
+  assert.equal(viewMode('html', true, effectiveChoice(leaveStream(desktop)).display, false), 'dom');
 });
