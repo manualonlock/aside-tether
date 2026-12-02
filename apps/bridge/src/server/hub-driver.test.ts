@@ -103,6 +103,43 @@ test('resumes pull capture after two missed ACKs without a new view request', { 
   assert.equal(frames.length, sent);
 });
 
+test('B-088 trying HTML again on a page whose takes still fail tells the phone again (same stream)', { timeout: 20_000 }, async (t) => {
+  const { fake, hub, logs, statuses } = setup(t, 2000, { TETHER_DOM: '1' });
+  const sent: ServerMessage[] = [];
+  const doms: Uint8Array[] = [];
+  // Never acked here: a long ack timeout keeps the one snapshot from stalling the DOM pump.
+  const domPump = new FramePump({ send: (b) => doms.push(b), bufferedAmount: () => 0 }, { maxInFlight: 4, ackTimeoutMs: 60_000 });
+  domPump.setKeyed(true);
+  const phone = {
+    authed: true, viewing: false, viewport: null, codec: 'jpeg', mode: 'frames', domBlocked: false, domLive: false, rtc: null,
+    pump: new FramePump({ send: () => {}, bufferedAmount: () => 0 }, { ackTimeoutMs: 60_000 }),
+    domPump,
+    send: (message: ServerMessage) => sent.push(message),
+    close: () => {},
+  } as unknown as ClientSession;
+  hub.add(phone);
+  hub.start();
+  await waitFor(t, () => statuses().at(-1) === 'ready', 'driver should be ready', waitMs);
+  const { streamId } = await hub.handlers['view.start'](phone, { tabId: 'a', viewport, mode: 'dom' });
+  await waitFor(t, () => doms.length === 1, 'the first snapshot reaches the phone', waitMs);
+  const unavailable = () => sent.filter((message) => message.t === 'dom.state' && message.status === 'unavailable');
+  const reports = () => logs.filter((line) => line.startsWith('html: takes keep failing')).length;
+  fake.command('dom-error');
+  await waitFor(t, () => unavailable().length === 1, 'three failed takes: dom.state unavailable', waitMs);
+  assert.deepEqual(unavailable()[0], { t: 'dom.state', streamId, status: 'unavailable', reason: 'error' });
+  // The phone shows pictures, then "Try HTML again": same stream, the page still fails.
+  await hub.handlers['view.mode'](phone, { mode: 'frames' });
+  assert.deepEqual(await hub.handlers['view.mode'](phone, { mode: 'dom' }), { streamId, mode: 'dom' });
+  await waitFor(t, () => unavailable().length === 2, 'the retry fails three times: dom.state unavailable again', waitMs);
+  assert.deepEqual(unavailable()[1], { t: 'dom.state', streamId, status: 'unavailable', reason: 'error' });
+  assert.equal(reports(), 2);
+  // A blocked phone that asks for HTML straight away (no pictures in between) is told again as well.
+  await hub.handlers['view.mode'](phone, { mode: 'dom' });
+  await waitFor(t, () => unavailable().length === 3, 'a third try is reported too', waitMs);
+  assert.equal(reports(), 3);
+  assert.equal(doms.length, 1, 'no snapshot came from the failing page');
+});
+
 const profileTestWaitMs = waitMs;
 
 test('browser.profile rejects unavailable profiles while another phone keeps its view', { timeout: 10_000 }, async (t) => {

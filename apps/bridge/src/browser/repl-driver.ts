@@ -802,7 +802,12 @@ export class ReplDriver extends EventEmitter<DriverEvents> implements BrowserDri
     if (!this.capabilities.dom) return;
     const was = this.domDemand;
     this.domDemand = wanted;
-    if (wanted && !was) this.pokeDom();
+    if (wanted && !was) {
+      // Viewers are back (HTML tried again on the same stream): a page that still fails is reported again.
+      this.domTimeouts = 0;
+      this.domErrors = 0;
+      this.pokeDom();
+    }
     if (wanted) this.kickLoop();
   }
 

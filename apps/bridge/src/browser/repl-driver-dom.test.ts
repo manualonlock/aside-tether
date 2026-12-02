@@ -276,6 +276,27 @@ test('M16 a helper that throws in the page is reported once with its error, not 
   assert.equal(fails.length, 1, 'reported once');
 });
 
+test('B-088 HTML demand that comes back on the same stream reports a page that still fails again', { timeout: 10_000 }, async (t) => {
+  const { fake, driver, doms } = setup(t);
+  const fails: string[] = [];
+  driver.on('domFail', (r) => fails.push(r));
+  await driver.connect();
+  await driver.startStream(stream);
+  driver.setDomDemand(true);
+  await waitFor(t, () => doms.length === 1, 'first snapshot', 2000);
+  fake.command('dom-error');
+  await waitFor(t, () => fails.length === 1, 'three failed takes are reported', 3000);
+  // The hub stops asking (its viewers show pictures); then a phone tries HTML again, same stream.
+  driver.setDomDemand(false);
+  await sleep(150);
+  driver.requestDomSnapshot();
+  driver.setDomDemand(true);
+  await waitFor(t, () => fails.length === 2, 'the next three failed takes are reported again', 3000);
+  assert.deepEqual(fails, ['error', 'error']);
+  await sleep(400);
+  assert.equal(fails.length, 2, 'still once per run of failures');
+});
+
 const takeLines = (lines: string[], tab: string) => lines.map((l, i) => (new RegExp(`^dom (snap|patch|none) ${tab}\\b`).test(l) ? i : -1)).filter((i) => i >= 0);
 
 test('B-002 the last HTML viewer leaving releases the page (once), and the next viewer starts at a snapshot', { timeout: 5000 }, async (t) => {
