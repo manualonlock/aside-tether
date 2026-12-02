@@ -331,6 +331,8 @@ test('T3 B-076 Stop on a navigation that cannot be stopped ends the spinner at o
   assert.equal(fake.count('click a 10,20'), 0);
   const shot = await within(driver.captureScreenshot({ viewport: 'phone' }), 5000);
   assert.match((shot as { error?: Error }).error?.message ?? 'no error', /still loading/);
+  // B-083: the spinner is off, so the refusal says why the page still gives no screenshot.
+  assert.equal(toRequestError((shot as { error: Error }).error).message, 'Cannot take a screenshot while the page is still loading (Stop could not cancel the navigation)');
   for (let i = 0; i < 3; i++) {
     const listMs = await timed(() => driver.listTabs());
     assert.ok(listMs < 700, `tabs.list #${i + 1} after the Stop took ${listMs} ms`);
@@ -345,6 +347,7 @@ test('T3 B-076 Stop on a navigation that cannot be stopped ends the spinner at o
   assert.equal(next?.url, 'https://slow.test/');
   await tap(driver, 30, 40);
   assert.equal(fake.count('click a 30,40'), 1, 'the committed page takes taps again');
+  assert.ok((await driver.captureScreenshot({ viewport: 'phone' })).data.length > 0, 'and gives its screenshot');
 });
 
 /**

@@ -1136,8 +1136,9 @@ export class ReplDriver extends EventEmitter<DriverEvents> implements BrowserDri
       if (__tether.hasDialog(pg)) throw new Error('Cannot take a screenshot while a browser dialog is open');
       // A page that has not committed a navigation may answer no screenshot, and would hold the REPL
       // for the whole call. The frame loop's bounded shot tells (at once when it already gave up);
-      // a page that still answers (a download, a 204) keeps its screenshot.
-      if (__tether.navBusy(pg, ${NAV_PENDING_MS}) && !(await __tether.shot(pg, { type: 'jpeg', quality: 20, timeout: ${SHOT_TIMEOUT_MS} }))) throw new Error('Cannot take a screenshot while the page is still loading');
+      // a page that still answers (a download, a 204) keeps its screenshot. After a Stop that could
+      // not cancel the navigation the phone shows no spinner any more: the refusal says why.
+      if (__tether.navBusy(pg, ${NAV_PENDING_MS}) && !(await __tether.shot(pg, { type: 'jpeg', quality: 20, timeout: ${SHOT_TIMEOUT_MS} }))) throw new Error('Cannot take a screenshot while the page is still loading' + (__tether.navOf(pg)?.stopped ? ' (Stop could not cancel the navigation)' : ''));
       if (sameTab) {
         await __tether.prepareViewport(pg, streamVp);
         await __tether.refreshPatch(pg);
