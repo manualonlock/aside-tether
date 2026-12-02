@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { fpsOverlay, parseDisplay, parseSharpness, parseShowFps, parseView, streamDpr, streamStats, videoSetting, viewMode, viewSetting } from './settings.ts';
+import { fpsOverlay, htmlBlockedFor, parseDisplay, parseSharpness, parseShowFps, parseView, streamDpr, streamStats, videoSetting, viewMode, viewSetting } from './settings.ts';
 
 const s = { fps: 15, latencyMs: 55, kbps: 714, codec: 'h264' as const };
 
@@ -119,7 +119,7 @@ test('M16 View: Picture unless stored as HTML', () => {
 });
 
 test('M16 View: HTML is locked with a hint without --dom, and in Desktop display', () => {
-  assert.deepEqual(viewSetting('html', true, 'phone'), { value: 'html', htmlEnabled: true, lockHint: null });
+  assert.deepEqual(viewSetting('html', true, 'phone'), { value: 'html', htmlEnabled: true, lockHint: null, blockedNote: null });
   const noBridge = viewSetting('html', undefined, 'phone');
   assert.equal(noBridge.value, 'picture');
   assert.equal(noBridge.htmlEnabled, false);
@@ -135,6 +135,32 @@ test('M16 View: the socket mode is dom only for HTML that can be shown and is no
   assert.equal(viewMode('html', false, 'phone', false), 'frames');
   assert.equal(viewMode('html', true, 'desktop', false), 'frames');
   assert.equal(viewMode('picture', true, 'phone', false), 'frames');
+});
+
+test('G-012 View: HTML blocked for the streamed tab shows Picture as active, with a note; the choice is not changed', () => {
+  const open = viewSetting('html', true, 'phone');
+  const blocked = viewSetting('html', true, 'phone', htmlBlockedFor('tab-a', 'tab-a'));
+  assert.equal(blocked.value, 'picture', 'what is on screen');
+  assert.equal(blocked.blockedNote, "HTML mode can't show this tab — showing pictures.");
+  assert.equal(blocked.htmlEnabled, true, 'HTML can be asked for again');
+  assert.equal(blocked.lockHint, null);
+
+  // Blocked for another tab: nothing changes for the one on screen.
+  assert.equal(htmlBlockedFor('tab-a', 'tab-b'), false);
+  assert.deepEqual(viewSetting('html', true, 'phone', htmlBlockedFor('tab-a', 'tab-b')), open);
+  assert.deepEqual(open, { value: 'html', htmlEnabled: true, lockHint: null, blockedNote: null });
+  // No block at all, and a block set before any tab streamed (kept under '').
+  assert.equal(htmlBlockedFor(null, 'tab-a'), false);
+  assert.equal(htmlBlockedFor(null, null), false);
+  assert.equal(htmlBlockedFor('', null), true);
+});
+
+test('G-012 View: the blocked note is only for HTML that was chosen and can be shown', () => {
+  assert.deepEqual(viewSetting('picture', true, 'phone', true), { value: 'picture', htmlEnabled: true, lockHint: null, blockedNote: null });
+  const noBridge = viewSetting('html', undefined, 'phone', true);
+  assert.match(noBridge.lockHint ?? '', /--dom/);
+  assert.equal(noBridge.blockedNote, null, 'the lock hint explains the pictures');
+  assert.equal(viewSetting('html', true, 'desktop', true).blockedNote, null);
 });
 
 test('M16 the stats line names HTML', async () => {

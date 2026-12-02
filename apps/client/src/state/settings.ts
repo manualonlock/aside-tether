@@ -91,16 +91,29 @@ export interface ViewSetting {
   value: ViewPref;
   htmlEnabled: boolean;
   lockHint: string | null;
+  /** HTML is chosen, but the bridge cannot mirror the tab on screen: why pictures are shown. */
+  blockedNote: string | null;
 }
 
-export function viewSetting(pref: ViewPref, bridgeDom: boolean | undefined, display: Display): ViewSetting {
+/**
+ * `blocked`: the bridge said the tab on screen cannot be mirrored. The row then shows what is on
+ * screen (Picture) with a note; the stored choice is not changed.
+ */
+export function viewSetting(pref: ViewPref, bridgeDom: boolean | undefined, display: Display, blocked = false): ViewSetting {
   const lockHint = !bridgeDom
     ? 'HTML needs the bridge started with --dom (REPL driver).'
     : display === 'desktop'
       ? 'HTML works with Display: Phone for now.'
       : null;
   const htmlEnabled = lockHint === null;
-  return { value: htmlEnabled ? pref : 'picture', htmlEnabled, lockHint };
+  const value = htmlEnabled ? pref : 'picture';
+  if (value === 'html' && blocked) return { value: 'picture', htmlEnabled, lockHint, blockedNote: "HTML mode can't show this tab — showing pictures." };
+  return { value, htmlEnabled, lockHint, blockedNote: null };
+}
+
+/** Whether the HTML block (the tab it was set for; '' = before any tab streamed) is for the tab streamed now. */
+export function htmlBlockedFor(blockedTab: string | null, streamTab: string | null): boolean {
+  return blockedTab !== null && blockedTab === (streamTab ?? '');
 }
 
 /**

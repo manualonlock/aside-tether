@@ -24,7 +24,7 @@ interface Props {
   /** Phone layout (tab resized to this screen) or the laptop's desktop layout. */
   display: Display;
   onDisplay: (v: Display) => void;
-  /** Picture or HTML (M16); HTML is locked with a hint when the bridge or display cannot do it. */
+  /** Picture or HTML (M16); HTML is locked with a hint when the bridge or display cannot do it. Blocked for this tab: Picture, a note and "Try HTML again". */
   view: ViewSetting;
   onView: (v: ViewPref) => void;
   /** "Unpair this phone", after the second tap. */
@@ -176,10 +176,16 @@ export function SettingsSheet({ canScreenshot, onScreenshot, video, stats, showF
           </div>
           <p class="muted setting-note">
             {view.lockHint ??
+              view.blockedNote ??
               (view.value === 'html'
                 ? 'The page is rebuilt here from its HTML: crisp text, scrolling and zoom on the phone. Read-only: taps do not reach the laptop yet.'
                 : 'A live picture of the laptop tab. Taps and scrolling go to the laptop.')}
           </p>
+          {view.blockedNote && (
+            <button type="button" class="pill small ghost setting-action" onClick={() => onView('html')}>
+              Try HTML again
+            </button>
+          )}
         </div>
         <div class="setting">
           <span class="setting-label" id="set-transport">

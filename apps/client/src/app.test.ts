@@ -24,12 +24,12 @@ jsx.deregister();
 
 const capabilities = { driver: 'repl', touch: false, dialogs: true, mobileEmulation: false, maxFps: 15, agent: true };
 
-function mountApp(t: TestContext, hash = '', stored?: string) {
+function mountApp(t: TestContext, hash = '', stored?: string, items: Record<string, string> = {}) {
   const { document, HTMLCanvasElement, Event: DomEvent } = parseHTML('<html><body><div id="app"></div></body></html>');
   const root = document.getElementById('app')!;
   HTMLCanvasElement.prototype.getContext = () => ({ setTransform() {}, fillRect() {} });
   const location = new URL(`https://bridge.test/?tab=example${hash}`);
-  const tokens = new Map<string, string>(stored === undefined ? [] : [['tether.token', stored]]);
+  const tokens = new Map<string, string>([...Object.entries(items), ...(stored === undefined ? [] : ([['tether.token', stored]] as const))]);
   const sockets: FakeSocket[] = [];
   const window = Object.assign(new EventTarget(), { setTimeout, setInterval });
   class FakeSocket {
@@ -81,6 +81,8 @@ function mountApp(t: TestContext, hash = '', stored?: string) {
     location,
     sockets,
     storedToken: () => tokens.get('tether.token') ?? null,
+    /** Any stored setting of this page. */
+    item: (key: string) => tokens.get(key) ?? null,
     /** Another tab of the origin stored a token: the storage is shared, this page is not told. */
     storeToken: (value: string) => void tokens.set('tether.token', value),
     /** Every `view.start` this page sent, over all its sockets. */
@@ -311,6 +313,83 @@ test('G-008 unpairing while a pairing link is on trial removes the stored token 
   assert.equal(app.storedToken(), null);
   assert.ok(app.root.querySelector('.pair'));
   assert.equal(app.root.querySelector('.pair .err'), null);
+});
+
+/** Opens the Menu and returns its View row. */
+function viewRow(app: ReturnType<typeof mountApp>) {
+  if (!app.root.querySelector('.sheet.settings')) act(() => (app.root.querySelector('button[aria-label="Menu"]') as unknown as { click(): void }).click());
+  const row = () => app.root.querySelector('.sheet.settings #set-view')!.parentElement!;
+  return {
+    active: () => [...row().querySelectorAll('[role="radio"]')].filter((b) => b.getAttribute('aria-checked') === 'true').map((b) => b.textContent?.trim()),
+    note: () => row().querySelector('.setting-note')?.textContent?.trim(),
+    retry: () => [...row().querySelectorAll('button')].find((b) => b.textContent?.trim() === 'Try HTML again') as unknown as { click(): void } | undefined,
+  };
+}
+
+/** A phone with View: HTML on a `--dom` bridge, streaming `tabId` in HTML mode. */
+async function mountHtml(t: TestContext, tabId = 'example') {
+  const app = mountApp(t, '', 'A', { 'tether.view.v1': 'html' });
+  const ws = app.sockets[0]!;
+  const dom = { ...capabilities, dom: true };
+  ws.readyState = 1;
+  act(() => ws.onopen?.());
+  ws.receive({ t: 'welcome', capabilities: dom });
+  ws.receive({ t: 'driver.state', driver: 'repl', status: 'ready', profileId: null, capabilities: dom });
+  const start = app.starts().at(-1);
+  assert.equal(start?.mode, 'dom', 'the stream is asked for in HTML mode');
+  ws.receive({ t: 'result', id: start.id, ok: true, data: { streamId: 1, tabId, mode: 'dom' } });
+  await act(async () => { await new Promise((r) => setImmediate(r)); });
+  const modes = () => ws.sent.map((data) => JSON.parse(data)).filter((m) => m.t === 'view.mode');
+  return { app, ws, modes };
+}
+
+test('G-012 the Menu shows Picture, with a note, while HTML is blocked for the streamed tab', async (t) => {
+  const { app, ws, modes } = await mountHtml(t);
+  const row = viewRow(app);
+  assert.deepEqual(row.active(), ['HTML']);
+  assert.equal(row.retry(), undefined, 'no retry button while HTML works');
+  const before = modes().length;
+
+  ws.receive({ t: 'dom.state', status: 'unavailable', reason: 'too_large' });
+  assert.deepEqual(row.active(), ['Picture'], 'what is on screen');
+  assert.equal(row.note(), "HTML mode can't show this tab — showing pictures.");
+  assert.ok(row.retry(), 'with a "Try HTML again" button');
+  assert.equal(app.item('tether.view.v1'), 'html', 'the choice stays');
+  assert.deepEqual(modes().slice(before).map((m) => m.mode), ['frames'], 'pictures were asked for, HTML is not retried by itself');
+});
+
+test('G-012 "Try HTML again" clears the block and asks the bridge for HTML once', async (t) => {
+  const { app, ws, modes } = await mountHtml(t);
+  ws.receive({ t: 'dom.state', status: 'unavailable', reason: 'churn' });
+  const row = viewRow(app);
+  const before = modes().length;
+
+  act(() => row.retry()!.click());
+  assert.deepEqual(modes().slice(before).map((m) => m.mode), ['dom'], 'one HTML request');
+  assert.deepEqual(row.active(), ['HTML'], 'the block is gone');
+  assert.equal(row.retry(), undefined);
+  assert.doesNotMatch(row.note() ?? '', /can't show this tab/);
+  assert.ok(app.root.querySelector('.sheet.settings'), 'the Menu stays open');
+  assert.equal(app.item('tether.view.v1'), 'html');
+
+  // The page still cannot be mirrored: blocked again, the button is back.
+  ws.receive({ t: 'result', id: modes().at(-1).id, ok: true, data: { streamId: 1, mode: 'dom' } });
+  ws.receive({ t: 'dom.state', status: 'unavailable', reason: 'churn' });
+  assert.deepEqual(row.active(), ['Picture']);
+  assert.ok(row.retry());
+});
+
+test('G-012 a block for another tab leaves the Menu on HTML, without the note', async (t) => {
+  const { app, ws } = await mountHtml(t, 'tab-a');
+  ws.receive({ t: 'dom.state', status: 'unavailable', reason: 'timeout' });
+  const row = viewRow(app);
+  assert.deepEqual(row.active(), ['Picture']);
+
+  // Another tab is streamed now: the block was for the first one.
+  ws.receive({ t: 'view.started', streamId: 2, tabId: 'tab-b', viewport: { width: 390, height: 700, dpr: 2 }, byOther: true });
+  assert.deepEqual(row.active(), ['HTML']);
+  assert.equal(row.retry(), undefined);
+  assert.doesNotMatch(row.note() ?? '', /can't show this tab/);
 });
 
 test('B-021 a hidden page does not start the stream after a reconnect or a driver recovery', (t) => {

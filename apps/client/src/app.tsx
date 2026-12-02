@@ -7,7 +7,7 @@ import { caughtUp, noSwitch, passingThrough, sessionProfilePlan, switchTo, type 
 import { BookmarkMemory, type TabSheetMode } from './state/bookmarks.ts';
 import { agentTab, openTab } from './state/tab-sheet.ts';
 import { pairWithLink, rejected, tokenFromHash, unpaired, welcomed, type Pairing } from './state/token.ts';
-import { fpsOverlay, loadDisplay, loadSharpness, loadShowFps, loadView, saveDisplay, saveSharpness, saveShowFps, saveView, streamDpr, streamStats, videoSetting, viewMode, viewSetting, type Display, type Sharpness, type ViewPref } from './state/settings.ts';
+import { fpsOverlay, htmlBlockedFor, loadDisplay, loadSharpness, loadShowFps, loadView, saveDisplay, saveSharpness, saveShowFps, saveView, streamDpr, streamStats, videoSetting, viewMode, viewSetting, type Display, type Sharpness, type ViewPref } from './state/settings.ts';
 import { chooseCodec, chooseTransport, deviceDecodesH264, deviceDoesRtc, effectiveCodec, h264Offered, loadVideoPref, noStats, rtcOffered, saveVideoPref, startCodec, statsLine, type Transport, type VideoPref, type VideoStats } from './state/video.ts';
 import { afterActivate, applied, asking, autoStart, bump, choose, failed, initialView, profileSeen, reduceDialogs, retryAfterClose, sessionAnchor, startFor, started, stopped, switchRefused, unasked, type StartKind, type ViewIntent } from './state/view.ts';
 import { ChatSheet } from './ui/ChatSheet.tsx';
@@ -181,7 +181,7 @@ function Remote({ token, notice, onWelcome, onUnauthorized, onUnpair }: RemotePr
   const [htmlBlocked, setHtmlBlocked] = useState<string | null>(null);
   const streamTabRef = useRef(streamTab);
   streamTabRef.current = streamTab;
-  const mode = viewMode(viewPref, driver.dom, display, htmlBlocked !== null && htmlBlocked === (streamTab ?? ''));
+  const mode = viewMode(viewPref, driver.dom, display, htmlBlockedFor(htmlBlocked, streamTab));
   const modeRef = useRef<ViewMode>(mode);
   modeRef.current = mode;
   /** What the bridge sends this socket now (a new socket starts with pictures). */
@@ -739,7 +739,7 @@ function Remote({ token, notice, onWelcome, onUnauthorized, onUnpair }: RemotePr
           onSharpness={chooseSharpness}
           display={display}
           onDisplay={chooseDisplay}
-          view={viewSetting(viewPref, driver.dom, display)}
+          view={viewSetting(viewPref, driver.dom, display, htmlBlockedFor(htmlBlocked, streamTab))}
           onView={chooseView}
           onUnpair={onUnpair}
           onDismiss={() => setShowSettings(false)}
