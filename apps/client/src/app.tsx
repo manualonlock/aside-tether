@@ -6,7 +6,7 @@ import { useAgentOptions, useRunPrefs } from './state/options.ts';
 import { caughtUp, noSwitch, passingThrough, sessionProfilePlan, switchTo, type ProfileSwitches } from './state/profile.ts';
 import { BookmarkMemory, type TabSheetMode } from './state/bookmarks.ts';
 import { agentTab, openTab } from './state/tab-sheet.ts';
-import { forgetToken, tokenFromHash } from './state/token.ts';
+import { pairWithLink, rejected, tokenFromHash, unpaired, welcomed, type Pairing } from './state/token.ts';
 import { fpsOverlay, loadDisplay, loadSharpness, loadShowFps, loadView, saveDisplay, saveSharpness, saveShowFps, saveView, streamDpr, streamStats, videoSetting, viewMode, viewSetting, type Display, type Sharpness, type ViewPref } from './state/settings.ts';
 import { chooseCodec, chooseTransport, deviceDecodesH264, deviceDoesRtc, effectiveCodec, h264Offered, loadVideoPref, noStats, rtcOffered, saveVideoPref, startCodec, statsLine, type Transport, type VideoPref, type VideoStats } from './state/video.ts';
 import { afterActivate, applied, asking, autoStart, bump, choose, failed, initialView, profileSeen, reduceDialogs, retryAfterClose, sessionAnchor, startFor, started, stopped, switchRefused, unasked, type StartKind, type ViewIntent } from './state/view.ts';
@@ -23,29 +23,39 @@ import { KeyboardProxy } from './viewport/KeyboardProxy.tsx';
 
 const TOKEN_KEY = 'tether.token';
 
-/** The token of a `#token=` pairing link: stored, and taken out of the URL. Null when the hash carries none. */
-function takeHashToken(): string | null {
+/**
+ * The token of a `#token=` pairing link, taken out of the URL. It is stored at once when nothing else
+ * is; with another token stored it is on trial until the bridge takes it. Null when the hash carries none.
+ */
+function takeHashToken(): Pairing | null {
   const { found, token: t } = tokenFromHash(location.hash);
   if (found) history.replaceState(null, '', location.pathname + location.search); // keep the secret out of history
-  if (t) safe(() => localStorage.setItem(TOKEN_KEY, t));
-  return t;
+  if (!t) return null;
+  return safe(() => pairWithLink(localStorage, TOKEN_KEY, t)) ?? { token: t, unproven: false };
 }
 
-function readToken(): string | null {
+function readPairing(): Pairing {
   // A malformed hash token is ignored: fall back to the stored one (or the pair screen).
-  return takeHashToken() ?? safe(() => localStorage.getItem(TOKEN_KEY)) ?? null;
+  return takeHashToken() ?? { token: safe(() => localStorage.getItem(TOKEN_KEY)) ?? null, unproven: false };
 }
 
 export function App() {
-  const [token, setToken] = useState(readToken);
+  const [pairing, setPairingState] = useState(readPairing);
+  // The handlers below are called by a connection that was set up renders ago: they read the pairing of now.
+  const live = useRef(pairing);
+  const setPairing = (p: Pairing) => {
+    live.current = p;
+    setPairingState(p);
+  };
+  const token = pairing.token;
   const [pairError, setPairError] = useState<string>();
   // A pairing link opened in a tab that already runs the app only changes the hash: the page does not load again.
   useEffect(() => {
     const onHash = () => {
-      const t = takeHashToken();
-      if (!t) return;
+      const p = takeHashToken();
+      if (!p) return;
       setPairError(undefined);
-      setToken(t);
+      setPairing(p);
     };
     window.addEventListener('hashchange', onHash);
     return () => window.removeEventListener('hashchange', onHash);
@@ -56,7 +66,7 @@ export function App() {
         error={pairError}
         onPair={(t) => {
           safe(() => localStorage.setItem(TOKEN_KEY, t));
-          setToken(t);
+          setPairing({ token: t, unproven: false });
         }}
       />
     );
@@ -65,19 +75,39 @@ export function App() {
     <Remote
       key={token} // a new pairing link starts over, as a page load with it would
       token={token}
+      notice={pairing.notice}
+      // The bridge took a pairing link's token: only now it replaces the stored one.
+      onWelcome={() => {
+        const p = safe(() => welcomed(localStorage, TOKEN_KEY, live.current));
+        if (p && p !== live.current) setPairing(p);
+      }}
       onUnauthorized={() => {
+        // A refused pairing link leaves the stored token alone: this tab goes back to it and says so.
         // Another tab may have paired again meanwhile: its token stays stored and this tab uses it.
         // That one being rejected too ends here: it is the stored token then, and it is removed.
-        const newer = safe(() => forgetToken(localStorage, TOKEN_KEY, token));
-        if (newer) return setToken(newer);
-        setPairError(unauthorizedMessage());
-        setToken(null);
+        const next = safe(() => rejected(localStorage, TOKEN_KEY, live.current)) ?? { token: null, unproven: false };
+        if (!next.token) setPairError(unauthorizedMessage());
+        setPairing(next);
+      }}
+      onUnpair={() => {
+        setPairError(undefined);
+        setPairing(safe(() => unpaired(localStorage, TOKEN_KEY)) ?? { token: null, unproven: false });
       }}
     />
   );
 }
 
-function Remote({ token, onUnauthorized }: { token: string; onUnauthorized: (reason: string) => void }) {
+interface RemoteProps {
+  token: string;
+  /** Shown once when this connection starts (a refused pairing link went back to the stored token). */
+  notice?: string;
+  onWelcome: () => void;
+  onUnauthorized: (reason: string) => void;
+  /** The Menu's "Unpair this phone", confirmed. */
+  onUnpair: () => void;
+}
+
+function Remote({ token, notice, onWelcome, onUnauthorized, onUnpair }: RemoteProps) {
   const conn = useMemo(() => new BridgeConnection(token), [token]);
   const [conState, setConState] = useState<ConnState>('connecting');
   const [driver, setDriver] = useState<{ kind: DriverKind | null; status: string; detail?: string; touch: boolean; profileId: string | null; codecs?: VideoCodec[]; rtc?: boolean; dom?: boolean }>({
@@ -170,6 +200,9 @@ function Remote({ token, onUnauthorized }: { token: string; onUnauthorized: (rea
     setToast(msg);
     clearTimeout(toastTimer.current);
     toastTimer.current = setTimeout(() => setToast((t) => (t === msg ? null : t)), 5000);
+  }, []);
+  useEffect(() => {
+    if (notice) notify(notice);
   }, []);
 
   const setVideo = (p: VideoPref) => {
@@ -329,6 +362,7 @@ function Remote({ token, onUnauthorized }: { token: string; onUnauthorized: (rea
           bridgeCodec.current = 'jpeg';
           bridgeMode.current = 'frames';
           setDialogs((d) => reduceDialogs(d, { type: 'connected' }));
+          onWelcome();
         } else setView(stopped(view.current));
         if (s === 'unauthorized') onUnauthorized(conn.closeReason);
       }),
@@ -707,6 +741,7 @@ function Remote({ token, onUnauthorized }: { token: string; onUnauthorized: (rea
           onDisplay={chooseDisplay}
           view={viewSetting(viewPref, driver.dom, display)}
           onView={chooseView}
+          onUnpair={onUnpair}
           onDismiss={() => setShowSettings(false)}
         />
       )}

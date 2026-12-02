@@ -24,12 +24,12 @@ jsx.deregister();
 
 const capabilities = { driver: 'repl', touch: false, dialogs: true, mobileEmulation: false, maxFps: 15, agent: true };
 
-function mountApp(t: TestContext, hash = '') {
+function mountApp(t: TestContext, hash = '', stored?: string) {
   const { document, HTMLCanvasElement, Event: DomEvent } = parseHTML('<html><body><div id="app"></div></body></html>');
   const root = document.getElementById('app')!;
   HTMLCanvasElement.prototype.getContext = () => ({ setTransform() {}, fillRect() {} });
   const location = new URL(`https://bridge.test/?tab=example${hash}`);
-  const tokens = new Map<string, string>();
+  const tokens = new Map<string, string>(stored === undefined ? [] : [['tether.token', stored]]);
   const sockets: FakeSocket[] = [];
   const window = Object.assign(new EventTarget(), { setTimeout, setInterval });
   class FakeSocket {
@@ -129,11 +129,12 @@ test('a new pairing link replaces the current socket and unrelated hashes leave 
   const app = mountApp(t, '#token=old');
   assert.deepEqual([app.storedToken(), app.location.hash], ['old', '']);
   app.navigateHash('#token=new');
-  assert.deepEqual([app.storedToken(), app.location.hash], ['new', '']);
+  assert.deepEqual([app.storedToken(), app.location.hash], ['old', ''], 'G-014: the working token stays stored until the bridge takes the new one');
   assert.equal(app.sockets.length, 2);
   assert.equal(app.sockets[0]!.closed, true);
-  app.sockets[1]!.onopen!();
+  app.sockets[1]!.accept();
   assert.equal(JSON.parse(app.sockets[1]!.sent[0]!).token, 'new');
+  assert.equal(app.storedToken(), 'new');
 
   app.navigateHash('#token=%');
   assert.deepEqual([app.storedToken(), app.location.hash], ['new', '']);
@@ -167,6 +168,149 @@ test('B-020 a rejected token that is the stored one is removed and the pair scre
   assert.equal(app.storedToken(), null);
   assert.match(app.root.querySelector('.pair .err')?.textContent ?? '', /rejected/);
   assert.equal(app.sockets.length, 1);
+});
+
+const OLD_LINK = 'This pairing link is old — still paired.';
+const toastText = (app: ReturnType<typeof mountApp>) => app.root.querySelector('.toast')?.textContent ?? null;
+
+test('G-014 a pairing link opened in a paired app is stored only when the bridge welcomes it', (t) => {
+  const app = mountApp(t, '#token=B', 'A');
+  assert.deepEqual([app.storedToken(), app.location.hash], ['A', ''], 'page load with the link: A stays stored');
+  assert.equal(app.sockets.length, 1);
+  app.sockets[0]!.onopen!();
+  assert.equal(JSON.parse(app.sockets[0]!.sent[0]!).token, 'B', 'the link token is the one used');
+  assert.equal(app.storedToken(), 'A', 'hello sent, no welcome yet: still A');
+  app.sockets[0]!.accept();
+  assert.equal(app.storedToken(), 'B', 'welcomed: the link token is stored');
+  assert.equal(app.sockets.length, 1, 'storing it does not reconnect');
+  assert.equal(toastText(app), null);
+
+  // From here B is the stored token: refused later, it is removed like any stored token (A is not brought back).
+  app.sockets[0]!.drop(4001);
+  assert.equal(app.storedToken(), null);
+  assert.match(app.root.querySelector('.pair .err')?.textContent ?? '', /rejected/);
+});
+
+test('G-014 an old pairing link opened in a paired app is refused: the stored token is used again, with a notice', (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout', 'setInterval'] });
+  const app = mountApp(t, '', 'A');
+  app.sockets[0]!.accept();
+  app.navigateHash('#token=B'); // an old link, opened in the running app
+  assert.deepEqual([app.storedToken(), app.location.hash], ['A', '']);
+  assert.equal(app.sockets.length, 2);
+  app.sockets[1]!.onopen!();
+  assert.equal(JSON.parse(app.sockets[1]!.sent[0]!).token, 'B');
+  act(() => app.sockets[1]!.onclose!({ code: 4001 })); // the bridge refuses it
+
+  assert.equal(app.storedToken(), 'A', 'still paired');
+  assert.equal(app.root.querySelector('.pair'), null, 'no pair screen');
+  assert.equal(toastText(app), OLD_LINK);
+  assert.equal(app.sockets.length, 3, 'reconnects with the stored token');
+  app.sockets[2]!.accept();
+  assert.equal(JSON.parse(app.sockets[2]!.sent[0]!).token, 'A');
+  assert.equal(app.storedToken(), 'A');
+  act(() => t.mock.timers.tick(5_100));
+  assert.equal(toastText(app), null, 'the notice goes away like any other');
+});
+
+test('G-014 an old pairing link refused on page load goes back to the stored token too; that one refused ends on the pair screen', (t) => {
+  const app = mountApp(t, '#token=B', 'A');
+  app.sockets[0]!.onopen!();
+  act(() => app.sockets[0]!.onclose!({ code: 4001 }));
+  assert.equal(app.storedToken(), 'A');
+  assert.equal(toastText(app), OLD_LINK);
+  assert.equal(app.sockets.length, 2);
+  app.sockets[1]!.onopen!();
+  assert.equal(JSON.parse(app.sockets[1]!.sent[0]!).token, 'A');
+
+  act(() => app.sockets[1]!.onclose!({ code: 4001 })); // the bridge's token really changed: A is refused as well
+  assert.equal(app.storedToken(), null);
+  assert.match(app.root.querySelector('.pair .err')?.textContent ?? '', /rejected/);
+  assert.equal(toastText(app), null);
+  assert.equal(app.sockets.length, 2);
+});
+
+test('G-014 a refused pairing link with no previous token ends on the pair screen with the error, as before', (t) => {
+  const app = mountApp(t);
+  app.navigateHash('#token=B');
+  assert.equal(app.storedToken(), 'B', 'nothing to keep: stored at once');
+  app.sockets[0]!.onopen!();
+  act(() => app.sockets[0]!.onclose!({ code: 4001 }));
+  assert.equal(app.storedToken(), null);
+  assert.match(app.root.querySelector('.pair .err')?.textContent ?? '', /rejected/);
+  assert.equal(toastText(app), null);
+  assert.equal(app.sockets.length, 1);
+});
+
+test('G-014 a link on trial is refused after another tab paired again: the newer stored token wins (B-020)', (t) => {
+  const app = mountApp(t, '#token=B', 'A');
+  app.sockets[0]!.onopen!();
+  app.storeToken('C'); // another tab opened a newer pairing link and was welcomed
+  act(() => app.sockets[0]!.onclose!({ code: 4001 }));
+  assert.equal(app.storedToken(), 'C');
+  assert.equal(app.root.querySelector('.pair'), null);
+  app.sockets[1]!.onopen!();
+  assert.equal(JSON.parse(app.sockets[1]!.sent[0]!).token, 'C');
+});
+
+/** Opens the Menu and returns its "Unpair this phone" row. */
+function unpairRow(app: ReturnType<typeof mountApp>) {
+  if (!app.root.querySelector('.sheet.settings')) act(() => (app.root.querySelector('button[aria-label="Menu"]') as unknown as { click(): void }).click());
+  const rows = [...app.root.querySelectorAll('.sheet.settings > .setting')];
+  const row = app.root.querySelector('.sheet.settings .unpair')!;
+  assert.ok(row, 'the Menu has an unpair row');
+  assert.equal(rows.at(-1), row, 'it is the last row of the Menu');
+  return { tap: () => act(() => (row as unknown as { click(): void }).click()), label: () => row.querySelector('.setting-text span')?.textContent, note: () => row.querySelector('small')?.textContent };
+}
+
+test('G-008 the Menu unpairs this phone on a second tap: the token is removed, the connection closed, the pair screen shown', (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout', 'setInterval'] });
+  const app = mountApp(t, '', 'A');
+  app.sockets[0]!.accept();
+  const row = unpairRow(app);
+  assert.equal(row.label(), 'Unpair this phone');
+  assert.equal(row.note(), 'Only this phone. Your pairing link still works.');
+
+  row.tap();
+  assert.equal(row.label(), 'Tap again to unpair');
+  assert.equal(app.storedToken(), 'A', 'a single tap does nothing');
+  assert.equal(app.root.querySelector('.pair'), null);
+  assert.equal(app.sockets[0]!.closed, false);
+
+  row.tap();
+  assert.equal(app.storedToken(), null);
+  assert.ok(app.root.querySelector('.pair'), 'the pair screen');
+  assert.equal(app.root.querySelector('.pair .err'), null, 'without an error text');
+  assert.equal(app.root.querySelector('.sheet.settings'), null);
+  assert.equal(app.sockets[0]!.closed, true, 'the connection is closed');
+  act(() => t.mock.timers.tick(10_000));
+  assert.equal(app.sockets.length, 1, 'and not opened again');
+});
+
+test('G-008 a single tap on the unpair row does nothing, and the confirmation lapses after three seconds', (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout', 'setInterval'] });
+  const app = mountApp(t, '', 'A');
+  app.sockets[0]!.accept();
+  const row = unpairRow(app);
+  row.tap();
+  assert.equal(row.label(), 'Tap again to unpair');
+  act(() => t.mock.timers.tick(3_100));
+  assert.equal(row.label(), 'Unpair this phone', 'three seconds without a second tap: back to the start');
+  assert.deepEqual([app.storedToken(), app.root.querySelector('.pair')], ['A', null]);
+
+  row.tap(); // a tap after the three seconds is a first tap again
+  assert.equal(row.label(), 'Tap again to unpair');
+  assert.deepEqual([app.storedToken(), app.root.querySelector('.pair'), app.sockets[0]!.closed], ['A', null, false]);
+});
+
+test('G-008 unpairing while a pairing link is on trial removes the stored token as well', (t) => {
+  const app = mountApp(t, '#token=B', 'A');
+  const row = unpairRow(app);
+  row.tap();
+  row.tap();
+  assert.equal(app.storedToken(), null);
+  assert.ok(app.root.querySelector('.pair'));
+  assert.equal(app.root.querySelector('.pair .err'), null);
 });
 
 test('B-021 a hidden page does not start the stream after a reconnect or a driver recovery', (t) => {

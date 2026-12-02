@@ -27,15 +27,19 @@ interface Props {
   /** Picture or HTML (M16); HTML is locked with a hint when the bridge or display cannot do it. */
   view: ViewSetting;
   onView: (v: ViewPref) => void;
+  /** "Unpair this phone", after the second tap. */
+  onUnpair: () => void;
   /** Called once the sheet has slid away. */
   onDismiss: () => void;
 }
 
 /** Matches the .sheet.slide close transition in styles.css. */
 const CLOSE_MS = 220;
+/** "Unpair this phone" asks for a second tap within this time. */
+const UNPAIR_CONFIRM_MS = 3000;
 const reducedMotion = () => typeof matchMedia === 'function' && matchMedia('(prefers-reduced-motion: reduce)').matches;
 
-export function SettingsSheet({ canScreenshot, onScreenshot, video, stats, showFps, onVideoCodec, onVideoTransport, onShowFps, sharpness, dpr, onSharpness, display, onDisplay, view, onView, onDismiss }: Props) {
+export function SettingsSheet({ canScreenshot, onScreenshot, video, stats, showFps, onVideoCodec, onVideoTransport, onShowFps, sharpness, dpr, onSharpness, display, onDisplay, view, onView, onUnpair, onDismiss }: Props) {
   const sheetRef = useRef<HTMLElement>(null);
   const [closing, setClosing] = useState(false);
   /** Pulled down by this many px while the finger is on the handle; null = not dragging. */
@@ -43,6 +47,16 @@ export function SettingsSheet({ canScreenshot, onScreenshot, video, stats, showF
   const drag = useRef<{ id: number; y0: number; lastY: number; lastT: number; speed: number } | null>(null);
   const timer = useRef<number | undefined>(undefined);
   useEffect(() => () => clearTimeout(timer.current), []);
+  /** The unpair row was tapped once: the next tap unpairs, until the time is up. */
+  const [unpairArmed, setUnpairArmed] = useState(false);
+  const unpairTimer = useRef<number | undefined>(undefined);
+  useEffect(() => () => clearTimeout(unpairTimer.current), []);
+  const tapUnpair = () => {
+    clearTimeout(unpairTimer.current);
+    if (unpairArmed) return onUnpair();
+    setUnpairArmed(true);
+    unpairTimer.current = window.setTimeout(() => setUnpairArmed(false), UNPAIR_CONFIRM_MS);
+  };
 
   const close = () => {
     if (closing) return;
@@ -239,6 +253,12 @@ export function SettingsSheet({ canScreenshot, onScreenshot, video, stats, showF
             <small>Codec, frame rate, latency and bitrate over the page.</small>
           </span>
           <span class={`switch ${showFps ? 'on' : ''}`} aria-hidden="true" />
+        </button>
+        <button class="setting setting-row unpair" onClick={tapUnpair}>
+          <span class="setting-text">
+            <span aria-live="polite">{unpairArmed ? 'Tap again to unpair' : 'Unpair this phone'}</span>
+            <small>Only this phone. Your pairing link still works.</small>
+          </span>
         </button>
       </section>
     </div>

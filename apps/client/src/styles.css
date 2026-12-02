@@ -345,6 +345,7 @@ svg { display: block; flex: none; }
 .setting-text { flex: 1; display: grid; gap: 1px; min-width: 0; }
 .setting-text span { font-weight: 400; }
 .setting-text small { color: var(--faint); font-size: 12px; }
+.setting-row.unpair .setting-text span { color: var(--bad); }
 .switch { position: relative; width: 44px; height: 26px; border-radius: 13px; background: var(--panel-2); box-shadow: inset 0 0 0 1px var(--line); flex: none; transition: background 160ms; }
 .switch::after { content: ''; position: absolute; top: 3px; left: 3px; width: 20px; height: 20px; border-radius: 50%; background: var(--raised); box-shadow: 0 1px 3px rgb(0 0 0 / 0.2); transition: transform 160ms; }
 .switch.on { background: var(--accent); box-shadow: none; }
