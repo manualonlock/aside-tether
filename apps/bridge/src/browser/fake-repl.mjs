@@ -78,6 +78,12 @@ function sameAddress(a, b) {
 let output = [];
 // The page handles of the isolate in use: a tab's events reach these, not the ones of an isolate that is gone.
 let live = [];
+// The laptop screen's own scale: what a plain screenshot() comes out at, whatever the phone asked for.
+const NATIVE_DPR = 2;
+// Frame capture at the phone's scale (B-003): the next scaled capture is refused, or the page
+// handles have no private channel at all (an Aside that renamed it).
+let failCapture = false;
+let noCdp = false;
 let context = newIsolate();
 let broken = false;
 let resetAfterSetup = false;
@@ -152,7 +158,27 @@ function newIsolate() {
         png.writeUInt32BE(Math.min(16384, (opts.clip?.height ?? tab.pageHeight) * 2), 20);
         return png;
       }
-      return Buffer.from(`${this.targetId} ${size}`);
+      // A scaled capture (_sendToTarget below) also tells the pixel size it was asked for.
+      return Buffer.from(`${this.targetId} ${size}` + (opts?.px ? ` ${opts.px}` : ''));
+    },
+    // Aside's private channel to the tab, the one its own screenshot() goes through: the layout
+    // metrics, and a capture whose clip carries the scale (pixels = css size x screen scale x scale).
+    async _sendToTarget(method, params = {}) {
+      if (method === 'Page.getLayoutMetrics') {
+        if (tab.nav?.uncommitted) return new Promise(() => {});
+        return { cssVisualViewport: { pageX: 0, pageY: 0, clientWidth: this.size?.width ?? 1520, clientHeight: this.size?.height ?? 1008 } };
+      }
+      if (method !== 'Page.captureScreenshot') throw new Error(`Protocol error (${method}): method not found`);
+      if (failCapture) {
+        failCapture = false;
+        trace('capture refused ' + this.targetId);
+        throw new Error('Protocol error (Page.captureScreenshot): synthetic refusal');
+      }
+      const { width, height, scale } = params.clip;
+      trace(`capture ${this.targetId} ${width}x${height} scale=${scale} ${params.format} q${params.quality}`);
+      // The tab itself behaves as for a plain screenshot (dialogs, timeouts, a slow or uncommitted page).
+      const picture = await this.screenshot({ px: `${Math.round(width * NATIVE_DPR * scale)}x${Math.round(height * NATIVE_DPR * scale)}` });
+      return { data: picture.toString('base64') };
     },
     async evaluate(fn, arg) {
       // Before a navigation commits, nothing that runs in the page answers (Stop included).
@@ -210,7 +236,7 @@ function newIsolate() {
       // Unemulated, the page is the laptop window's content area (1520x1008).
       // A page with a scripted height also answers for its document size, at 2x.
       const doc = tab.pageHeight ? { document: { documentElement: { scrollWidth: this.size?.width ?? 1520, scrollHeight: tab.pageHeight } }, devicePixelRatio: 2 } : {};
-      return runInNewContext(`(${fn})()`, { history: { length }, navigation, window: {}, innerWidth: this.size?.width ?? 1520, innerHeight: this.size?.height ?? 1008, ...doc });
+      return runInNewContext(`(${fn})()`, { history: { length }, navigation, window: { devicePixelRatio: NATIVE_DPR }, innerWidth: this.size?.width ?? 1520, innerHeight: this.size?.height ?? 1008, ...doc });
     },
     keyboard: { press: async (key) => trace('key ' + key), insertText: async (text) => trace('text ' + text) },
     mouse: {
@@ -273,8 +299,10 @@ function newIsolate() {
       return Promise.resolve();
     },
   }));
+  if (noCdp) for (const pg of pages) delete pg._sendToTarget;
   live = pages;
   return createContext({
+    Buffer,
     console: { log: (line) => output.push(String(line)) },
     setTimeout,
     clearTimeout,
@@ -335,6 +363,11 @@ for await (const line of createInterface({ input: process.stdin })) {
       if (command === 'fail-shot') failShot = true;
       if (command === 'timeout-shot') timeoutShot = true;
       if (command === 'slow-shot') slowShotMs = 300;
+      if (command === 'fail-capture') failCapture = true;
+      if (command === 'no-cdp') {
+        noCdp = true;
+        for (const pg of live) delete pg._sendToTarget;
+      }
       const current = tabs.find((tab) => tab.targetId === context.__tether?.pg?.targetId);
       // The streamed tab opens a site with its own global `navigation`, one history entry behind it.
       if (command === 'foreign-navigation') Object.assign(current, { url: current.url + '/foreign', history: { length: 2, index: 1 }, foreignNavigation: true });
