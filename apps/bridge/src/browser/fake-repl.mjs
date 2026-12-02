@@ -72,11 +72,14 @@ function domTap(tab, arg) {
   return { ok: true, x: Math.round(10 + arg.fx * 100), y: Math.round(20 + arg.fy * 50) };
 }
 let output = [];
+// The page handles of the isolate in use: a tab's events reach these, not the ones of an isolate that is gone.
+let live = [];
 let context = newIsolate();
 let broken = false;
 let resetAfterSetup = false;
 let dialogOnShot = false;
 let failShot = false;
+let timeoutShot = false;
 let slowShotMs = 0;
 // The tools/call being served (0 between calls). The real REPL lets go of whatever a call left
 // open when it returned; the slow mouse of nav-stuck does the same.
@@ -114,6 +117,11 @@ function newIsolate() {
       if (failShot) {
         failShot = false;
         throw new Error('page.screenshot synthetic failure');
+      }
+      // The tab does not draw: the capture times out once.
+      if (timeoutShot) {
+        timeoutShot = false;
+        throw new Error('page.screenshot timed out');
       }
       if (this.pending) throw new Error('page.screenshot timed out');
       // The picture shows the size the page had when the shot started.
@@ -233,8 +241,9 @@ function newIsolate() {
       // `loaded` false: the new document is there and answers, DOMContentLoaded has not come yet.
       const commit = (loaded = true) => {
         Object.assign(tab, { url, history: { length: tab.history.length + 1, index: tab.history.length }, dom: newDocument() });
-        this.emit('framenavigated', this.mainFrame());
-        if (loaded) this.emit('domcontentloaded');
+        const pg = live.find((page) => page.targetId === this.targetId) ?? this;
+        pg.emit('framenavigated', pg.mainFrame());
+        if (loaded) pg.emit('domcontentloaded');
       };
       // The server has not answered: the old page stays, and the wait ends only with a Stop that never comes.
       // (nav-commit: the server answers after all and the page commits.)
@@ -252,6 +261,7 @@ function newIsolate() {
       return Promise.resolve();
     },
   }));
+  live = pages;
   return createContext({
     console: { log: (line) => output.push(String(line)) },
     setTimeout,
@@ -311,6 +321,7 @@ for await (const line of createInterface({ input: process.stdin })) {
       if (command === 'dialog') openDialog(context.__tether.pg);
       if (command === 'dialog-on-shot') dialogOnShot = true;
       if (command === 'fail-shot') failShot = true;
+      if (command === 'timeout-shot') timeoutShot = true;
       if (command === 'slow-shot') slowShotMs = 300;
       const current = tabs.find((tab) => tab.targetId === context.__tether?.pg?.targetId);
       // The streamed tab opens a site with its own global `navigation`, one history entry behind it.
@@ -345,7 +356,7 @@ for await (const line of createInterface({ input: process.stdin })) {
       if (command === 'nav-invalid') current.navMode = 'invalid';
       if (command === 'nav-stuck') current.navMode = 'stuck';
       // A minute passes for the navigation the phone asked for (the helper's own clock reading).
-      if (command === 'nav-aged') runInContext('if (globalThis.__tether?.nav) __tether.nav.at -= 61_000', context);
+      if (command === 'nav-aged') runInContext('{ const n = globalThis.__tether?.pg && __tether.navOf(__tether.pg); if (n) n.at -= 61_000; }', context);
       // HTML mode: the streamed page changes, loads another document, loads a document too big to
       // mirror, or stops answering DOM takes.
       if (command === 'dom-mutate') current.dom.pending++;

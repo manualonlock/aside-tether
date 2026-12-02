@@ -29,7 +29,7 @@ async function setup(t: TestContext, patchedHosts: string[] = []) {
   await driver.connect();
   await driver.startStream(stream);
   /** The streamed tab's next goto behaves as `mode` says (the fake reads it at its next call). */
-  const arm = async (mode: 'nav-hang' | 'nav-unready' | 'nav-fail' | 'nav-uncommitted' | 'nav-commit' | 'nav-commit-loading' | 'nav-subframe' | 'nav-invalid' | 'nav-stuck' | 'nav-aged') => {
+  const arm = async (mode: 'nav-hang' | 'nav-unready' | 'nav-fail' | 'nav-uncommitted' | 'nav-commit' | 'nav-commit-loading' | 'nav-subframe' | 'nav-invalid' | 'nav-stuck' | 'nav-aged' | 'timeout-shot') => {
     fake.command(mode);
     await driver.listTabs();
   };
@@ -522,4 +522,164 @@ test('T4 B-081 a goto of the same address takes taps again as soon as it has com
   await arm('nav-commit-loading');
   await tap(driver, 30, 40);
   assert.equal(fake.count('click a 30,40'), 1, 'the committed page takes the tap before DOMContentLoaded');
+});
+
+/** Tab a's goto has not committed and the phone looks at tab b meanwhile (B-084). */
+async function awayFromUncommitted(t: TestContext, onB: 'goto' | 'reload' | 'failed goto' | 'nothing') {
+  const ctx = await setup(t, ['a.test']);
+  const { fake, driver, arm } = ctx;
+  driver.setFrameDemand(true);
+  await waitFor(t, () => fake.count('picture a') > 0, 'first picture', 2000);
+  await arm('nav-uncommitted');
+  const going = await driver.navigate('goto', 'https://a.test/next');
+  assert.equal(going?.loading, true);
+  await pastFirstFrame(t, fake);
+  await driver.startStream({ ...stream, tabId: 'b' });
+  if (onB === 'goto') assert.equal((await driver.navigate('goto', 'https://fast-b.test/'))?.url, 'https://fast-b.test/');
+  if (onB === 'reload') assert.equal((await driver.navigate('reload'))?.loading, false);
+  if (onB === 'failed goto') {
+    await arm('nav-fail');
+    await assert.rejects(driver.navigate('goto', 'https://nope.test/'), /NAV_FAILED/);
+  }
+  return ctx;
+}
+
+for (const onB of ['goto', 'reload', 'failed goto'] as const) {
+  test(`N1 B-084 a ${onB} in another tab leaves the guards of the tab that has not committed: coming back is answered within 3 s`, { timeout: 30000 }, async (t) => {
+    const { fake, driver, pages, arm } = await awayFromUncommitted(t, onB);
+    const t0 = performance.now();
+    const back = await within(driver.startStream(stream), 5000);
+    const backMs = Math.round(performance.now() - t0);
+    assert.notEqual(back, 'late', 'the tab that is still loading is attached again, not waited for');
+    assert.deepEqual((back as { value?: unknown }).value, { tabId: 'a' });
+    assert.ok(backMs < 3000, `coming back took ${backMs} ms`);
+    assert.equal(pages.at(-1)?.tabId, 'a');
+    assert.equal(pages.at(-1)?.loading, true, 'the tab is still reported as loading');
+    await pastFirstFrame(t, fake);
+    for (let i = 0; i < 2; i++) {
+      const listMs = await timed(() => driver.listTabs());
+      assert.ok(listMs < 700, `tabs.list #${i + 1} after coming back took ${listMs} ms`);
+    }
+    assert.equal(fake.count('patch on a'), 1, 'nothing ran in the page that has not committed');
+    assert.equal(fake.count('viewport a 390x700'), 1, 'no resize of the page that has not committed');
+    // Still guarded: a tap is given up (not waited for), a screenshot refused, no reload.
+    const tapMs = await timed(() => tap(driver, 10, 20));
+    assert.ok(tapMs < 3000, `a tap on the page that has not committed took ${tapMs} ms`);
+    assert.equal(fake.count('click a 10,20'), 0);
+    const shot = await within(driver.captureScreenshot({ viewport: 'phone' }), 5000);
+    assert.match((shot as { error?: Error }).error?.message ?? 'no error', /still loading/);
+    await sleep(1500);
+    assert.equal(fake.count('reload a'), 0, 'a navigating tab is not "a tab that stopped drawing"');
+    // The server answers: the page is reported, patched and takes taps again.
+    await arm('nav-commit');
+    await waitFor(t, () => pages.at(-1)?.url === 'https://a.test/next' && pages.at(-1)?.loading === false, 'the committed page is reported', 3000);
+    await waitFor(t, () => fake.count('patch on a') === 2, 'the new document gets the phone patch', 3000);
+    await tap(driver, 30, 40);
+    assert.equal(fake.count('click a 30,40'), 1, 'the committed page takes taps again');
+    assert.equal(fake.count('reload a'), 0);
+  });
+}
+
+test('N4 B-084 Stop on the tab that has not committed still ends its spinner after another tab navigated; the guards stay', { timeout: 30000 }, async (t) => {
+  const { fake, driver, pages } = await awayFromUncommitted(t, 'goto');
+  const back = await within(driver.startStream(stream), 5000);
+  assert.notEqual(back, 'late', 'the tab that is still loading is attached again, not waited for');
+  let stopped: PageState | null = null;
+  const stopMs = await timed(async () => { stopped = await driver.navigate('stop'); });
+  assert.ok(stopMs < 2500, `stop took ${stopMs} ms`);
+  assert.equal(stopped!.loading, false, 'Stop answers with loading: false');
+  await sleep(300);
+  assert.equal(pages.at(-1)?.loading, false);
+  const tapMs = await timed(() => tap(driver, 10, 20));
+  assert.ok(tapMs < 3000, `a tap after the Stop took ${tapMs} ms`);
+  assert.equal(fake.count('click a 10,20'), 0);
+  const shot = await within(driver.captureScreenshot({ viewport: 'phone' }), 5000);
+  assert.match((shot as { error?: Error }).error?.message ?? 'no error', /still loading/);
+  assert.equal(fake.count('reload a'), 0);
+});
+
+test('N5 B-084 a tab whose navigation is pending is still "navigating, not stalled" after a look at another tab: no reload', { timeout: 30000 }, async (t) => {
+  const { fake, driver, arm } = await setup(t);
+  driver.setFrameDemand(true);
+  await waitFor(t, () => fake.count('picture a') > 0, 'first picture', 2000);
+  // A download: the page lives on and its navigation never commits.
+  await arm('nav-stuck');
+  assert.equal((await driver.navigate('goto', 'https://files.test/big.zip'))?.loading, true);
+  await driver.startStream({ ...stream, tabId: 'b' });
+  await driver.startStream(stream);
+  const stalled: boolean[] = [];
+  driver.on('stalled', (_tabId, reloaded) => stalled.push(reloaded));
+  const pictures = fake.count('picture a');
+  await waitFor(t, () => fake.count('picture a') > pictures, 'pictures of the tab again', 3000);
+  // One capture times out: for a tab that navigates this is no reason to reload it.
+  await arm('timeout-shot');
+  await sleep(1500);
+  assert.equal(fake.count('reload a'), 0, 'the reload would cancel the navigation');
+  assert.deepEqual(stalled, []);
+});
+
+test('N6 B-085 the helper is installed again during a navigation that has not committed: the next call is answered, the stream survives', { timeout: 30000 }, async (t) => {
+  const { fake, driver, pages, arm } = await setup(t, ['a.test']);
+  const lost: string[] = [];
+  driver.on('streamLost', (tabId) => lost.push(tabId));
+  driver.on('down', () => lost.push('down'));
+  driver.setFrameDemand(true);
+  await waitFor(t, () => fake.count('picture a') > 0, 'first picture', 2000);
+  await arm('nav-uncommitted');
+  await driver.navigate('goto', 'https://a.test/next');
+  await pastFirstFrame(t, fake);
+  fake.command('reset');
+  const t0 = performance.now();
+  const listed = await within(driver.listTabs(), 5000);
+  const listMs = Math.round(performance.now() - t0);
+  assert.notEqual(listed, 'late', 'tabs.list after the reset is answered, not waited for');
+  assert.equal((listed as { error?: Error }).error, undefined);
+  assert.ok(listMs < 3000, `tabs.list after the reset took ${listMs} ms`);
+  await waitFor(t, () => fake.count('call Attach tab for Aside Tether') === 2, 'the helper restored the stream', 3000);
+  await pastFirstFrame(t, fake);
+  const againMs = await timed(() => driver.listTabs());
+  assert.ok(againMs < 700, `the next tabs.list took ${againMs} ms`);
+  assert.deepEqual(lost, [], 'no driver restart, the stream is kept');
+  assert.equal(pages.at(-1)?.loading, true, 'the tab is still reported as loading');
+  assert.equal(fake.count('patch on a'), 1, 'nothing ran in the page that has not committed');
+  // Still guarded: a tap is given up, a screenshot refused.
+  const tapMs = await timed(() => tap(driver, 10, 20));
+  assert.ok(tapMs < 3000, `a tap on the page that has not committed took ${tapMs} ms`);
+  assert.equal(fake.count('click a 10,20'), 0);
+  const shot = await within(driver.captureScreenshot({ viewport: 'phone' }), 5000);
+  assert.match((shot as { error?: Error }).error?.message ?? 'no error', /still loading/);
+  // The server answers: the committed page is reported and gets its patch.
+  await arm('nav-commit');
+  await waitFor(t, () => pages.at(-1)?.url === 'https://a.test/next' && pages.at(-1)?.loading === false, 'the committed page is reported', 3000);
+  await waitFor(t, () => fake.count('patch on a') === 2, 'the new document gets the phone patch', 3000);
+  assert.equal(fake.count('reload a'), 0);
+  assert.deepEqual(lost, []);
+});
+
+test('N7 B-085 the same after Stop: the restored tab is not shown as loading again, and a page that committed meanwhile is not guarded', { timeout: 30000 }, async (t) => {
+  const { fake, driver, pages, arm } = await setup(t);
+  driver.setFrameDemand(true);
+  await waitFor(t, () => fake.count('picture a') > 0, 'first picture', 2000);
+  await arm('nav-uncommitted');
+  await driver.navigate('goto', 'https://silent.test/');
+  assert.equal((await driver.navigate('stop'))?.loading, false);
+  await pastFirstFrame(t, fake);
+  fake.command('reset');
+  const listed = await within(driver.listTabs(), 5000);
+  assert.notEqual(listed, 'late', 'tabs.list after the reset is answered, not waited for');
+  await waitFor(t, () => fake.count('call Attach tab for Aside Tether') === 2, 'the helper restored the stream', 3000);
+  await pastFirstFrame(t, fake);
+  assert.equal(pages.at(-1)?.loading, false, 'a stopped navigation stays stopped for the phone');
+  const tapMs = await timed(() => tap(driver, 10, 20));
+  assert.ok(tapMs < 3000, `a tap after the reset took ${tapMs} ms`);
+  assert.equal(fake.count('click a 10,20'), 0, 'the page has still not committed');
+  // The page commits while nobody looks (no frame call reports it), then the helper is lost once
+  // more: the page is no longer at the address the navigation left from, so nothing is guarded.
+  driver.setFrameDemand(false);
+  await sleep(300);
+  await arm('nav-commit');
+  fake.command('reset');
+  await driver.listTabs();
+  await tap(driver, 30, 40);
+  assert.equal(fake.count('click a 30,40'), 1, 'the committed page takes taps');
 });
