@@ -71,6 +71,10 @@ function domTap(tab, arg) {
   if (d.covered) return { ok: false, why: 'covered' };
   return { ok: true, x: Math.round(10 + arg.fx * 100), y: Math.round(20 + arg.fy * 50) };
 }
+/** Two spellings of one address, as the browser sees them ("https://a.test" is "https://a.test/"). */
+function sameAddress(a, b) {
+  try { return new URL(a).href === new URL(b).href; } catch { return a === b; }
+}
 let output = [];
 // The page handles of the isolate in use: a tab's events reach these, not the ones of an isolate that is gone.
 let live = [];
@@ -231,6 +235,14 @@ function newIsolate() {
     // Like Aside's goto: it settles only when the page is "interactive", or fails after its own waits.
     goto(url) {
       trace(`goto ${this.targetId} ${url}`);
+      // The tab's navigation has not committed. The same address again: the browser keeps the request
+      // it has and refuses this start as aborted (seen live). Another address: it lets go of the first.
+      if (tab.nav?.uncommitted && sameAddress(tab.nav.url, url)) return sleep(50).then(() => { throw new Error('net::ERR_ABORTED'); });
+      if (tab.nav?.uncommitted) {
+        const old = tab.nav;
+        tab.nav = null;
+        old.reject(new Error('net::ERR_ABORTED'));
+      }
       const mode = tab.navMode;
       tab.navMode = null;
       if (mode === 'fail') return Promise.reject(new Error('net::ERR_NAME_NOT_RESOLVED'));
@@ -247,7 +259,7 @@ function newIsolate() {
       };
       // The server has not answered: the old page stays, and the wait ends only with a Stop that never comes.
       // (nav-commit: the server answers after all and the page commits.)
-      if (mode === 'uncommitted') return new Promise((_, reject) => { tab.nav = { uncommitted: true, reject, commit }; });
+      if (mode === 'uncommitted') return new Promise((_, reject) => { tab.nav = { uncommitted: true, url, reject, commit }; });
       commit();
       // The page is there but never "interactive" for Aside: at once, or only after a long wait.
       const unready = new Error('NavigationReadinessTimeoutError: Timed out waiting for interactive page after 30000ms');

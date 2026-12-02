@@ -73,6 +73,13 @@ const NAV_PENDING_MS = 60_000;
  * Aside; the keyboard and screenshots still work): mouse input is given up after this long.
  */
 const NAV_BUSY_INPUT_MS = 600;
+/**
+ * Past NAV_PENDING_MS a page that still has not committed gets its mouse steps again (it may be a
+ * living one: a download, a 204), but never unbounded: one that does not answer in this time is
+ * given up, and the steps that follow are dropped for NAV_LATE_QUIET_MS before one is tried again.
+ */
+const NAV_LATE_INPUT_MS = 3000;
+const NAV_LATE_QUIET_MS = 15_000;
 /** During such a navigation a frame's screenshot is given up after this long, without a picture. */
 const NAV_BUSY_SHOT_MS = 1000;
 /**
@@ -106,11 +113,17 @@ function toPageState(tabId: string, meta: ReplPageState): PageState {
  * once until the page commits (the main frame's framenavigated, see __tether.go), so a row of taps
  * does not hold Stop behind it. A page that still answers the mouse keeps it: only a step that was
  * really given up turns it off.
+ * After NAV_PENDING_MS the page gets the mouse back only as far as it answers: while it still has
+ * not committed (live: such a step waits the REPL's full 30 s, with everything else behind it) a
+ * step is given up after NAV_LATE_INPUT_MS and the following ones are dropped for a while
+ * (lateMiss, its own mark: noMouse is the first minute's and does not outlive it).
  */
 function mouseCode(body: string): string {
-  return `{ const run = async () => { ${body} }; const nav = __tether.navBusy(__tether.pg, ${NAV_PENDING_MS}) ? __tether.navOf(__tether.pg) : null;
-    if (!nav) await run();
-    else if (!nav.noMouse && !(await __tether.orSkip(async () => { await run(); return true; }, ${NAV_BUSY_INPUT_MS}))) nav.noMouse = true; }`;
+  return `{ const run = async () => { ${body} }; const pg = __tether.pg; const nav = __tether.navBusy(pg, ${NAV_PENDING_MS}) ? __tether.navOf(pg) : null;
+    const late = !nav && __tether.navBusy(pg) ? __tether.navOf(pg) : null;
+    if (nav) { if (!nav.noMouse && !(await __tether.orSkip(async () => { await run(); return true; }, ${NAV_BUSY_INPUT_MS}))) nav.noMouse = true; }
+    else if (!late) await run();
+    else if (Date.now() - (late.lateMiss ?? 0) >= ${NAV_LATE_QUIET_MS} && !(await __tether.orSkip(async () => { await run(); return true; }, ${NAV_LATE_INPUT_MS}))) late.lateMiss = Date.now(); }`;
 }
 
 /**
@@ -155,7 +168,7 @@ __tether.navHook = (pg) => {
   // one (a reload) and DOMContentLoaded is still to come. Never in the way of the navigation.
   try {
     pg.on('framenavigated', (frame) => {
-      try { const n = globalThis.__tether?.navOf?.(pg); if (n && (typeof pg.mainFrame !== 'function' || frame === pg.mainFrame())) n.noMouse = false; } catch {}
+      try { const n = globalThis.__tether?.navOf?.(pg); if (n && (typeof pg.mainFrame !== 'function' || frame === pg.mainFrame())) { n.noMouse = false; n.lateMiss = 0; } } catch {}
     });
   } catch {}
 };
@@ -163,10 +176,22 @@ __tether.navHook = (pg) => {
 // again and lost its record. Never over a record the helper has; one whose page has left \`from\`
 // meanwhile is dropped by navBusy at its first look.
 __tether.navSeed = (key, from, at, stopped) => {
-  if (!__tether.navs.has(key)) __tether.navs.set(key, { from, at, over: false, ...(stopped ? { stopped: true } : {}) });
+  if (!__tether.navs.has(key)) __tether.navs.set(key, { from, at, over: false, seeded: true, ...(stopped ? { stopped: true } : {}) });
 };
-__tether.go = async (pg, start, ms) => {
-  const nav = { from: pg.url(), at: Date.now(), over: false };
+// Two spellings of one address ("https://a.test" and "https://a.test/").
+__tether.sameUrl = (a, b) => { try { return new URL(a).href === new URL(b).href; } catch { return a === b; } };
+// \`to\`: the address of a goto (none for a reload).
+__tether.go = async (pg, start, ms, to) => {
+  // The navigation of this tab that is still on its way, if any (the record a goto would replace).
+  const prev = __tether.navBusy(pg, ${NAV_PENDING_MS}) ? __tether.navOf(pg) : null;
+  // Go again on the address that is still loading: the browser keeps the request it has and refuses
+  // a second start as "aborted" (seen live), so nothing is started and nothing changes. The phone
+  // is answered as for the first Go (loading again, also after a Stop that could not cancel it).
+  if (prev && to !== undefined && prev.to !== undefined && __tether.sameUrl(prev.to, to)) {
+    delete prev.stopped;
+    return { done: false, err: null, from: prev.from, at: prev.at };
+  }
+  const nav = { from: pg.url(), at: Date.now(), over: false, to };
   __tether.navs.set(__tether.navKey(pg), nav);
   __tether.navHook(pg);
   const out = { done: false, err: null };
@@ -174,6 +199,14 @@ __tether.go = async (pg, start, ms) => {
   const wait = (async () => start(pg))().then(() => { out.done = true; }, (e) => { out.done = true; out.err = String(e?.message ?? e).slice(0, 300); });
   let timer;
   try { await Promise.race([wait, new Promise((resolve) => { timer = setTimeout(resolve, ms); })]); } finally { clearTimeout(timer); }
+  // The same refusal where the address on its way is not known (a record put back by navSeed): the
+  // goto failed, but it may have ended nothing, so the record of the navigation before it stays.
+  // Where the address is known to be another one, the browser did let go of the first for it (a
+  // 204, a download), as it does for a reload.
+  if (out.done && prev?.seeded && to !== undefined && /ERR_ABORTED/.test(out.err ?? '') && !prev.over && pg.url() === prev.from) {
+    __tether.navs.set(__tether.navKey(pg), prev);
+    return { done: true, err: out.err, from: prev.from, at: prev.at };
+  }
   if (out.done) nav.over = true;
   // A copy: what settles the wait after this call is the REPL's abort, not the page.
   return { done: out.done, err: out.err, from: nav.from, at: nav.at };
@@ -1057,7 +1090,7 @@ export class ReplDriver extends EventEmitter<DriverEvents> implements BrowserDri
       // The page state comes with the same call: a frame call in between could cost another second.
       const r = await this.queue.input(() =>
         this.json<{ done: boolean; err: string | null; from: string; at: number; page: ReplPageState }>(
-          `{ const r = await __tether.go(__tether.pg, ${start}, ${NAV_GRACE_MS});
+          `{ const r = await __tether.go(__tether.pg, ${start}, ${NAV_GRACE_MS}, ${JSON.stringify(targetUrl)});
              console.log('${MARK}' + JSON.stringify({ ...r, page: await __tether.pageState(__tether.pg, true) })); }`,
           'Navigate',
           NAV_GRACE_MS + 10_000,
@@ -1065,8 +1098,11 @@ export class ReplDriver extends EventEmitter<DriverEvents> implements BrowserDri
       );
       // Only a failure inside the grace is reported, in plain words. A later one shows as Chrome's
       // own error page in the picture.
-      if (r.done) this.navPending.delete(s.tabId);
-      else this.navPending.set(s.tabId, { from: r.from, at: r.at, until: Date.now() + NAV_PENDING_MS, stopped: false });
+      // A goto that failed may have ended nothing (the browser refused it as aborted and kept the
+      // navigation before it): while the helper still reports that one, the bridge keeps its note.
+      // The minute counts from the navigation's own start, also when Go was pressed again.
+      if (r.done && !r.page.pending) this.navPending.delete(s.tabId);
+      else this.navPending.set(s.tabId, { from: r.from, at: r.at, until: r.at + NAV_PENDING_MS, stopped: r.page.pending === true && r.page.loading === false });
       const failure = r.err ? navFailure(r.err, targetUrl ?? fromUrl) : null;
       if (failure) {
         this.log?.(`nav: ${action} failed: ${r.err}`);
@@ -1348,6 +1384,23 @@ export class ReplDriver extends EventEmitter<DriverEvents> implements BrowserDri
         // Only a screenshot counts: a slow DOM take never reloads the page. Nor does a tab whose
         // navigation is still on its way: the reload would cancel it and hold the REPL 20 s more.
         if (shoot && /time(d)? ?out/i.test(String(err)) && this.stream === s && Date.now() >= (this.navPending.get(s.tabId)?.until ?? 0)) {
+          // The bridge's note can be gone while the navigation is not (B-084, B-086): the helper's
+          // record decides. Read in the REPL only (no call into the page), like navSeed.
+          const nav = await this.queue
+            .input(() =>
+              this.json<{ from: string; at: number; stopped: boolean } | null>(
+                `{ const pg = __tether.pg; const n = __tether.navBusy(pg, ${NAV_PENDING_MS}) ? __tether.navOf(pg) : null;
+                   console.log('${MARK}' + JSON.stringify(n ? { from: n.from, at: n.at, stopped: !!n.stopped } : null)); }`,
+                'Navigation state',
+                5000,
+              ),
+            )
+            .catch(() => null);
+          if (nav || this.stream !== s) {
+            if (nav && this.stream === s) this.navPending.set(s.tabId, { ...nav, until: nav.at + NAV_PENDING_MS });
+            await sleep(250);
+            continue;
+          }
           failed.count++;
           if (!failed.reloaded) {
             failed.reloaded = true;
