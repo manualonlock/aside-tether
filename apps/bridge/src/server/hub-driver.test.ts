@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test, type TestContext } from 'node:test';
 import { setTimeout } from 'node:timers/promises';
@@ -8,19 +9,19 @@ import { fakeRepl, viewport, waitFor } from '../browser/fake-repl-testkit.ts';
 import { loadConfig } from '../config.ts';
 import type { ClientSession } from './client-session.ts';
 import { FramePump } from './frame-pump.ts';
-import { Hub } from './hub.ts';
+import { Hub, driverDownDetail } from './hub.ts';
 
 /** Bounded poll for a condition: generous enough for a loaded machine, returns as soon as it holds. */
 const waitMs = 3000;
 
-function setup(t: TestContext, ackTimeoutMs = 2000) {
+function setup(t: TestContext, ackTimeoutMs = 2000, env: Record<string, string> = {}) {
   const fake = fakeRepl();
   const messages: ServerMessage[] = [];
   const frames: number[] = [];
   const logs: string[] = [];
   const hub = new Hub(loadConfig({
     TETHER_DRIVER: 'repl', TETHER_ASIDE_BIN: fake.asideBin, TETHER_ASIDE_HOME: fake.dir,
-    TETHER_ASIDE_PROFILE: 'p1', TETHER_TOKEN: 'test-token', TETHER_PORT: '18800',
+    TETHER_ASIDE_PROFILE: 'p1', TETHER_TOKEN: 'test-token', TETHER_PORT: '18800', ...env,
   }), (message) => logs.push(message));
   const addSession = (received: ServerMessage[]) => {
     const pump = new FramePump({ send: () => frames.push(Date.now()), bufferedAmount: () => 0 }, { ackTimeoutMs });
@@ -59,6 +60,31 @@ test('publishes down immediately when a ready driver dies', { timeout: 10_000 },
   await waitFor(t, () => logs.some((line) => line.startsWith('driver down:')), 'hub should observe the lost REPL', waitMs);
   assert.equal(statuses().at(-1), 'down');
   await assert.rejects(hub.handlers['tabs.list'](session, {}), /browser driver is down/);
+});
+
+test('G-009: driverDownDetail puts a missing Aside CLI in plain words and leaves other errors alone', () => {
+  const friendly = 'Aside CLI not found on the laptop — install Aside or check PATH (TETHER_ASIDE_BIN).';
+  assert.equal(driverDownDetail(Object.assign(new Error('spawn aside ENOENT'), { code: 'ENOENT', syscall: 'spawn aside', path: 'aside' })), friendly);
+  assert.equal(driverDownDetail(Object.assign(new Error('not there'), { code: 'ENOENT' })), friendly);
+  assert.equal(driverDownDetail(new Error('spawn x ENOENT')), friendly);
+  assert.equal(driverDownDetail(new Error('repl: spawn /opt/my tools/aside ENOENT')), friendly);
+  assert.equal(driverDownDetail(new Error('cdp: connect ECONNREFUSED 127.0.0.1:9222; repl: spawn aside ENOENT')), friendly);
+  for (const message of ['aside mcp exited (code 1, signal null)', 'repl: MCP initialize timed out after 30000ms', 'cdp: connect ECONNREFUSED 127.0.0.1:9222', 'spawn aside EACCES', '']) {
+    assert.equal(driverDownDetail(new Error(message)), message);
+  }
+  const noPortFile = "ENOENT: no such file or directory, open '/x/DevToolsActivePort'";
+  assert.equal(driverDownDetail(Object.assign(new Error(noPortFile), { code: 'ENOENT', syscall: 'open' })), noPortFile);
+});
+
+test('G-009: a missing Aside CLI is reported in plain words, the log keeps the raw error', { timeout: 10_000 }, async (t) => {
+  const missing = join(tmpdir(), `tether-test-no-aside-${process.pid}`, 'aside');
+  const { hub, logs, messages } = setup(t, 2000, { TETHER_ASIDE_BIN: missing });
+  hub.start();
+  await waitFor(t, () => messages.some((message) => message.t === 'driver.state' && message.status === 'down'), 'clients should see the driver down', waitMs);
+  const down = messages.find((message) => message.t === 'driver.state' && message.status === 'down');
+  assert.equal(down?.t === 'driver.state' && down.detail, 'Aside CLI not found on the laptop — install Aside or check PATH (TETHER_ASIDE_BIN).');
+  assert.ok(logs.some((line) => line.startsWith('driver connect failed:') && line.includes(`spawn ${missing} ENOENT`)), logs.join('\n'));
+  assert.ok(hub.snapshot().some((message) => message.t === 'driver.state' && message.detail === 'Aside CLI not found on the laptop — install Aside or check PATH (TETHER_ASIDE_BIN).'));
 });
 
 test('resumes pull capture after two missed ACKs without a new view request', { timeout: 10_000 }, async (t) => {

@@ -61,6 +61,21 @@ const AGENT_STATE_FRESH_MS = 2 * AGENT_STATE_POLL_MS;
 const NOT_RUNNING_MSG = 'Session is not running — send it as a follow-up';
 const STATS_EVERY_MS = 5_000;
 
+/**
+ * What phones read while the driver is down. A missing `aside` binary arrives as Node's
+ * "spawn aside ENOENT" (connectDriver re-wraps it as "repl: spawn … ENOENT", without the code);
+ * every other message goes out as it is. The bridge log keeps the raw text.
+ */
+export function driverDownDetail(err: unknown): string {
+  const e = err as (Error & { code?: string; syscall?: string }) | null | undefined;
+  const message = e?.message ?? String(err);
+  const spawnFailed = e?.code === 'ENOENT' && (e.syscall === undefined || e.syscall.startsWith('spawn'));
+  if (spawnFailed || /\bspawn .+ ENOENT\b/.test(message)) {
+    return 'Aside CLI not found on the laptop — install Aside or check PATH (TETHER_ASIDE_BIN).';
+  }
+  return message;
+}
+
 const gzipAsync = promisify(gzip);
 /** HTML mode caps (gzip): a bigger snapshot means `dom.state unavailable too_large`; a bigger patch is replaced by a snapshot. */
 const MAX_DOM_SNAPSHOT = 512 * 1024;
@@ -944,7 +959,7 @@ export class Hub {
         }
         const down = new Promise<void>((resolve) => d.once('down', (err) => {
           this.driver = null;
-          this.setDriverState('down', err.message);
+          this.setDriverState('down', driverDownDetail(err));
           this.endStream('driver_lost');
           this.log(`driver down: ${err.message}`);
           resolve();
@@ -969,7 +984,7 @@ export class Hub {
           delay = 1000;
           continue;
         }
-        this.setDriverState('down', (e as Error).message);
+        this.setDriverState('down', driverDownDetail(e));
         this.log(`driver connect failed: ${(e as Error).message} (retry in ${delay / 1000}s)`);
       }
       if (this.closing) return;
