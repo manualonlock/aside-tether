@@ -155,15 +155,18 @@ export function saveSharpness(v: Sharpness): void {
 
 /** Sharp frames are capped here: the laptop tab renders at 2x, a larger frame would only be upscaled. */
 export const SHARP_MAX_DPR = 2;
+/** Sharp is never below this, so it is above Fast on every screen. */
+export const SHARP_MIN_DPR = 1.5;
 export const FAST_DPR = 1.3;
 
 /**
  * The viewport dpr for a sharpness on a screen of `deviceDpr`. Sharp is a class every phone on the
- * shared stream gets, not this screen's density: a 1x screen asks for 2x as well, never for a dpr
- * the other phones would get, and read, as Fast (B-098).
+ * shared stream gets: it follows the screen's density, but a low-density screen asks for 1.5x, never
+ * for a dpr the other phones would get, and read, as Fast (B-098). Not a flat 2x: a 1x screen, the
+ * largest viewports, would send four times its pixels.
  */
 export function streamDpr(v: Sharpness, deviceDpr: number): number {
-  return v === 'sharp' ? SHARP_MAX_DPR : Math.min(FAST_DPR, Math.max(1, deviceDpr || 1));
+  return v === 'sharp' ? Math.min(SHARP_MAX_DPR, Math.max(SHARP_MIN_DPR, deviceDpr || 1)) : Math.min(FAST_DPR, Math.max(1, deviceDpr || 1));
 }
 
 /** The Display and Sharp of a stream. Every phone that views the shared stream gets the same. */
@@ -187,6 +190,12 @@ export interface ViewChoice {
   stream: StreamChoice | null;
   /** What the stream showed when this phone stopped viewing it: coming back to it unchanged is no news. */
   left?: StreamChoice;
+  /**
+   * A tap made while this phone viewed no stream (reconnecting, the tab had closed, a start not
+   * answered yet): no bridge has heard it. Its next start takes the stream over with it instead of
+   * rejoining, and the stream it then views is asked to show it (B-095).
+   */
+  untold?: true;
 }
 
 /** What Settings shows and what this phone's viewport reports: the stream's choice while it views one. */
@@ -201,14 +210,19 @@ const sameChoice = (a: StreamChoice, b: StreamChoice): boolean => a.display === 
  * what it showed before, so another phone chose it (this phone's own tap is shown at once by
  * `tapChoice`, and its own start reports what it shows). A phone that comes back to the stream it
  * left (reconnect, wake) and finds it as it was has seen that already: no notice.
+ * `take`: this phone tapped while it viewed nothing (`untold`). That tap is the latest choice,
+ * whatever the start that was answered carried (it may have left before the tap, or joined a start
+ * in flight as it is): the phone keeps showing it, nothing is announced, and the caller sends it
+ * as `view.resize` with `take`, which changes nothing on a stream that is this phone's already.
  */
-export function adoptStream(c: ViewChoice, viewport: Viewport): { choice: ViewChoice; notice: string | null } {
+export function adoptStream(c: ViewChoice, viewport: Viewport): { choice: ViewChoice; notice: string | null; take: boolean } {
+  if (c.untold) return { choice: { saved: c.saved, stream: c.saved }, notice: null, take: true };
   const stream = streamChoice(viewport);
   const same = sameChoice(stream, effectiveChoice(c));
-  if (same && c.stream) return { choice: c, notice: null };
+  if (same && c.stream) return { choice: c, notice: null, take: false };
   const known = same || (!c.stream && !!c.left && sameChoice(stream, c.left));
   const notice = known ? null : `Another phone changed the view to ${stream.display === 'desktop' ? 'Desktop' : 'Phone'}/${stream.sharpness === 'fast' ? 'Fast' : 'Sharp'}.`;
-  return { choice: { saved: c.saved, stream }, notice };
+  return { choice: { saved: c.saved, stream }, notice, take: false };
 }
 
 /** The stream ended for this phone (`view.stopped`, connection lost): its own choice counts again. */
@@ -216,9 +230,13 @@ export function leaveStream(c: ViewChoice): ViewChoice {
   return c.stream ? { saved: c.saved, stream: null, left: c.stream } : c;
 }
 
-/** The user tapped Display or Sharp: that is this phone's choice, and what the stream it views is asked to show. */
+/**
+ * The user tapped Display or Sharp: that is this phone's choice, and what the stream it views is
+ * asked to show. While it views none the bridge cannot be told: the tap is kept as `untold`.
+ */
 export function tapChoice(c: ViewChoice, tap: Partial<StreamChoice>): ViewChoice {
-  return { saved: { ...c.saved, ...tap }, stream: c.stream && { ...c.stream, ...tap } };
+  const saved = { ...c.saved, ...tap };
+  return c.stream ? { saved, stream: { ...c.stream, ...tap } } : { saved, stream: null, untold: true };
 }
 
 /**

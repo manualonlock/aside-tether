@@ -183,7 +183,7 @@ function Remote({ token, notice, trying, onWelcome, onUnauthorized, onUnpair }: 
   displayRef.current = display;
   /** The saved choice and the stream's (G-020): the latest phone decides Display/Sharp for every viewer. */
   const choice = useRef<ViewChoice>({ saved: { display, sharpness }, stream: null });
-  /** This page viewed a stream already: its automatic starts from here on (reconnect, wake, retry) rejoin and take nothing over (B-095). */
+  /** This page viewed a stream already: its automatic starts from here on (reconnect, wake, retry) rejoin and take nothing over (B-095), unless a tap is `untold`. */
   const viewedBefore = useRef(false);
   const showChoice = (c: ViewChoice) => {
     choice.current = c;
@@ -346,8 +346,9 @@ function Remote({ token, notice, trying, onWelcome, onUnauthorized, onUnpair }: 
       try {
         setView(asking(view.current, gen));
         // Not sent at all once the user chose something else (a New tab that opened too late).
+        // A Display/Sharp tap made while this phone viewed nothing is a choice: no `rejoin`, the start takes over with it.
         const startMode = conn.capabilities?.dom ? modeRef.current : undefined;
-        const result = await startFor((t, p) => conn.request(t, p), () => view.current.gen, gen, tabId, viewport, kind, startCodec(codecRef.current, conn.capabilities?.codecs), startMode, viewedBefore.current);
+        const result = await startFor((t, p) => conn.request(t, p), () => view.current.gen, gen, tabId, viewport, kind, startCodec(codecRef.current, conn.capabilities?.codecs), startMode, viewedBefore.current && !choice.current.untold);
         if (result === null) return; // the user chose something else meanwhile
         if (result.codec) bridgeCodec.current = result.codec;
         if (result.mode) bridgeMode.current = result.mode;
@@ -408,6 +409,8 @@ function Remote({ token, notice, trying, onWelcome, onUnauthorized, onUnpair }: 
         const adopted = adoptStream(choice.current, m.viewport);
         showChoice(adopted.choice);
         if (adopted.notice) notify(adopted.notice);
+        // A tap made while this phone viewed nothing (reconnecting, a start not answered yet): the stream is asked to show it.
+        if (adopted.take && stageRef.current) conn.send({ t: 'view.resize', viewport: viewport(), take: true });
         if (m.byOther) notify('Another device switched the tab.');
         setSwitching((w) => (w ? { ...w, streamId: m.streamId } : w));
       }),

@@ -673,11 +673,11 @@ test('B-095 the first start of a page joins as the latest phone; once it viewed,
   assert.deepEqual([app.item('tether.display.v1'), app.item('tether.sharpness.v1')], ['desktop', null], 'its saved choice is untouched');
 });
 
-test('B-098 a 1x screen asks for Sharp at the 2x of every other phone', (t) => {
+test('B-098 a 1x screen asks for Sharp at 1.5x: above Fast, so every phone reads it as Sharp', (t) => {
   // The test window has no devicePixelRatio: a 1x screen.
   const app = mountApp(t, '', 'A');
   app.sockets[0]!.accept();
-  assert.equal(app.starts().at(-1).viewport.dpr, 2);
+  assert.equal(app.starts().at(-1).viewport.dpr, 1.5);
 });
 
 test('B-098 a 1x screen still asks for Fast at its own 1x', (t) => {
@@ -715,6 +715,100 @@ test("G-026 a tap on the Display or Sharp shown because another phone chose it m
   sharpness.tap('Fast');
   assert.equal(resizes().length, 2);
   assert.deepEqual([display.active(), sharpness.active()], [['Desktop'], ['Fast']]);
+});
+
+/** A page that viewed its own Phone/Sharp stream, which another phone then changed to Desktop/Sharp (announced, notice gone). */
+function viewedThenChanged(t: TestContext) {
+  t.mock.timers.enable({ apis: ['setTimeout', 'setInterval'] });
+  const app = mountApp(t, '', 'A');
+  const ws = app.sockets[0]!;
+  ws.accept();
+  const size = { width: 390, height: 700 };
+  const desktopSharp = { ...size, dpr: 2, mobile: false, desktop: true };
+  const phoneFast = { ...size, dpr: 1, mobile: true };
+  ws.receive({ t: 'view.started', streamId: 1, tabId: 'example', viewport: { ...size, dpr: 1.5, mobile: true } });
+  ws.receive({ t: 'view.started', streamId: 2, tabId: 'example', viewport: desktopSharp });
+  act(() => t.mock.timers.tick(5_100));
+  const shown = () => app.root.querySelector('.toast')?.textContent ?? null;
+  assert.equal(shown(), null);
+  /** Display and Sharp as the Menu shows them. */
+  const menu = () => [menuRow(app, 'set-display').active(), menuRow(app, 'set-sharpness').active()].flat();
+  /** Every Display/Sharp choice (`view.resize` with `take`) sent on a socket: `[desktop, mobile, dpr]`. */
+  const takes = (socket = ws) => socket.sent.map((data) => JSON.parse(data)).filter((m) => m.t === 'view.resize' && m.take === true).map((m) => [m.viewport.desktop, m.viewport.mobile, m.viewport.dpr]);
+  return { app, ws, shown, menu, takes, desktopSharp, phoneFast };
+}
+
+test('B-095 a Sharp tap while the phone reconnects is not lost: its next start takes the stream over with it (no rejoin), and nothing is announced', (t) => {
+  const { app, ws, shown, menu, takes, phoneFast } = viewedThenChanged(t);
+  ws.drop(1006);
+  assert.deepEqual(menu(), ['Phone', 'Sharp'], 'not viewing: its saved choice');
+  menuRow(app, 'set-sharpness').tap('Fast');
+  assert.equal(app.item('tether.sharpness.v1'), 'fast');
+  assert.deepEqual(takes(), [], 'nothing can be sent now');
+
+  t.mock.timers.tick(1_000);
+  const next = app.sockets[1]!;
+  next.accept();
+  const start = app.starts().at(-1);
+  assert.deepEqual([start.join, start.rejoin, start.viewport.desktop, start.viewport.mobile, start.viewport.dpr], [true, undefined, undefined, true, 1], 'the latest phone, with the tapped Fast (1x on the 1x test screen)');
+  // The bridge resized the stream for every viewer.
+  next.receive({ t: 'view.started', streamId: 3, tabId: 'example', viewport: phoneFast });
+  assert.equal(shown(), null, 'its own choice is not announced as another phone\'s');
+  assert.deepEqual(menu(), ['Phone', 'Fast']);
+
+  // One tap, one takeover: the next wake is a rejoin again.
+  app.setVisibility('hidden');
+  next.receive({ t: 'view.stopped', streamId: 3, reason: 'client' });
+  app.setVisibility('visible');
+  const wake = app.starts().at(-1);
+  assert.notEqual(wake.id, start.id);
+  assert.deepEqual([wake.join, wake.rejoin], [true, true]);
+});
+
+test('B-095 a Display tap in the second before the retry of a closed tab is not lost: the retry takes the stream over with it (no rejoin)', (t) => {
+  const { app, ws, shown, menu, desktopSharp } = viewedThenChanged(t);
+  const before = app.starts().length;
+  // The retry runs only on a page that is shown (the test document has no visibility by itself).
+  Object.defineProperty(document, 'visibilityState', { value: 'visible', configurable: true });
+  ws.receive({ t: 'view.stopped', streamId: 2, reason: 'tab_closed' });
+  menuRow(app, 'set-display').tap('Desktop');
+  assert.equal(app.item('tether.display.v1'), 'desktop');
+  act(() => t.mock.timers.tick(1_000));
+  assert.equal(app.starts().length, before + 1);
+  const retry = app.starts().at(-1);
+  assert.deepEqual([retry.join, retry.rejoin, retry.viewport.desktop, retry.viewport.dpr], [true, undefined, true, 1.5]);
+  // Another phone started the stream first, at Desktop/Sharp 2x: the same Display and Sharp as tapped.
+  ws.receive({ t: 'view.started', streamId: 3, tabId: 'example', viewport: desktopSharp });
+  assert.equal(shown(), null);
+  assert.deepEqual(menu(), ['Desktop', 'Sharp']);
+});
+
+test('B-095 a Sharp tap while a start is not answered yet is not lost: the stream that start joined as it is is asked to show the tap, and nothing is announced', (t) => {
+  const { app, ws, shown, menu, takes, desktopSharp, phoneFast } = viewedThenChanged(t);
+  // The phone wakes: a rejoin is on its way (the bridge has not answered).
+  app.setVisibility('hidden');
+  ws.receive({ t: 'view.stopped', streamId: 2, reason: 'client' });
+  app.setVisibility('visible');
+  const wake = app.starts().at(-1);
+  assert.deepEqual([wake.join, wake.rejoin, wake.viewport.dpr], [true, true, 1.5]);
+  menuRow(app, 'set-sharpness').tap('Fast');
+  // Sent at once as before; the bridge drops it, this phone is not viewing yet (hub.ts `!s.viewing`).
+  assert.deepEqual(takes(), [[undefined, true, 1]]);
+
+  // The rejoin is answered: the stream as it is, Desktop/Sharp.
+  ws.receive({ t: 'view.started', streamId: 2, tabId: 'example', viewport: desktopSharp });
+  assert.equal(shown(), null, 'no "Another phone changed the view" for a stream nobody changed');
+  assert.deepEqual(menu(), ['Phone', 'Fast'], 'the tap stays on screen');
+  assert.deepEqual(takes(), [[undefined, true, 1], [undefined, true, 1]], 'sent again, now that the phone views the stream');
+  // The echo of the takeover.
+  ws.receive({ t: 'view.started', streamId: 3, tabId: 'example', viewport: phoneFast });
+  assert.equal(shown(), null);
+  assert.deepEqual(menu(), ['Phone', 'Fast']);
+  assert.equal(takes().length, 2);
+  // What another phone chooses after that is announced as usual.
+  ws.receive({ t: 'view.started', streamId: 4, tabId: 'example', viewport: desktopSharp });
+  assert.equal(shown(), 'Another phone changed the view to Desktop/Sharp.');
+  assert.equal(takes().length, 2);
 });
 
 test('G-007 the outdated overlay has a Reload button that reloads the page', (t) => {
