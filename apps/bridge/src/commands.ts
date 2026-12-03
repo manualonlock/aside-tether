@@ -21,6 +21,9 @@ import {
   installLaunchdAgent,
   isLaunchdInstalled,
   LAUNCHD_LABEL,
+  launchdForeignOwner,
+  launchdPlistOwnedBy,
+  launchdPlistPath,
   restartLaunchdAgent,
   stopLaunchdAgent,
   uninstallLaunchdAgent,
@@ -93,6 +96,41 @@ function resolveCommon(deps: CommandDeps) {
 }
 
 const FOREIGN_SERVICE_NOTE = `Background service ${LAUNCHD_LABEL} belongs to another state dir; left running.`;
+
+type CommandContext = ReturnType<typeof resolveCommon>;
+
+/**
+ * The other state dir that holds the login service, or null when this one may write it (see
+ * `launchdForeignOwner`). The launchd label is one per user: while another dir holds the service,
+ * autostart is off for this one, and `setup`, `config` and `update` leave the service alone.
+ */
+function foreignServiceOwner(ctx: CommandContext): string | null {
+  if (ctx.platform !== 'darwin') return null;
+  const plist = launchdPlistPath({ homeDir: ctx.homeDir, launchAgentsDir: ctx.launchAgentsDir });
+  return launchdForeignOwner(plist, ctx.stateDir, ctx.homeDir);
+}
+
+/** Whether the login service is installed and is this state dir's own. */
+function ownsLoginService(ctx: CommandContext): boolean {
+  const plist = launchdPlistPath({ homeDir: ctx.homeDir, launchAgentsDir: ctx.launchAgentsDir });
+  return existsSync(plist) && launchdPlistOwnedBy(plist, ctx.stateDir, ctx.homeDir);
+}
+
+/** FOREIGN_SERVICE_NOTE with the state dir that holds the service, when it is known. */
+function foreignServiceNote(owner: string | null, homeDir: string): string {
+  if (owner === null) return FOREIGN_SERVICE_NOTE;
+  return `Background service ${LAUNCHD_LABEL} belongs to another state dir (${displayPath(owner, homeDir)}); left running.`;
+}
+
+/** Why an explicit `--autostart` is refused while `owner` holds the login service, and the two ways on. */
+function foreignAutostartRefusal(owner: string, ctx: CommandContext): string {
+  return (
+    `Background service ${LAUNCHD_LABEL} belongs to another state dir (${displayPath(owner, ctx.homeDir)}); nothing was changed.\n` +
+    `There is one login service per user. To change that one, run this command with TETHER_HOME="${owner}".\n` +
+    `To start ${displayPath(ctx.stateDir, ctx.homeDir)} at login instead, turn it off there first:\n` +
+    `  TETHER_HOME="${owner}" aside-tether config --no-autostart --yes`
+  );
+}
 
 /** Parses `ps -o etime=` output (`[[dd-]hh:]mm:ss`) into seconds; null when it is not in that format. */
 export function parseEtime(out: string): number | null {
@@ -292,6 +330,11 @@ export async function runSetup(cmd: SetupCommand, deps: CommandDeps = {}): Promi
 
   const version = readPackageVersion(ctx.packageRoot);
   ctx.ui.intro(`Aside Tether — setup (v${version})`);
+  const foreignOwner = foreignServiceOwner(ctx);
+  if (foreignOwner !== null && cmd.autostart === true) {
+    ctx.ui.fail(foreignAutostartRefusal(foreignOwner, ctx));
+    return 1;
+  }
   ctx.ui.step('Checking environment');
 
   const pre: PreflightResult = await runPreflight({
@@ -405,7 +448,7 @@ export async function runSetup(cmd: SetupCommand, deps: CommandDeps = {}): Promi
 
   // 3. Autostart on macOS login.
   let autostart = false;
-  if (ctx.platform === 'darwin') {
+  if (ctx.platform === 'darwin' && foreignOwner === null) {
     if (cmd.autostart !== undefined) {
       autostart = cmd.autostart;
     } else if (cmd.yes) {
@@ -484,6 +527,8 @@ export async function runSetup(cmd: SetupCommand, deps: CommandDeps = {}): Promi
     });
     if (ld.loaded) {
       ctx.ui.ok(`Registered ${displayPath(ld.plistPath, ctx.homeDir)}`);
+    } else if (ld.skipped) {
+      ctx.ui.info(foreignServiceNote(foreignServiceOwner(ctx), ctx.homeDir));
     } else if (ld.warning) {
       ctx.ui.warn(ld.warning);
     }
@@ -496,7 +541,7 @@ export async function runSetup(cmd: SetupCommand, deps: CommandDeps = {}): Promi
       uid: deps.uid,
       exec: ctx.exec,
     });
-    if (ld.skipped) ctx.ui.info(FOREIGN_SERVICE_NOTE);
+    if (ld.skipped) ctx.ui.info(foreignServiceNote(foreignOwner, ctx.homeDir));
   }
 
   const { base } = await pairingBase(host, port, ctx.env, ctx.exec);
@@ -556,11 +601,13 @@ export async function runConfig(cmd: ConfigCommand, deps: CommandDeps = {}): Pro
     asideProfile: null,
     frames: 'repl' as const,
     tailscale: false,
-    autostart: isLaunchdInstalled({ homeDir: ctx.homeDir, launchAgentsDir: ctx.launchAgentsDir }),
+    autostart: ownsLoginService(ctx),
     maxFps: 24,
     port: 8787,
     host: '127.0.0.1',
   };
+  // While another state dir holds the login service, autostart is off for this one, whatever was saved.
+  const foreignOwner = foreignServiceOwner(ctx);
 
   if (cmd.show) {
     ctx.ui.intro('Aside Tether — config');
@@ -568,9 +615,10 @@ export async function runConfig(cmd: ConfigCommand, deps: CommandDeps = {}): Pro
     ctx.ui.info(`Profile:   ${current.asideProfile ?? '(default)'}`);
     ctx.ui.info(`Frames:    ${current.frames ?? 'repl'}`);
     ctx.ui.info(`Tailscale: ${current.tailscale ? 'on' : 'off'}`);
-    ctx.ui.info(`Autostart: ${current.autostart ? 'on' : 'off'}`);
+    ctx.ui.info(`Autostart: ${current.autostart && foreignOwner === null ? 'on' : 'off'}`);
     ctx.ui.info(`Port:      ${current.port ?? 8787}`);
     ctx.ui.info(`Max FPS:   ${current.maxFps ?? 24}`);
+    if (foreignOwner !== null) ctx.ui.info(foreignServiceNote(foreignOwner, ctx.homeDir));
     ctx.ui.outro('Run `aside-tether config` to change settings.');
     return 0;
   }
@@ -584,11 +632,15 @@ export async function runConfig(cmd: ConfigCommand, deps: CommandDeps = {}): Pro
     cmd.maxFps !== undefined;
 
   ctx.ui.intro('Aside Tether — config');
+  if (foreignOwner !== null && cmd.autostart === true) {
+    ctx.ui.fail(foreignAutostartRefusal(foreignOwner, ctx));
+    return 1;
+  }
 
   let asideProfile = cmd.profile !== undefined ? cmd.profile : (current.asideProfile ?? null);
   let frames: FrameSource = cmd.frames ?? current.frames ?? 'repl';
   let tailscale = cmd.tailscale ?? current.tailscale ?? false;
-  let autostart = cmd.autostart ?? current.autostart ?? false;
+  let autostart = foreignOwner === null ? (cmd.autostart ?? current.autostart ?? false) : false;
   const port = cmd.port ?? current.port ?? 8787;
   const maxFps = cmd.maxFps ?? (cmd.frames ? (cmd.frames === 'cdp' ? 60 : 24) : (current.maxFps ?? 24));
 
@@ -628,7 +680,7 @@ export async function runConfig(cmd: ConfigCommand, deps: CommandDeps = {}): Pro
       defaultValue: tailscale || ts.running,
     });
 
-    if (ctx.platform === 'darwin') {
+    if (ctx.platform === 'darwin' && foreignOwner === null) {
       autostart = await ctx.ui.confirm({
         message: 'Start automatically on macOS login?',
         yesLabel: 'Yes (recommended)',
@@ -670,6 +722,7 @@ export async function runConfig(cmd: ConfigCommand, deps: CommandDeps = {}): Pro
         exec: ctx.exec,
       });
       if (ld.loaded) ctx.ui.ok(`Updated & restarted ${LAUNCHD_LABEL}`);
+      else if (ld.skipped) ctx.ui.info(foreignServiceNote(foreignServiceOwner(ctx), ctx.homeDir));
       else if (ld.warning) ctx.ui.warn(ld.warning);
     } else if (isLaunchdInstalled({ homeDir: ctx.homeDir, launchAgentsDir: ctx.launchAgentsDir })) {
       const ld = await uninstallLaunchdAgent({
@@ -680,7 +733,7 @@ export async function runConfig(cmd: ConfigCommand, deps: CommandDeps = {}): Pro
         uid: deps.uid,
         exec: ctx.exec,
       });
-      if (ld.skipped) ctx.ui.info(FOREIGN_SERVICE_NOTE);
+      if (ld.skipped) ctx.ui.info(foreignServiceNote(foreignOwner, ctx.homeDir));
       else ctx.ui.ok(`Stopped & removed ${LAUNCHD_LABEL}`);
     }
   }
@@ -736,12 +789,14 @@ export async function runUpdate(cmd: { yes: boolean; help: boolean }, deps: Comm
   if (isLaunchdInstalled({ homeDir: ctx.homeDir, launchAgentsDir: ctx.launchAgentsDir })) {
     const res = await restartLaunchdAgent({
       homeDir: ctx.homeDir,
+      stateDir: ctx.stateDir,
       launchAgentsDir: ctx.launchAgentsDir,
       platform: ctx.platform,
       uid: deps.uid,
       exec: ctx.exec,
     });
     if (res.restarted) ctx.ui.ok(`Restarted ${LAUNCHD_LABEL}`);
+    else if (res.skipped) ctx.ui.info(foreignServiceNote(foreignServiceOwner(ctx), ctx.homeDir));
     else if (res.warning) ctx.ui.warn(`Could not restart ${LAUNCHD_LABEL}: ${res.warning}`);
   }
 
@@ -942,6 +997,8 @@ export async function runUninstall(cmd: { yes: boolean; help: boolean }, deps: C
   // signalled service bridge again.
   const bridges = await stopBridges(ctx, deps);
   let running = 0;
+  /** PIDs that could not be verified: each may be a bridge of this state dir that still runs (as in `stop`). */
+  const unverified: string[] = [];
   for (const bridge of bridges) {
     if (bridge.state === 'survived' || bridge.state === 'signal-failed') {
       running++;
@@ -952,14 +1009,23 @@ export async function runUninstall(cmd: { yes: boolean; help: boolean }, deps: C
           `Run \`aside-tether uninstall\` again, or force it with: kill -9 ${bridge.pid}`,
       );
     } else if (bridge.state === 'unverified') {
+      unverified.push(unverifiedLabel(bridge));
       ctx.ui.warn(
         `Could not verify that ${unverifiedLabel(bridge)} is the bridge; not signalling it.\n` +
-          `If it is the bridge, stop it with: kill ${bridge.pid}`,
+          `If it is the bridge, stop it with: kill ${bridge.pid}\n` +
+          `If it is not, delete the stale PID file: ${bridge.pidFile}\n` +
+          'Then run `aside-tether uninstall` again.',
       );
     }
   }
-  if (running > 0) {
-    ctx.ui.outro(`Uninstall not finished: ${running === 1 ? 'the bridge is' : `${running} bridges are`} still running. ${displayPath(ctx.stateDir, ctx.homeDir)} was kept.`);
+  if (running > 0 || unverified.length > 0) {
+    // The state dir holds the PID files `stop` and the next `uninstall` find these bridges by: keep it.
+    const why: string[] = [];
+    if (running > 0) why.push(`${running === 1 ? 'the bridge is' : `${running} bridges are`} still running`);
+    if (unverified.length > 0) {
+      why.push(`${unverified.join(', ')} may still be ${unverified.length === 1 ? 'a running bridge' : 'running bridges'}`);
+    }
+    ctx.ui.outro(`Uninstall not finished: ${why.join('; ')}. ${displayPath(ctx.stateDir, ctx.homeDir)} was kept.`);
     return 1;
   }
 

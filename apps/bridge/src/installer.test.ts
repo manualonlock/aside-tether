@@ -23,6 +23,7 @@ import {
   isLaunchdInstalled,
   LAUNCHD_LABEL,
   launchdPlistPath,
+  restartLaunchdAgent,
   uninstallLaunchdAgent,
 } from './launchd.ts';
 import type { ExecFn } from './pairing.ts';
@@ -1969,6 +1970,8 @@ test('stop with a scratch state dir leaves the main launchd service alone; its o
   assert.equal(code, 0);
 
   // The reverse: plist carries TETHER_HOME=<scratch>, stop from the default state dir must not touch it either.
+  // (The main dir gives the service up first: a dir never rewrites the plist of another live dir.)
+  rmSync(plist);
   await installPlistFor(env, scratch, exec);
   state.loaded = true;
   launchctlCalls.length = 0;
@@ -2130,11 +2133,49 @@ test('uninstall reports a bridge that survives SIGTERM: exit 1, no "uninstalled"
   assert.equal(code, 1);
 });
 
-test('uninstall does not signal a PID it cannot verify: it names the PID and finishes (G-018)', async (t) => {
+test('uninstall does not signal a PID it cannot verify and does not finish over it: exit 1, state dir kept, PID and port named (G-018, B-093)', async (t) => {
   const env = makeTempEnv(t);
-  writePidFile(424242, { stateDir: env.stateDir });
+  const file = writePidFile(424242, { stateDir: env.stateDir }, 47131);
+  const { token } = resolveOrCreateToken(undefined, { stateDir: env.stateDir });
   const { exec } = makeLifecycleExec(() => { throw new Error('ps: command not found'); });
   const kill = makeKillPid();
+  const ui = mockIO();
+  const deps = { ...env, packageRoot: join(env.root, 'pkg'), platform: 'darwin' as const, uid: 501, exec, killPid: kill.killPid, stopWaitMs: 200 };
+
+  const code = await runUninstall({ yes: true, help: false }, { ...deps, io: ui.io });
+
+  // No foreign PID is ever signalled.
+  assert.deepEqual(kill.terms(), []);
+  assert.ok(ui.text().includes('PID 424242 (port 47131)'), ui.text());
+  assert.ok(ui.text().includes('kill 424242'), ui.text());
+  // The way out when that PID is not the bridge: the PID file, by its full path.
+  assert.ok(ui.text().includes(file), ui.text());
+  assert.match(ui.text(), /Uninstall not finished: PID 424242 \(port 47131\) may still be a running bridge/);
+  assert.doesNotMatch(ui.text(), /Aside Tether uninstalled/);
+  // `stop` and a second `uninstall` can still find the bridge; its token is still the one on disk.
+  assert.equal(existsSync(file), true);
+  assert.equal(resolveOrCreateToken(undefined, { stateDir: env.stateDir }).token, token);
+  assert.equal(code, 1);
+
+  // The user says it is not the bridge (deletes the PID file): the next uninstall finishes.
+  rmSync(file);
+  const again = mockIO();
+  assert.equal(await runUninstall({ yes: true, help: false }, { ...deps, io: again.io }), 0);
+  assert.deepEqual(kill.terms(), []);
+  assert.match(again.text(), /Aside Tether uninstalled/);
+  assert.equal(existsSync(env.stateDir), false);
+});
+
+test('uninstall with a bridge it stopped and a PID it cannot verify: the bridge is stopped, exit 1, state dir kept (B-093)', async (t) => {
+  const env = makeTempEnv(t);
+  writePidFile(111, { stateDir: env.stateDir }, 47131);
+  const unknown = writePidFile(222, { stateDir: env.stateDir }, 47132);
+  // `ps` answers for the bridge (111) and fails for 222.
+  const { exec } = makeLifecycleExec((pid) => {
+    if (pid === 222) throw new Error('ps: timed out');
+    return '01:00\n';
+  });
+  const kill = makeBridgesKill([111, 222]);
   const ui = mockIO();
 
   const code = await runUninstall(
@@ -2142,12 +2183,11 @@ test('uninstall does not signal a PID it cannot verify: it names the PID and fin
     { ...env, packageRoot: join(env.root, 'pkg'), platform: 'darwin', uid: 501, io: ui.io, exec, killPid: kill.killPid, stopWaitMs: 200 },
   );
 
-  assert.deepEqual(kill.terms(), []);
-  assert.ok(ui.text().includes('kill 424242'), ui.text());
-  assert.doesNotMatch(ui.text(), /stale PID file/);
-  assert.match(ui.text(), /Aside Tether uninstalled/);
-  assert.equal(existsSync(env.stateDir), false);
-  assert.equal(code, 0);
+  assert.deepEqual(kill.terms(), [111], ui.text());
+  assert.ok(ui.text().includes('PID 222 (port 47132)'), ui.text());
+  assert.doesNotMatch(ui.text(), /Aside Tether uninstalled/);
+  assert.equal(existsSync(unknown), true);
+  assert.equal(code, 1);
 });
 
 test('config --no-autostart under a scratch state dir keeps the main launchd plist and service', async (t) => {
@@ -2211,4 +2251,355 @@ test('setup with autostart off under a scratch state dir keeps the main launchd 
   assert.deepEqual(lifecycle.launchctlCalls, []);
   assert.equal(existsSync(plist), true);
   assert.match(ui.text(), /belongs to another state dir/);
+});
+
+// ---------------------------------------------------------------------------
+// The login service has one label per user: only the state dir that owns its plist writes or restarts it
+// (B-090). All launchctl is the recording exec double; plists live in the test's temp LaunchAgents dir.
+// ---------------------------------------------------------------------------
+
+/** The main state dir owns the login service (plist without TETHER_HOME); `scratch` is a second, existing state dir. */
+async function makeForeignService(t: TestContext) {
+  const env = makeTempEnv(t);
+  const scratch = join(env.root, 'scratch');
+  mkdirSync(scratch, { recursive: true });
+  const lifecycle = makeLifecycleExec();
+  const plist = await installPlistFor(env, env.stateDir, lifecycle.exec);
+  lifecycle.state.loaded = true;
+  lifecycle.launchctlCalls.length = 0;
+  const before = readFileSync(plist, 'utf8');
+  /** The service is exactly as the owner left it: same plist bytes, no launchctl call, still loaded. */
+  const assertUntouched = (text: string) => {
+    assert.equal(readFileSync(plist, 'utf8'), before, text);
+    assert.deepEqual(lifecycle.launchctlCalls, [], text);
+    assert.equal(lifecycle.state.loaded, true, text);
+  };
+  return { env, scratch, plist, before, assertUntouched, ...lifecycle };
+}
+
+/** Deps of a `setup` run on a fake package: one Aside profile, launchctl goes to `launchctl`. */
+function setupDeps(env: ReturnType<typeof makeTempEnv>, launchctl: ExecFn, io: PromptIO): CommandDeps {
+  const pkg = join(env.root, 'repo');
+  createFakePackage(pkg);
+  const exec: ExecFn = async (file, args, opts) => {
+    if (file === 'aside') return { stdout: JSON.stringify({ profiles: [{ profileId: 'p1', label: 'A', connected: true }] }), stderr: '' };
+    if (file === 'launchctl') return launchctl(file, args, opts);
+    throw new Error('not available');
+  };
+  return {
+    ...env,
+    packageRoot: pkg,
+    env: { PATH: `${env.localBinDir}:/usr/bin` },
+    nodePath: '/opt/homebrew/bin/node',
+    platform: 'darwin',
+    uid: 501,
+    io,
+    exec,
+    preflight: { nodeVersion: '24.10.1', exec, ffmpegHasH264: () => true, hasBrew: async () => false },
+    waitForBridge: async () => false,
+    renderQr: async () => '[QR]',
+  };
+}
+
+test('config from a second state dir never takes over the login service of another dir (B-090)', async (t) => {
+  const { env, scratch, assertUntouched, exec } = await makeForeignService(t);
+  const deps = { ...env, stateDir: scratch, packageRoot: join(env.root, 'pkg'), platform: 'darwin' as const, uid: 501, exec };
+
+  // No config.json in the second dir: "a plist exists" is not "autostart is on here".
+  const show = mockIO();
+  assert.equal(await runConfig({ command: 'config', show: true, yes: false, help: false }, { ...deps, io: show.io }), 0);
+  assert.match(show.text(), /Autostart:\s+off/);
+  assert.match(show.text(), /belongs to another state dir \(~\/\.aside-tether\)/);
+
+  // An unrelated flag: the port is saved, the service of the other dir is left alone, one line says whose it is.
+  const ui = mockIO();
+  const code = await runConfig({ command: 'config', show: false, yes: true, port: 47131, help: false }, { ...deps, io: ui.io });
+  assert.equal(code, 0, ui.text());
+  assertUntouched(ui.text());
+  assert.match(ui.text(), /belongs to another state dir \(~\/\.aside-tether\)/);
+  assert.doesNotMatch(ui.text(), /Updated & restarted/);
+  assert.equal(readSavedConfig({ stateDir: scratch })?.port, 47131);
+  assert.equal(readSavedConfig({ stateDir: scratch })?.autostart, false);
+
+  // A saved `autostart: true` the dir no longer holds (the service moved to the other dir) is no claim either.
+  writeSavedConfig({ version: 1, asideProfile: null, frames: 'repl', tailscale: false, autostart: true, port: 47131 }, { stateDir: scratch });
+  const saved = mockIO();
+  assert.equal(await runConfig({ command: 'config', show: true, yes: false, help: false }, { ...deps, io: saved.io }), 0);
+  assert.match(saved.text(), /Autostart:\s+off/);
+  const again = mockIO();
+  assert.equal(await runConfig({ command: 'config', show: false, yes: true, port: 47132, help: false }, { ...deps, io: again.io }), 0);
+  assertUntouched(again.text());
+  assert.equal(readSavedConfig({ stateDir: scratch })?.port, 47132);
+  assert.equal(readSavedConfig({ stateDir: scratch })?.autostart, false);
+});
+
+test('config --autostart from a second state dir is refused before anything is written and says how to move the service (B-090)', async (t) => {
+  const { env, scratch, assertUntouched, exec } = await makeForeignService(t);
+  const ui = mockIO();
+
+  const code = await runConfig(
+    { command: 'config', show: false, yes: true, autostart: true, port: 47131, help: false },
+    { ...env, stateDir: scratch, packageRoot: join(env.root, 'pkg'), platform: 'darwin', uid: 501, io: ui.io, exec },
+  );
+
+  assert.equal(code, 1, ui.text());
+  assertUntouched(ui.text());
+  assert.equal(existsSync(configFilePath({ stateDir: scratch })), false, 'nothing saved');
+  assert.match(ui.text(), /belongs to another state dir/);
+  // The owning dir by its full path, in a command that can be pasted.
+  assert.ok(ui.text().includes(`TETHER_HOME="${env.stateDir}" aside-tether config --no-autostart --yes`), ui.text());
+  assert.doesNotMatch(ui.text(), /Saved config|Configuration updated/);
+});
+
+test('interactive config from a second state dir does not offer autostart (B-090)', async (t) => {
+  const { env, scratch, assertUntouched, exec: launchctl } = await makeForeignService(t);
+  const exec: ExecFn = async (file, args, opts) => {
+    if (file === 'launchctl') return launchctl(file, args, opts);
+    throw new Error('not available');
+  };
+  const ui = mockIO();
+
+  const code = await runConfig(
+    { command: 'config', show: false, yes: false, help: false },
+    { ...env, stateDir: scratch, packageRoot: join(env.root, 'pkg'), env: {}, platform: 'darwin', uid: 501, io: ui.io, exec },
+  );
+
+  assert.equal(code, 0, ui.text());
+  assert.ok(ui.prompts.length > 0, 'the other questions are still asked');
+  assert.deepEqual(ui.prompts.filter((p) => /macOS login/.test(p)), []);
+  assertUntouched(ui.text());
+  assert.match(ui.text(), /belongs to another state dir \(~\/\.aside-tether\)/);
+  assert.equal(readSavedConfig({ stateDir: scratch })?.autostart, false);
+});
+
+test('setup from a second state dir installs without touching the login service of another dir (B-090)', async (t) => {
+  const { env, scratch, assertUntouched, exec: launchctl } = await makeForeignService(t);
+
+  // --yes: the default "autostart on" does not apply to a service another dir holds.
+  const ui = mockIO();
+  const code = await runSetup({ command: 'setup', yes: true, tailscale: false, help: false }, { ...setupDeps(env, launchctl, ui.io), stateDir: scratch });
+  assert.equal(code, 0, ui.text());
+  assertUntouched(ui.text());
+  assert.match(ui.text(), /belongs to another state dir \(~\/\.aside-tether\)/);
+  assert.doesNotMatch(ui.text(), /Registered/);
+  assert.match(ui.text(), /Manual start selected/);
+  assert.equal(readSavedConfig({ stateDir: scratch })?.autostart, false);
+
+  // Interactive: the autostart question is not asked.
+  const asked = mockIO();
+  assert.equal(await runSetup({ command: 'setup', yes: false, tailscale: false, help: false }, { ...setupDeps(env, launchctl, asked.io), stateDir: scratch }), 0, asked.text());
+  assert.deepEqual(asked.prompts.filter((p) => /macOS login/.test(p)), []);
+  assertUntouched(asked.text());
+  assert.equal(readSavedConfig({ stateDir: scratch })?.autostart, false);
+});
+
+test('setup --autostart from a second state dir is refused before anything is installed or written (B-090)', async (t) => {
+  const { env, scratch, assertUntouched, exec: launchctl } = await makeForeignService(t);
+  const ui = mockIO();
+  let installs = 0;
+
+  const code = await runSetup(
+    { command: 'setup', yes: true, autostart: true, tailscale: false, help: false },
+    {
+      ...setupDeps(env, launchctl, ui.io),
+      stateDir: scratch,
+      installApp: async () => {
+        installs++;
+        throw new Error('installApp must not run');
+      },
+    },
+  );
+
+  assert.equal(code, 1, ui.text());
+  assert.equal(installs, 0);
+  assertUntouched(ui.text());
+  assert.equal(existsSync(configFilePath({ stateDir: scratch })), false, 'no config saved');
+  assert.equal(existsSync(tokenFilePath({ stateDir: scratch })), false, 'no token written');
+  assert.ok(ui.text().includes(`TETHER_HOME="${env.stateDir}" aside-tether config --no-autostart --yes`), ui.text());
+  assert.doesNotMatch(ui.text(), /Ready!/);
+});
+
+test('update from a second state dir does not restart the login service of another dir (B-090)', async (t) => {
+  const { env, scratch, assertUntouched, exec } = await makeForeignService(t);
+  const appDir = join(scratch, 'app');
+  createFakePackage(appDir);
+  const ui = mockIO();
+  const updateCmds: string[][] = [];
+
+  const code = await runUpdate(
+    { yes: true, help: false },
+    {
+      ...env,
+      stateDir: scratch,
+      packageRoot: appDir,
+      platform: 'darwin',
+      uid: 501,
+      io: ui.io,
+      exec,
+      runUpdateCmd: async (cmd, args) => {
+        updateCmds.push([cmd, ...args]);
+      },
+    },
+  );
+
+  assert.equal(code, 0, ui.text());
+  assert.equal(updateCmds.length, 1, 'the package of this state dir is still updated');
+  assertUntouched(ui.text());
+  assert.match(ui.text(), /belongs to another state dir \(~\/\.aside-tether\)/);
+  assert.doesNotMatch(ui.text(), /Restarted/);
+  assert.match(ui.text(), /Update complete/);
+});
+
+test('the state dir that owns the login service still rewrites and restarts it: default dir and TETHER_HOME dir (B-090 control)', async (t) => {
+  // Default state dir, plist without TETHER_HOME, no config.json: autostart shows on and stays on.
+  const main = await makeForeignService(t);
+  const mainDeps = { ...main.env, packageRoot: join(main.env.root, 'pkg'), platform: 'darwin' as const, uid: 501, exec: main.exec };
+  const show = mockIO();
+  assert.equal(await runConfig({ command: 'config', show: true, yes: false, help: false }, { ...mainDeps, io: show.io }), 0);
+  assert.match(show.text(), /Autostart:\s+on/);
+  assert.doesNotMatch(show.text(), /belongs to another state dir/);
+  const ui = mockIO();
+  assert.equal(await runConfig({ command: 'config', show: false, yes: true, port: 47131, help: false }, { ...mainDeps, io: ui.io }), 0);
+  assert.deepEqual(main.launchctlCalls, [
+    ['bootout', `gui/501/${LAUNCHD_LABEL}`],
+    ['bootstrap', 'gui/501', main.plist],
+  ]);
+  assert.match(ui.text(), /Updated & restarted/);
+  assert.doesNotMatch(ui.text(), /belongs to another state dir/);
+  assert.equal(readSavedConfig({ stateDir: main.env.stateDir })?.autostart, true);
+  assert.doesNotMatch(readFileSync(main.plist, 'utf8'), /TETHER_HOME/);
+
+  // No plist at all: a TETHER_HOME dir registers the service, then owns it for config and update.
+  const env = makeTempEnv(t);
+  const scratch = join(env.root, 'scratch');
+  const appDir = join(scratch, 'app');
+  createFakePackage(appDir);
+  const { exec, launchctlCalls } = makeLifecycleExec();
+  const deps = { ...env, stateDir: scratch, packageRoot: appDir, platform: 'darwin' as const, uid: 501, exec };
+  const plist = launchdPlistPath({ launchAgentsDir: env.launchAgentsDir });
+  const first = mockIO();
+  assert.equal(await runConfig({ command: 'config', show: false, yes: true, autostart: true, help: false }, { ...deps, io: first.io }), 0, first.text());
+  assert.ok(readFileSync(plist, 'utf8').includes(`<key>TETHER_HOME</key>\n    <string>${scratch}</string>`));
+  assert.deepEqual(launchctlCalls.map((c) => c[0]), ['bootout', 'bootstrap']);
+
+  launchctlCalls.length = 0;
+  const second = mockIO();
+  assert.equal(await runConfig({ command: 'config', show: false, yes: true, port: 47132, help: false }, { ...deps, io: second.io }), 0, second.text());
+  assert.deepEqual(launchctlCalls.map((c) => c[0]), ['bootout', 'bootstrap']);
+  assert.match(second.text(), /Updated & restarted/);
+  assert.equal(readSavedConfig({ stateDir: scratch })?.autostart, true);
+
+  launchctlCalls.length = 0;
+  const upd = mockIO();
+  assert.equal(await runUpdate({ yes: true, help: false }, { ...deps, io: upd.io, runUpdateCmd: async () => {} }), 0, upd.text());
+  assert.deepEqual(launchctlCalls, [['kickstart', '-k', `gui/501/${LAUNCHD_LABEL}`]]);
+  assert.match(upd.text(), /Restarted/);
+});
+
+test('a login service whose state dir no longer exists can be taken over, never restarted as it is (B-090)', async (t) => {
+  const env = makeTempEnv(t);
+  const gone = join(env.root, 'gone');
+  const scratch = join(env.root, 'scratch');
+  const appDir = join(scratch, 'app');
+  createFakePackage(appDir);
+  const { exec, launchctlCalls, state } = makeLifecycleExec();
+  const plist = await installPlistFor(env, gone, exec);
+  rmSync(gone, { recursive: true, force: true });
+  state.loaded = true;
+  launchctlCalls.length = 0;
+  const orphan = readFileSync(plist, 'utf8');
+  const deps = { ...env, stateDir: scratch, packageRoot: appDir, platform: 'darwin' as const, uid: 501, exec };
+
+  // Nothing but an explicit ask or a setup takes it over: `update` and a plain `config` leave it.
+  const upd = mockIO();
+  assert.equal(await runUpdate({ yes: true, help: false }, { ...deps, io: upd.io, runUpdateCmd: async () => {} }), 0, upd.text());
+  const plain = mockIO();
+  assert.equal(await runConfig({ command: 'config', show: false, yes: true, port: 47131, help: false }, { ...deps, io: plain.io }), 0, plain.text());
+  assert.deepEqual(launchctlCalls, []);
+  assert.equal(readFileSync(plist, 'utf8'), orphan);
+  assert.equal(readSavedConfig({ stateDir: scratch })?.autostart, false);
+
+  const ui = mockIO();
+  assert.equal(await runConfig({ command: 'config', show: false, yes: true, autostart: true, help: false }, { ...deps, io: ui.io }), 0, ui.text());
+  assert.deepEqual(launchctlCalls.map((c) => c[0]), ['bootout', 'bootstrap']);
+  assert.ok(readFileSync(plist, 'utf8').includes(`<string>${scratch}</string>`));
+  assert.equal(readFileSync(plist, 'utf8').includes(gone), false);
+  assert.match(ui.text(), /Updated & restarted/);
+  assert.equal(readSavedConfig({ stateDir: scratch })?.autostart, true);
+});
+
+test('setup --yes takes over a login service whose state dir no longer exists (B-090)', async (t) => {
+  const env = makeTempEnv(t);
+  const gone = join(env.root, 'gone');
+  const lifecycle = makeLifecycleExec();
+  const plist = await installPlistFor(env, gone, lifecycle.exec);
+  rmSync(gone, { recursive: true, force: true });
+  lifecycle.launchctlCalls.length = 0;
+  const ui = mockIO();
+
+  const code = await runSetup({ command: 'setup', yes: true, tailscale: false, help: false }, setupDeps(env, lifecycle.exec, ui.io));
+
+  assert.equal(code, 0, ui.text());
+  assert.deepEqual(lifecycle.launchctlCalls.map((c) => c[0]), ['bootout', 'bootstrap']);
+  assert.doesNotMatch(readFileSync(plist, 'utf8'), /TETHER_HOME/);
+  assert.match(ui.text(), /Registered/);
+  assert.equal(readSavedConfig({ stateDir: env.stateDir })?.autostart, true);
+});
+
+test('launchd: install and restart leave the plist of another live state dir alone (B-090)', async (t) => {
+  const { env, scratch, plist, before, launchctlCalls, exec } = await makeForeignService(t);
+  const common = { homeDir: env.homeDir, launchAgentsDir: env.launchAgentsDir, platform: 'darwin' as const, uid: 501, exec };
+  const plistFor = (stateDir: string | undefined) => ({
+    nodePath: '/opt/homebrew/bin/node',
+    entryScript: join(scratch, 'app', 'bin', 'aside-tether.mjs'),
+    workingDirectory: join(scratch, 'app'),
+    stdoutPath: join(scratch, 'logs', 'bridge.log'),
+    stderrPath: join(scratch, 'logs', 'bridge.err.log'),
+    stateDir,
+    ...common,
+  });
+
+  const res = await installLaunchdAgent(plistFor(scratch));
+  assert.equal(res.loaded, false);
+  assert.equal(res.skipped, true);
+  assert.equal(res.warning, undefined);
+  assert.equal(readFileSync(plist, 'utf8'), before);
+  assert.equal(existsSync(join(scratch, 'logs')), false, 'nothing created');
+  assert.deepEqual(launchctlCalls, []);
+
+  const restart = await restartLaunchdAgent({ ...common, stateDir: scratch });
+  assert.equal(restart.restarted, false);
+  assert.equal(restart.skipped, true);
+  assert.deepEqual(launchctlCalls, []);
+
+  // The owner, and a caller that names no state dir (as before), restart it.
+  assert.equal((await restartLaunchdAgent({ ...common, stateDir: env.stateDir })).restarted, true);
+  assert.equal((await restartLaunchdAgent(common)).restarted, true);
+  assert.deepEqual(launchctlCalls, [
+    ['kickstart', '-k', `gui/501/${LAUNCHD_LABEL}`],
+    ['kickstart', '-k', `gui/501/${LAUNCHD_LABEL}`],
+  ]);
+
+  // The reverse: the plist names a TETHER_HOME dir (with characters XML escapes); the default dir, named or not, does not rewrite it.
+  rmSync(plist);
+  const odd = join(env.root, "o'dd & <dir>");
+  mkdirSync(odd, { recursive: true });
+  await installPlistFor(env, odd, exec);
+  const oddPlist = readFileSync(plist, 'utf8');
+  launchctlCalls.length = 0;
+  assert.equal((await installLaunchdAgent(plistFor(env.stateDir))).skipped, true);
+  assert.equal((await installLaunchdAgent(plistFor(undefined))).skipped, true);
+  assert.equal(readFileSync(plist, 'utf8'), oddPlist);
+  assert.deepEqual(launchctlCalls, []);
+  // Its own dir still rewrites it.
+  assert.equal((await installLaunchdAgent({ ...plistFor(odd), stdoutPath: join(odd, 'logs', 'bridge.log'), stderrPath: join(odd, 'logs', 'bridge.err.log') })).loaded, true);
+
+  // Once that dir is gone the plist is nobody's: another dir may write it.
+  rmSync(odd, { recursive: true, force: true });
+  launchctlCalls.length = 0;
+  const taken = await installLaunchdAgent(plistFor(scratch));
+  assert.equal(taken.loaded, true);
+  assert.notEqual(taken.skipped, true);
+  assert.ok(readFileSync(plist, 'utf8').includes(`<string>${scratch}</string>`));
+  assert.deepEqual(launchctlCalls.map((c) => c[0]), ['bootout', 'bootstrap']);
 });
