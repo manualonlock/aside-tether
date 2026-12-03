@@ -374,9 +374,12 @@ export class Hub {
       const joinable = (): boolean => !!p.join && this.streamTabId !== null && !!this.viewport && [...this.sessions].some((x) => x !== s && x.viewing);
       // The latest phone decides the viewport (size, Display, Sharp): a joiner whose viewport differs
       // from the stream's resizes the stream, on the same tab and without attaching again.
+      // A page that viewed before and starts again by itself (`rejoin`: reconnect, wake, retry) is
+      // not the latest phone: nobody chose anything, so it joins the stream as it is (B-095).
+      const asIs = waited || p.rejoin === true;
       let resized = false;
-      let latest = !waited;
-      if (joinable() && !waited && !sameViewport(viewport, this.viewport)) {
+      let latest = !asIs;
+      if (joinable() && !asIs && !sameViewport(viewport, this.viewport)) {
         const before = { viewport: this.viewport, owner: this.viewportOwner };
         this.viewport = viewport;
         this.viewportOwner = s;

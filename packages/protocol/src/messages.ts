@@ -421,6 +421,10 @@ export interface RequestMap {
    * joins it (its tab stays, nothing is attached again) and the reply has `joined: true` and that
    * stream's tab. The joiner is the latest phone: it owns the viewport, and when its viewport (size,
    * dpr, desktop) differs from the stream's, the stream restarts at it for every viewer.
+   * `rejoin` (with `join`): this page viewed a stream before (reconnect, wake, retry), so the start
+   * is no choice of anybody: it joins the stream as it is. The stream keeps its viewport and its
+   * owner, and no other viewer is told. Missing (a page that just loaded, a PWA from before
+   * `rejoin`): the joiner is the latest phone, as above. Without a stream to join it is ignored.
    * `codec`: what this socket receives (missing: the socket's current codec, `jpeg` on a new socket).
    * `h264` on a bridge that cannot encode it falls back to `jpeg`; the reply's `codec` (present
    * when the request had one) says which is used.
@@ -429,7 +433,7 @@ export interface RequestMap {
    * when the request had one) says which is used.
    */
   'view.start': [
-    { tabId?: string; viewport: Viewport; quality?: number; maxFps?: number; join?: boolean; codec?: VideoCodec; mode?: ViewMode },
+    { tabId?: string; viewport: Viewport; quality?: number; maxFps?: number; join?: boolean; rejoin?: boolean; codec?: VideoCodec; mode?: ViewMode },
     { streamId: number; tabId: string; fellBack?: boolean; joined?: boolean; codec?: VideoCodec; mode?: ViewMode },
   ];
   /**

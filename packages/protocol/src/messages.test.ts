@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import type { ClientEvent } from './messages.ts';
+import type { ClientEvent, RequestParams } from './messages.ts';
 
 test('G-020 view.resize round-trips with `take` (a Display/Sharp tap), with `take: false` (layout) and without it (older client)', () => {
   const viewport = { width: 390, height: 700, dpr: 1.3, mobile: false, desktop: true };
@@ -11,4 +11,15 @@ test('G-020 view.resize round-trips with `take` (a Display/Sharp tap), with `tak
   ];
   for (const e of events) assert.deepEqual(JSON.parse(JSON.stringify(e)), e);
   assert.equal('take' in JSON.parse(JSON.stringify(events[2])), false, 'the field is optional: an older client sends none');
+});
+
+test('B-095 view.start round-trips with `rejoin` (an automatic start of a page that viewed before) and without it (a first join, an older client)', () => {
+  const viewport = { width: 390, height: 700, dpr: 2, mobile: true };
+  const starts: RequestParams<'view.start'>[] = [
+    { tabId: 'A', viewport, join: true, rejoin: true },
+    { tabId: 'A', viewport, join: true },
+    { tabId: 'A', viewport },
+  ];
+  for (const p of starts) assert.deepEqual(JSON.parse(JSON.stringify(p)), p);
+  assert.equal('rejoin' in JSON.parse(JSON.stringify(starts[1])), false, 'the field is optional: an older client sends none');
 });

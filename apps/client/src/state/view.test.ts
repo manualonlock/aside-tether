@@ -367,6 +367,23 @@ test('B-031 automatic starts (reconnect, wake, driver ready, retry) ask to join;
   ]);
 });
 
+test('B-095 an automatic start of a page that viewed before is marked `rejoin`; its first one and user choices are not', async () => {
+  const params: unknown[] = [];
+  const ask = ((_t: string, p: unknown) => {
+    params.push(p);
+    return Promise.resolve({ streamId: 1, tabId: 'A' });
+  }) as Ask;
+  const gen = () => 0;
+  await startFor(ask, gen, 0, 'A', () => viewport, 'auto', undefined, undefined, true);
+  await startFor(ask, gen, 0, 'A', () => viewport, 'auto', undefined, undefined, false);
+  await startFor(ask, gen, 0, 'B', () => viewport, 'explicit', undefined, undefined, true);
+  assert.deepEqual(params, [
+    { tabId: 'A', viewport, join: true, rejoin: true },
+    { tabId: 'A', viewport, join: true },
+    { tabId: 'B', viewport },
+  ]);
+});
+
 test('B-031 a woken tab can get a new id without a notice about another device', async () => {
   const { ask, release } = heldRequests();
   const start = startFor(ask, () => 0, 0, 'A', () => viewport, 'auto');

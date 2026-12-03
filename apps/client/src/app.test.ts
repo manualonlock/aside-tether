@@ -616,6 +616,107 @@ test("G-020 another phone's Display/Sharp is announced once and never stored; th
   assert.deepEqual([retry.join, retry.viewport.desktop, retry.viewport.mobile], [true, undefined, true]);
 });
 
+/** Opens the Menu and returns one of its rows of choices (`set-display`, `set-sharpness`). */
+function menuRow(app: ReturnType<typeof mountApp>, id: string) {
+  if (!app.root.querySelector('.sheet.settings')) act(() => (app.root.querySelector('button[aria-label="Menu"]') as unknown as { click(): void }).click());
+  const options = () => [...app.root.querySelector(`.sheet.settings #${id}`)!.parentElement!.querySelectorAll('[role="radio"]')];
+  return {
+    active: () => options().filter((b) => b.getAttribute('aria-checked') === 'true').map((b) => b.textContent?.trim().split(' ')[0]),
+    tap: (label: string) => act(() => (options().find((b) => b.textContent?.trim().startsWith(label)) as unknown as { click(): void }).click()),
+  };
+}
+
+test('B-095 the first start of a page joins as the latest phone; once it viewed, its automatic starts (wake, reconnect) are marked rejoin and announce nothing', (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout', 'setInterval'] });
+  const app = mountApp(t, '', 'A', { 'tether.display.v1': 'desktop' });
+  const ws = app.sockets[0]!;
+  ws.accept();
+  const shown = () => app.root.querySelector('.toast')?.textContent ?? null;
+  const size = { width: 390, height: 700 };
+  const desktop = { ...size, dpr: 2, mobile: false, desktop: true };
+  const phoneFast = { ...size, dpr: 1.3, mobile: true };
+
+  // A page that just loaded: an automatic start without `rejoin` (the latest phone takes over).
+  const first = app.starts().at(-1);
+  assert.deepEqual([first.join, first.rejoin, first.viewport.desktop], [true, undefined, true]);
+  ws.receive({ t: 'view.started', streamId: 1, tabId: 'example', viewport: desktop });
+  assert.equal(shown(), null);
+  // Another phone taps Phone and Fast.
+  ws.receive({ t: 'view.started', streamId: 2, tabId: 'example', viewport: phoneFast });
+  assert.equal(shown(), 'Another phone changed the view to Phone/Fast.');
+  act(() => t.mock.timers.tick(5_100));
+  assert.equal(shown(), null);
+
+  // This phone goes to the background and comes back: its start is a rejoin (it still reports its saved choice).
+  app.setVisibility('hidden');
+  ws.receive({ t: 'view.stopped', streamId: 2, reason: 'client' });
+  app.setVisibility('visible');
+  const wake = app.starts().at(-1);
+  assert.notEqual(wake.id, first.id);
+  assert.deepEqual([wake.join, wake.rejoin, wake.viewport.desktop], [true, true, true]);
+  // The bridge joins it to the stream as it is: shown again, and not announced a second time.
+  ws.receive({ t: 'view.started', streamId: 2, tabId: 'example', viewport: phoneFast });
+  assert.equal(shown(), null);
+  assert.deepEqual(menuRow(app, 'set-display').active(), ['Phone']);
+  assert.deepEqual(menuRow(app, 'set-sharpness').active(), ['Fast']);
+
+  // Its socket drops and reconnects: a rejoin again.
+  ws.drop(1006);
+  t.mock.timers.tick(1_000);
+  assert.equal(app.sockets.length, 2);
+  app.sockets[1]!.accept();
+  const back = app.starts().at(-1);
+  assert.notEqual(back.id, wake.id);
+  assert.deepEqual([back.join, back.rejoin, back.viewport.desktop], [true, true, true]);
+  app.sockets[1]!.receive({ t: 'view.started', streamId: 2, tabId: 'example', viewport: phoneFast });
+  assert.equal(shown(), null);
+  assert.deepEqual([app.item('tether.display.v1'), app.item('tether.sharpness.v1')], ['desktop', null], 'its saved choice is untouched');
+});
+
+test('B-098 a 1x screen asks for Sharp at the 2x of every other phone', (t) => {
+  // The test window has no devicePixelRatio: a 1x screen.
+  const app = mountApp(t, '', 'A');
+  app.sockets[0]!.accept();
+  assert.equal(app.starts().at(-1).viewport.dpr, 2);
+});
+
+test('B-098 a 1x screen still asks for Fast at its own 1x', (t) => {
+  const app = mountApp(t, '', 'A', { 'tether.sharpness.v1': 'fast' });
+  app.sockets[0]!.accept();
+  assert.equal(app.starts().at(-1).viewport.dpr, 1);
+});
+
+test("G-026 a tap on the Display or Sharp shown because another phone chose it makes it this phone's own: saved, and sent once with take", (t) => {
+  const app = mountApp(t, '', 'A');
+  const ws = app.sockets[0]!;
+  ws.accept();
+  const size = { width: 390, height: 700 };
+  const resizes = () => ws.sent.map((data) => JSON.parse(data)).filter((m) => m.t === 'view.resize' && m.take !== false);
+  ws.receive({ t: 'view.started', streamId: 1, tabId: 'example', viewport: { ...size, dpr: 2, mobile: true } });
+  // Another phone chose Desktop/Fast: this phone shows it, its saved choice is still Phone/Sharp.
+  ws.receive({ t: 'view.started', streamId: 2, tabId: 'example', viewport: { ...size, dpr: 1.3, mobile: false, desktop: true } });
+  const display = menuRow(app, 'set-display');
+  const sharpness = menuRow(app, 'set-sharpness');
+  assert.deepEqual([display.active(), sharpness.active()], [['Desktop'], ['Fast']]);
+  assert.deepEqual([app.item('tether.display.v1'), app.item('tether.sharpness.v1')], [null, null]);
+
+  display.tap('Desktop');
+  assert.equal(app.item('tether.display.v1'), 'desktop', 'the value shown is now its own choice');
+  assert.equal(app.item('tether.sharpness.v1'), null, 'Sharp was not tapped');
+  assert.equal(resizes().length, 1);
+  assert.deepEqual([resizes()[0].take, resizes()[0].viewport.desktop, resizes()[0].viewport.dpr], [true, true, 1], 'Desktop/Fast as shown (Fast is 1x on the 1x test screen), taken over');
+  display.tap('Desktop');
+  assert.equal(resizes().length, 1, 'a second tap on its own choice does nothing');
+
+  sharpness.tap('Fast');
+  assert.equal(app.item('tether.sharpness.v1'), 'fast');
+  assert.equal(resizes().length, 2);
+  assert.deepEqual([resizes()[1].take, resizes()[1].viewport.desktop, resizes()[1].viewport.dpr], [true, true, 1]);
+  sharpness.tap('Fast');
+  assert.equal(resizes().length, 2);
+  assert.deepEqual([display.active(), sharpness.active()], [['Desktop'], ['Fast']]);
+});
+
 test('G-007 the outdated overlay has a Reload button that reloads the page', (t) => {
   const app = mountApp(t, '#token=t');
   let reloads = 0;

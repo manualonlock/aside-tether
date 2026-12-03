@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import type { Viewport } from '@aside-tether/protocol';
-import { adoptStream, effectiveChoice, fpsOverlay, htmlBlockedFor, leaveStream, parseDisplay, parseSharpness, parseShowFps, parseView, saveDisplay, saveSharpness, streamChoice, streamDpr, streamStats, tapChoice, videoSetting, viewMode, viewSetting, type ViewChoice } from './settings.ts';
+import { FAST_DPR, SHARP_MAX_DPR, adoptStream, effectiveChoice, fpsOverlay, htmlBlockedFor, isOwnChoice, leaveStream, parseDisplay, parseSharpness, parseShowFps, parseView, saveDisplay, saveSharpness, streamChoice, streamDpr, streamStats, tapChoice, videoSetting, viewMode, viewSetting, type ViewChoice } from './settings.ts';
 
 const s = { fps: 15, latencyMs: 55, kbps: 714, codec: 'h264' as const };
 
@@ -93,17 +93,17 @@ test('the FPS overlay needs the setting on', () => {
   assert.equal(fpsOverlay(true, true, null, s), null);
 });
 
-test("sharpness: sharp is the laptop's 2x (less on a low-density phone), fast is 1.3x", () => {
+test("sharpness: sharp is the laptop's 2x on every screen, fast is 1.3x (less on a low-density screen)", () => {
   assert.equal(parseSharpness(null), 'sharp');
   assert.equal(parseSharpness('fast'), 'fast');
   assert.equal(parseSharpness('junk'), 'sharp');
   assert.equal(streamDpr('sharp', 2.625), 2);
   assert.equal(streamDpr('fast', 2.625), 1.3);
-  assert.equal(streamDpr('sharp', 1.5), 1.5);
+  assert.equal(streamDpr('sharp', 2), 2);
+  assert.equal(streamDpr('fast', 2), 1.3);
   assert.equal(streamDpr('fast', 1.5), 1.3);
-  assert.equal(streamDpr('sharp', 1), 1);
-  assert.equal(streamDpr('fast', 1), 1, 'never above sharp');
-  assert.equal(streamDpr('sharp', 0), 1);
+  assert.equal(streamDpr('fast', 1), 1);
+  assert.equal(streamDpr('fast', 0), 1);
 });
 
 test('M15 display: phone unless desktop was chosen', () => {
@@ -173,6 +173,23 @@ const phoneVp = (dpr: number): Viewport => ({ width: 390, height: 700, dpr, mobi
 const deskVp = (dpr: number): Viewport => ({ width: 390, height: 700, dpr, mobile: false, desktop: true });
 const own = (display: 'phone' | 'desktop', sharpness: 'sharp' | 'fast'): ViewChoice => ({ saved: { display, sharpness }, stream: null });
 
+test('B-098 Sharp is a class, not the screen density: on a 1x screen it is never at or below Fast, and every phone reads it as Sharp', () => {
+  for (const deviceDpr of [0, 1, 1.25, 1.3, 1.5, 2, 3]) {
+    const sharp = streamDpr('sharp', deviceDpr);
+    const fast = streamDpr('fast', deviceDpr);
+    assert.ok(sharp > FAST_DPR && sharp <= SHARP_MAX_DPR, `sharp on a ${deviceDpr}x screen: ${sharp}`);
+    assert.ok(fast <= FAST_DPR && fast >= 1, `fast on a ${deviceDpr}x screen: ${fast}`);
+    assert.equal(streamChoice(phoneVp(sharp)).sharpness, 'sharp', `${deviceDpr}x`);
+    assert.equal(streamChoice(phoneVp(fast)).sharpness, 'fast', `${deviceDpr}x`);
+  }
+  // A 1x device joins with Sharp: a 2x phone that shows Sharp gets no "Fast" notice and keeps Sharp.
+  const joined = adoptStream(adoptStream(own('phone', 'sharp'), phoneVp(2)).choice, { ...phoneVp(streamDpr('sharp', 1)), width: 800, height: 882 });
+  assert.equal(joined.notice, null);
+  assert.deepEqual(effectiveChoice(joined.choice), { display: 'phone', sharpness: 'sharp' });
+  // And a phone on Fast is told the class that was chosen.
+  assert.equal(adoptStream(own('phone', 'fast'), phoneVp(streamDpr('sharp', 1))).notice, 'Another phone changed the view to Phone/Sharp.');
+});
+
 test("G-020 streamChoice: a stream's Display and Sharp, read from its viewport", () => {
   for (const [vp, display, sharpness] of [
     [phoneVp(2), 'phone', 'sharp'],
@@ -196,12 +213,12 @@ test('G-020 view.started: the phone shows the Display and Sharp of the stream, i
   t.after(() => (had ? Object.defineProperty(globalThis, 'localStorage', had) : delete (globalThis as { localStorage?: unknown }).localStorage));
 
   const mine = own('phone', 'sharp');
-  const a = adoptStream(mine, deskVp(1.3), 2);
+  const a = adoptStream(mine, deskVp(1.3));
   assert.deepEqual(effectiveChoice(a.choice), { display: 'desktop', sharpness: 'fast' }, 'what Settings shows and the next resize reports');
   assert.deepEqual(a.choice.saved, { display: 'phone', sharpness: 'sharp' });
   assert.equal(a.notice, 'Another phone changed the view to Desktop/Fast.');
 
-  const b = adoptStream(a.choice, phoneVp(1.3), 2);
+  const b = adoptStream(a.choice, phoneVp(1.3));
   assert.deepEqual(effectiveChoice(b.choice), { display: 'phone', sharpness: 'fast' });
   assert.equal(b.notice, 'Another phone changed the view to Phone/Fast.');
 
@@ -219,50 +236,86 @@ test('G-020 view.started: the phone shows the Display and Sharp of the stream, i
 
 test('G-020 view.started without a change of Display or Sharp gives no notice', () => {
   // The stream this phone started or joined with its own choice.
-  assert.equal(adoptStream(own('phone', 'sharp'), phoneVp(2), 3).notice, null);
-  assert.equal(adoptStream(own('desktop', 'fast'), deskVp(1.3), 2.625).notice, null);
+  assert.equal(adoptStream(own('phone', 'sharp'), phoneVp(2)).notice, null);
+  assert.equal(adoptStream(own('desktop', 'fast'), deskVp(1.3)).notice, null);
   // Only the size changed (the owner rotated, or the viewport was handed over).
-  const viewing = adoptStream(own('phone', 'sharp'), deskVp(2), 2).choice;
-  const again = adoptStream(viewing, { ...deskVp(2), width: 700, height: 390 }, 2);
+  const viewing = adoptStream(own('phone', 'sharp'), deskVp(2)).choice;
+  const again = adoptStream(viewing, { ...deskVp(2), width: 700, height: 390 });
   assert.equal(again.notice, null);
   assert.deepEqual(again.choice, viewing);
 });
 
 test("G-020 a tap is this phone's choice: saved, shown at once, and its own echo gives no notice", () => {
   // While it shows another phone's Desktop/Fast, the user taps Sharp.
-  const viewing = adoptStream(own('phone', 'sharp'), deskVp(1.3), 2).choice;
+  const viewing = adoptStream(own('phone', 'sharp'), deskVp(1.3)).choice;
   const tapped = tapChoice(viewing, { sharpness: 'sharp' });
   assert.deepEqual(effectiveChoice(tapped), { display: 'desktop', sharpness: 'sharp' }, "the other phone's Display stays");
   assert.deepEqual(tapped.saved, { display: 'phone', sharpness: 'sharp' }, 'Display was not tapped: the saved one stays');
-  const echo = adoptStream(tapped, deskVp(2), 2);
+  const echo = adoptStream(tapped, deskVp(2));
   assert.equal(echo.notice, null);
   assert.deepEqual(echo.choice, tapped);
 
   const display = tapChoice(tapped, { display: 'phone' });
   assert.deepEqual(effectiveChoice(display), { display: 'phone', sharpness: 'sharp' });
-  assert.equal(adoptStream(display, phoneVp(2), 2).notice, null);
+  assert.equal(adoptStream(display, phoneVp(2)).notice, null);
 
   // Not viewing (offline, no tab): the tap only changes the saved choice.
   assert.deepEqual(tapChoice(own('phone', 'sharp'), { display: 'desktop' }), own('desktop', 'sharp'));
 });
 
-test('G-020 on a screen where Sharp and Fast give the same dpr, the stream at that dpr keeps the label shown', () => {
-  // deviceDpr 1: Sharp = Fast = 1x. The phone's own Sharp stream is not announced as another phone's Fast.
-  const mine = adoptStream(own('phone', 'sharp'), phoneVp(1), 1);
+test('B-098 on a 1x screen the stream is read like on any other: its own Sharp is 2x, a 1x stream is Fast', () => {
+  // deviceDpr 1: the phone's own Sharp stream is not announced.
+  const mine = adoptStream(own('phone', 'sharp'), phoneVp(streamDpr('sharp', 1)));
   assert.equal(mine.notice, null);
   assert.deepEqual(effectiveChoice(mine.choice), { display: 'phone', sharpness: 'sharp' });
-  // Another phone's real Sharp (2x) or Fast (1.3x) is still read from the viewport.
-  assert.equal(adoptStream(own('phone', 'fast'), phoneVp(2), 1).notice, 'Another phone changed the view to Phone/Sharp.');
-  assert.equal(adoptStream(own('phone', 'sharp'), phoneVp(1.3), 1).notice, 'Another phone changed the view to Phone/Fast.');
+  assert.equal(adoptStream(own('phone', 'fast'), phoneVp(streamDpr('fast', 1))).notice, null);
+  // Another phone's Sharp (2x) or Fast (1.3x, or 1x from a 1x screen) is read from the viewport.
+  assert.equal(adoptStream(own('phone', 'fast'), phoneVp(2)).notice, 'Another phone changed the view to Phone/Sharp.');
+  assert.equal(adoptStream(own('phone', 'sharp'), phoneVp(1.3)).notice, 'Another phone changed the view to Phone/Fast.');
+  assert.equal(adoptStream(own('phone', 'sharp'), phoneVp(1)).notice, 'Another phone changed the view to Phone/Fast.');
+});
+
+test('B-095 a phone that comes back to the stream it left (wake, reconnect) shows it without a notice; a change made meanwhile is announced', () => {
+  // Saved Desktop/Sharp; another phone chose Phone/Fast, announced once.
+  const first = adoptStream(adoptStream(own('desktop', 'sharp'), deskVp(2)).choice, phoneVp(1.3));
+  assert.equal(first.notice, 'Another phone changed the view to Phone/Fast.');
+  // The stream ends for this phone (background, connection lost): Settings shows its own choice again.
+  const away = leaveStream(first.choice);
+  assert.deepEqual(effectiveChoice(away), { display: 'desktop', sharpness: 'sharp' });
+  assert.deepEqual(away.saved, { display: 'desktop', sharpness: 'sharp' });
+  // It rejoins the stream as it is: nothing new to announce, and the stream's choice is shown again.
+  const back = adoptStream(away, { ...phoneVp(1.3), width: 360, height: 640 });
+  assert.equal(back.notice, null);
+  assert.deepEqual(effectiveChoice(back.choice), { display: 'phone', sharpness: 'fast' });
+  assert.deepEqual(back.choice.saved, { display: 'desktop', sharpness: 'sharp' });
+  // Nobody else was viewing any more: its own start, with its saved choice, is no news either.
+  assert.equal(adoptStream(away, deskVp(2)).notice, null);
+  // Somebody changed the view while it was away: that is announced.
+  assert.equal(adoptStream(away, deskVp(1.3)).notice, 'Another phone changed the view to Desktop/Fast.');
+  // What it left is forgotten once it views again: a later change back to it is announced as usual.
+  assert.equal(adoptStream(adoptStream(away, deskVp(2)).choice, phoneVp(1.3)).notice, 'Another phone changed the view to Phone/Fast.');
+});
+
+test('G-026 a tap on the value shown is a choice of its own only when it is not the saved one', () => {
+  const adopted = adoptStream(own('phone', 'sharp'), deskVp(1.3)).choice;
+  assert.equal(isOwnChoice(adopted, { display: 'desktop' }), false, 'shown, but chosen by another phone');
+  assert.equal(isOwnChoice(adopted, { sharpness: 'fast' }), false);
+  assert.equal(isOwnChoice(adopted, { display: 'phone' }), false, 'saved, but not what is shown');
+  const tapped = tapChoice(adopted, { display: 'desktop' });
+  assert.deepEqual(tapped.saved, { display: 'desktop', sharpness: 'sharp' });
+  assert.deepEqual(effectiveChoice(tapped), { display: 'desktop', sharpness: 'fast' }, 'the stream is unchanged');
+  assert.equal(isOwnChoice(tapped, { display: 'desktop' }), true, 'now it is: a second tap does nothing');
+  assert.equal(isOwnChoice(own('phone', 'sharp'), { sharpness: 'sharp' }), true, 'not viewing: the saved value is the one shown');
+  assert.equal(isOwnChoice(own('phone', 'sharp'), { sharpness: 'fast' }), false);
 });
 
 test("G-020 HTML mode follows the Display shown: another phone's Desktop gives pictures, back to Phone gives HTML again", () => {
   const mine = own('phone', 'sharp');
   assert.equal(viewMode('html', true, effectiveChoice(mine).display, false), 'dom');
-  const desktop = adoptStream(mine, deskVp(2), 2).choice;
+  const desktop = adoptStream(mine, deskVp(2)).choice;
   assert.equal(viewMode('html', true, effectiveChoice(desktop).display, false), 'frames');
   assert.match(viewSetting('html', true, effectiveChoice(desktop).display).lockHint ?? '', /Display: Phone/);
-  const phone = adoptStream(desktop, phoneVp(2), 2).choice;
+  const phone = adoptStream(desktop, phoneVp(2)).choice;
   assert.equal(viewMode('html', true, effectiveChoice(phone).display, false), 'dom');
   assert.equal(viewMode('html', true, effectiveChoice(leaveStream(desktop)).display, false), 'dom');
 });

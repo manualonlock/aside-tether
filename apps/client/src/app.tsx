@@ -7,7 +7,7 @@ import { caughtUp, noSwitch, passingThrough, sessionProfilePlan, switchTo, type 
 import { BookmarkMemory, type TabSheetMode } from './state/bookmarks.ts';
 import { agentTab, openTab } from './state/tab-sheet.ts';
 import { TRYING_LINK_NOTICE, pairWithLink, rejected, storedPairing, tokenFromHash, unpaired, welcomed, type Pairing } from './state/token.ts';
-import { adoptStream, effectiveChoice, fpsOverlay, htmlBlockedFor, leaveStream, loadDisplay, loadSharpness, loadShowFps, loadView, saveDisplay, saveSharpness, saveShowFps, saveView, streamDpr, streamStats, tapChoice, videoSetting, viewMode, viewSetting, type Display, type Sharpness, type ViewChoice, type ViewPref } from './state/settings.ts';
+import { adoptStream, effectiveChoice, fpsOverlay, htmlBlockedFor, isOwnChoice, leaveStream, loadDisplay, loadSharpness, loadShowFps, loadView, saveDisplay, saveSharpness, saveShowFps, saveView, streamDpr, streamStats, tapChoice, videoSetting, viewMode, viewSetting, type Display, type Sharpness, type ViewChoice, type ViewPref } from './state/settings.ts';
 import { chooseCodec, chooseTransport, deviceDecodesH264, deviceDoesRtc, effectiveCodec, h264Offered, loadVideoPref, noStats, rtcOffered, saveVideoPref, startCodec, statsLine, type Transport, type VideoPref, type VideoStats } from './state/video.ts';
 import { afterActivate, applied, asking, autoStart, bump, choose, failed, initialView, profileSeen, reduceDialogs, retryAfterClose, sessionAnchor, startFor, started, stopped, switchRefused, unasked, type StartKind, type ViewIntent } from './state/view.ts';
 import { ChatSheet } from './ui/ChatSheet.tsx';
@@ -183,6 +183,8 @@ function Remote({ token, notice, trying, onWelcome, onUnauthorized, onUnpair }: 
   displayRef.current = display;
   /** The saved choice and the stream's (G-020): the latest phone decides Display/Sharp for every viewer. */
   const choice = useRef<ViewChoice>({ saved: { display, sharpness }, stream: null });
+  /** This page viewed a stream already: its automatic starts from here on (reconnect, wake, retry) rejoin and take nothing over (B-095). */
+  const viewedBefore = useRef(false);
   const showChoice = (c: ViewChoice) => {
     choice.current = c;
     const shown = effectiveChoice(c);
@@ -239,7 +241,8 @@ function Remote({ token, notice, trying, onWelcome, onUnauthorized, onUnpair }: 
   };
 
   const chooseSharpness = (v: Sharpness) => {
-    if (v === sharpRef.current) return;
+    // Shown because another phone chose it: the tap makes it this phone's own choice (G-026).
+    if (isOwnChoice(choice.current, { sharpness: v })) return;
     saveSharpness(v);
     showChoice(tapChoice(choice.current, { sharpness: v }));
     // Same size, new dpr: the bridge re-renders and re-casts the tab at it. `take`: a choice, for every viewer.
@@ -247,7 +250,7 @@ function Remote({ token, notice, trying, onWelcome, onUnauthorized, onUnpair }: 
   };
 
   const chooseDisplay = (v: Display) => {
-    if (v === displayRef.current) return;
+    if (isOwnChoice(choice.current, { display: v })) return;
     saveDisplay(v);
     showChoice(tapChoice(choice.current, { display: v }));
     // Phone: the bridge resizes the tab to the stage. Desktop: it gives the tab its laptop size back.
@@ -344,7 +347,7 @@ function Remote({ token, notice, trying, onWelcome, onUnauthorized, onUnpair }: 
         setView(asking(view.current, gen));
         // Not sent at all once the user chose something else (a New tab that opened too late).
         const startMode = conn.capabilities?.dom ? modeRef.current : undefined;
-        const result = await startFor((t, p) => conn.request(t, p), () => view.current.gen, gen, tabId, viewport, kind, startCodec(codecRef.current, conn.capabilities?.codecs), startMode);
+        const result = await startFor((t, p) => conn.request(t, p), () => view.current.gen, gen, tabId, viewport, kind, startCodec(codecRef.current, conn.capabilities?.codecs), startMode, viewedBefore.current);
         if (result === null) return; // the user chose something else meanwhile
         if (result.codec) bridgeCodec.current = result.codec;
         if (result.mode) bridgeMode.current = result.mode;
@@ -400,8 +403,9 @@ function Remote({ token, notice, trying, onWelcome, onUnauthorized, onUnpair }: 
       conn.on('view.started', (m) => {
         setView(started(view.current, m.tabId, profileRef.current));
         setStreamTab(m.tabId);
+        viewedBefore.current = true;
         // The stream's Display and Sharp are what this phone shows now; its saved choice is not touched.
-        const adopted = adoptStream(choice.current, m.viewport, window.devicePixelRatio || 1);
+        const adopted = adoptStream(choice.current, m.viewport);
         showChoice(adopted.choice);
         if (adopted.notice) notify(adopted.notice);
         if (m.byOther) notify('Another device switched the tab.');

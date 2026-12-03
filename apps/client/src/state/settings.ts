@@ -128,8 +128,8 @@ const SHARP_KEY = 'tether.sharpness.v1';
 
 /**
  * Picture sharpness: the scale of the frames the screencast sends (viewport dpr). The laptop tab
- * renders at its own 2x (Retina), so "sharp" is 2x (or less on a lower-density phone); "fast" is
- * 1.3x: under half the pixels to encode, send and decode, a bit softer.
+ * renders at its own 2x (Retina), so "sharp" is 2x; "fast" is 1.3x (or less on a lower-density
+ * screen): under half the pixels to encode, send and decode, a bit softer.
  */
 export type Sharpness = 'sharp' | 'fast';
 
@@ -157,10 +157,13 @@ export function saveSharpness(v: Sharpness): void {
 export const SHARP_MAX_DPR = 2;
 export const FAST_DPR = 1.3;
 
-/** The viewport dpr for a sharpness on a screen of `deviceDpr`. */
+/**
+ * The viewport dpr for a sharpness on a screen of `deviceDpr`. Sharp is a class every phone on the
+ * shared stream gets, not this screen's density: a 1x screen asks for 2x as well, never for a dpr
+ * the other phones would get, and read, as Fast (B-098).
+ */
 export function streamDpr(v: Sharpness, deviceDpr: number): number {
-  const sharp = Math.min(SHARP_MAX_DPR, Math.max(1, deviceDpr || 1));
-  return v === 'sharp' ? sharp : Math.min(sharp, FAST_DPR);
+  return v === 'sharp' ? SHARP_MAX_DPR : Math.min(FAST_DPR, Math.max(1, deviceDpr || 1));
 }
 
 /** The Display and Sharp of a stream. Every phone that views the shared stream gets the same. */
@@ -182,6 +185,8 @@ export function streamChoice(v: Viewport): StreamChoice {
 export interface ViewChoice {
   saved: StreamChoice;
   stream: StreamChoice | null;
+  /** What the stream showed when this phone stopped viewing it: coming back to it unchanged is no news. */
+  left?: StreamChoice;
 }
 
 /** What Settings shows and what this phone's viewport reports: the stream's choice while it views one. */
@@ -189,30 +194,41 @@ export function effectiveChoice(c: ViewChoice): StreamChoice {
   return c.stream ?? c.saved;
 }
 
+const sameChoice = (a: StreamChoice, b: StreamChoice): boolean => a.display === b.display && a.sharpness === b.sharpness;
+
 /**
  * `view.started`: the phone shows the stream's Display and Sharp. `notice` is set when that is not
  * what it showed before, so another phone chose it (this phone's own tap is shown at once by
- * `tapChoice`, and its own start reports what it shows).
+ * `tapChoice`, and its own start reports what it shows). A phone that comes back to the stream it
+ * left (reconnect, wake) and finds it as it was has seen that already: no notice.
  */
-export function adoptStream(c: ViewChoice, viewport: Viewport, deviceDpr: number): { choice: ViewChoice; notice: string | null } {
-  const was = effectiveChoice(c);
-  const read = streamChoice(viewport);
-  // On a low-density screen Sharp and Fast give the same dpr: a stream at the dpr of the label shown keeps it.
-  const stream: StreamChoice = { display: read.display, sharpness: viewport.dpr === streamDpr(was.sharpness, deviceDpr) ? was.sharpness : read.sharpness };
-  const same = stream.display === was.display && stream.sharpness === was.sharpness;
+export function adoptStream(c: ViewChoice, viewport: Viewport): { choice: ViewChoice; notice: string | null } {
+  const stream = streamChoice(viewport);
+  const same = sameChoice(stream, effectiveChoice(c));
   if (same && c.stream) return { choice: c, notice: null };
-  const notice = same ? null : `Another phone changed the view to ${stream.display === 'desktop' ? 'Desktop' : 'Phone'}/${stream.sharpness === 'fast' ? 'Fast' : 'Sharp'}.`;
+  const known = same || (!c.stream && !!c.left && sameChoice(stream, c.left));
+  const notice = known ? null : `Another phone changed the view to ${stream.display === 'desktop' ? 'Desktop' : 'Phone'}/${stream.sharpness === 'fast' ? 'Fast' : 'Sharp'}.`;
   return { choice: { saved: c.saved, stream }, notice };
 }
 
 /** The stream ended for this phone (`view.stopped`, connection lost): its own choice counts again. */
 export function leaveStream(c: ViewChoice): ViewChoice {
-  return c.stream ? { saved: c.saved, stream: null } : c;
+  return c.stream ? { saved: c.saved, stream: null, left: c.stream } : c;
 }
 
 /** The user tapped Display or Sharp: that is this phone's choice, and what the stream it views is asked to show. */
 export function tapChoice(c: ViewChoice, tap: Partial<StreamChoice>): ViewChoice {
   return { saved: { ...c.saved, ...tap }, stream: c.stream && { ...c.stream, ...tap } };
+}
+
+/**
+ * Whether a tap on these values changes nothing: they are shown and are this phone's saved choice
+ * already. A value shown only because another phone chose it is not: a tap on it makes it this
+ * phone's own choice and takes the stream over (G-026).
+ */
+export function isOwnChoice(c: ViewChoice, tap: Partial<StreamChoice>): boolean {
+  const shown = effectiveChoice(c);
+  return (Object.keys(tap) as (keyof StreamChoice)[]).every((k) => tap[k] === shown[k] && tap[k] === c.saved[k]);
 }
 
 export type H264LockReason = 'missing-ffmpeg' | 'browser-unsupported';
