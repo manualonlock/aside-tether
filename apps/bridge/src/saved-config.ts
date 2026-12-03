@@ -116,11 +116,19 @@ export function writePidFile(pid: number = process.pid, opts: StateDirOptions = 
   return file;
 }
 
-/** Remove a PID file; with `expectedPid` only while it still holds that PID. Never creates anything. */
+/**
+ * Remove a PID file; with `expectedPid` only while it still holds that PID. Never creates anything.
+ * Never throws: a file that cannot be removed (a read-only state dir) stays, and the next start or
+ * `stop` treats it as the file of a dead bridge.
+ */
 export function removePidFile(file: string, expectedPid?: number): void {
-  if (!existsSync(file)) return;
-  if (expectedPid !== undefined && readPidFile(file) !== expectedPid) return;
-  rmSync(file, { force: true });
+  try {
+    if (!existsSync(file)) return;
+    if (expectedPid !== undefined && readPidFile(file) !== expectedPid) return;
+    rmSync(file, { force: true });
+  } catch {
+    // Left where it is.
+  }
 }
 
 export function readSavedConfig(opts: StateDirOptions = {}): SavedConfig | null {

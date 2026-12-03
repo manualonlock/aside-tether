@@ -1,16 +1,41 @@
+import { execFile } from 'node:child_process';
 import { realpathSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
+import { promisify } from 'node:util';
 import { CliError, describeVideo, parseCli, USAGE, type Cli } from './cli.ts';
-import { claimPidFile, pruneDeadPidFiles } from './commands.ts';
+import { claimPidFile, pruneDeadPidFiles, verifyBridgePid } from './commands.ts';
 import { loadConfig } from './config.ts';
 import { runLaunchWizard } from './launch.ts';
 import { renderQr } from './pair.ts';
 import { ensureTailscaleServe, localOrigin, pairingBase, pairingUrl, urlHost } from './pairing.ts';
-import { mergeEnvWithSaved, readSavedConfig, removePidFile } from './saved-config.ts';
+import { listPidFiles, mergeEnvWithSaved, pidFilePath, readSavedConfig, removePidFile } from './saved-config.ts';
 import { createBridgeServer } from './server/http.ts';
 import { Hub } from './server/hub.ts';
 
 const defaultLog = (m: string) => console.log(`[aside-tether ${new Date().toISOString().slice(11, 19)}] ${m}`);
+
+/**
+ * Does a live bridge of this state dir hold `port`? Yes when a PID file of that port (`bridge-<port>.pid`,
+ * `bridge-<port>-<pid>.pid`) names a running process that is verified as the bridge that wrote it. The
+ * legacy `bridge.pid` does not say which port its bridge serves, so it is not asked. Never throws.
+ */
+async function ownBridgeHoldsPort(port: number, env: NodeJS.ProcessEnv): Promise<boolean> {
+  try {
+    for (const entry of listPidFiles({ env })) {
+      if (entry.port !== port || entry.pid === null || entry.pid === process.pid) continue;
+      try {
+        process.kill(entry.pid, 0);
+      } catch {
+        // ESRCH: gone. EPERM: another user's process, so not this user's bridge.
+        continue;
+      }
+      if ((await verifyBridgePid(entry.pid, entry.file, promisify(execFile))) === 'owned') return true;
+    }
+  } catch {
+    // Not verified: the port is somebody else's as far as this bridge can tell.
+  }
+  return false;
+}
 
 export function startBridge(cli: Cli, env: NodeJS.ProcessEnv = process.env, log: (m: string) => void = defaultLog): void {
   if (cli.help) {
@@ -24,11 +49,16 @@ export function startBridge(cli: Cli, env: NodeJS.ProcessEnv = process.env, log:
   const server = createBridgeServer(hub, log);
 
   const onListenError = (error: NodeJS.ErrnoException): void => {
-    const message = error.code === 'EADDRINUSE'
-      ? `port ${cfg.port} is already in use (another bridge running? use --port=N and pair with \`aside-tether pair --port=N\`, or \`aside-tether stop\`)`
-      : error.message.replace(/[\r\n]+/g, ' ');
-    console.error(`aside-tether: ${message}`);
-    process.exit(1);
+    const fail = (message: string): never => {
+      console.error(`aside-tether: ${message}`);
+      process.exit(1);
+    };
+    if (error.code !== 'EADDRINUSE') fail(error.message.replace(/[\r\n]+/g, ' '));
+    // `aside-tether stop` frees the port only when a bridge of this state dir holds it, and it stops the
+    // other bridges of the state dir as well: say which of the two cases this is.
+    void ownBridgeHoldsPort(cfg.port, env).then((own) => fail(own
+      ? `a bridge of this state dir already runs on port ${cfg.port} — pair with \`aside-tether pair --port=${cfg.port}\`, or \`aside-tether stop\` (stops every bridge of this state dir)`
+      : `port ${cfg.port} is used by another program — start with another port (--port=N)`));
   };
   server.once('error', onListenError);
   /** The PID file this bridge wrote; null until `listen` succeeded. */
@@ -39,10 +69,16 @@ export function startBridge(cli: Cli, env: NodeJS.ProcessEnv = process.env, log:
       // This bridge's own PID file, written once: `aside-tether stop` and `uninstall` stop every bridge
       // that has one in the state dir. Never written again, so a removed state dir stays removed.
       pidFile = (await claimPidFile(process.pid, cfg.port, { env })).file;
+    } catch (e) {
+      // Non-fatal: the bridge can still run without a PID file, but `stop` and `uninstall` cannot find it.
+      const reason = (e instanceof Error ? e.message : String(e)).replace(/[\r\n]+/g, ' ');
+      log(`warning: could not write the PID file ${pidFilePath({ env }, cfg.port)} (${reason}): \`aside-tether stop\` will not find this bridge; stop it with Ctrl-C or \`kill ${process.pid}\``);
+    }
+    try {
       // Bridges that were killed or crashed left theirs behind.
       pruneDeadPidFiles(process.pid, { env });
     } catch {
-      // Non-fatal: bridge can still run without a PID file.
+      // Non-fatal: the next bridge that starts, or `stop`, clears them.
     }
     log(`bridge listening on http://${urlHost(cfg.host)}:${cfg.port}`);
     for (const line of describeVideo(cfg, cli, env)) log(line);

@@ -127,7 +127,7 @@ const BRIDGE_COMMAND_RE = /aside-tether|(?:^|[\s/])(?:src\/main\.ts|dist\/(?:bin
  *  - 'gone'    the PID file disappeared meanwhile (the bridge exited on its own)
  *  - 'unknown' the start time or the command line could not be read
  */
-async function verifyBridgePid(pid: number, pidFile: string, exec: ExecFn): Promise<'owned' | 'stale' | 'gone' | 'unknown'> {
+export async function verifyBridgePid(pid: number, pidFile: string, exec: ExecFn): Promise<'owned' | 'stale' | 'gone' | 'unknown'> {
   // Read the clock before `ps` runs: its latency must not make the process look younger than it is.
   const now = Date.now();
   let etime: number | null = null;

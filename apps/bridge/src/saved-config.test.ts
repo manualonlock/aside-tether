@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { once } from 'node:events';
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test, type TestContext } from 'node:test';
@@ -90,6 +90,22 @@ test('removePidFile removes a file only while it still holds the expected PID', 
   rmSync(stateDir, { recursive: true, force: true });
   removePidFile(mine, 515151);
   assert.equal(existsSync(stateDir), false);
+});
+
+test('removePidFile never throws: a file that cannot be removed is left where it is (B-094)', { skip: process.getuid?.() === 0 }, (t) => {
+  const stateDir = makeStateDir(t);
+  const file = writePidFile(515151, { stateDir }, 47140);
+  // Read-only state dir: `rm` fails with EACCES.
+  chmodSync(stateDir, 0o500);
+  try {
+    assert.doesNotThrow(() => removePidFile(file, 515151));
+    assert.doesNotThrow(() => removePidFile(file));
+    assert.equal(readPidFile(file), 515151);
+  } finally {
+    chmodSync(stateDir, 0o700);
+  }
+  removePidFile(file, 515151);
+  assert.equal(existsSync(file), false);
 });
 
 test('listPidFiles lists the legacy file and every per-port file, and nothing else', (t) => {

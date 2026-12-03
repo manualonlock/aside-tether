@@ -38,6 +38,7 @@ function startTestBridge(t: TestContext, home: string, stateDir: string, port: n
     entry, `--port=${port}`, '--profile=fake', '--driver=repl', '--frames=repl', '--no-ts', '--no-h264',
   ], {
     env: {
+      HOME: home,
       TETHER_HOME: stateDir,
       TETHER_HOST: '127.0.0.1',
       TETHER_TOKEN: 'test-token',
@@ -137,8 +138,101 @@ test('bridge startup reports a busy port and preserves the existing PID file', {
   assert.deepEqual(pidFiles(home), ['bridge.pid']);
   assert.equal(child.stdout, '');
   assert.doesNotMatch(child.stderr, /Unhandled 'error' event/);
-  assert.equal(child.stderr,
-    `aside-tether: port ${address.port} is already in use (another bridge running? use --port=N and pair with \`aside-tether pair --port=N\`, or \`aside-tether stop\`)\n`);
+  // The legacy `bridge.pid` does not say which port its bridge serves: it does not make this "a bridge of this state dir".
+  assert.equal(child.stderr, `aside-tether: port ${address.port} is used by another program — start with another port (--port=N)\n`);
+});
+
+test('a start on the port of a running bridge of the same state dir says so and names `pair` and `stop` (B-091)', { timeout: 30_000 }, async (t) => {
+  const home = mkdtempSync(join(tmpdir(), 'tether-start-'));
+  t.after(() => rmSync(home, { recursive: true, force: true }));
+  const [port] = await reservePorts(1);
+  const first = startTestBridge(t, home, home, port!);
+  await listening(first);
+  const pidFile = join(home, `bridge-${port}.pid`);
+  assert.equal(readFileSync(pidFile, 'utf8'), `${first.child.pid}\n`, first.log.out);
+
+  const entry = fileURLToPath(new URL('./main.ts', import.meta.url));
+  const second = spawn(process.execPath, [
+    entry, `--port=${port}`, '--profile=fake', '--driver=repl', '--frames=repl', '--no-ts', '--no-h264',
+  ], {
+    env: {
+      HOME: home,
+      TETHER_HOME: home,
+      TETHER_HOST: '127.0.0.1',
+      TETHER_TOKEN: 'test-token',
+      TETHER_ASIDE_BIN: join(home, 'fake-aside'),
+      TETHER_ASIDE_HOME: home,
+      TETHER_ASIDE_USER_DATA: home,
+    },
+    stdio: ['ignore', 'pipe', 'pipe'],
+  });
+  t.after(() => { second.kill('SIGKILL'); });
+  let stdout = '';
+  let stderr = '';
+  second.stdout.on('data', (d) => { stdout += d; });
+  second.stderr.on('data', (d) => { stderr += d; });
+  const [code] = await once(second, 'exit');
+
+  assert.equal(code, 1, stderr);
+  assert.equal(stdout, '');
+  assert.equal(stderr,
+    `aside-tether: a bridge of this state dir already runs on port ${port} — pair with \`aside-tether pair --port=${port}\`, or \`aside-tether stop\` (stops every bridge of this state dir)\n`);
+  // The running bridge is not disturbed.
+  assert.equal(readFileSync(pidFile, 'utf8'), `${first.child.pid}\n`);
+  assert.deepEqual(pidFiles(home), [`bridge-${port}.pid`]);
+  assert.equal(await healthy(port!), true);
+
+  first.child.kill('SIGTERM');
+  const [firstCode] = await first.exited;
+  assert.equal(firstCode, 0, first.log.out);
+});
+
+test('a busy port whose PID file names a live process that is not a bridge is "another program" (B-091)', { timeout: 20_000 }, async (t) => {
+  const home = mkdtempSync(join(tmpdir(), 'tether-start-'));
+  t.after(() => rmSync(home, { recursive: true, force: true }));
+  const listener = createServer();
+  t.after(() => listener.close());
+  listener.listen(0, '127.0.0.1');
+  await once(listener, 'listening');
+  const address = listener.address();
+  assert(address && typeof address === 'object');
+
+  // A killed bridge left its PID file behind and the PID went to another process of this user.
+  const other = spawn('sleep', ['30'], { stdio: 'ignore' });
+  t.after(() => { other.kill('SIGKILL'); });
+  await once(other, 'spawn');
+  const pidFile = join(home, `bridge-${address.port}.pid`);
+  writeFileSync(pidFile, `${other.pid}\n`);
+
+  const entry = fileURLToPath(new URL('./main.ts', import.meta.url));
+  const child = spawn(process.execPath, [
+    entry, `--port=${address.port}`, '--profile=fake', '--driver=repl', '--frames=repl', '--no-ts', '--no-h264',
+  ], {
+    env: {
+      HOME: home,
+      TETHER_HOME: home,
+      TETHER_HOST: '127.0.0.1',
+      TETHER_TOKEN: 'test-token',
+      TETHER_ASIDE_BIN: join(home, 'fake-aside'),
+      TETHER_ASIDE_HOME: home,
+      TETHER_ASIDE_USER_DATA: home,
+    },
+    stdio: ['ignore', 'pipe', 'pipe'],
+  });
+  t.after(() => { child.kill('SIGKILL'); });
+  let stdout = '';
+  let stderr = '';
+  child.stdout.on('data', (d) => { stdout += d; });
+  child.stderr.on('data', (d) => { stderr += d; });
+  const [code] = await once(child, 'exit');
+
+  assert.equal(code, 1, stderr);
+  assert.equal(stdout, '');
+  assert.equal(stderr, `aside-tether: port ${address.port} is used by another program — start with another port (--port=N)\n`);
+  // It never listened: the file is not its to touch, and the process it names is not signalled.
+  assert.equal(readFileSync(pidFile, 'utf8'), `${other.pid}\n`);
+  assert.equal(other.exitCode, null);
+  assert.equal(other.signalCode, null);
 });
 
 test('bridge startup reports any other listen error in one line', { timeout: 10_000 }, async (t) => {
@@ -232,6 +326,65 @@ test('bridge keeps its PID file until shutdown has finished, then removes it', {
   assert.match(out, /SIGTERM: shutting down/);
   assert.match(out, /pidfile-at-server-close=true/, out);
   assert.equal(existsSync(pidFile), false);
+});
+
+test('a bridge that cannot write its PID file says so in one warning line and keeps running (B-092)', { timeout: 30_000, skip: process.getuid?.() === 0 }, async (t) => {
+  const home = mkdtempSync(join(tmpdir(), 'tether-start-'));
+  const stateDir = join(home, 'state');
+  mkdirSync(stateDir);
+  // Read-only state dir (same effect: a full disk, a read-only volume).
+  chmodSync(stateDir, 0o500);
+  t.after(() => {
+    chmodSync(stateDir, 0o700);
+    rmSync(home, { recursive: true, force: true });
+  });
+  const [port] = await reservePorts(1);
+
+  const bridge = startTestBridge(t, home, stateDir, port!);
+  await listening(bridge);
+  assert.equal(await healthy(port!), true);
+  assert.deepEqual(pidFiles(stateDir), []);
+
+  const warnings = bridge.log.out.split('\n').filter((line) => /PID file/.test(line));
+  assert.equal(warnings.length, 1, bridge.log.out);
+  const warning = warnings[0]!;
+  assert.match(warning, /warning: could not write the PID file /, bridge.log.out);
+  assert.ok(warning.includes(join(stateDir, `bridge-${port}.pid`)), warning);
+  assert.match(warning, /EACCES/);
+  assert.ok(warning.includes('`aside-tether stop` will not find this bridge'), warning);
+  assert.ok(warning.includes(`kill ${bridge.child.pid}`), warning);
+
+  bridge.child.kill('SIGTERM');
+  const [code, signal] = await bridge.exited;
+  assert.equal(signal, null, bridge.log.out);
+  assert.equal(code, 0, bridge.log.out);
+});
+
+test('SIGTERM is a clean exit when the bridge cannot remove its PID file: no stack trace, exit code 0 (B-094)', { timeout: 30_000, skip: process.getuid?.() === 0 }, async (t) => {
+  const home = mkdtempSync(join(tmpdir(), 'tether-start-'));
+  const stateDir = join(home, 'state');
+  mkdirSync(stateDir);
+  t.after(() => {
+    chmodSync(stateDir, 0o700);
+    rmSync(home, { recursive: true, force: true });
+  });
+  const [port] = await reservePorts(1);
+  const pidFile = join(stateDir, `bridge-${port}.pid`);
+
+  const bridge = startTestBridge(t, home, stateDir, port!);
+  await listening(bridge);
+  assert.equal(readFileSync(pidFile, 'utf8'), `${bridge.child.pid}\n`, bridge.log.out);
+
+  chmodSync(stateDir, 0o500);
+  bridge.child.kill('SIGTERM');
+  const [code, signal] = await bridge.exited;
+
+  assert.match(bridge.log.out, /SIGTERM: shutting down/);
+  assert.doesNotMatch(bridge.log.out, /EACCES|Error:|\n\s+at /, bridge.log.out);
+  assert.equal(signal, null, bridge.log.out);
+  assert.equal(code, 0, bridge.log.out);
+  // Left behind: the next start or `stop` treats it as the file of a dead bridge.
+  assert.equal(readFileSync(pidFile, 'utf8'), `${bridge.child.pid}\n`);
 });
 
 test('a repeated SIGTERM during shutdown is ignored: the bridge finishes shutting down', { timeout: 20_000 }, async (t) => {
@@ -678,6 +831,37 @@ test('`stop` stops every bridge of the state dir in one go; a second `stop` has 
   assert.equal(existsSync(stateDir), true);
 
   const again = stopDeps(home, stateDir, []);
+  assert.equal(await runStop({ help: false }, again.deps), 0, again.text());
+  assert.match(again.text(), /Aside Tether is not running\./);
+});
+
+test('`stop` on a state dir it cannot write to stops the bridge and ends without an error (B-094)', { timeout: 40_000, skip: process.getuid?.() === 0 }, async (t) => {
+  const home = mkdtempSync(join(tmpdir(), 'tether-start-'));
+  const stateDir = join(home, 'state');
+  mkdirSync(stateDir);
+  t.after(() => {
+    chmodSync(stateDir, 0o700);
+    rmSync(home, { recursive: true, force: true });
+  });
+  const [port] = await reservePorts(1);
+
+  const bridge = startTestBridge(t, home, stateDir, port!);
+  await listening(bridge);
+  assert.deepEqual(pidFiles(stateDir), [`bridge-${port}.pid`]);
+  // Read-only state dir: neither the bridge nor `stop` can remove the PID file.
+  chmodSync(stateDir, 0o500);
+
+  const stop = stopDeps(home, stateDir, [bridge]);
+  const code = await runStop({ help: false }, stop.deps);
+
+  assert.equal(code, 0, stop.text());
+  assert.ok(stop.text().includes(`Stopped bridge process (PID ${bridge.child.pid}, port ${port})`), stop.text());
+  assert.deepEqual(await bridge.exited, [0, null], bridge.log.out);
+  assert.equal(await healthy(port!), false);
+  assert.deepEqual(pidFiles(stateDir), [`bridge-${port}.pid`]);
+
+  // The file it left names a dead PID: the next `stop` has nothing to stop, and does not fail either.
+  const again = stopDeps(home, stateDir, [bridge]);
   assert.equal(await runStop({ help: false }, again.deps), 0, again.text());
   assert.match(again.text(), /Aside Tether is not running\./);
 });
