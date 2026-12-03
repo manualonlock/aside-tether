@@ -127,6 +127,30 @@ function toPageState(tabId: string, meta: ReplPageState): PageState {
   return { tabId, url: meta.url, title: meta.title, loading: meta.loading ?? false, canGoBack: meta.canGoBack ?? true, canGoForward: meta.canGoForward ?? true };
 }
 
+/** One history read of a page (`__tether.readHistory`). `exact`: the Navigation API saw every entry. */
+type HistoryRead = { back: boolean; forward: boolean; exact?: boolean; n?: number; key?: string };
+/**
+ * The entry the phone's last goto on a tab made, as the first history read after it saw it:
+ * `history.length`, the entry's Navigation API key (none on an error page) and the address.
+ * Still empty before that read.
+ */
+type ForwardTip = { n?: number; key?: string; url?: string };
+
+/**
+ * Whether Forward has somewhere to go, from a history read of the page at `url`. An exact read is
+ * the answer. One that is not (cross-origin history; for the rest of the tab's life after an error
+ * page) only knows "more than one entry", which left Forward on for good. One more case is certain
+ * then: a goto makes the last entry of the tab, so while the page is still that entry (`tip`)
+ * nothing is ahead. Back, by whoever, leaves that entry, and Forward is as unknown as before.
+ * Runs inside the REPL as well (see BOOTSTRAP): it must not use anything outside itself.
+ */
+export function canGoForwardFrom(h: HistoryRead, url: string, tip: ForwardTip | undefined): boolean {
+  if (h.exact || !tip) return h.forward;
+  if (tip.n === undefined) return false;
+  const same = tip.n === h.n && (tip.key !== undefined ? tip.key === h.key : h.key === undefined && tip.url === url);
+  return same ? false : h.forward;
+}
+
 /**
  * Mouse input: given up, not waited for, while the page has not committed a navigation. One that
  * never commits (a download, a 204) stops counting after NAV_PENDING_MS, as everywhere else.
@@ -163,13 +187,23 @@ __tether.hasDialog = (pg) => __tether.dialogs.some((dialog) => dialog.pg === pg)
 __tether.readHistory = (pg) => (async () => pg.evaluate(() => {
   let n = 2;
   try { n = history.length; } catch {}
+  // Which entry this is, for the mark of the phone's own goto (noFwd).
+  let key;
+  try { const k = globalThis.navigation?.currentEntry?.key; if (typeof k === 'string') key = k; } catch {}
   try {
     const nav = globalThis.navigation;
     if (nav && typeof nav.entries === 'function' && typeof nav.canGoBack === 'boolean' && typeof nav.canGoForward === 'boolean'
-      && nav.entries().length === n) return { back: nav.canGoBack, forward: nav.canGoForward };
+      && nav.entries().length === n) return { back: nav.canGoBack, forward: nav.canGoForward, exact: true, n, key };
   } catch {}
-  return { back: n > 1, forward: n > 1 };
+  return { back: n > 1, forward: n > 1, n, key };
 }))().catch(() => undefined);
+// Forward where the read above is not exact: the entry the phone's last goto made is the tab's last
+// one (canGoForwardFrom). Per tab, like the navigation records; lost with the helper (Forward is
+// then on, as it was).
+__tether.noFwd ??= new Map();
+__tether.canGoForwardFrom = ${canGoForwardFrom.toString()};
+// The goto of this record committed: its entry is the last one. Once per goto (\`tip\`).
+__tether.navTip = (pg, n) => { if (n.tip) { n.tip = false; __tether.noFwd.set(__tether.navKey(pg), {}); } };
 // A goto or reload the phone asked for: started here, waited for at most \`ms\`. When the call returns
 // with the wait still open, the REPL aborts the wait ("Operation aborted") and the navigation itself
 // goes on in the browser (checked live). Until the page commits it runs no script and takes no mouse
@@ -189,7 +223,7 @@ __tether.navHook = (pg) => {
   // one (a reload) and DOMContentLoaded is still to come. Never in the way of the navigation.
   try {
     pg.on('framenavigated', (frame) => {
-      try { const n = globalThis.__tether?.navOf?.(pg); if (n && (typeof pg.mainFrame !== 'function' || frame === pg.mainFrame())) { n.noMouse = false; n.lateMiss = 0; } } catch {}
+      try { const n = globalThis.__tether?.navOf?.(pg); if (n && (typeof pg.mainFrame !== 'function' || frame === pg.mainFrame())) { n.noMouse = false; n.lateMiss = 0; if (Date.now() - n.at < ${NAV_PENDING_MS}) __tether.navTip(pg, n); } } catch {}
     });
   } catch {}
 };
@@ -212,7 +246,8 @@ __tether.go = async (pg, start, ms, to) => {
     delete prev.stopped;
     return { done: false, err: null, from: prev.from, at: prev.at };
   }
-  const nav = { from: pg.url(), at: Date.now(), over: false, to };
+  // \`tip\`: a goto whose new entry is still to come (a reload makes none).
+  const nav = { from: pg.url(), at: Date.now(), over: false, to, tip: to !== undefined };
   __tether.navs.set(__tether.navKey(pg), nav);
   __tether.navHook(pg);
   const out = { done: false, err: null };
@@ -229,6 +264,9 @@ __tether.go = async (pg, start, ms, to) => {
     return { done: true, err: out.err, from: prev.from, at: prev.at };
   }
   if (out.done) nav.over = true;
+  // A goto that ended: it made an entry when it worked or left another page (Chrome's error page)
+  // behind; one that failed on the page it started from (a 204, a refusal) made none.
+  if (out.done) { if (!out.err || pg.url() !== nav.from) __tether.navTip(pg, nav); nav.tip = false; }
   // A copy: what settles the wait after this call is the REPL's abort, not the page.
   return { done: out.done, err: out.err, from: nav.from, at: nav.at };
 };
@@ -354,7 +392,12 @@ __tether.pageState = async (pg, force = false) => {
         due ? Promise.race([__tether.readHistory(pg), bound]) : undefined,
       ]);
       if (title !== undefined) __tether.titles.set(pg, title);
-      if (h) __tether.history.set(pg, { ...h, url, at: Date.now() });
+      if (h) {
+        __tether.history.set(pg, { ...h, url, at: Date.now() });
+        // The first read after the phone's goto: this is what its entry looks like.
+        const tip = __tether.noFwd.get(__tether.navKey(pg));
+        if (tip && tip.n === undefined) Object.assign(tip, { n: h.n, key: h.key, url });
+      }
     } finally { clearTimeout(timer); }
   }
   const h = __tether.history.get(pg);
@@ -362,7 +405,7 @@ __tether.pageState = async (pg, force = false) => {
   // A navigation the phone stopped but the page could not (nav.stopped) is not shown as loading; it
   // is still \`pending\`: the page answers nothing until it commits, so every guard stays.
   const busy = __tether.navBusy(pg, ${NAV_PENDING_MS});
-  return { url, title: __tether.titles.get(pg) ?? '', loading: busy && !__tether.navOf(pg).stopped, ...(busy ? { pending: true } : {}), canGoBack: known ? h.back : true, canGoForward: known ? h.forward : true };
+  return { url, title: __tether.titles.get(pg) ?? '', loading: busy && !__tether.navOf(pg).stopped, ...(busy ? { pending: true } : {}), canGoBack: known ? h.back : true, canGoForward: known ? __tether.canGoForwardFrom(h, url, __tether.noFwd.get(__tether.navKey(pg))) : true };
 };
 __tether.prepareViewport = async (pg, viewport) => {
   // A page that has not committed a navigation may not answer the resize: it waits for the commit.
@@ -784,7 +827,7 @@ export class ReplDriver extends EventEmitter<DriverEvents> implements BrowserDri
              }
            }
            const left = await isOpen();
-           if (!left) __tether.navs.delete(id);
+           if (!left) { __tether.navs.delete(id); __tether.noFwd.delete(id); }
            console.log('${MARK}' + JSON.stringify({ left })) }`,
         'Close tab',
         20_000,
@@ -1235,6 +1278,10 @@ export class ReplDriver extends EventEmitter<DriverEvents> implements BrowserDri
         `{ const pg = __tether.pg;
            const ran = await __tether.orSkip(async () => { await pg.evaluate(${fn}); return true; }, ${NAV_ACT_MS});
            const nav = __tether.navOf(pg);
+           // One that ran: a goto still on its way is no longer what the next commit is (its entry
+           // is not the last one for sure). Back leaves the entry the phone's last goto made.
+           if (ran && nav) nav.tip = false;
+           if (${action === 'back'}) __tether.noFwd.delete(__tether.navKey(pg));
            if (${action === 'stop'} && nav) { if (ran) nav.over = true; else nav.stopped = true; } }`,
         'Navigate',
         NAV_ACT_MS + 10_000,

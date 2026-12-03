@@ -29,7 +29,7 @@ async function setup(t: TestContext, patchedHosts: string[] = []) {
   await driver.connect();
   await driver.startStream(stream);
   /** The streamed tab's next goto behaves as `mode` says (the fake reads it at its next call). */
-  const arm = async (mode: 'nav-hang' | 'nav-unready' | 'nav-fail' | 'nav-uncommitted' | 'nav-commit' | 'nav-commit-loading' | 'nav-subframe' | 'nav-invalid' | 'nav-stuck' | 'nav-aged' | 'timeout-shot') => {
+  const arm = async (mode: 'nav-hang' | 'nav-unready' | 'nav-fail' | 'nav-fail-page' | 'history-back' | 'nav-uncommitted' | 'nav-commit' | 'nav-commit-loading' | 'nav-subframe' | 'nav-invalid' | 'nav-stuck' | 'nav-aged' | 'timeout-shot') => {
     fake.command(mode);
     await driver.listTabs();
   };
@@ -845,4 +845,47 @@ test('T7 B-082 past the minute, taps on a page that still has not committed are 
   await arm('nav-commit');
   await tap(driver, 30, 40);
   assert.equal(fake.count('click a 30,40'), 1, 'the committed page takes taps again');
+});
+
+test('N11 B-087 after a failed open, a goto of the phone leaves nothing ahead: Forward is off again, and on after Back', { timeout: 15000 }, async (t) => {
+  const { driver, pages, arm } = await setup(t);
+  assert.equal((await driver.navigate('goto', 'https://f1.test/'))?.canGoForward, false);
+  assert.equal((await driver.navigate('goto', 'https://f2.test/'))?.canGoForward, false);
+  // The host refuses: Chrome's error page commits, and the Navigation API loses sight of the entries before it.
+  await arm('nav-fail-page');
+  await assert.rejects(driver.navigate('goto', 'http://127.0.0.1:9/'), /NAV_FAILED: Couldn't open 127\.0\.0\.1: connection refused/);
+  const f3 = await driver.navigate('goto', 'https://f3.test/');
+  assert.deepEqual({ url: f3?.url, back: f3?.canGoBack, forward: f3?.canGoForward }, { url: 'https://f3.test/', back: true, forward: false });
+  assert.equal((await driver.navigate('goto', 'https://f4.test/'))?.canGoForward, false, 'the next goto');
+  assert.equal((await driver.navigate('reload'))?.canGoForward, false, 'a reload makes no entry and leaves none ahead');
+  // The frame loop's later reads say the same.
+  driver.setFrameDemand(true);
+  await sleep(1300);
+  assert.equal(pages.at(-1)?.url, 'https://f4.test/');
+  assert.equal(pages.at(-1)?.canGoForward, false, 'a later read of the same page');
+  driver.setFrameDemand(false);
+  // Back: f4 is ahead now.
+  const back = await driver.navigate('back');
+  assert.deepEqual({ url: back?.url, forward: back?.canGoForward }, { url: 'https://f3.test/', forward: true });
+  assert.equal((await driver.navigate('reload'))?.canGoForward, true, 'a reload after Back keeps what is ahead');
+  // A goto from there cuts it off again.
+  assert.equal((await driver.navigate('goto', 'https://f5.test/'))?.canGoForward, false, 'a goto after Back');
+});
+
+test('N11 B-087 a Back the phone did not ask for (the laptop, the page itself) turns Forward on again; a goto that made no entry leaves it on', { timeout: 15000 }, async (t) => {
+  const { driver, pages, arm } = await setup(t);
+  await driver.navigate('goto', 'https://f1.test/');
+  await arm('nav-fail-page');
+  await assert.rejects(driver.navigate('goto', 'http://127.0.0.1:9/'), /NAV_FAILED/);
+  await driver.navigate('goto', 'https://f2.test/');
+  assert.equal((await driver.navigate('goto', 'https://f3.test/'))?.canGoForward, false);
+  await arm('history-back');
+  driver.setFrameDemand(true);
+  await waitFor(t, () => pages.at(-1)?.url === 'https://f2.test/', 'the frame loop should report the page Back landed on', 3000);
+  assert.equal(pages.at(-1)?.canGoForward, true, 'f3 is ahead');
+  driver.setFrameDemand(false);
+  // A goto that fails without a page of its own (the name does not resolve here: no entry) changes nothing ahead.
+  await arm('nav-fail');
+  await assert.rejects(driver.navigate('goto', 'https://typo.test/'), /NAV_FAILED/);
+  assert.equal((await driver.navigate('reload'))?.canGoForward, true, 'still on f2 with f3 ahead');
 });

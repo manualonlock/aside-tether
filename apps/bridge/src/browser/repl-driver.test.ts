@@ -5,7 +5,7 @@ import { test, type TestContext } from 'node:test';
 import type { DialogInfo } from '@aside-tether/protocol';
 import { fakeRepl, viewport, waitFor } from './fake-repl-testkit.ts';
 import type { CastFrame, CdpFrames } from './cdp-frames.ts';
-import { ReplDriver } from './repl-driver.ts';
+import { canGoForwardFrom, ReplDriver } from './repl-driver.ts';
 
 const stream = { tabId: 'a', viewport, quality: 60, maxFps: 15 };
 
@@ -188,6 +188,33 @@ test('a failed history read after a URL change reports unknown, not the old page
   const next = pages.find((page) => page.url === 'https://a.test/next');
   assert.equal(next?.canGoBack, true);
   assert.equal(next?.canGoForward, true);
+});
+
+test('B-087 Forward from a history read: exact entries decide; otherwise nothing is ahead of the entry the phone\'s own goto made', () => {
+  const tip = { n: 6, key: 'k6', url: 'https://f3.test/' };
+  // Matched entries: the Navigation API's answer, whatever the mark says.
+  assert.equal(canGoForwardFrom({ back: true, forward: true, exact: true, n: 6, key: 'k6' }, 'https://f3.test/', tip), true);
+  assert.equal(canGoForwardFrom({ back: true, forward: false, exact: true, n: 6, key: 'k6' }, 'https://f3.test/', undefined), false);
+  // Not matched, no goto of the phone: "more than one entry", as before.
+  assert.equal(canGoForwardFrom({ back: true, forward: true, n: 6, key: 'k6' }, 'https://f3.test/', undefined), true);
+  assert.equal(canGoForwardFrom({ back: false, forward: false, n: 1 }, 'https://f3.test/', undefined), false);
+  // Not matched, on the entry the phone's goto made: nothing ahead (also before its first read, and after a reload).
+  assert.equal(canGoForwardFrom({ back: true, forward: true, n: 6, key: 'k6' }, 'https://f3.test/', tip), false);
+  assert.equal(canGoForwardFrom({ back: true, forward: true, n: 6, key: 'k6' }, 'https://f3.test/', {}), false);
+  assert.equal(canGoForwardFrom({ back: true, forward: true, n: 6, key: 'k6' }, 'https://f3.test/?replaced', tip), false, 'the entry, not its address');
+  // Back (the mark is dropped, or the page is another entry): Forward is on.
+  assert.equal(canGoForwardFrom({ back: true, forward: true, n: 6, key: 'k5' }, 'https://f2.test/', undefined), true);
+  assert.equal(canGoForwardFrom({ back: true, forward: true, n: 6, key: 'k5' }, 'https://f2.test/', tip), true);
+  assert.equal(canGoForwardFrom({ back: true, forward: true, n: 7, key: 'k6' }, 'https://f3.test/', tip), true, 'another history');
+  // An entry without a key (an error page): the same length and address stand in for it.
+  const errorTip = { n: 4, url: 'chrome-error://chromewebdata/' };
+  assert.equal(canGoForwardFrom({ back: true, forward: true, n: 4 }, 'chrome-error://chromewebdata/', errorTip), false);
+  assert.equal(canGoForwardFrom({ back: true, forward: true, n: 4 }, 'https://f2.test/', errorTip), true);
+  assert.equal(canGoForwardFrom({ back: true, forward: true, n: 4, key: 'k3' }, 'chrome-error://chromewebdata/', errorTip), true);
+  // What the REPL helper runs is this function's own text: it must stand alone.
+  const inRepl = new Function(`return (${canGoForwardFrom.toString()})`)() as typeof canGoForwardFrom;
+  assert.equal(inRepl({ back: true, forward: true, n: 6, key: 'k6' }, 'https://f3.test/', tip), false);
+  assert.equal(inRepl({ back: true, forward: true, n: 6, key: 'k5' }, 'https://f2.test/', tip), true);
 });
 
 test('a capture taken before a resize is dropped, not labelled with the new size', { timeout: 5000 }, async (t) => {

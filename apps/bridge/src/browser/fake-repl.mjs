@@ -28,6 +28,17 @@ const tabs = ['a', 'b'].map((targetId) => ({
   dom: newDocument(),
 }));
 
+/** The addresses and Navigation API keys of a tab's history entries, as far as the fake has seen them. */
+let keySeq = 0;
+function entriesOf(tab) {
+  const h = tab.history;
+  h.urls ??= [];
+  h.keys ??= [];
+  h.urls[h.index] ??= tab.url;
+  h.keys[h.index] ??= 'k' + ++keySeq;
+  return h;
+}
+
 function newDocument(big = false) {
   return { doc: ++docSeq, rev: 0, fresh: true, pending: 0, changes: 0, big };
 }
@@ -240,9 +251,20 @@ function newIsolate() {
       if (tab.hang) return new Promise(() => {});
       if (this.pending) throw new Error('page.evaluate timed out');
       if (tab.evalFails) throw new Error('page.evaluate: Execution context was destroyed');
-      const { length, index } = tab.history;
+      // Back and Forward: the tab moves along its history (a new document, no new entry).
+      const step = typeof fn === 'function' && (String(fn).includes('history.back') ? -1 : String(fn).includes('history.forward') ? 1 : 0);
+      if (step) return void traverse(tab, step);
+      const { length, index, hidden = 0 } = tab.history;
       // A page may define its own global `navigation` (a classic-script `var navigation = ...`).
-      const navigation = tab.foreignNavigation ? { mine: true } : { canGoBack: index > 0, canGoForward: index < length - 1, entries: () => Array.from({ length }) };
+      // After an error page the Navigation API lists only the entries that came after it (`hidden`
+      // ones are missing) while history.length counts them all (seen in Chromium); an error page
+      // has no current entry.
+      const navigation = tab.foreignNavigation ? { mine: true } : {
+        canGoBack: index > hidden,
+        canGoForward: index < length - 1,
+        entries: () => Array.from({ length: length - hidden }),
+        currentEntry: tab.url.startsWith('chrome-error:') ? null : { key: entriesOf(tab).keys[index] },
+      };
       // Unemulated, the page is the laptop window's content area (1520x1008).
       // A page with a scripted height also answers for its document size, at 2x.
       const doc = tab.pageHeight ? { document: { documentElement: { scrollWidth: this.size?.width ?? 1520, scrollHeight: tab.pageHeight } }, devicePixelRatio: 2 } : {};
@@ -282,13 +304,27 @@ function newIsolate() {
       const mode = tab.navMode;
       tab.navMode = null;
       if (mode === 'fail') return Promise.reject(new Error('net::ERR_NAME_NOT_RESOLVED'));
+      // Nothing listens there: Chrome's error page commits as a new entry, and from here on the
+      // Navigation API no longer lists the entries before it.
+      if (mode === 'fail-page') {
+        entriesOf(tab);
+        const at = tab.history.length;
+        Object.assign(tab, { url: 'chrome-error://chromewebdata/', title: new URL(url).hostname, history: { ...tab.history, length: at + 1, index: at, hidden: at + 1 }, dom: newDocument() });
+        entriesOf(tab);
+        const pg = live.find((page) => page.targetId === this.targetId) ?? this;
+        pg.emit('framenavigated', pg.mainFrame());
+        pg.emit('domcontentloaded');
+        return Promise.reject(new Error('net::ERR_CONNECTION_REFUSED'));
+      }
       if (mode === 'invalid') return Promise.reject(new Error('Protocol error (Page.navigate): Cannot navigate to invalid URL'));
       // A download or a 204: the document never changes and the wait never ends, but the old page
       // lives on (its mouse is slow: 900 ms a move).
       if (mode === 'stuck') return new Promise((_, reject) => { tab.nav = { stuck: true, reject }; });
       // `loaded` false: the new document is there and answers, DOMContentLoaded has not come yet.
       const commit = (loaded = true) => {
-        Object.assign(tab, { url, history: { length: tab.history.length + 1, index: tab.history.length }, dom: newDocument() });
+        entriesOf(tab);
+        Object.assign(tab, { url, history: { ...tab.history, length: tab.history.length + 1, index: tab.history.length }, dom: newDocument() });
+        entriesOf(tab);
         const pg = live.find((page) => page.targetId === this.targetId) ?? this;
         pg.emit('framenavigated', pg.mainFrame());
         if (loaded) pg.emit('domcontentloaded');
@@ -333,6 +369,20 @@ function newIsolate() {
     },
     chrome: { tabs: { query: async () => tabs } },
   });
+}
+
+/** The tab moves `step` entries along its history, if there is one there. */
+function traverse(tab, step) {
+  const h = entriesOf(tab);
+  const index = h.index + step;
+  trace(`${step < 0 ? 'back' : 'forward'} ${tab.targetId}`);
+  if (index < 0 || index >= h.length) return;
+  h.index = index;
+  Object.assign(tab, { url: h.urls[index] ?? `${tab.url}#${index}`, dom: newDocument() });
+  entriesOf(tab);
+  const pg = live.find((page) => page.targetId === tab.targetId);
+  pg?.emit('framenavigated', pg.mainFrame());
+  pg?.emit('domcontentloaded');
 }
 
 function openDialog(pg) {
@@ -394,6 +444,10 @@ for await (const line of createInterface({ input: process.stdin })) {
       if (command === 'nav-hang') current.navMode = 'hang';
       if (command === 'nav-unready') current.navMode = 'unready';
       if (command === 'nav-fail') current.navMode = 'fail';
+      // ... or is refused by the host: Chrome's error page commits in its place.
+      if (command === 'nav-fail-page') current.navMode = 'fail-page';
+      // Someone at the laptop (or the page itself) goes one entry back.
+      if (command === 'history-back') traverse(current, -1);
       if (command === 'nav-uncommitted') current.navMode = 'uncommitted';
       // The server answers the navigation it had left open: the page commits.
       if (command === 'nav-commit' && current.nav?.uncommitted) {
