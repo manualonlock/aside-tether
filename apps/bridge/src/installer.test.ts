@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { execFile, spawn } from 'node:child_process';
 import { once } from 'node:events';
-import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readlinkSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readlinkSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test, type TestContext } from 'node:test';
@@ -2188,6 +2188,75 @@ test('uninstall with a bridge it stopped and a PID it cannot verify: the bridge 
   assert.doesNotMatch(ui.text(), /Aside Tether uninstalled/);
   assert.equal(existsSync(unknown), true);
   assert.equal(code, 1);
+});
+
+test('uninstall on a state dir it cannot remove says so in one line and exits 1, no stack trace; the next uninstall finishes (B-100)', { skip: process.getuid?.() === 0 }, async (t) => {
+  // Two ways the removal fails: a read-only state dir with a file left in it (ENOTEMPTY on macOS, EACCES
+  // on Linux), and a read-only parent dir (the files go, the dir itself stays: EACCES).
+  for (const readOnly of ['state dir', 'home dir'] as const) {
+    const env = makeTempEnv(t);
+    writeSavedConfig({ version: 1, asideProfile: 'p1', frames: 'repl', tailscale: false, autostart: false, port: 8787 }, { stateDir: env.stateDir });
+    const { exec } = makeLifecycleExec();
+    const kill = makeKillPid();
+    const deps = { ...env, packageRoot: join(env.root, 'pkg'), platform: 'darwin' as const, uid: 501, exec, killPid: kill.killPid, stopWaitMs: 200 };
+    const locked = readOnly === 'state dir' ? env.stateDir : env.homeDir;
+    const ui = mockIO();
+
+    chmodSync(locked, 0o500);
+    let code: number;
+    try {
+      code = await runUninstall({ yes: true, help: false }, { ...deps, io: ui.io });
+    } finally {
+      chmodSync(locked, 0o700);
+    }
+
+    assert.equal(ui.text().split('Could not remove ~/.aside-tether: ').length - 1, 1, ui.text());
+    assert.match(ui.text(), /Could not remove ~\/\.aside-tether: (ENOTEMPTY|EACCES|EPERM)\b.* — remove it by hand/, readOnly);
+    assert.match(ui.text(), /Uninstall not finished: ~\/\.aside-tether could not be removed/);
+    assert.doesNotMatch(ui.text(), /Aside Tether uninstalled/);
+    assert.doesNotMatch(ui.text(), /Removed ~\/\.aside-tether/);
+    assert.doesNotMatch(ui.text(), /\n\s+at /);
+    assert.equal(existsSync(env.stateDir), true);
+    assert.equal(code, 1, readOnly);
+
+    // Writable again: the same command finishes as before.
+    const again = mockIO();
+    assert.equal(await runUninstall({ yes: true, help: false }, { ...deps, io: again.io }), 0);
+    assert.match(again.text(), /Removed ~\/\.aside-tether/);
+    assert.match(again.text(), /Aside Tether uninstalled/);
+    assert.doesNotMatch(again.text(), /Could not remove/);
+    assert.equal(existsSync(env.stateDir), false);
+  }
+});
+
+test('stop says "Removed stale PID file" only when the file is gone: not in a read-only state dir (B-100)', { skip: process.getuid?.() === 0 }, async (t) => {
+  const env = makeTempEnv(t);
+  const file = writePidFile(424242, { stateDir: env.stateDir });
+  const { exec } = makeLifecycleExec();
+  // PID 424242 belongs to another user: a stale PID file.
+  const kill = makeKillPid(() => errnoError('EPERM'));
+  const deps = { ...env, platform: 'darwin' as const, uid: 501, exec, killPid: kill.killPid, stopWaitMs: 200 };
+  const ui = mockIO();
+
+  chmodSync(env.stateDir, 0o500);
+  let code: number;
+  try {
+    code = await runStop({ help: false }, { ...deps, io: ui.io });
+  } finally {
+    chmodSync(env.stateDir, 0o700);
+  }
+
+  assert.deepEqual(kill.terms(), []);
+  assert.equal(existsSync(file), true);
+  assert.doesNotMatch(ui.text(), /Removed stale PID file/);
+  assert.match(ui.text(), /Aside Tether is not running/);
+  assert.equal(code, 0);
+
+  // Writable again: the file goes and the line is printed.
+  const again = mockIO();
+  assert.equal(await runStop({ help: false }, { ...deps, io: again.io }), 0);
+  assert.ok(again.text().includes('Removed stale PID file (PID 424242 belongs to another user)'), again.text());
+  assert.equal(existsSync(file), false);
 });
 
 test('config --no-autostart under a scratch state dir keeps the main launchd plist and service', async (t) => {

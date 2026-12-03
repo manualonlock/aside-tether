@@ -863,8 +863,8 @@ async function stopBridges(ctx: ReturnType<typeof resolveCommon>, deps: CommandD
       return;
     }
     const removeStale = (why: string): void => {
-      ctx.ui.info(`Removed stale PID file (PID ${pid} ${why}).`);
       removePidFile(pidFile, pid);
+      if (!existsSync(pidFile)) ctx.ui.info(`Removed stale PID file (PID ${pid} ${why}).`);
     };
 
     let probe: NodeJS.ErrnoException | null = null;
@@ -1035,7 +1035,14 @@ export async function runUninstall(cmd: { yes: boolean; help: boolean }, deps: C
   }
 
   if (existsSync(ctx.stateDir)) {
-    rmSync(ctx.stateDir, { recursive: true, force: true });
+    try {
+      rmSync(ctx.stateDir, { recursive: true, force: true });
+    } catch (e) {
+      // A read-only state dir or parent (EACCES, ENOTEMPTY): one line instead of a stack trace.
+      ctx.ui.warn(`Could not remove ${displayPath(ctx.stateDir, ctx.homeDir)}: ${(e as Error).message} — remove it by hand`);
+      ctx.ui.outro(`Uninstall not finished: ${displayPath(ctx.stateDir, ctx.homeDir)} could not be removed.`);
+      return 1;
+    }
     ctx.ui.ok(`Removed ${displayPath(ctx.stateDir, ctx.homeDir)}`);
   }
 
