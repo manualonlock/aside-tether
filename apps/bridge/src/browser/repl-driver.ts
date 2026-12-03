@@ -33,7 +33,8 @@ const UNCUT_CAPTURE_DPR = 2;
 /**
  * A scaled capture that has not answered by now is given up, and the plain screenshot is taken in
  * the time left of SHOT_TIMEOUT_MS (a live capture takes 50-160 ms). The page then gets plain
- * screenshots for the back-off, after which the scaled capture is tried again.
+ * screenshots for the back-off, after which the scaled capture is tried again. The same back-off
+ * follows a scaled capture that was refused.
  */
 const CAPTURE_ANSWER_MS = 1200;
 const CAPTURE_BACKOFF_MS = 10_000;
@@ -253,8 +254,8 @@ __tether.orSkip = async (run, ms) => {
 // a change in Aside must not stop the stream. Runs inside the bounded call of __tether.shot.
 // One that does not answer at all is given up after ${CAPTURE_ANSWER_MS} ms, well before the bound
 // of __tether.shot: a private channel that hangs is not a tab that does not draw, as long as the
-// plain screenshot answers. The page then gets plain screenshots for the back-off (captureOff: the
-// time until which), so that not every frame waits for the channel again.
+// plain screenshot answers. Either way the page then gets plain screenshots for the back-off
+// (captureOff: the time until which), so that not every frame asks the channel, or waits for it, again.
 // \`maxScale\` (desktop mode: 1) keeps the capture at or under the screen's own scale.
 __tether.captureOff ??= new WeakMap();
 __tether.nativeDpr ??= new WeakMap();
@@ -271,12 +272,17 @@ __tether.nativeScale = async (pg) => {
 };
 __tether.capture = async (pg, opts, call) => {
   const { dpr, maxScale, backoff, ...plain } = opts;
+  const off = backoff > 0 ? backoff : ${CAPTURE_BACKOFF_MS};
+  const later = 'plain screenshots for ' + Math.round(off / 1000) + ' s, then it is tried again';
+  // The scaled capture itself was asked (what fails before it is not the channel's).
+  let asked = false;
   if (!dpr || typeof pg._sendToTarget !== 'function' || Date.now() < (__tether.captureOff.get(pg) ?? 0)) return pg.screenshot(plain);
   try {
     const size = pg.viewportSize?.();
     const native = size?.width && size?.height ? await __tether.nativeScale(pg) : 0;
     if (!native) return await pg.screenshot(plain);
     const scale = maxScale ? Math.min(maxScale, dpr / native) : dpr / native;
+    asked = true;
     const shot = await __tether.orSkip(async () => {
       const view = (await pg._sendToTarget('Page.getLayoutMetrics'))?.cssVisualViewport;
       return (await pg._sendToTarget('Page.captureScreenshot', {
@@ -292,8 +298,12 @@ __tether.capture = async (pg, opts, call) => {
     const why = String(e?.message ?? e);
     // A timeout is a tab that does not draw (the frame loop's check), a dialog is the caller's.
     if (/time(d)? ?out/i.test(why) || __tether.hasDialog(pg)) throw e;
+    // Nobody waits for the picture any more: no second capture is asked of the page.
+    if (call?.over) return undefined;
     const picture = await pg.screenshot(plain);
-    __tether.captureErr = why.slice(0, 200);
+    // A channel that refuses is not asked with every frame either.
+    if (asked) __tether.captureOff.set(pg, Date.now() + off);
+    __tether.captureErr = why.slice(0, 200) + (asked ? ': ' + later : '');
     return picture;
   }
   // No answer. Nobody waits for the picture any more (a navigation on its way: __tether.shot gave
@@ -303,9 +313,8 @@ __tether.capture = async (pg, opts, call) => {
   const picture = await pg.screenshot(plain);
   // Only a plain screenshot that came in time says it was the channel; an open dialog holds both.
   if (!call?.over && !__tether.hasDialog(pg)) {
-    const off = backoff > 0 ? backoff : ${CAPTURE_BACKOFF_MS};
     __tether.captureOff.set(pg, Date.now() + off);
-    __tether.captureErr = 'no answer in ${CAPTURE_ANSWER_MS} ms: plain screenshots for ' + Math.round(off / 1000) + ' s, then it is tried again';
+    __tether.captureErr = 'no answer in ${CAPTURE_ANSWER_MS} ms: ' + later;
   }
   return picture;
 };

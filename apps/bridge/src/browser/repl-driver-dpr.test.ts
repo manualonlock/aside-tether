@@ -100,8 +100,8 @@ test('B-003 M2 an Aside without the private channel: frames flow from the plain 
   assert.deepEqual(logs.filter((l) => SCALED_LOG.test(l)), [], 'nothing to report: it is not a failure');
 });
 
-test('B-003 M2 a scaled capture the tab refuses: that frame comes from the plain screenshot, it is logged once, and the stream goes on', { timeout: 10000 }, async (t) => {
-  const { fake, driver, shots, logs, arm } = setup(t);
+test('B-003 M2 a scaled capture the tab refuses: frames come from the plain screenshot for the back-off without asking again, it is logged once, and the stream goes on', { timeout: 20000 }, async (t) => {
+  const { fake, driver, shots, logs, arm, captures } = setup(t, { captureBackoffMs: 1500 });
   const lost: string[] = [];
   const stalled: boolean[] = [];
   driver.on('streamLost', (id) => lost.push(id));
@@ -111,14 +111,22 @@ test('B-003 M2 a scaled capture the tab refuses: that frame comes from the plain
   driver.setFrameDemand(true);
   await waitFor(t, () => shots.length > 0, 'first frame', 3000);
   for (let round = 1; round <= 2; round++) {
+    const start = shots.length;
     await arm('fail-capture');
     await waitFor(t, () => fake.count('capture refused a') === round, 'the capture is refused', 3000);
-    await waitFor(t, () => shots.filter((s) => s.px === undefined).length === round, 'that frame is the plain screenshot', 3000);
+    // The refused frame and the ones after it are plain: the channel is not asked with every frame.
+    const asked = captures().length;
+    await waitFor(t, () => shots.slice(start).filter((s) => s.px === undefined).length >= 3, 'plain frames during the back-off', 2500);
+    assert.equal(captures().length, asked, 'no scaled capture is asked during the back-off');
+    assert.equal(fake.count('capture refused a'), round);
+    // The back-off over, the channel answers: scaled frames again.
+    await waitFor(t, () => shots.at(-1)!.px === '507x1014', 'scaled frames come back', 4000);
     const n = shots.length;
-    await waitFor(t, () => shots.length >= n + 2, 'frames go on', 3000);
-    assert.equal(shots.at(-1)!.px, '507x1014', 'the next frames are scaled again');
+    await waitFor(t, () => shots.length >= n + 2, 'scaled frames go on', 3000);
+    for (const s of shots.slice(n)) assert.equal(s.px, '507x1014');
   }
   driver.setFrameDemand(false);
+  for (const s of shots) assert.equal(s.css, '390x780');
   const told = logs.filter((l) => SCALED_LOG.test(l));
   assert.equal(told.length, 1, `logged once: ${JSON.stringify(logs)}`);
   assert.match(told[0]!, /synthetic refusal/);
