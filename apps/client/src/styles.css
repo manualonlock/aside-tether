@@ -567,8 +567,6 @@ a.pill { text-decoration: none; }
   }
   /* The collapsed strip keeps its full height: the banner is beside it here, not above it. */
   .approval-banner ~ .chat { max-height: none; }
-  /* The open panel reaches under the banner (top 8px, about 60px for two lines), so it starts below it: the banner must not cover the header (Stop). */
-  .approval-banner ~ .chat.open { top: calc(env(safe-area-inset-top) + 76px); padding-top: 0; }
   .toast {
     left: calc(var(--rail) + env(safe-area-inset-left) + 16px);
     right: calc(var(--peek) + env(safe-area-inset-right) + 16px);
@@ -592,6 +590,14 @@ a.pill { text-decoration: none; }
   .shot-dims { grid-column: 1 / -1; text-align: center; }
   .shot-foot { grid-area: foot; align-content: end; border-top: 0; padding: 10px calc(12px + env(safe-area-inset-right)) calc(12px + env(safe-area-inset-bottom)) 12px; }
   .shot-bar { flex-wrap: wrap; }
+}
+/*
+ * The open panel reaches under the banner (top 8px, about 60px for two lines), so it starts below it: the banner
+ * must not cover the header (Stop). Only when the page is tall enough for 76 + header 54 + log 12 + composer 116
+ * = 258px: with the phone keyboard up the page is about 150-210px tall and the composer needs all of it.
+ */
+@media (orientation: landscape) and (max-height: 560px) and (min-height: 260px) {
+  .approval-banner ~ .chat.open { top: calc(env(safe-area-inset-top) + 76px); padding-top: 0; }
 }
 @media (orientation: landscape) and (max-height: 330px) {
   .topbar:not(.editing) { gap: 0; padding-top: 4px; }
