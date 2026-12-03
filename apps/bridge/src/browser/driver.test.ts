@@ -122,3 +122,155 @@ test('normalizeUrl keeps the bare host and search rules', () => {
   assert.equal(normalizeUrl('weather tomorrow'), 'https://www.google.com/search?q=weather%20tomorrow');
   assert.equal(normalizeUrl('cats'), 'https://www.google.com/search?q=cats');
 });
+
+const search = (typed: string) => `https://www.google.com/search?q=${encodeURIComponent(typed)}`;
+
+// B-103: what people type for a dev server over Tailscale or on the home network. The 35 checked
+// cases of the finding, then the cases it listed for information.
+test('normalizeUrl opens Tailscale, 0.0.0.0, rooted, single-label and IPv6 addresses over http (B-103)', () => {
+  const cases: Array<[typed: string, url: string]> = [
+    // Tailscale 100.64.0.0/10: plain http. Next to the range and *.ts.net: https.
+    ['100.64.0.1', 'http://100.64.0.1'],
+    ['100.101.102.103:8787', 'http://100.101.102.103:8787'],
+    ['100.127.255.254:3000/x', 'http://100.127.255.254:3000/x'],
+    ['100.63.0.1', 'https://100.63.0.1'],
+    ['100.128.0.1', 'https://100.128.0.1'],
+    ['mac.tail1234.ts.net', 'https://mac.tail1234.ts.net'],
+    ['mac.tail1234.ts.net:8443/a', 'https://mac.tail1234.ts.net:8443/a'],
+    // 0.0.0.0: this host (what Vite prints).
+    ['0.0.0.0', 'http://0.0.0.0'],
+    ['0.0.0.0:5173', 'http://0.0.0.0:5173'],
+    ['0.0.0.0:5173/app', 'http://0.0.0.0:5173/app'],
+    // A trailing (root) dot.
+    ['localhost.', 'http://localhost.'],
+    ['localhost.:3000', 'http://localhost.:3000'],
+    ['localhost.:3000/x', 'http://localhost.:3000/x'],
+    // A single-label host with a port (LAN or MagicDNS short name), or with a closing slash.
+    ['myhost:3000', 'http://myhost:3000'],
+    ['myhost:3000/path?q=1', 'http://myhost:3000/path?q=1'],
+    ['macbook:8787', 'http://macbook:8787'],
+    ['raspberrypi:80', 'http://raspberrypi:80'],
+    ['my-box:8080/', 'http://my-box:8080/'],
+    ['myhost/', 'http://myhost/'],
+    // Already right before B-103.
+    ['10.0.0.5', 'http://10.0.0.5'],
+    ['172.16.0.1:9000', 'http://172.16.0.1:9000'],
+    ['169.254.1.1', 'http://169.254.1.1'],
+    ['[::1]:3000', 'http://[::1]:3000'],
+    // IPv6 unique local (Tailscale's fd7a:115c:a1e0::/48) and link-local.
+    ['[fd7a:115c:a1e0::1]:8080', 'http://[fd7a:115c:a1e0::1]:8080'],
+    ['[fe80::1]', 'http://[fe80::1]'],
+    // localhost in any case.
+    ['LOCALHOST:3000', 'http://LOCALHOST:3000'],
+    ['Localhost', 'http://Localhost'],
+    ['foo.localhost:3000', 'http://foo.localhost:3000'],
+    ['printer.local', 'http://printer.local'],
+    // Schemes, public hosts.
+    ['mailto:a@b.c', 'mailto:a@b.c'],
+    ['example.com', 'https://example.com'],
+    ['1.1.1.1', 'https://1.1.1.1'],
+    ['tel:123', 'tel:123'],
+    ['about:blank', 'about:blank'],
+    ['http://100.64.0.1', 'http://100.64.0.1'],
+    // Listed for information: unchanged.
+    ['user@example.com', 'https://user@example.com'],
+    ['what is 100.64.0.0/10', search('what is 100.64.0.0/10')],
+    ['a.b', search('a.b')],
+    ['node.js', 'https://node.js'],
+    ['3.14', 'https://3.14'],
+    ['javascript:alert(1)', 'javascript:alert(1)'],
+    ['file:///etc/passwd', 'file:///etc/passwd'],
+    ['chrome://settings', 'chrome://settings'],
+    ['host name:80', search('host name:80')],
+  ];
+  for (const [typed, url] of cases) assert.equal(normalizeUrl(typed), url, typed);
+});
+
+test('normalizeUrl keeps http to the local ranges only (B-103)', () => {
+  const cases: Array<[typed: string, url: string]> = [
+    // The edges of 100.64.0.0/10.
+    ['100.64.0.0', 'http://100.64.0.0'],
+    ['100.127.255.255:80', 'http://100.127.255.255:80'],
+    ['100.63.255.255', 'https://100.63.255.255'],
+    ['100.128.0.0:8080', 'https://100.128.0.0:8080'],
+    ['0.0.0.1', 'https://0.0.0.1'],
+    // A rooted name is the same host as the unrooted one.
+    ['myhost.local.', 'http://myhost.local.'],
+    ['10.0.0.5.:8080', 'http://10.0.0.5.:8080'],
+    ['example.com.', 'https://example.com.'],
+    ['example.com.:8080/a', 'https://example.com.:8080/a'],
+    // IPv6: fc00::/7 and fe80::/10 are local, any other literal is a search as before.
+    ['[fc00::1]', 'http://[fc00::1]'],
+    ['[fd00::1]/a?b=1', 'http://[fd00::1]/a?b=1'],
+    ['[FD7A:115C:A1E0::1]:8080', 'http://[FD7A:115C:A1E0::1]:8080'],
+    ['[fe80::1]:3000/x', 'http://[fe80::1]:3000/x'],
+    ['[febf::1]:3000', 'http://[febf::1]:3000'],
+    ['[::1]', 'http://[::1]'],
+    ['[fec0::1]', search('[fec0::1]')],
+    ['[fb00::1]:80', search('[fb00::1]:80')],
+    ['[2001:db8::1]:8080', search('[2001:db8::1]:8080')],
+    ['[::2]:3000', search('[::2]:3000')],
+    ['[fe80::zz]', search('[fe80::zz]')],
+    // localhost in any case, with a path.
+    ['Localhost/a', 'http://Localhost/a'],
+    ['LocalHost.:3000', 'http://LocalHost.:3000'],
+    // A single label.
+    ['MacBook:8787', 'http://MacBook:8787'],
+    ['pi4:80?x=1', 'http://pi4:80?x=1'],
+    ['nas:5000#top', 'http://nas:5000#top'],
+    ['Myhost/', 'http://Myhost/'],
+    ['myhost./', 'http://myhost./'],
+    ['myhost.:3000', 'http://myhost.:3000'],
+  ];
+  for (const [typed, url] of cases) assert.equal(normalizeUrl(typed), url, typed);
+});
+
+test('normalizeUrl: a port over 65535 is not an address, it stays as typed like other invalid input (B-103)', () => {
+  for (const typed of [
+    'localhost:99999',
+    'localhost:65536',
+    'myhost:70000/x',
+    'example.com:99999',
+    '1.2.3.4:99999',
+    '100.64.0.1:65536',
+    '[::1]:99999',
+    'example.com:123456',
+  ]) assert.equal(normalizeUrl(typed), typed, typed);
+  assert.equal(normalizeUrl('localhost:65535'), 'http://localhost:65535');
+  assert.equal(normalizeUrl('myhost:65535/x'), 'http://myhost:65535/x');
+  assert.equal(normalizeUrl('example.com:65535'), 'https://example.com:65535');
+});
+
+test('normalizeUrl: `name:digits` of a real scheme stays a URL, words and ratios stay a search (B-103)', () => {
+  for (const url of [
+    'mailto:a@b.c',
+    'tel:123',
+    'tel:12345',
+    'TEL:112',
+    'sms:5550',
+    'javascript:1',
+    'about:blank',
+    'chrome://settings',
+    'data:1',
+    'http:8080',
+  ]) assert.equal(normalizeUrl(url), url, url);
+  for (const typed of [
+    'cats',
+    'myhost',
+    'localhosts',
+    'Localhost is down',
+    'localhost is down',
+    'weather tomorrow',
+    '12:30',
+    '16:9',
+    '1:99999',
+    'and/or',
+    '24/7',
+    '7/',
+    '-x/',
+    '-x:80',
+    // Only a closing slash marks a single label as a host: `word/word` is a phrase.
+    'myhost/admin',
+    'my host:3000',
+  ]) assert.equal(normalizeUrl(typed), search(typed), typed);
+});
