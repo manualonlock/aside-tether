@@ -1,5 +1,5 @@
 import { randomBytes } from 'node:crypto';
-import { chmodSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import type { FrameSource } from './config.ts';
@@ -45,13 +45,50 @@ export function tokenFilePath(opts: StateDirOptions = {}): string {
   return join(resolveStateDir(opts), 'token');
 }
 
-export function pidFilePath(opts: StateDirOptions = {}): string {
-  return join(resolveStateDir(opts), 'bridge.pid');
+/**
+ * PID file of a bridge. Every bridge has its own, named after its port: `bridge-<port>.pid`
+ * (`bridge-<port>-<pid>.pid` when another live bridge serves the same port on another host). Without a
+ * port: `bridge.pid`, the one file all bridges shared up to v0.5.0; it is still read, never written.
+ */
+export function pidFilePath(opts: StateDirOptions = {}, port?: number, pid?: number): string {
+  const name = port === undefined ? 'bridge.pid' : pid === undefined ? `bridge-${port}.pid` : `bridge-${port}-${pid}.pid`;
+  return join(resolveStateDir(opts), name);
 }
 
-export function readPidFile(opts: StateDirOptions = {}): number | null {
-  const file = pidFilePath(opts);
-  if (!existsSync(file)) return null;
+const PID_FILE_RE = /^bridge-(\d{1,5})(?:-\d+)?\.pid$/;
+
+export interface PidFileEntry {
+  file: string;
+  /** null for the legacy `bridge.pid`: it does not say which port its bridge serves. */
+  port: number | null;
+  /** null when the file holds no usable PID. */
+  pid: number | null;
+}
+
+/**
+ * Every PID file of the state dir: the legacy `bridge.pid` first, then the per-port files by port.
+ * Temp files of a write in progress (`*.tmp`) and other names are not PID files. No state dir: none.
+ */
+export function listPidFiles(opts: StateDirOptions = {}): PidFileEntry[] {
+  const dir = resolveStateDir(opts);
+  let names: string[];
+  try {
+    names = readdirSync(dir, { withFileTypes: true }).filter((d) => !d.isDirectory()).map((d) => d.name);
+  } catch {
+    return [];
+  }
+  const entries: PidFileEntry[] = [];
+  for (const name of names) {
+    const m = PID_FILE_RE.exec(name);
+    const port = m ? Number(m[1]) : null;
+    if (port === null ? name !== 'bridge.pid' : port < 1 || port > 65535) continue;
+    const file = join(dir, name);
+    entries.push({ file, port, pid: readPidFile(file) });
+  }
+  return entries.sort((a, b) => (a.port ?? 0) - (b.port ?? 0) || a.file.length - b.file.length || (a.file < b.file ? -1 : 1));
+}
+
+export function readPidFile(file: string): number | null {
   try {
     const n = Number(readFileSync(file, 'utf8').trim());
     return Number.isInteger(n) && n > 1 ? n : null;
@@ -60,19 +97,38 @@ export function readPidFile(opts: StateDirOptions = {}): number | null {
   }
 }
 
-/** `createDir: false` fails with ENOENT instead of creating a state dir that is not there (it was removed). */
-export function writePidFile(pid: number = process.pid, opts: StateDirOptions = {}, write: { createDir?: boolean } = {}): string {
-  const file = pidFilePath(opts);
-  if (write.createDir !== false) mkdirSync(dirname(file), { recursive: true, mode: 0o700 });
-  writeFileSync(file, `${pid}\n`, { mode: 0o600 });
+/**
+ * Write `<pid>\n` into the PID file of `port` (`ownName`: the per-process name, see `pidFilePath`).
+ * The content goes into a temp file that is then renamed onto the PID file, so a reader sees the old
+ * content or the new one, never an empty file. The mtime is the time of this write.
+ */
+export function writePidFile(pid: number = process.pid, opts: StateDirOptions = {}, port?: number, ownName = false): string {
+  const file = pidFilePath(opts, port, ownName ? pid : undefined);
+  mkdirSync(dirname(file), { recursive: true, mode: 0o700 });
+  const tmp = `${file}.${process.pid}.tmp`;
+  try {
+    writeFileSync(tmp, `${pid}\n`, { mode: 0o600 });
+    renameSync(tmp, file);
+  } catch (e) {
+    rmSync(tmp, { force: true });
+    throw e;
+  }
   return file;
 }
 
-export function removePidFile(expectedPid?: number, opts: StateDirOptions = {}): void {
-  const file = pidFilePath(opts);
-  if (!existsSync(file)) return;
-  if (expectedPid !== undefined && readPidFile(opts) !== expectedPid) return;
-  rmSync(file, { force: true });
+/**
+ * Remove a PID file; with `expectedPid` only while it still holds that PID. Never creates anything.
+ * Never throws: a file that cannot be removed (a read-only state dir) stays, and the next start or
+ * `stop` treats it as the file of a dead bridge.
+ */
+export function removePidFile(file: string, expectedPid?: number): void {
+  try {
+    if (!existsSync(file)) return;
+    if (expectedPid !== undefined && readPidFile(file) !== expectedPid) return;
+    rmSync(file, { force: true });
+  } catch {
+    // Left where it is.
+  }
 }
 
 export function readSavedConfig(opts: StateDirOptions = {}): SavedConfig | null {

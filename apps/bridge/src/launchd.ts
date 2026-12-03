@@ -59,6 +59,15 @@ export function escapeXml(s: string): string {
     .replace(/'/g, '&apos;');
 }
 
+function unescapeXml(s: string): string {
+  return s
+    .replace(/&lt;/g, '<')
+    .replace(/&gt;/g, '>')
+    .replace(/&quot;/g, '"')
+    .replace(/&apos;/g, "'")
+    .replace(/&amp;/g, '&');
+}
+
 export function buildLaunchdPath(nodePath: string, extraDirs: string[] = [], homeDir: string = homedir()): string {
   const seen = new Set<string>();
   const dirs = [
@@ -152,15 +161,48 @@ export function launchdPlistOwnedBy(file: string, stateDir: string, homeDir: str
   return m ? m[1] === escapeXml(stateDir) : isDefault;
 }
 
+/**
+ * The state dir the launchd agent described by `file` was written for; null when there is no plist.
+ * Mirror of `buildLaunchdPlist`: a plist without TETHER_HOME is the default state dir of `homeDir`.
+ */
+export function launchdPlistStateDir(file: string, homeDir: string): string | null {
+  let xml: string;
+  try {
+    xml = readFileSync(file, 'utf8');
+  } catch {
+    return null;
+  }
+  const m = /<key>TETHER_HOME<\/key>\s*<string>([^<]*)<\/string>/.exec(xml);
+  return m ? unescapeXml(m[1]!) : join(homeDir, '.aside-tether');
+}
+
+/**
+ * The other state dir that holds the launchd agent, which `stateDir` must therefore not write: the label
+ * is global per user, so writing the plist takes the login service away from that dir.
+ * Null when `stateDir` may write it: there is no plist, the plist is its own, or the state dir the plist
+ * names no longer exists (nothing there could give the service up; the plist is nobody's).
+ */
+export function launchdForeignOwner(file: string, stateDir: string, homeDir: string): string | null {
+  const owner = launchdPlistStateDir(file, homeDir);
+  if (owner === null || launchdPlistOwnedBy(file, stateDir, homeDir)) return null;
+  return existsSync(owner) ? owner : null;
+}
+
 export async function installLaunchdAgent(
   opts: LaunchdInstallOptions,
-): Promise<{ plistPath: string; loaded: boolean; warning?: string }> {
+): Promise<{ plistPath: string; loaded: boolean; warning?: string; skipped?: boolean }> {
   const label = opts.label ?? LAUNCHD_LABEL;
   const platform = opts.platform ?? process.platform;
   const file = launchdPlistPath(opts);
 
   if (platform !== 'darwin') {
     return { plistPath: file, loaded: false, warning: 'launchd autostart is only supported on macOS.' };
+  }
+
+  // The label is global per user: never rewrite or reload a service that belongs to another live state dir.
+  const home = opts.homeDir ?? homedir();
+  if (launchdForeignOwner(file, opts.stateDir ?? join(home, '.aside-tether'), home) !== null) {
+    return { plistPath: file, loaded: false, skipped: true };
   }
 
   mkdirSync(dirname(file), { recursive: true });
@@ -251,11 +293,16 @@ export async function uninstallLaunchdAgent(
 
 export async function restartLaunchdAgent(
   opts: LaunchdUninstallOptions = {},
-): Promise<{ restarted: boolean; warning?: string }> {
+): Promise<{ restarted: boolean; warning?: string; skipped?: boolean }> {
   const label = opts.label ?? LAUNCHD_LABEL;
   const platform = opts.platform ?? process.platform;
   const file = launchdPlistPath(opts);
   if (platform !== 'darwin' || !existsSync(file)) return { restarted: false };
+
+  // The label is global per user: never restart a service that belongs to another state dir.
+  if (opts.stateDir !== undefined && !launchdPlistOwnedBy(file, opts.stateDir, opts.homeDir ?? homedir())) {
+    return { restarted: false, skipped: true };
+  }
 
   const exec = opts.exec ?? defaultExec;
   const uid = opts.uid ?? process.getuid?.() ?? 501;

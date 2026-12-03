@@ -418,7 +418,13 @@ export interface RequestMap {
    * With `tabId`: exactly that tab, or the error `not_found` when it is gone (never another tab).
    * Without: the laptop's active tab. `fellBack` is no longer set.
    * `join`: an automatic start (reconnect, wake): while another device views a stream, this one
-   * joins it (its tab and viewport stay) and the reply has `joined: true` and that stream's tab.
+   * joins it (its tab stays, nothing is attached again) and the reply has `joined: true` and that
+   * stream's tab. The joiner is the latest phone: it owns the viewport, and when its viewport (size,
+   * dpr, desktop) differs from the stream's, the stream restarts at it for every viewer.
+   * `rejoin` (with `join`): this page viewed a stream before (reconnect, wake, retry), so the start
+   * is no choice of anybody: it joins the stream as it is. The stream keeps its viewport and its
+   * owner, and no other viewer is told. Missing (a page that just loaded, a PWA from before
+   * `rejoin`): the joiner is the latest phone, as above. Without a stream to join it is ignored.
    * `codec`: what this socket receives (missing: the socket's current codec, `jpeg` on a new socket).
    * `h264` on a bridge that cannot encode it falls back to `jpeg`; the reply's `codec` (present
    * when the request had one) says which is used.
@@ -427,7 +433,7 @@ export interface RequestMap {
    * when the request had one) says which is used.
    */
   'view.start': [
-    { tabId?: string; viewport: Viewport; quality?: number; maxFps?: number; join?: boolean; codec?: VideoCodec; mode?: ViewMode },
+    { tabId?: string; viewport: Viewport; quality?: number; maxFps?: number; join?: boolean; rejoin?: boolean; codec?: VideoCodec; mode?: ViewMode },
     { streamId: number; tabId: string; fellBack?: boolean; joined?: boolean; codec?: VideoCodec; mode?: ViewMode },
   ];
   /**
@@ -528,7 +534,14 @@ export type RequestMessage = {
 export type ClientEvent =
   | { t: 'hello'; protocol: number; token: string; clientVersion: string }
   | { t: 'ping'; ts: number }
-  | { t: 'view.resize'; viewport: Viewport }
+  /**
+   * The phone's stage changed, or the user chose Display/Sharp. `take: true` (a Display or Sharp tap):
+   * the choice is applied for every viewer of the shared stream and this phone owns the viewport from
+   * then on. `take: false` (layout: rotation, keyboard, browser chrome) is applied only from the
+   * phone that owns the viewport. Missing (a PWA from before `take`): as `false`, except that a
+   * change of this phone's own `desktop` flag is read as its Display tap.
+   */
+  | { t: 'view.resize'; viewport: Viewport; take?: boolean }
   | { t: 'view.stop' }
   /** Ack after the frame was decoded and painted; acks every seq <= this one. */
   | { t: 'frame.ack'; streamId: number; seq: number }
@@ -579,7 +592,10 @@ export type ServerMessage =
   | { t: 'result'; id: string; ok: true; data: unknown }
   | { t: 'result'; id: string; ok: false; error: ErrorBody }
   | { t: 'error'; error: ErrorBody }
-  /** `byOther`: another device moved the shared stream to this tab. */
+  /**
+   * `byOther`: another device moved the shared stream to this tab. `viewport` is the stream's: its
+   * `desktop` and `dpr` are the Display and Sharp every viewer gets, whoever chose them.
+   */
   | { t: 'view.started'; streamId: number; tabId: string; viewport: Viewport; byOther?: true }
   | { t: 'view.stopped'; streamId: number; reason: 'client' | 'tab_closed' | 'driver_lost' | 'replaced' }
   | { t: 'tabs.state'; tabs: TabInfo[] }

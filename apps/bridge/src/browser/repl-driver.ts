@@ -19,6 +19,26 @@ const TAB_POLL_MS = 3000;
  */
 const SHOT_TIMEOUT_MS = 3000;
 /**
+ * A frame is captured at the phone's dpr (Sharp 2x, Fast 1.3x), up to this dpr. Above
+ * UNCUT_CAPTURE_DPR it is also held to this many pixels (390x780 at 3x). Measured on a live Aside
+ * at 390x780: 1.3x 91 KB a frame, 2x 186 KB, 3x 430 KB and 6.6 fps; 4x (4.9 MP) drops to 5.5 fps.
+ */
+const MAX_CAPTURE_DPR = 3;
+const MAX_CAPTURE_PIXELS = 2_800_000;
+/**
+ * Up to here the pixel limit never cuts: 2x is the laptop screen's own scale, what the plain
+ * screenshot gave before frames were captured at the phone's dpr, whatever the size of the page.
+ */
+const UNCUT_CAPTURE_DPR = 2;
+/**
+ * A scaled capture that has not answered by now is given up, and the plain screenshot is taken in
+ * the time left of SHOT_TIMEOUT_MS (a live capture takes 50-160 ms). The page then gets plain
+ * screenshots for the back-off, after which the scaled capture is tried again. The same back-off
+ * follows a scaled capture that was refused.
+ */
+const CAPTURE_ANSWER_MS = 1200;
+const CAPTURE_BACKOFF_MS = 10_000;
+/**
  * Page for "+ New" without a URL. openTab() waits until the page is interactive, and in Aside
  * about:blank takes 5-30 s to get there (it timed out in testing); a real page takes about 0.6 s.
  */
@@ -30,9 +50,10 @@ const DESKTOP_CHROME_PX = 42;
 /**
  * With CDP frames: the screencast stays silent for this long after a restart (a tab Chromium
  * stopped painting), or it never sent a frame, and the REPL takes one screenshot, at most this
- * often. A still page is not shot: each restart sends one frame of it. A screenshot has another
- * pixel size than the cast frames (the window's scale, not the phone's dpr), and each change of
- * size restarts the H.264 encoder with a keyframe.
+ * often. A still page is not shot: each restart sends one frame of it. A screenshot that could not
+ * be taken at the cast's scale (see __tether.capture) has another pixel size than the cast frames
+ * (the window's scale, not the phone's dpr), and each change of size restarts the H.264 encoder
+ * with a keyframe.
  */
 const KEEPALIVE_SHOT_MS = 1000;
 /**
@@ -73,6 +94,13 @@ const NAV_PENDING_MS = 60_000;
  * Aside; the keyboard and screenshots still work): mouse input is given up after this long.
  */
 const NAV_BUSY_INPUT_MS = 600;
+/**
+ * Past NAV_PENDING_MS a page that still has not committed gets its mouse steps again (it may be a
+ * living one: a download, a 204), but never unbounded: one that does not answer in this time is
+ * given up, and the steps that follow are dropped for NAV_LATE_QUIET_MS before one is tried again.
+ */
+const NAV_LATE_INPUT_MS = 3000;
+const NAV_LATE_QUIET_MS = 15_000;
 /** During such a navigation a frame's screenshot is given up after this long, without a picture. */
 const NAV_BUSY_SHOT_MS = 1000;
 /**
@@ -99,6 +127,30 @@ function toPageState(tabId: string, meta: ReplPageState): PageState {
   return { tabId, url: meta.url, title: meta.title, loading: meta.loading ?? false, canGoBack: meta.canGoBack ?? true, canGoForward: meta.canGoForward ?? true };
 }
 
+/** One history read of a page (`__tether.readHistory`). `exact`: the Navigation API saw every entry. */
+type HistoryRead = { back: boolean; forward: boolean; exact?: boolean; n?: number; key?: string };
+/**
+ * The entry the phone's last goto on a tab made, as the first history read after it saw it:
+ * `history.length`, the entry's Navigation API key (none on an error page) and the address.
+ * Still empty before that read.
+ */
+type ForwardTip = { n?: number; key?: string; url?: string };
+
+/**
+ * Whether Forward has somewhere to go, from a history read of the page at `url`. An exact read is
+ * the answer. One that is not (cross-origin history; for the rest of the tab's life after an error
+ * page) only knows "more than one entry", which left Forward on for good. One more case is certain
+ * then: a goto makes the last entry of the tab, so while the page is still that entry (`tip`)
+ * nothing is ahead. Back, by whoever, leaves that entry, and Forward is as unknown as before.
+ * Runs inside the REPL as well (see BOOTSTRAP): it must not use anything outside itself.
+ */
+export function canGoForwardFrom(h: HistoryRead, url: string, tip: ForwardTip | undefined): boolean {
+  if (h.exact || !tip) return h.forward;
+  if (tip.n === undefined) return false;
+  const same = tip.n === h.n && (tip.key !== undefined ? tip.key === h.key : h.key === undefined && tip.url === url);
+  return same ? false : h.forward;
+}
+
 /**
  * Mouse input: given up, not waited for, while the page has not committed a navigation. One that
  * never commits (a download, a 204) stops counting after NAV_PENDING_MS, as everywhere else.
@@ -106,11 +158,17 @@ function toPageState(tabId: string, meta: ReplPageState): PageState {
  * once until the page commits (the main frame's framenavigated, see __tether.go), so a row of taps
  * does not hold Stop behind it. A page that still answers the mouse keeps it: only a step that was
  * really given up turns it off.
+ * After NAV_PENDING_MS the page gets the mouse back only as far as it answers: while it still has
+ * not committed (live: such a step waits the REPL's full 30 s, with everything else behind it) a
+ * step is given up after NAV_LATE_INPUT_MS and the following ones are dropped for a while
+ * (lateMiss, its own mark: noMouse is the first minute's and does not outlive it).
  */
 function mouseCode(body: string): string {
-  return `{ const run = async () => { ${body} }; const nav = __tether.navBusy(__tether.pg, ${NAV_PENDING_MS}) ? __tether.nav : null;
-    if (!nav) await run();
-    else if (!nav.noMouse && !(await __tether.orSkip(async () => { await run(); return true; }, ${NAV_BUSY_INPUT_MS}))) nav.noMouse = true; }`;
+  return `{ const run = async () => { ${body} }; const pg = __tether.pg; const nav = __tether.navBusy(pg, ${NAV_PENDING_MS}) ? __tether.navOf(pg) : null;
+    const late = !nav && __tether.navBusy(pg) ? __tether.navOf(pg) : null;
+    if (nav) { if (!nav.noMouse && !(await __tether.orSkip(async () => { await run(); return true; }, ${NAV_BUSY_INPUT_MS}))) nav.noMouse = true; }
+    else if (!late) await run();
+    else if (Date.now() - (late.lateMiss ?? 0) >= ${NAV_LATE_QUIET_MS} && !(await __tether.orSkip(async () => { await run(); return true; }, ${NAV_LATE_INPUT_MS}))) late.lateMiss = Date.now(); }`;
 }
 
 /**
@@ -129,47 +187,94 @@ __tether.hasDialog = (pg) => __tether.dialogs.some((dialog) => dialog.pg === pg)
 __tether.readHistory = (pg) => (async () => pg.evaluate(() => {
   let n = 2;
   try { n = history.length; } catch {}
+  // Which entry this is, for the mark of the phone's own goto (noFwd).
+  let key;
+  try { const k = globalThis.navigation?.currentEntry?.key; if (typeof k === 'string') key = k; } catch {}
   try {
     const nav = globalThis.navigation;
     if (nav && typeof nav.entries === 'function' && typeof nav.canGoBack === 'boolean' && typeof nav.canGoForward === 'boolean'
-      && nav.entries().length === n) return { back: nav.canGoBack, forward: nav.canGoForward };
+      && nav.entries().length === n) return { back: nav.canGoBack, forward: nav.canGoForward, exact: true, n, key };
   } catch {}
-  return { back: n > 1, forward: n > 1 };
+  return { back: n > 1, forward: n > 1, n, key };
 }))().catch(() => undefined);
+// Forward where the read above is not exact: the entry the phone's last goto made is the tab's last
+// one (canGoForwardFrom). Per tab, like the navigation records; lost with the helper (Forward is
+// then on, as it was).
+__tether.noFwd ??= new Map();
+__tether.canGoForwardFrom = ${canGoForwardFrom.toString()};
+// The goto of this record committed: its entry is the last one. Once per goto (\`tip\`).
+__tether.navTip = (pg, n) => { if (n.tip) { n.tip = false; __tether.noFwd.set(__tether.navKey(pg), {}); } };
 // A goto or reload the phone asked for: started here, waited for at most \`ms\`. When the call returns
 // with the wait still open, the REPL aborts the wait ("Operation aborted") and the navigation itself
 // goes on in the browser (checked live). Until the page commits it runs no script and takes no mouse
 // input, so whatever needs the page is skipped or given up early meanwhile (navBusy).
-__tether.nav ??= null;
+// One record per tab, by its target id (the page handle of a tab may not stay the same one): a
+// navigation in another tab leaves it alone, and the tab keeps it while the phone looks elsewhere.
+__tether.navs ??= new Map();
+__tether.navKey = (pg) => pg.targetId ?? pg;
+__tether.navOf = (pg) => __tether.navs.get(__tether.navKey(pg));
 globalThis.__tetherNavHooked ??= new WeakSet();
-__tether.go = async (pg, start, ms) => {
-  const nav = __tether.nav = { pg, from: pg.url(), at: Date.now(), over: false };
-  if (!__tetherNavHooked.has(pg)) {
-    __tetherNavHooked.add(pg);
-    // Only marks: the REPL aborts page calls made from an event listener.
-    pg.on('domcontentloaded', () => { const n = globalThis.__tether?.nav; if (n && n.pg === pg) n.over = true; });
-    // The main frame committed: the new document answers the mouse, also when its URL is the old
-    // one (a reload) and DOMContentLoaded is still to come. Never in the way of the navigation.
-    try {
-      pg.on('framenavigated', (frame) => {
-        try { const n = globalThis.__tether?.nav; if (n && n.pg === pg && (typeof pg.mainFrame !== 'function' || frame === pg.mainFrame())) n.noMouse = false; } catch {}
-      });
-    } catch {}
+__tether.navHook = (pg) => {
+  if (__tetherNavHooked.has(pg)) return;
+  __tetherNavHooked.add(pg);
+  // Only marks: the REPL aborts page calls made from an event listener.
+  pg.on('domcontentloaded', () => { const n = globalThis.__tether?.navOf?.(pg); if (n) n.over = true; });
+  // The main frame committed: the new document answers the mouse, also when its URL is the old
+  // one (a reload) and DOMContentLoaded is still to come. Never in the way of the navigation.
+  try {
+    pg.on('framenavigated', (frame) => {
+      try { const n = globalThis.__tether?.navOf?.(pg); if (n && (typeof pg.mainFrame !== 'function' || frame === pg.mainFrame())) { n.noMouse = false; n.lateMiss = 0; if (Date.now() - n.at < ${NAV_PENDING_MS}) __tether.navTip(pg, n); } } catch {}
+    });
+  } catch {}
+};
+// The bridge's own note of a navigation that has not committed, for a helper that was installed
+// again and lost its record. Never over a record the helper has; one whose page has left \`from\`
+// meanwhile is dropped by navBusy at its first look.
+__tether.navSeed = (key, from, at, stopped) => {
+  if (!__tether.navs.has(key)) __tether.navs.set(key, { from, at, over: false, seeded: true, ...(stopped ? { stopped: true } : {}) });
+};
+// Two spellings of one address ("https://a.test" and "https://a.test/").
+__tether.sameUrl = (a, b) => { try { return new URL(a).href === new URL(b).href; } catch { return a === b; } };
+// \`to\`: the address of a goto (none for a reload).
+__tether.go = async (pg, start, ms, to) => {
+  // The navigation of this tab that is still on its way, if any (the record a goto would replace).
+  const prev = __tether.navBusy(pg, ${NAV_PENDING_MS}) ? __tether.navOf(pg) : null;
+  // Go again on the address that is still loading: the browser keeps the request it has and refuses
+  // a second start as "aborted" (seen live), so nothing is started and nothing changes. The phone
+  // is answered as for the first Go (loading again, also after a Stop that could not cancel it).
+  if (prev && to !== undefined && prev.to !== undefined && __tether.sameUrl(prev.to, to)) {
+    delete prev.stopped;
+    return { done: false, err: null, from: prev.from, at: prev.at };
   }
+  // \`tip\`: a goto whose new entry is still to come (a reload makes none).
+  const nav = { from: pg.url(), at: Date.now(), over: false, to, tip: to !== undefined };
+  __tether.navs.set(__tether.navKey(pg), nav);
+  __tether.navHook(pg);
   const out = { done: false, err: null };
   // Both branches handled here: a rejection after this call is nobody's (no unhandled rejection).
   const wait = (async () => start(pg))().then(() => { out.done = true; }, (e) => { out.done = true; out.err = String(e?.message ?? e).slice(0, 300); });
   let timer;
   try { await Promise.race([wait, new Promise((resolve) => { timer = setTimeout(resolve, ms); })]); } finally { clearTimeout(timer); }
+  // The same refusal where the address on its way is not known (a record put back by navSeed): the
+  // goto failed, but it may have ended nothing, so the record of the navigation before it stays.
+  // Where the address is known to be another one, the browser did let go of the first for it (a
+  // 204, a download), as it does for a reload.
+  if (out.done && prev?.seeded && to !== undefined && /ERR_ABORTED/.test(out.err ?? '') && !prev.over && pg.url() === prev.from) {
+    __tether.navs.set(__tether.navKey(pg), prev);
+    return { done: true, err: out.err, from: prev.from, at: prev.at };
+  }
   if (out.done) nav.over = true;
+  // A goto that ended: it made an entry when it worked or left another page (Chrome's error page)
+  // behind; one that failed on the page it started from (a 204, a refusal) made none.
+  if (out.done) { if (!out.err || pg.url() !== nav.from) __tether.navTip(pg, nav); nav.tip = false; }
   // A copy: what settles the wait after this call is the REPL's abort, not the page.
-  return { done: out.done, err: out.err };
+  return { done: out.done, err: out.err, from: nav.from, at: nav.at };
 };
 // The phone's navigation of this page has not committed yet (the document is still the old one).
 // \`cap\`: only while it is younger than that many ms.
 __tether.navBusy = (pg, cap) => {
-  const n = __tether.nav;
-  if (!n || n.pg !== pg || n.over) return false;
+  const n = __tether.navOf(pg);
+  if (!n || n.over) return false;
   if (pg.url() !== n.from) { n.over = true; return false; }
   return cap === undefined || Date.now() - n.at < cap;
 };
@@ -178,21 +283,96 @@ __tether.orSkip = async (run, ms) => {
   let timer;
   try { return await Promise.race([(async () => run())(), new Promise((resolve) => { timer = setTimeout(resolve, ms); })]); } finally { clearTimeout(timer); }
 };
+// The frame's picture at the scale the phone asked for (\`dpr\`: Sharp or Fast). page.screenshot()
+// always answers at the laptop screen's own scale, whatever is emulated (checked live), so the
+// capture is asked of the tab the way screenshot() itself asks, with the scale in the clip:
+// pixels = css size x screen scale x clip.scale. \`_sendToTarget\` is Aside's own, private channel:
+// without it, or without a \`dpr\`, this is the plain screenshot. A capture that fails otherwise
+// than by a timeout is taken once more as a plain screenshot and noted for the log (captureErr):
+// a change in Aside must not stop the stream. Runs inside the bounded call of __tether.shot.
+// One that does not answer at all is given up after ${CAPTURE_ANSWER_MS} ms, well before the bound
+// of __tether.shot: a private channel that hangs is not a tab that does not draw, as long as the
+// plain screenshot answers. Either way the page then gets plain screenshots for the back-off
+// (captureOff: the time until which), so that not every frame asks the channel, or waits for it, again.
+// \`maxScale\` (desktop mode: 1) keeps the capture at or under the screen's own scale.
+__tether.captureOff ??= new WeakMap();
+__tether.nativeDpr ??= new WeakMap();
+// The screen's scale as the page sees it (setViewportSize leaves it alone). Read once per page; a
+// page that does not answer is asked again two seconds later, and gets plain screenshots meanwhile.
+__tether.nativeScale = async (pg) => {
+  const known = __tether.nativeDpr.get(pg);
+  if (known?.dpr) return known.dpr;
+  if (known && Date.now() < known.retryAt) return 0;
+  let dpr;
+  try { dpr = await __tether.orSkip(() => pg.evaluate(() => window.devicePixelRatio), 300); } catch {}
+  __tether.nativeDpr.set(pg, dpr > 0 ? { dpr } : { retryAt: Date.now() + 2000 });
+  return dpr > 0 ? dpr : 0;
+};
+__tether.capture = async (pg, opts, call) => {
+  const { dpr, maxScale, backoff, ...plain } = opts;
+  const off = backoff > 0 ? backoff : ${CAPTURE_BACKOFF_MS};
+  const later = 'plain screenshots for ' + Math.round(off / 1000) + ' s, then it is tried again';
+  // The scaled capture itself was asked (what fails before it is not the channel's).
+  let asked = false;
+  if (!dpr || typeof pg._sendToTarget !== 'function' || Date.now() < (__tether.captureOff.get(pg) ?? 0)) return pg.screenshot(plain);
+  try {
+    const size = pg.viewportSize?.();
+    const native = size?.width && size?.height ? await __tether.nativeScale(pg) : 0;
+    if (!native) return await pg.screenshot(plain);
+    const scale = maxScale ? Math.min(maxScale, dpr / native) : dpr / native;
+    asked = true;
+    const shot = await __tether.orSkip(async () => {
+      const view = (await pg._sendToTarget('Page.getLayoutMetrics'))?.cssVisualViewport;
+      return (await pg._sendToTarget('Page.captureScreenshot', {
+        format: 'jpeg', quality: plain.quality,
+        clip: { x: view?.pageX ?? 0, y: view?.pageY ?? 0, width: size.width, height: size.height, scale },
+      })) ?? null;
+    }, ${CAPTURE_ANSWER_MS});
+    if (shot !== undefined) {
+      if (!shot?.data || typeof shot.data !== 'string') throw new Error('Page.captureScreenshot returned no picture');
+      return Buffer.from(shot.data, 'base64');
+    }
+  } catch (e) {
+    const why = String(e?.message ?? e);
+    // A timeout is a tab that does not draw (the frame loop's check), a dialog is the caller's.
+    if (/time(d)? ?out/i.test(why) || __tether.hasDialog(pg)) throw e;
+    // Nobody waits for the picture any more: no second capture is asked of the page.
+    if (call?.over) return undefined;
+    const picture = await pg.screenshot(plain);
+    // A channel that refuses is not asked with every frame either.
+    if (asked) __tether.captureOff.set(pg, Date.now() + off);
+    __tether.captureErr = why.slice(0, 200) + (asked ? ': ' + later : '');
+    return picture;
+  }
+  // No answer. Nobody waits for the picture any more (a navigation on its way: __tether.shot gave
+  // up first): no second capture is asked of the page.
+  if (call?.over) return undefined;
+  // A tab that does not draw answers this one neither: __tether.shot then fails as a timeout, as before.
+  const picture = await pg.screenshot(plain);
+  // Only a plain screenshot that came in time says it was the channel; an open dialog holds both.
+  if (!call?.over && !__tether.hasDialog(pg)) {
+    __tether.captureOff.set(pg, Date.now() + off);
+    __tether.captureErr = 'no answer in ${CAPTURE_ANSWER_MS} ms: ' + later;
+  }
+  return picture;
+};
 // The frame loop's screenshot. One that answers nothing must not hold the REPL (Playwright's own
 // timeout is not always honoured): during a navigation it is given up without a picture; otherwise
 // it fails as a timeout, which is what the stalled-tab check of the frame loop looks for.
 __tether.shot = async (pg, opts) => {
-  const nav = __tether.navBusy(pg, ${NAV_PENDING_MS}) ? __tether.nav : null;
+  const nav = __tether.navBusy(pg, ${NAV_PENDING_MS}) ? __tether.navOf(pg) : null;
   // Seen live: a tab with an emulated viewport answers no screenshot until its navigation commits.
   // One miss is enough: the following frame calls only read the page state (the picture is the old
   // page, standing still) until the page commits.
   if (nav?.noShot) return undefined;
   let timer;
+  // For the capture: this call has returned (with a picture, without one, or as a timeout).
+  const call = { over: false };
   try {
-    return await Promise.race([pg.screenshot(opts), new Promise((resolve, reject) => {
+    return await Promise.race([__tether.capture(pg, opts, call), new Promise((resolve, reject) => {
       timer = setTimeout(() => { if (nav) { nav.noShot = true; resolve(undefined); } else reject(new Error('page.screenshot timed out')); }, nav ? ${NAV_BUSY_SHOT_MS} : opts.timeout + 500);
     })]);
-  } finally { clearTimeout(timer); }
+  } finally { clearTimeout(timer); call.over = true; }
 };
 // History is re-read only when forced (attach, after navigate), on a URL change, or when the last read
 // is older than 1 s; title() and the history read share one 500 ms bound. A value read for another URL
@@ -212,7 +392,12 @@ __tether.pageState = async (pg, force = false) => {
         due ? Promise.race([__tether.readHistory(pg), bound]) : undefined,
       ]);
       if (title !== undefined) __tether.titles.set(pg, title);
-      if (h) __tether.history.set(pg, { ...h, url, at: Date.now() });
+      if (h) {
+        __tether.history.set(pg, { ...h, url, at: Date.now() });
+        // The first read after the phone's goto: this is what its entry looks like.
+        const tip = __tether.noFwd.get(__tether.navKey(pg));
+        if (tip && tip.n === undefined) Object.assign(tip, { n: h.n, key: h.key, url });
+      }
     } finally { clearTimeout(timer); }
   }
   const h = __tether.history.get(pg);
@@ -220,7 +405,7 @@ __tether.pageState = async (pg, force = false) => {
   // A navigation the phone stopped but the page could not (nav.stopped) is not shown as loading; it
   // is still \`pending\`: the page answers nothing until it commits, so every guard stays.
   const busy = __tether.navBusy(pg, ${NAV_PENDING_MS});
-  return { url, title: __tether.titles.get(pg) ?? '', loading: busy && !__tether.nav.stopped, ...(busy ? { pending: true } : {}), canGoBack: known ? h.back : true, canGoForward: known ? h.forward : true };
+  return { url, title: __tether.titles.get(pg) ?? '', loading: busy && !__tether.navOf(pg).stopped, ...(busy ? { pending: true } : {}), canGoBack: known ? h.back : true, canGoForward: known ? __tether.canGoForwardFrom(h, url, __tether.noFwd.get(__tether.navKey(pg))) : true };
 };
 __tether.prepareViewport = async (pg, viewport) => {
   // A page that has not committed a navigation may not answer the resize: it waits for the commit.
@@ -235,10 +420,10 @@ __tether.prepareViewport = async (pg, viewport) => {
 // Desktop mode: the size the tab has in its laptop window. A tab nothing emulates yet
 // (viewportSize() is null) tells exactly, so attach notes it; one that already carries a size
 // (a phone session before, or a tab the REPL opened at its default) is sized from its window.
-// Never touches a page that shows a dialog (it would hang).
+// Never touches a page that shows a dialog or has not committed a navigation (it would hang).
 __tether.natural ??= new WeakMap();
 __tether.noteNatural = async (pg) => {
-  if (__tether.natural.has(pg) || __tether.hasDialog(pg)) return;
+  if (__tether.natural.has(pg) || __tether.hasDialog(pg) || __tether.navBusy(pg, ${NAV_PENDING_MS})) return;
   try {
     if (pg.viewportSize?.()) return;
     const m = await pg.evaluate(() => typeof window !== 'undefined' ? { width: Math.round(innerWidth), height: Math.round(innerHeight) } : null);
@@ -438,8 +623,11 @@ export class ReplDriver extends EventEmitter<DriverEvents> implements BrowserDri
   private sitePatchesDir: string | null;
   private mcp: McpStdioClient | null = null;
   private queue = new ReplQueue();
-  /** `stage`: the phone's own stage size; in desktop mode `viewport` holds the laptop size instead. */
-  private stream: { tabId: string; url: string; viewport: Viewport; stage: { width: number; height: number }; quality: number; maxFps: number } | null = null;
+  /**
+   * `stage`: the phone's own stage size; in desktop mode `viewport` holds the laptop size instead.
+   * `dpr`: the dpr the phone asked for (Sharp or Fast), in desktop mode too, where `viewport.dpr` is 1.
+   */
+  private stream: { tabId: string; url: string; viewport: Viewport; stage: { width: number; height: number }; dpr: number; quality: number; maxFps: number } | null = null;
   private demand = false;
   private loopRunning = false;
   private tabTimer: NodeJS.Timeout | null = null;
@@ -458,8 +646,12 @@ export class ReplDriver extends EventEmitter<DriverEvents> implements BrowserDri
   private announcedDialogs = new Set<string>();
   /** Screenshot timeouts in a row for the current stream; kept across frame-loop restarts. */
   private failed = { stream: null as object | null, count: 0, told: false, reloaded: false };
-  /** A goto or reload of the streamed tab is still on its way until then: the tab is navigating, not stalled. */
-  private navPendingUntil = 0;
+  /**
+   * Per tab: its goto or reload is still on its way until `until`: the tab is navigating, not stalled.
+   * Kept while the phone views another tab. `from` and `at` are the helper's own record
+   * (__tether.go), put back when the helper is installed again (navSeedCode).
+   */
+  private navPending = new Map<string, { from: string; at: number; until: number; stopped: boolean }>();
   /** Pushed frames over CDP (TETHER_FRAMES=cdp); null = REPL screenshots only. */
   private frames: CdpFrames | null;
   private offFrames: (() => void) | null = null;
@@ -481,6 +673,10 @@ export class ReplDriver extends EventEmitter<DriverEvents> implements BrowserDri
   private domErrors = 0;
   /** Times the REPL helper had to be installed again; a take that straddles one is not trusted. */
   private helperRestarts = 0;
+  /** A scaled capture that failed has been logged (once: it would repeat with every frame). */
+  private captureWarned = false;
+  /** How long a page gets plain screenshots after a scaled capture that did not answer. */
+  private captureBackoffMs: number;
   private domTakeMs: number;
   /** A take was sent to a page since the last release: there is helper state to remove (dom-helper.ts). */
   private domUsed = false;
@@ -499,10 +695,11 @@ export class ReplDriver extends EventEmitter<DriverEvents> implements BrowserDri
   /** Bridge log, for REPL calls slow enough to hold up input. */
   private log: ((m: string) => void) | null;
 
-  constructor(opts: { asideBin: string; profile: string | null; maxFps: number; frames?: CdpFrames | null; sitePatchesDir?: string | null; dom?: boolean; domTakeMs?: number; closeCleanupMs?: number; log?: (m: string) => void }) {
+  constructor(opts: { asideBin: string; profile: string | null; maxFps: number; frames?: CdpFrames | null; sitePatchesDir?: string | null; dom?: boolean; domTakeMs?: number; closeCleanupMs?: number; captureBackoffMs?: number; log?: (m: string) => void }) {
     super();
     this.log = opts.log ?? null;
     this.domTakeMs = opts.domTakeMs ?? DOM_TAKE_MS;
+    this.captureBackoffMs = opts.captureBackoffMs ?? CAPTURE_BACKOFF_MS;
     this.closeCleanupMs = Math.min(opts.closeCleanupMs ?? CLOSE_CLEANUP_MS, CLOSE_CLEANUP_MS);
     this.sitePatchesDir = opts.sitePatchesDir ?? null;
     this.bin = opts.asideBin;
@@ -629,11 +826,14 @@ export class ReplDriver extends EventEmitter<DriverEvents> implements BrowserDri
                }
              }
            }
-           console.log('${MARK}' + JSON.stringify({ left: await isOpen() })) }`,
+           const left = await isOpen();
+           if (!left) { __tether.navs.delete(id); __tether.noFwd.delete(id); }
+           console.log('${MARK}' + JSON.stringify({ left })) }`,
         'Close tab',
         20_000,
       ),
     );
+    if (!left) this.navPending.delete(tabId);
     if (!left && this.stream?.tabId === tabId) {
       this.stream = null;
       void this.frames?.stop();
@@ -649,9 +849,9 @@ export class ReplDriver extends EventEmitter<DriverEvents> implements BrowserDri
       this.attachCode(opts),
       'Attach tab for Aside Tether',
     ));
-    this.stream = { tabId: id, url: page.url, viewport: resolvedViewport(opts.viewport, vp), stage: { width: opts.viewport.width, height: opts.viewport.height }, quality: opts.quality, maxFps: Math.min(opts.maxFps, this.capabilities.maxFps) };
+    this.stream = { tabId: id, url: page.url, viewport: resolvedViewport(opts.viewport, vp), stage: { width: opts.viewport.width, height: opts.viewport.height }, dpr: opts.viewport.dpr, quality: opts.quality, maxFps: Math.min(opts.maxFps, this.capabilities.maxFps) };
     this.mouseAt = null;
-    this.navPendingUntil = 0;
+    this.notePending(id, page);
     this.resetDom();
     this.followCast();
     // Show the new tab's address right away, before its first frame arrives.
@@ -697,6 +897,8 @@ export class ReplDriver extends EventEmitter<DriverEvents> implements BrowserDri
           __tetherPatchHooked.add(pg);
           pg.on('domcontentloaded', () => { globalThis.__tether?.patchStale?.add(pg); });
         }
+        // A navigation of this tab that has not committed: its page (this handle) says when it does.
+        __tether.navHook(pg);
         await __tether.noteNatural(pg);
         // Desktop mode: the laptop window's size (a REPL restart keeps the size it had).
         const vp = ${desktop && !restoring} ? await __tether.desktopSize(pg, tid ?? pg.targetId) : { width: ${opts.viewport.width}, height: ${opts.viewport.height} };
@@ -718,6 +920,8 @@ export class ReplDriver extends EventEmitter<DriverEvents> implements BrowserDri
     if (!s) return;
     const wasDesktop = !!s.viewport.desktop;
     s.stage = { width: viewport.width, height: viewport.height };
+    // A Sharp/Fast tap changes only this: the next capture is taken at it, the stream goes on.
+    s.dpr = viewport.dpr;
     if (!viewport.desktop) s.viewport = viewport;
     // Desktop mode: the phone's stage does not size the tab; the laptop window does. The size is
     // known once the REPL has looked (the stream keeps its old one until then).
@@ -780,7 +984,12 @@ export class ReplDriver extends EventEmitter<DriverEvents> implements BrowserDri
     if (!this.capabilities.dom) return;
     const was = this.domDemand;
     this.domDemand = wanted;
-    if (wanted && !was) this.pokeDom();
+    if (wanted && !was) {
+      // Viewers are back (HTML tried again on the same stream): a page that still fails is reported again.
+      this.domTimeouts = 0;
+      this.domErrors = 0;
+      this.pokeDom();
+    }
     if (wanted) this.kickLoop();
   }
 
@@ -1029,8 +1238,8 @@ export class ReplDriver extends EventEmitter<DriverEvents> implements BrowserDri
       const fromUrl = s.url;
       // The page state comes with the same call: a frame call in between could cost another second.
       const r = await this.queue.input(() =>
-        this.json<{ done: boolean; err: string | null; page: ReplPageState }>(
-          `{ const r = await __tether.go(__tether.pg, ${start}, ${NAV_GRACE_MS});
+        this.json<{ done: boolean; err: string | null; from: string; at: number; page: ReplPageState }>(
+          `{ const r = await __tether.go(__tether.pg, ${start}, ${NAV_GRACE_MS}, ${JSON.stringify(targetUrl)});
              console.log('${MARK}' + JSON.stringify({ ...r, page: await __tether.pageState(__tether.pg, true) })); }`,
           'Navigate',
           NAV_GRACE_MS + 10_000,
@@ -1038,7 +1247,11 @@ export class ReplDriver extends EventEmitter<DriverEvents> implements BrowserDri
       );
       // Only a failure inside the grace is reported, in plain words. A later one shows as Chrome's
       // own error page in the picture.
-      this.navPendingUntil = r.done ? 0 : Date.now() + NAV_PENDING_MS;
+      // A goto that failed may have ended nothing (the browser refused it as aborted and kept the
+      // navigation before it): while the helper still reports that one, the bridge keeps its note.
+      // The minute counts from the navigation's own start, also when Go was pressed again.
+      if (r.done && !r.page.pending) this.navPending.delete(s.tabId);
+      else this.navPending.set(s.tabId, { from: r.from, at: r.at, until: r.at + NAV_PENDING_MS, stopped: r.page.pending === true && r.page.loading === false });
       const failure = r.err ? navFailure(r.err, targetUrl ?? fromUrl) : null;
       if (failure) {
         this.log?.(`nav: ${action} failed: ${r.err}`);
@@ -1064,7 +1277,12 @@ export class ReplDriver extends EventEmitter<DriverEvents> implements BrowserDri
       this.exec(
         `{ const pg = __tether.pg;
            const ran = await __tether.orSkip(async () => { await pg.evaluate(${fn}); return true; }, ${NAV_ACT_MS});
-           if (${action === 'stop'} && __tether.nav?.pg === pg) { if (ran) __tether.nav.over = true; else __tether.nav.stopped = true; } }`,
+           const nav = __tether.navOf(pg);
+           // One that ran: a goto still on its way is no longer what the next commit is (its entry
+           // is not the last one for sure). Back leaves the entry the phone's last goto made.
+           if (ran && nav) nav.tip = false;
+           if (${action === 'back'}) __tether.noFwd.delete(__tether.navKey(pg));
+           if (${action === 'stop'} && nav) { if (ran) nav.over = true; else nav.stopped = true; } }`,
         'Navigate',
         NAV_ACT_MS + 10_000,
       ),
@@ -1112,8 +1330,9 @@ export class ReplDriver extends EventEmitter<DriverEvents> implements BrowserDri
       if (__tether.hasDialog(pg)) throw new Error('Cannot take a screenshot while a browser dialog is open');
       // A page that has not committed a navigation may answer no screenshot, and would hold the REPL
       // for the whole call. The frame loop's bounded shot tells (at once when it already gave up);
-      // a page that still answers (a download, a 204) keeps its screenshot.
-      if (__tether.navBusy(pg, ${NAV_PENDING_MS}) && !(await __tether.shot(pg, { type: 'jpeg', quality: 20, timeout: ${SHOT_TIMEOUT_MS} }))) throw new Error('Cannot take a screenshot while the page is still loading');
+      // a page that still answers (a download, a 204) keeps its screenshot. After a Stop that could
+      // not cancel the navigation the phone shows no spinner any more: the refusal says why.
+      if (__tether.navBusy(pg, ${NAV_PENDING_MS}) && !(await __tether.shot(pg, { type: 'jpeg', quality: 20, timeout: ${SHOT_TIMEOUT_MS} }))) throw new Error('Cannot take a screenshot while the page is still loading' + (__tether.navOf(pg)?.stopped ? ' (Stop could not cancel the navigation)' : ''));
       if (sameTab) {
         await __tether.prepareViewport(pg, streamVp);
         await __tether.refreshPatch(pg);
@@ -1234,6 +1453,8 @@ export class ReplDriver extends EventEmitter<DriverEvents> implements BrowserDri
       // The size this capture is taken at, read when it runs: updateViewport replaces
       // `s.viewport` at once but resizes the page only in its own (later) queue job.
       let vp = s.viewport;
+      // The scale it is taken at (0: the plain screenshot), read then too: a Sharp/Fast tap changes it.
+      let dpr = 0;
       // With a screencast running, the REPL only reads page state and dialogs, plus a keep-alive
       // screenshot when a restart of the cast brought no frame (see KEEPALIVE_SHOT_MS). A tab
       // Chromium reports hidden (focus emulation did not take) is shot at the full rate instead.
@@ -1246,19 +1467,21 @@ export class ReplDriver extends EventEmitter<DriverEvents> implements BrowserDri
         // One round trip returns the frame plus page state and pending dialogs.
         const out = await this.queue.frame(() => {
           vp = s.viewport;
+          dpr = this.frameDpr(s, cast);
           return this.exec(
             `{ const pg = __tether.pg;
                let b;
                await __tether.prepareViewport(pg, { width: ${vp.width}, height: ${vp.height} });
                await __tether.refreshPatch(pg);
                if (${shoot} && !__tether.hasDialog(pg)) {
-                 try { b = await __tether.shot(pg, { type: 'jpeg', quality: ${s.quality}, timeout: ${SHOT_TIMEOUT_MS} }); }
+                 try { b = await __tether.shot(pg, { type: 'jpeg', quality: ${s.quality}, timeout: ${SHOT_TIMEOUT_MS}, dpr: ${dpr}, maxScale: ${vp.desktop ? 1 : 0}, backoff: ${this.captureBackoffMs} }); }
                  catch (e) { if (!__tether.hasDialog(pg)) throw e; }
                }
                const dom = ${domArg ? `await __tether.domTake(pg, ${JSON.stringify(domArg)}, ${this.domTakeMs})` : 'undefined'};
                // A dialog of a tab that is closed cannot be answered any more: never announce it (again).
                __tether.dialogs = __tether.dialogs.filter((x) => !x.pg?.isClosed?.());
-               const meta = { ...await __tether.pageState(pg), dialogs: __tether.dialogs.map(({ d, pg, ...rest }) => rest) };
+               const meta = { ...await __tether.pageState(pg), dialogs: __tether.dialogs.map(({ d, pg, ...rest }) => rest), ...(__tether.captureErr ? { captureErr: __tether.captureErr } : {}) };
+               __tether.captureErr = undefined;
                console.log('${MARK}' + JSON.stringify(meta));
                if (b) console.log('${MARK}' + b.toString('base64'));
                if (dom !== undefined) console.log('${DOM_MARK}' + dom); }`,
@@ -1267,13 +1490,18 @@ export class ReplDriver extends EventEmitter<DriverEvents> implements BrowserDri
           );
         });
         const parts = marked(out);
-        const meta = JSON.parse(parts[0] ?? '{}') as ReplPageState & { dialogs: DialogInfo[] };
+        const meta = JSON.parse(parts[0] ?? '{}') as ReplPageState & { dialogs: DialogInfo[]; captureErr?: string };
         const b64 = parts[1];
         failed.count = 0;
+        if (meta.captureErr && !this.captureWarned) {
+          this.captureWarned = true;
+          this.log?.(`repl: a frame could not be captured at the phone's scale (${meta.captureErr}); the plain screenshot is used for it`);
+        }
         // A resize asked for while this capture ran makes it obsolete: it shows the old size, and the
         // hub is about to start a stream at the new one. Drop it rather than label it with either.
         const current = s.viewport.width === vp.width && s.viewport.height === vp.height;
-        if (b64 && this.stream === s && current) {
+        // So does a Sharp/Fast tap: the picture has the old pixel size.
+        if (b64 && this.stream === s && current && this.frameDpr(s, cast) === dpr) {
           this.emit('frame', { data: Buffer.from(b64, 'base64'), codec: Codec.Jpeg, viewport: { width: vp.width, height: vp.height }, ts: started });
         }
         if (domArg && restarts !== this.helperRestarts) {
@@ -1283,7 +1511,7 @@ export class ReplDriver extends EventEmitter<DriverEvents> implements BrowserDri
         } else if (domArg) this.onDomTake(out, this.stream === s && current, { width: vp.width, height: vp.height }, started);
         // A frame in flight during a tab switch reads the new page: drop its state, not just its picture.
         if (this.stream === s) {
-          if (!meta.loading && !meta.pending) this.navPendingUntil = 0;
+          this.notePending(s.tabId, meta);
           this.publishPage(toPageState(s.tabId, meta));
           if (cast) this.keepCastAlive(s.tabId, meta.url);
         }
@@ -1309,6 +1537,7 @@ export class ReplDriver extends EventEmitter<DriverEvents> implements BrowserDri
         if (/closed|detached|not found|null/i.test(String(err))) {
           const id = s.tabId;
           this.stream = null;
+          this.navPending.delete(id);
           this.emit('streamLost', id);
           return;
         }
@@ -1316,7 +1545,24 @@ export class ReplDriver extends EventEmitter<DriverEvents> implements BrowserDri
         // only a reload brings it back (resize/repaint do not). Reload once, then just say so.
         // Only a screenshot counts: a slow DOM take never reloads the page. Nor does a tab whose
         // navigation is still on its way: the reload would cancel it and hold the REPL 20 s more.
-        if (shoot && /time(d)? ?out/i.test(String(err)) && this.stream === s && Date.now() >= this.navPendingUntil) {
+        if (shoot && /time(d)? ?out/i.test(String(err)) && this.stream === s && Date.now() >= (this.navPending.get(s.tabId)?.until ?? 0)) {
+          // The bridge's note can be gone while the navigation is not (B-084, B-086): the helper's
+          // record decides. Read in the REPL only (no call into the page), like navSeed.
+          const nav = await this.queue
+            .input(() =>
+              this.json<{ from: string; at: number; stopped: boolean } | null>(
+                `{ const pg = __tether.pg; const n = __tether.navBusy(pg, ${NAV_PENDING_MS}) ? __tether.navOf(pg) : null;
+                   console.log('${MARK}' + JSON.stringify(n ? { from: n.from, at: n.at, stopped: !!n.stopped } : null)); }`,
+                'Navigation state',
+                5000,
+              ),
+            )
+            .catch(() => null);
+          if (nav || this.stream !== s) {
+            if (nav && this.stream === s) this.navPending.set(s.tabId, { ...nav, until: nav.at + NAV_PENDING_MS });
+            await sleep(250);
+            continue;
+          }
           failed.count++;
           if (!failed.reloaded) {
             failed.reloaded = true;
@@ -1400,6 +1646,11 @@ export class ReplDriver extends EventEmitter<DriverEvents> implements BrowserDri
     }
   }
 
+  /** The dpr the stream's next frame is captured at: beside a screencast its scale, otherwise what the phone asked for. */
+  private frameDpr(s: NonNullable<ReplDriver['stream']>, cast: boolean): number {
+    return captureDpr(s.viewport, cast ? s.viewport.dpr : s.dpr, !!s.viewport.desktop);
+  }
+
   /** Point the screencast at the current stream (tab and size). */
   private followCast(): void {
     const s = this.stream;
@@ -1446,9 +1697,31 @@ export class ReplDriver extends EventEmitter<DriverEvents> implements BrowserDri
     const meta = await this.queue.input(() =>
       this.json<ReplPageState>(`console.log('${MARK}' + JSON.stringify(await __tether.pageState(__tether.pg, true)))`, 'Page state'),
     );
+    this.notePending(s.tabId, meta);
     const page = toPageState(s.tabId, meta);
     this.publishPage(page);
     return page;
+  }
+
+  /** What a page state says of the tab's pending navigation: over (committed, aged), or stopped by the phone. */
+  private notePending(tabId: string, meta: ReplPageState): void {
+    const n = this.navPending.get(tabId);
+    if (!n) return;
+    if (!meta.pending) this.navPending.delete(tabId);
+    else if (!meta.loading) n.stopped = true;
+  }
+
+  /**
+   * For a helper that was installed again: the navigations that have not committed, of every tab,
+   * so that nothing asks such a page what it cannot answer (the attach that restores the stream first).
+   */
+  private navSeedCode(): string {
+    let code = '';
+    for (const [tabId, n] of this.navPending) {
+      if (Date.now() >= n.until) this.navPending.delete(tabId);
+      else code += `__tether.navSeed(${JSON.stringify(tabId)}, ${JSON.stringify(n.from)}, ${n.at}, ${n.stopped});\n`;
+    }
+    return code;
   }
 
   private publishPage(page: PageState): void {
@@ -1503,6 +1776,8 @@ export class ReplDriver extends EventEmitter<DriverEvents> implements BrowserDri
     this.helperRestarts++;
     try {
       await this.rawExec(mcp, BOOTSTRAP, 'Aside Tether bridge setup');
+      const seed = this.navSeedCode();
+      if (seed) await this.rawExec(mcp, seed, 'Aside Tether bridge setup');
       this.clearAnnouncedDialogs();
       if (this.stream) {
         await this.rawExec(mcp, this.attachCode(this.stream, true), 'Attach tab for Aside Tether');
@@ -1555,6 +1830,23 @@ const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 export function resolvedViewport(asked: Viewport, vp: { width: number; height: number } | undefined): Viewport {
   if (!asked.desktop || !vp?.width || !vp?.height) return asked;
   return { width: vp.width, height: vp.height, dpr: 1, mobile: false, desktop: true };
+}
+
+/**
+ * The dpr a frame of this css size is captured at: the one asked for, between 1 and
+ * MAX_CAPTURE_DPR. Above UNCUT_CAPTURE_DPR it is cut so that the picture stays within
+ * MAX_CAPTURE_PIXELS, but not under UNCUT_CAPTURE_DPR: Sharp is never smaller than the plain
+ * screenshot was. Desktop mode has no pixel limit: there the capture itself stays at or under the
+ * screen's own scale (`maxScale` of __tether.capture), which is the size of the plain screenshot.
+ * 0 when no dpr is given: the plain screenshot, at the laptop screen's own scale.
+ */
+export function captureDpr(size: { width: number; height: number }, dpr: number | undefined, desktop = false): number {
+  if (!dpr || !Number.isFinite(dpr) || dpr < 0 || !(size.width > 0) || !(size.height > 0)) return 0;
+  if (desktop) return Math.max(1, Math.min(dpr, MAX_CAPTURE_DPR));
+  const fits = Math.min(MAX_CAPTURE_DPR, Math.sqrt(MAX_CAPTURE_PIXELS / (size.width * size.height)));
+  const most = Math.max(Math.min(dpr, UNCUT_CAPTURE_DPR), fits);
+  // What is asked for as it is; a cut is rounded down, so that it never lands over the pixel limit.
+  return Math.max(1, dpr <= most ? dpr : Math.floor(most * 1000) / 1000);
 }
 
 type Job = { run: () => Promise<any>; resolve: (v: any) => void; reject: (e: unknown) => void; key?: string; acc?: { dx: number; dy: number } };

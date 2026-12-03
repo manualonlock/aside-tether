@@ -125,7 +125,8 @@ export type StartKind = 'auto' | 'explicit';
  * (a start that reaches the bridge moves the stream, whatever happens to its reply) and a reply
  * that is already on its way no longer counts. Returns the streamed tab and notice decision,
  * or null when superseded. `codec` (when the bridge lists codecs) is what this socket receives;
- * the reply's `codec` says what the bridge chose.
+ * the reply's `codec` says what the bridge chose. `rejoin`: this page viewed a stream before, so an
+ * automatic start joins the stream another phone views as it is instead of taking it over (B-095).
  */
 export async function startFor(
   ask: Ask,
@@ -136,9 +137,10 @@ export async function startFor(
   kind: StartKind = 'explicit',
   codec?: VideoCodec,
   mode?: ViewMode,
+  rejoin = false,
 ): Promise<{ tabId: string; showJoinedTabNotice: boolean; codec?: VideoCodec; mode?: ViewMode } | null> {
   if (gen() !== mine) return null;
-  const base = kind === 'auto' ? { tabId, viewport: viewport(), join: true } : { tabId, viewport: viewport() };
+  const base = kind === 'auto' ? { tabId, viewport: viewport(), join: true, ...(rejoin ? { rejoin: true } : {}) } : { tabId, viewport: viewport() };
   const r = await ask('view.start', { ...base, ...(codec === undefined ? {} : { codec }), ...(mode === undefined ? {} : { mode }) });
   if (gen() !== mine) return null;
   return {

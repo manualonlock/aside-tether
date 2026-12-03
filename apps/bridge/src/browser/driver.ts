@@ -212,21 +212,26 @@ export interface BrowserDriver extends EventEmitter<DriverEvents> {
 }
 
 /**
- * A host on this machine or on a private network: localhost and *.localhost, 127.0.0.0/8, [::1],
- * 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, 169.254.0.0/16 and *.local.
+ * A host on this machine or on a private network: localhost and *.localhost, 127.0.0.0/8, 0.0.0.0,
+ * 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, 169.254.0.0/16, 100.64.0.0/10 (Tailscale), *.local,
+ * a name of one label (`macbook`: a LAN or MagicDNS short name), and the IPv6 literals [::1],
+ * [fc00::/7] (unique local, Tailscale's included) and [fe80::/10] (link-local). A trailing root dot
+ * (`localhost.`) names the same host.
  */
 function isLocalAddress(address: string): boolean {
   let host: string;
   try {
-    host = new URL(`http://${address}`).hostname;
+    host = new URL(`http://${address}`).hostname.replace(/\.$/, '');
   } catch {
     return false;
   }
-  if (host === 'localhost' || host === '[::1]' || /\.(localhost|local)$/.test(host)) return true;
+  if (host.startsWith('[')) return host === '[::1]' || /^\[(f[cd][0-9a-f]{2}|fe[89ab][0-9a-f]):/.test(host);
+  if (!host.includes('.') || /\.(localhost|local)$/.test(host)) return true;
+  if (host === '0.0.0.0') return true;
   const ip = /^(\d+)\.(\d+)\.\d+\.\d+$/.exec(host);
   if (!ip) return false;
   const [a, b] = [Number(ip[1]), Number(ip[2])];
-  return a === 127 || a === 10 || (a === 172 && b >= 16 && b <= 31) || (a === 192 && b === 168) || (a === 169 && b === 254);
+  return a === 127 || a === 10 || (a === 172 && b >= 16 && b <= 31) || (a === 192 && b === 168) || (a === 169 && b === 254) || (a === 100 && b >= 64 && b <= 127);
 }
 
 /**
@@ -237,13 +242,33 @@ function withScheme(address: string): string {
   return `${isLocalAddress(address) ? 'http' : 'https'}://${address}`;
 }
 
+/** `host:port` as typed: a host name (a root dot allowed) or a bracketed IPv6 literal, a port of digits only. */
+const HOST_PORT = /^([a-z0-9-]+(?:\.[a-z0-9-]+)*\.?|\[[0-9a-f:.]+\]):(\d+)(?:[/?#].*)?$/i;
+/** A bracketed IPv6 literal without a port. */
+const IPV6_HOST = /^(\[[0-9a-f:.]+\])(?:[/?#].*)?$/i;
+/** A host name of one label with a letter in it (`macbook`, `pi4`; not `12`), a root dot allowed. */
+const ONE_LABEL = /^(?=[0-9-]*[a-z])[a-z0-9][a-z0-9-]*\.?$/i;
+/** URL schemes that can be followed by digits only (`tel:12345`, `javascript:1`): not a host with a port. */
+const DIGIT_SCHEMES = /^(about|blob|callto|data|facetime|fax|file|ftp|geo|https?|javascript|mailto|sips?|sms|smsto|tel|urn|view-source|wss?)$/i;
+
 /** Turn what the user typed in the URL bar into a navigable URL. */
 export function normalizeUrl(input: string): string {
   const s = input.trim();
-  // `host:port` (localhost or a dotted host name) is an address, not a URL scheme.
-  if (/^(localhost|[a-z0-9-]+(\.[a-z0-9-]+)+):\d{1,5}([/?#].*)?$/i.test(s)) return withScheme(s);
+  // `host:port` is an address, not a URL scheme: a dotted host name, a local IPv6 literal, or a
+  // single label (`macbook:8787`, a LAN or MagicDNS short name) that is not a scheme's name.
+  const hostPort = HOST_PORT.exec(s);
+  if (hostPort) {
+    const host = hostPort[1]!;
+    const address = host.startsWith('[') ? isLocalAddress(host) : host.replace(/\.$/, '').includes('.') || (ONE_LABEL.test(host) && !DIGIT_SCHEMES.test(host));
+    // A port over 65535 is no address: left as typed, like other input that cannot be opened.
+    if (address) return Number(hostPort[2]) > 65535 ? s : withScheme(s);
+  }
   if (/^[a-z][a-z0-9+.-]*:/i.test(s)) return s;
-  if (/^[^\s]+\.[^\s]{2,}(\/.*)?$/.test(s) || /^localhost(:\d+)?/.test(s) || /^\[::1\](:\d{1,5})?([/?#].*)?$/.test(s)) return withScheme(s);
+  // Without a port: localhost, a local IPv6 literal, or a single label with a closing slash
+  // (`myhost/` is a host, as in Chrome's address bar; `and/or` stays a search).
+  const ipv6 = IPV6_HOST.exec(s);
+  const bareHost = /^localhost\.?([/?#].*)?$/i.test(s) || (ipv6 !== null && isLocalAddress(ipv6[1]!)) || (s.endsWith('/') && ONE_LABEL.test(s.slice(0, -1)));
+  if (/^[^\s]+\.[^\s]{2,}(\/.*)?$/.test(s) || bareHost) return withScheme(s);
   return `https://www.google.com/search?q=${encodeURIComponent(s)}`;
 }
 

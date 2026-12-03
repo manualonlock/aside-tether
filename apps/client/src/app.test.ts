@@ -24,12 +24,12 @@ jsx.deregister();
 
 const capabilities = { driver: 'repl', touch: false, dialogs: true, mobileEmulation: false, maxFps: 15, agent: true };
 
-function mountApp(t: TestContext, hash = '') {
+function mountApp(t: TestContext, hash = '', stored?: string, items: Record<string, string> = {}) {
   const { document, HTMLCanvasElement, Event: DomEvent } = parseHTML('<html><body><div id="app"></div></body></html>');
   const root = document.getElementById('app')!;
   HTMLCanvasElement.prototype.getContext = () => ({ setTransform() {}, fillRect() {} });
   const location = new URL(`https://bridge.test/?tab=example${hash}`);
-  const tokens = new Map<string, string>();
+  const tokens = new Map<string, string>([...Object.entries(items), ...(stored === undefined ? [] : ([['tether.token', stored]] as const))]);
   const sockets: FakeSocket[] = [];
   const window = Object.assign(new EventTarget(), { setTimeout, setInterval });
   class FakeSocket {
@@ -81,6 +81,10 @@ function mountApp(t: TestContext, hash = '') {
     location,
     sockets,
     storedToken: () => tokens.get('tether.token') ?? null,
+    /** Any stored setting of this page. */
+    item: (key: string) => tokens.get(key) ?? null,
+    /** Everything this page has stored: what a reload of it starts with. */
+    items: () => Object.fromEntries(tokens),
     /** Another tab of the origin stored a token: the storage is shared, this page is not told. */
     storeToken: (value: string) => void tokens.set('tether.token', value),
     /** Every `view.start` this page sent, over all its sockets. */
@@ -129,11 +133,12 @@ test('a new pairing link replaces the current socket and unrelated hashes leave 
   const app = mountApp(t, '#token=old');
   assert.deepEqual([app.storedToken(), app.location.hash], ['old', '']);
   app.navigateHash('#token=new');
-  assert.deepEqual([app.storedToken(), app.location.hash], ['new', '']);
+  assert.deepEqual([app.storedToken(), app.location.hash], ['old', ''], 'G-014: the working token stays stored until the bridge takes the new one');
   assert.equal(app.sockets.length, 2);
   assert.equal(app.sockets[0]!.closed, true);
-  app.sockets[1]!.onopen!();
+  app.sockets[1]!.accept();
   assert.equal(JSON.parse(app.sockets[1]!.sent[0]!).token, 'new');
+  assert.equal(app.storedToken(), 'new');
 
   app.navigateHash('#token=%');
   assert.deepEqual([app.storedToken(), app.location.hash], ['new', '']);
@@ -167,6 +172,332 @@ test('B-020 a rejected token that is the stored one is removed and the pair scre
   assert.equal(app.storedToken(), null);
   assert.match(app.root.querySelector('.pair .err')?.textContent ?? '', /rejected/);
   assert.equal(app.sockets.length, 1);
+});
+
+const OLD_LINK = 'This pairing link is old — still paired.';
+const toastText = (app: ReturnType<typeof mountApp>) => app.root.querySelector('.toast')?.textContent ?? null;
+
+test('G-014 a pairing link opened in a paired app is stored only when the bridge welcomes it', (t) => {
+  const app = mountApp(t, '#token=B', 'A');
+  assert.deepEqual([app.storedToken(), app.location.hash], ['A', ''], 'page load with the link: A stays stored');
+  assert.equal(app.sockets.length, 1);
+  app.sockets[0]!.onopen!();
+  assert.equal(JSON.parse(app.sockets[0]!.sent[0]!).token, 'B', 'the link token is the one used');
+  assert.equal(app.storedToken(), 'A', 'hello sent, no welcome yet: still A');
+  app.sockets[0]!.accept();
+  assert.equal(app.storedToken(), 'B', 'welcomed: the link token is stored');
+  assert.equal(app.sockets.length, 1, 'storing it does not reconnect');
+  assert.equal(toastText(app), null);
+
+  // From here B is the stored token: refused later, it is removed like any stored token (A is not brought back).
+  app.sockets[0]!.drop(4001);
+  assert.equal(app.storedToken(), null);
+  assert.match(app.root.querySelector('.pair .err')?.textContent ?? '', /rejected/);
+});
+
+test('G-014 an old pairing link opened in a paired app is refused: the stored token is used again, with a notice', (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout', 'setInterval'] });
+  const app = mountApp(t, '', 'A');
+  app.sockets[0]!.accept();
+  app.navigateHash('#token=B'); // an old link, opened in the running app
+  assert.deepEqual([app.storedToken(), app.location.hash], ['A', '']);
+  assert.equal(app.sockets.length, 2);
+  app.sockets[1]!.onopen!();
+  assert.equal(JSON.parse(app.sockets[1]!.sent[0]!).token, 'B');
+  act(() => app.sockets[1]!.onclose!({ code: 4001 })); // the bridge refuses it
+
+  assert.equal(app.storedToken(), 'A', 'still paired');
+  assert.equal(app.root.querySelector('.pair'), null, 'no pair screen');
+  assert.equal(toastText(app), OLD_LINK);
+  assert.equal(app.sockets.length, 3, 'reconnects with the stored token');
+  app.sockets[2]!.accept();
+  assert.equal(JSON.parse(app.sockets[2]!.sent[0]!).token, 'A');
+  assert.equal(app.storedToken(), 'A');
+  act(() => t.mock.timers.tick(5_100));
+  assert.equal(toastText(app), null, 'the notice goes away like any other');
+});
+
+test('G-014 an old pairing link refused on page load goes back to the stored token too; that one refused ends on the pair screen', (t) => {
+  const app = mountApp(t, '#token=B', 'A');
+  app.sockets[0]!.onopen!();
+  act(() => app.sockets[0]!.onclose!({ code: 4001 }));
+  assert.equal(app.storedToken(), 'A');
+  assert.equal(toastText(app), OLD_LINK);
+  assert.equal(app.sockets.length, 2);
+  app.sockets[1]!.onopen!();
+  assert.equal(JSON.parse(app.sockets[1]!.sent[0]!).token, 'A');
+
+  act(() => app.sockets[1]!.onclose!({ code: 4001 })); // the bridge's token really changed: A is refused as well
+  assert.equal(app.storedToken(), null);
+  assert.match(app.root.querySelector('.pair .err')?.textContent ?? '', /rejected/);
+  assert.equal(toastText(app), null);
+  assert.equal(app.sockets.length, 2);
+});
+
+test('G-014 a refused pairing link with no previous token ends on the pair screen with the error, as before', (t) => {
+  const app = mountApp(t);
+  app.navigateHash('#token=B');
+  assert.equal(app.storedToken(), 'B', 'nothing to keep: stored at once');
+  app.sockets[0]!.onopen!();
+  act(() => app.sockets[0]!.onclose!({ code: 4001 }));
+  assert.equal(app.storedToken(), null);
+  assert.match(app.root.querySelector('.pair .err')?.textContent ?? '', /rejected/);
+  assert.equal(toastText(app), null);
+  assert.equal(app.sockets.length, 1);
+});
+
+test('G-014 a link on trial is refused after another tab paired again: the newer stored token wins (B-020)', (t) => {
+  const app = mountApp(t, '#token=B', 'A');
+  app.sockets[0]!.onopen!();
+  app.storeToken('C'); // another tab opened a newer pairing link and was welcomed
+  act(() => app.sockets[0]!.onclose!({ code: 4001 }));
+  assert.equal(app.storedToken(), 'C');
+  assert.equal(app.root.querySelector('.pair'), null);
+  app.sockets[1]!.onopen!();
+  assert.equal(JSON.parse(app.sockets[1]!.sent[0]!).token, 'C');
+});
+
+/** Opens the Menu and returns its "Unpair this phone" row. */
+function unpairRow(app: ReturnType<typeof mountApp>) {
+  if (!app.root.querySelector('.sheet.settings')) act(() => (app.root.querySelector('button[aria-label="Menu"]') as unknown as { click(): void }).click());
+  const rows = [...app.root.querySelectorAll('.sheet.settings > .setting')];
+  const row = app.root.querySelector('.sheet.settings .unpair')!;
+  assert.ok(row, 'the Menu has an unpair row');
+  assert.equal(rows.at(-1), row, 'it is the last row of the Menu');
+  return { tap: () => act(() => (row as unknown as { click(): void }).click()), label: () => row.querySelector('.setting-text span')?.textContent, note: () => row.querySelector('small')?.textContent };
+}
+
+const PENDING = 'tether.token.pending';
+
+/** The page is loaded again (reload, a discarded tab, the PWA reopened): a new page with the same storage, no hash. */
+function reload(t: TestContext, app: ReturnType<typeof mountApp>) {
+  const items = app.items();
+  act(() => render(null, app.root));
+  return mountApp(t, '', undefined, items);
+}
+
+test('B-096 a pairing link opened while the bridge is down survives a reload: the new token is tried, stored when welcomed', (t) => {
+  const app = mountApp(t, '', 'A');
+  app.sockets[0]!.accept();
+  app.sockets[0]!.drop(1006); // the bridge goes down; it will come back with token B
+  app.navigateHash('#token=B'); // the new link, opened while it is down
+  assert.deepEqual([app.storedToken(), app.location.hash], ['A', '']);
+
+  const again = reload(t, app); // before any welcome
+  assert.equal(again.root.querySelector('.pair'), null);
+  assert.equal(again.sockets.length, 1);
+  again.sockets[0]!.onopen!(); // the bridge is back
+  assert.equal(JSON.parse(again.sockets[0]!.sent[0]!).token, 'B', 'the reloaded page says hello with the link token');
+  assert.deepEqual([again.storedToken(), again.item(PENDING)], ['A', 'B'], 'no welcome yet: A is kept, B is still on trial');
+  again.sockets[0]!.accept();
+  assert.deepEqual([again.storedToken(), again.item(PENDING)], ['B', null], 'welcomed: B is the stored token');
+  assert.equal(again.root.querySelector('.pair'), null);
+  assert.equal(toastText(again), null);
+  assert.equal(again.sockets.length, 1);
+
+  const later = reload(t, again);
+  later.sockets[0]!.onopen!();
+  assert.equal(JSON.parse(later.sockets[0]!.sent[0]!).token, 'B');
+});
+
+test('B-096 a pairing link refused after a reload goes back to the stored token, with the notice, and is not tried again', (t) => {
+  const again = reload(t, mountApp(t, '#token=B', 'A')); // an old link; the page is loaded again before the bridge answers
+  again.sockets[0]!.onopen!();
+  assert.equal(JSON.parse(again.sockets[0]!.sent[0]!).token, 'B');
+  act(() => again.sockets[0]!.onclose!({ code: 4001 })); // the bridge refuses it
+
+  assert.deepEqual([again.storedToken(), again.item(PENDING)], ['A', null], 'still paired, the old link is dropped');
+  assert.equal(again.root.querySelector('.pair'), null);
+  assert.equal(toastText(again), OLD_LINK);
+  assert.equal(again.sockets.length, 2);
+  again.sockets[1]!.accept();
+  assert.equal(JSON.parse(again.sockets[1]!.sent[0]!).token, 'A');
+
+  const later = reload(t, again);
+  later.sockets[0]!.onopen!();
+  assert.equal(JSON.parse(later.sockets[0]!.sent[0]!).token, 'A');
+  assert.equal(toastText(later), null);
+});
+
+test('B-096 with no stored token a pairing link is stored at once and survives a reload, nothing is kept on trial', (t) => {
+  const app = mountApp(t, '#token=B');
+  assert.deepEqual([app.storedToken(), app.item(PENDING)], ['B', null]);
+  const again = reload(t, app);
+  again.sockets[0]!.onopen!();
+  assert.equal(JSON.parse(again.sockets[0]!.sent[0]!).token, 'B');
+  act(() => again.sockets[0]!.onclose!({ code: 4001 }));
+  assert.deepEqual([again.storedToken(), again.item(PENDING)], [null, null]);
+  assert.match(again.root.querySelector('.pair .err')?.textContent ?? '', /rejected/);
+});
+
+test('B-096 a link on trial after a reload is refused while another tab paired again: the newer stored token wins (B-020)', (t) => {
+  const again = reload(t, mountApp(t, '#token=B', 'A'));
+  again.sockets[0]!.onopen!();
+  again.storeToken('C'); // another tab opened a newer pairing link and was welcomed
+  act(() => again.sockets[0]!.onclose!({ code: 4001 }));
+  assert.deepEqual([again.storedToken(), again.item(PENDING)], ['C', null]);
+  assert.equal(again.root.querySelector('.pair'), null);
+  again.sockets[1]!.onopen!();
+  assert.equal(JSON.parse(again.sockets[1]!.sent[0]!).token, 'C');
+});
+
+test('B-096 unpairing while a link is on trial leaves nothing for a reload', (t) => {
+  const app = mountApp(t, '#token=B', 'A');
+  const row = unpairRow(app);
+  row.tap();
+  row.tap();
+  assert.deepEqual([app.storedToken(), app.item(PENDING)], [null, null]);
+  const again = reload(t, app);
+  assert.ok(again.root.querySelector('.pair'));
+  assert.equal(again.sockets.length, 0);
+});
+
+test('G-027 while a pairing link is on trial and the bridge does not answer, the overlay says so, also after a reload', (t) => {
+  const overlay = (app: ReturnType<typeof mountApp>) => app.root.querySelector('.overlay')?.outerHTML ?? null;
+  const app = mountApp(t, '', 'A');
+  app.sockets[0]!.accept();
+  app.sockets[0]!.drop(1006); // the bridge goes down
+  assert.equal(overlay(app), '<div class="overlay">Reconnecting…</div>');
+  app.navigateHash('#token=B');
+  assert.equal(overlay(app), '<div class="overlay">Trying the new pairing link…</div>');
+
+  const again = reload(t, app);
+  assert.equal(overlay(again), '<div class="overlay">Trying the new pairing link…</div>');
+  again.sockets[0]!.onopen!();
+  act(() => again.sockets[0]!.onclose!({ code: 4001 })); // refused: back on the stored token
+  assert.equal(overlay(again), '<div class="overlay">Connecting…</div>');
+  again.sockets[1]!.accept();
+  assert.equal(overlay(again), null);
+
+  const fresh = mountApp(t, '#token=B'); // nothing stored: the link is not on trial
+  assert.equal(overlay(fresh), '<div class="overlay">Connecting…</div>');
+});
+
+test('G-008 the Menu unpairs this phone on a second tap: the token is removed, the connection closed, the pair screen shown', (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout', 'setInterval'] });
+  const app = mountApp(t, '', 'A');
+  app.sockets[0]!.accept();
+  const row = unpairRow(app);
+  assert.equal(row.label(), 'Unpair this phone');
+  assert.equal(row.note(), 'Only this phone. Your pairing link still works.');
+
+  row.tap();
+  assert.equal(row.label(), 'Tap again to unpair');
+  assert.equal(app.storedToken(), 'A', 'a single tap does nothing');
+  assert.equal(app.root.querySelector('.pair'), null);
+  assert.equal(app.sockets[0]!.closed, false);
+
+  row.tap();
+  assert.equal(app.storedToken(), null);
+  assert.ok(app.root.querySelector('.pair'), 'the pair screen');
+  assert.equal(app.root.querySelector('.pair .err'), null, 'without an error text');
+  assert.equal(app.root.querySelector('.sheet.settings'), null);
+  assert.equal(app.sockets[0]!.closed, true, 'the connection is closed');
+  act(() => t.mock.timers.tick(10_000));
+  assert.equal(app.sockets.length, 1, 'and not opened again');
+});
+
+test('G-008 a single tap on the unpair row does nothing, and the confirmation lapses after three seconds', (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout', 'setInterval'] });
+  const app = mountApp(t, '', 'A');
+  app.sockets[0]!.accept();
+  const row = unpairRow(app);
+  row.tap();
+  assert.equal(row.label(), 'Tap again to unpair');
+  act(() => t.mock.timers.tick(3_100));
+  assert.equal(row.label(), 'Unpair this phone', 'three seconds without a second tap: back to the start');
+  assert.deepEqual([app.storedToken(), app.root.querySelector('.pair')], ['A', null]);
+
+  row.tap(); // a tap after the three seconds is a first tap again
+  assert.equal(row.label(), 'Tap again to unpair');
+  assert.deepEqual([app.storedToken(), app.root.querySelector('.pair'), app.sockets[0]!.closed], ['A', null, false]);
+});
+
+test('G-008 unpairing while a pairing link is on trial removes the stored token as well', (t) => {
+  const app = mountApp(t, '#token=B', 'A');
+  const row = unpairRow(app);
+  row.tap();
+  row.tap();
+  assert.equal(app.storedToken(), null);
+  assert.ok(app.root.querySelector('.pair'));
+  assert.equal(app.root.querySelector('.pair .err'), null);
+});
+
+/** Opens the Menu and returns its View row. */
+function viewRow(app: ReturnType<typeof mountApp>) {
+  if (!app.root.querySelector('.sheet.settings')) act(() => (app.root.querySelector('button[aria-label="Menu"]') as unknown as { click(): void }).click());
+  const row = () => app.root.querySelector('.sheet.settings #set-view')!.parentElement!;
+  return {
+    active: () => [...row().querySelectorAll('[role="radio"]')].filter((b) => b.getAttribute('aria-checked') === 'true').map((b) => b.textContent?.trim()),
+    note: () => row().querySelector('.setting-note')?.textContent?.trim(),
+    retry: () => [...row().querySelectorAll('button')].find((b) => b.textContent?.trim() === 'Try HTML again') as unknown as { click(): void } | undefined,
+  };
+}
+
+/** A phone with View: HTML on a `--dom` bridge, streaming `tabId` in HTML mode. */
+async function mountHtml(t: TestContext, tabId = 'example') {
+  const app = mountApp(t, '', 'A', { 'tether.view.v1': 'html' });
+  const ws = app.sockets[0]!;
+  const dom = { ...capabilities, dom: true };
+  ws.readyState = 1;
+  act(() => ws.onopen?.());
+  ws.receive({ t: 'welcome', capabilities: dom });
+  ws.receive({ t: 'driver.state', driver: 'repl', status: 'ready', profileId: null, capabilities: dom });
+  const start = app.starts().at(-1);
+  assert.equal(start?.mode, 'dom', 'the stream is asked for in HTML mode');
+  ws.receive({ t: 'result', id: start.id, ok: true, data: { streamId: 1, tabId, mode: 'dom' } });
+  await act(async () => { await new Promise((r) => setImmediate(r)); });
+  const modes = () => ws.sent.map((data) => JSON.parse(data)).filter((m) => m.t === 'view.mode');
+  return { app, ws, modes };
+}
+
+test('G-012 the Menu shows Picture, with a note, while HTML is blocked for the streamed tab', async (t) => {
+  const { app, ws, modes } = await mountHtml(t);
+  const row = viewRow(app);
+  assert.deepEqual(row.active(), ['HTML']);
+  assert.equal(row.retry(), undefined, 'no retry button while HTML works');
+  const before = modes().length;
+
+  ws.receive({ t: 'dom.state', status: 'unavailable', reason: 'too_large' });
+  assert.deepEqual(row.active(), ['Picture'], 'what is on screen');
+  assert.equal(row.note(), "HTML mode can't show this tab — showing pictures.");
+  assert.ok(row.retry(), 'with a "Try HTML again" button');
+  assert.equal(app.item('tether.view.v1'), 'html', 'the choice stays');
+  assert.deepEqual(modes().slice(before).map((m) => m.mode), ['frames'], 'pictures were asked for, HTML is not retried by itself');
+});
+
+test('G-012 "Try HTML again" clears the block and asks the bridge for HTML once', async (t) => {
+  const { app, ws, modes } = await mountHtml(t);
+  ws.receive({ t: 'dom.state', status: 'unavailable', reason: 'churn' });
+  const row = viewRow(app);
+  const before = modes().length;
+
+  act(() => row.retry()!.click());
+  assert.deepEqual(modes().slice(before).map((m) => m.mode), ['dom'], 'one HTML request');
+  assert.deepEqual(row.active(), ['HTML'], 'the block is gone');
+  assert.equal(row.retry(), undefined);
+  assert.doesNotMatch(row.note() ?? '', /can't show this tab/);
+  assert.ok(app.root.querySelector('.sheet.settings'), 'the Menu stays open');
+  assert.equal(app.item('tether.view.v1'), 'html');
+
+  // The page still cannot be mirrored: blocked again, the button is back.
+  ws.receive({ t: 'result', id: modes().at(-1).id, ok: true, data: { streamId: 1, mode: 'dom' } });
+  ws.receive({ t: 'dom.state', status: 'unavailable', reason: 'churn' });
+  assert.deepEqual(row.active(), ['Picture']);
+  assert.ok(row.retry());
+});
+
+test('G-012 a block for another tab leaves the Menu on HTML, without the note', async (t) => {
+  const { app, ws } = await mountHtml(t, 'tab-a');
+  ws.receive({ t: 'dom.state', status: 'unavailable', reason: 'timeout' });
+  const row = viewRow(app);
+  assert.deepEqual(row.active(), ['Picture']);
+
+  // Another tab is streamed now: the block was for the first one.
+  ws.receive({ t: 'view.started', streamId: 2, tabId: 'tab-b', viewport: { width: 390, height: 700, dpr: 2 }, byOther: true });
+  assert.deepEqual(row.active(), ['HTML']);
+  assert.equal(row.retry(), undefined);
+  assert.doesNotMatch(row.note() ?? '', /can't show this tab/);
 });
 
 test('B-021 a hidden page does not start the stream after a reconnect or a driver recovery', (t) => {
@@ -251,6 +582,233 @@ test('B-033 a notice shown again restarts its five seconds, and a different noti
   assert.equal(shown(), 'X', 't = 8.9 s: five seconds from the last time it was shown');
   wait(200);
   assert.equal(shown(), null);
+});
+
+test("G-020 another phone's Display/Sharp is announced once and never stored; this phone's own start gives no notice", (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout', 'setInterval'] });
+  const app = mountApp(t, '#token=t');
+  const ws = app.sockets[0]!;
+  ws.accept();
+  const shown = () => app.root.querySelector('.toast')?.textContent ?? null;
+  const stored = () => [localStorage.getItem('tether.display.v1'), localStorage.getItem('tether.sharpness.v1')];
+  const phone = { width: 390, height: 700, dpr: 2, mobile: true };
+  const desktopFast = { width: 390, height: 700, dpr: 1.3, mobile: false, desktop: true };
+
+  // Its own stream (Phone/Sharp, the defaults): nothing to announce.
+  ws.receive({ t: 'view.started', streamId: 1, tabId: 'example', viewport: phone });
+  assert.equal(shown(), null);
+
+  // Another phone joined with Desktop/Fast.
+  ws.receive({ t: 'view.started', streamId: 2, tabId: 'example', viewport: desktopFast });
+  assert.equal(shown(), 'Another phone changed the view to Desktop/Fast.');
+  assert.deepEqual(stored(), [null, null], 'the choice of the other phone is not saved here');
+  act(() => t.mock.timers.tick(5_100));
+  assert.equal(shown(), null);
+
+  // The same view again (the other phone rotated): no second notice.
+  ws.receive({ t: 'view.started', streamId: 3, tabId: 'example', viewport: { ...desktopFast, width: 700, height: 390 } });
+  assert.equal(shown(), null);
+
+  // The stream ended for this phone; its next start reports its own saved choice again.
+  ws.receive({ t: 'view.stopped', streamId: 3, reason: 'tab_closed' });
+  act(() => t.mock.timers.tick(1_000));
+  const retry = app.starts().at(-1);
+  assert.deepEqual([retry.join, retry.viewport.desktop, retry.viewport.mobile], [true, undefined, true]);
+});
+
+/** Opens the Menu and returns one of its rows of choices (`set-display`, `set-sharpness`). */
+function menuRow(app: ReturnType<typeof mountApp>, id: string) {
+  if (!app.root.querySelector('.sheet.settings')) act(() => (app.root.querySelector('button[aria-label="Menu"]') as unknown as { click(): void }).click());
+  const options = () => [...app.root.querySelector(`.sheet.settings #${id}`)!.parentElement!.querySelectorAll('[role="radio"]')];
+  return {
+    active: () => options().filter((b) => b.getAttribute('aria-checked') === 'true').map((b) => b.textContent?.trim().split(' ')[0]),
+    tap: (label: string) => act(() => (options().find((b) => b.textContent?.trim().startsWith(label)) as unknown as { click(): void }).click()),
+  };
+}
+
+test('B-095 the first start of a page joins as the latest phone; once it viewed, its automatic starts (wake, reconnect) are marked rejoin and announce nothing', (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout', 'setInterval'] });
+  const app = mountApp(t, '', 'A', { 'tether.display.v1': 'desktop' });
+  const ws = app.sockets[0]!;
+  ws.accept();
+  const shown = () => app.root.querySelector('.toast')?.textContent ?? null;
+  const size = { width: 390, height: 700 };
+  const desktop = { ...size, dpr: 2, mobile: false, desktop: true };
+  const phoneFast = { ...size, dpr: 1.3, mobile: true };
+
+  // A page that just loaded: an automatic start without `rejoin` (the latest phone takes over).
+  const first = app.starts().at(-1);
+  assert.deepEqual([first.join, first.rejoin, first.viewport.desktop], [true, undefined, true]);
+  ws.receive({ t: 'view.started', streamId: 1, tabId: 'example', viewport: desktop });
+  assert.equal(shown(), null);
+  // Another phone taps Phone and Fast.
+  ws.receive({ t: 'view.started', streamId: 2, tabId: 'example', viewport: phoneFast });
+  assert.equal(shown(), 'Another phone changed the view to Phone/Fast.');
+  act(() => t.mock.timers.tick(5_100));
+  assert.equal(shown(), null);
+
+  // This phone goes to the background and comes back: its start is a rejoin (it still reports its saved choice).
+  app.setVisibility('hidden');
+  ws.receive({ t: 'view.stopped', streamId: 2, reason: 'client' });
+  app.setVisibility('visible');
+  const wake = app.starts().at(-1);
+  assert.notEqual(wake.id, first.id);
+  assert.deepEqual([wake.join, wake.rejoin, wake.viewport.desktop], [true, true, true]);
+  // The bridge joins it to the stream as it is: shown again, and not announced a second time.
+  ws.receive({ t: 'view.started', streamId: 2, tabId: 'example', viewport: phoneFast });
+  assert.equal(shown(), null);
+  assert.deepEqual(menuRow(app, 'set-display').active(), ['Phone']);
+  assert.deepEqual(menuRow(app, 'set-sharpness').active(), ['Fast']);
+
+  // Its socket drops and reconnects: a rejoin again.
+  ws.drop(1006);
+  t.mock.timers.tick(1_000);
+  assert.equal(app.sockets.length, 2);
+  app.sockets[1]!.accept();
+  const back = app.starts().at(-1);
+  assert.notEqual(back.id, wake.id);
+  assert.deepEqual([back.join, back.rejoin, back.viewport.desktop], [true, true, true]);
+  app.sockets[1]!.receive({ t: 'view.started', streamId: 2, tabId: 'example', viewport: phoneFast });
+  assert.equal(shown(), null);
+  assert.deepEqual([app.item('tether.display.v1'), app.item('tether.sharpness.v1')], ['desktop', null], 'its saved choice is untouched');
+});
+
+test('B-098 a 1x screen asks for Sharp at 1.5x: above Fast, so every phone reads it as Sharp', (t) => {
+  // The test window has no devicePixelRatio: a 1x screen.
+  const app = mountApp(t, '', 'A');
+  app.sockets[0]!.accept();
+  assert.equal(app.starts().at(-1).viewport.dpr, 1.5);
+});
+
+test('B-098 a 1x screen still asks for Fast at its own 1x', (t) => {
+  const app = mountApp(t, '', 'A', { 'tether.sharpness.v1': 'fast' });
+  app.sockets[0]!.accept();
+  assert.equal(app.starts().at(-1).viewport.dpr, 1);
+});
+
+test("G-026 a tap on the Display or Sharp shown because another phone chose it makes it this phone's own: saved, and sent once with take", (t) => {
+  const app = mountApp(t, '', 'A');
+  const ws = app.sockets[0]!;
+  ws.accept();
+  const size = { width: 390, height: 700 };
+  const resizes = () => ws.sent.map((data) => JSON.parse(data)).filter((m) => m.t === 'view.resize' && m.take !== false);
+  ws.receive({ t: 'view.started', streamId: 1, tabId: 'example', viewport: { ...size, dpr: 2, mobile: true } });
+  // Another phone chose Desktop/Fast: this phone shows it, its saved choice is still Phone/Sharp.
+  ws.receive({ t: 'view.started', streamId: 2, tabId: 'example', viewport: { ...size, dpr: 1.3, mobile: false, desktop: true } });
+  const display = menuRow(app, 'set-display');
+  const sharpness = menuRow(app, 'set-sharpness');
+  assert.deepEqual([display.active(), sharpness.active()], [['Desktop'], ['Fast']]);
+  assert.deepEqual([app.item('tether.display.v1'), app.item('tether.sharpness.v1')], [null, null]);
+
+  display.tap('Desktop');
+  assert.equal(app.item('tether.display.v1'), 'desktop', 'the value shown is now its own choice');
+  assert.equal(app.item('tether.sharpness.v1'), null, 'Sharp was not tapped');
+  assert.equal(resizes().length, 1);
+  assert.deepEqual([resizes()[0].take, resizes()[0].viewport.desktop, resizes()[0].viewport.dpr], [true, true, 1], 'Desktop/Fast as shown (Fast is 1x on the 1x test screen), taken over');
+  display.tap('Desktop');
+  assert.equal(resizes().length, 1, 'a second tap on its own choice does nothing');
+
+  sharpness.tap('Fast');
+  assert.equal(app.item('tether.sharpness.v1'), 'fast');
+  assert.equal(resizes().length, 2);
+  assert.deepEqual([resizes()[1].take, resizes()[1].viewport.desktop, resizes()[1].viewport.dpr], [true, true, 1]);
+  sharpness.tap('Fast');
+  assert.equal(resizes().length, 2);
+  assert.deepEqual([display.active(), sharpness.active()], [['Desktop'], ['Fast']]);
+});
+
+/** A page that viewed its own Phone/Sharp stream, which another phone then changed to Desktop/Sharp (announced, notice gone). */
+function viewedThenChanged(t: TestContext) {
+  t.mock.timers.enable({ apis: ['setTimeout', 'setInterval'] });
+  const app = mountApp(t, '', 'A');
+  const ws = app.sockets[0]!;
+  ws.accept();
+  const size = { width: 390, height: 700 };
+  const desktopSharp = { ...size, dpr: 2, mobile: false, desktop: true };
+  const phoneFast = { ...size, dpr: 1, mobile: true };
+  ws.receive({ t: 'view.started', streamId: 1, tabId: 'example', viewport: { ...size, dpr: 1.5, mobile: true } });
+  ws.receive({ t: 'view.started', streamId: 2, tabId: 'example', viewport: desktopSharp });
+  act(() => t.mock.timers.tick(5_100));
+  const shown = () => app.root.querySelector('.toast')?.textContent ?? null;
+  assert.equal(shown(), null);
+  /** Display and Sharp as the Menu shows them. */
+  const menu = () => [menuRow(app, 'set-display').active(), menuRow(app, 'set-sharpness').active()].flat();
+  /** Every Display/Sharp choice (`view.resize` with `take`) sent on a socket: `[desktop, mobile, dpr]`. */
+  const takes = (socket = ws) => socket.sent.map((data) => JSON.parse(data)).filter((m) => m.t === 'view.resize' && m.take === true).map((m) => [m.viewport.desktop, m.viewport.mobile, m.viewport.dpr]);
+  return { app, ws, shown, menu, takes, desktopSharp, phoneFast };
+}
+
+test('B-095 a Sharp tap while the phone reconnects is not lost: its next start takes the stream over with it (no rejoin), and nothing is announced', (t) => {
+  const { app, ws, shown, menu, takes, phoneFast } = viewedThenChanged(t);
+  ws.drop(1006);
+  assert.deepEqual(menu(), ['Phone', 'Sharp'], 'not viewing: its saved choice');
+  menuRow(app, 'set-sharpness').tap('Fast');
+  assert.equal(app.item('tether.sharpness.v1'), 'fast');
+  assert.deepEqual(takes(), [], 'nothing can be sent now');
+
+  t.mock.timers.tick(1_000);
+  const next = app.sockets[1]!;
+  next.accept();
+  const start = app.starts().at(-1);
+  assert.deepEqual([start.join, start.rejoin, start.viewport.desktop, start.viewport.mobile, start.viewport.dpr], [true, undefined, undefined, true, 1], 'the latest phone, with the tapped Fast (1x on the 1x test screen)');
+  // The bridge resized the stream for every viewer.
+  next.receive({ t: 'view.started', streamId: 3, tabId: 'example', viewport: phoneFast });
+  assert.equal(shown(), null, 'its own choice is not announced as another phone\'s');
+  assert.deepEqual(menu(), ['Phone', 'Fast']);
+
+  // One tap, one takeover: the next wake is a rejoin again.
+  app.setVisibility('hidden');
+  next.receive({ t: 'view.stopped', streamId: 3, reason: 'client' });
+  app.setVisibility('visible');
+  const wake = app.starts().at(-1);
+  assert.notEqual(wake.id, start.id);
+  assert.deepEqual([wake.join, wake.rejoin], [true, true]);
+});
+
+test('B-095 a Display tap in the second before the retry of a closed tab is not lost: the retry takes the stream over with it (no rejoin)', (t) => {
+  const { app, ws, shown, menu, desktopSharp } = viewedThenChanged(t);
+  const before = app.starts().length;
+  // The retry runs only on a page that is shown (the test document has no visibility by itself).
+  Object.defineProperty(document, 'visibilityState', { value: 'visible', configurable: true });
+  ws.receive({ t: 'view.stopped', streamId: 2, reason: 'tab_closed' });
+  menuRow(app, 'set-display').tap('Desktop');
+  assert.equal(app.item('tether.display.v1'), 'desktop');
+  act(() => t.mock.timers.tick(1_000));
+  assert.equal(app.starts().length, before + 1);
+  const retry = app.starts().at(-1);
+  assert.deepEqual([retry.join, retry.rejoin, retry.viewport.desktop, retry.viewport.dpr], [true, undefined, true, 1.5]);
+  // Another phone started the stream first, at Desktop/Sharp 2x: the same Display and Sharp as tapped.
+  ws.receive({ t: 'view.started', streamId: 3, tabId: 'example', viewport: desktopSharp });
+  assert.equal(shown(), null);
+  assert.deepEqual(menu(), ['Desktop', 'Sharp']);
+});
+
+test('B-095 a Sharp tap while a start is not answered yet is not lost: the stream that start joined as it is is asked to show the tap, and nothing is announced', (t) => {
+  const { app, ws, shown, menu, takes, desktopSharp, phoneFast } = viewedThenChanged(t);
+  // The phone wakes: a rejoin is on its way (the bridge has not answered).
+  app.setVisibility('hidden');
+  ws.receive({ t: 'view.stopped', streamId: 2, reason: 'client' });
+  app.setVisibility('visible');
+  const wake = app.starts().at(-1);
+  assert.deepEqual([wake.join, wake.rejoin, wake.viewport.dpr], [true, true, 1.5]);
+  menuRow(app, 'set-sharpness').tap('Fast');
+  // Sent at once as before; the bridge drops it, this phone is not viewing yet (hub.ts `!s.viewing`).
+  assert.deepEqual(takes(), [[undefined, true, 1]]);
+
+  // The rejoin is answered: the stream as it is, Desktop/Sharp.
+  ws.receive({ t: 'view.started', streamId: 2, tabId: 'example', viewport: desktopSharp });
+  assert.equal(shown(), null, 'no "Another phone changed the view" for a stream nobody changed');
+  assert.deepEqual(menu(), ['Phone', 'Fast'], 'the tap stays on screen');
+  assert.deepEqual(takes(), [[undefined, true, 1], [undefined, true, 1]], 'sent again, now that the phone views the stream');
+  // The echo of the takeover.
+  ws.receive({ t: 'view.started', streamId: 3, tabId: 'example', viewport: phoneFast });
+  assert.equal(shown(), null);
+  assert.deepEqual(menu(), ['Phone', 'Fast']);
+  assert.equal(takes().length, 2);
+  // What another phone chooses after that is announced as usual.
+  ws.receive({ t: 'view.started', streamId: 4, tabId: 'example', viewport: desktopSharp });
+  assert.equal(shown(), 'Another phone changed the view to Desktop/Sharp.');
+  assert.equal(takes().length, 2);
 });
 
 test('G-007 the outdated overlay has a Reload button that reloads the page', (t) => {

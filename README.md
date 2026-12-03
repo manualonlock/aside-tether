@@ -21,6 +21,8 @@ aside-tether pair
 
 `setup` is the configuration wizard. On macOS `setup` also installs a login service (autostart, on by default) that already runs the bridge, so `pair` comes next and shows the QR code to scan with the phone. If you declined autostart, or are not on macOS, run `aside-tether start` first: it runs the bridge in the foreground, so `pair` goes in a second terminal. `aside-tether --help` lists the other commands (`stop`, `update`, `uninstall`, …).
 
+`aside-tether stop` stops every bridge started with this state dir (`~/.aside-tether`, or `TETHER_HOME`): the login service and every `aside-tether start`, whatever its port. `aside-tether uninstall` stops them the same way before it removes the state dir. Each line of the output names the PID and port of one bridge; if a bridge is still running afterwards, the command says which one and exits with 1.
+
 ## Development
 
 From a clone of this repository, with the same requirements:

@@ -660,7 +660,8 @@ test('end to end with ffmpeg: keyframe first, restart on resize, no ffmpeg left 
   assert.equal(a.frames.length, 3, 'the JPEG viewer got every frame too');
   const pidA = encoderInternal()!.pid;
 
-  await hub.onEvent(a, { t: 'view.resize', viewport: vpB });
+  // b joined last, so it owns the viewport (G-020): its resize restarts the stream.
+  await hub.onEvent(b, { t: 'view.resize', viewport: vpB });
   for (const [i, jpeg] of testJpegs(720, 1280, 2).entries()) {
     frame(jpeg, { width: 360, height: 640 }, 2000 + i);
     await until(() => b.frames.length === 4 + i, `access unit ${i + 1} after the resize`);
