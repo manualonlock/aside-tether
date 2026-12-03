@@ -1,3 +1,4 @@
+import { ChildProcess } from 'node:child_process';
 import { on } from 'node:events';
 import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -311,4 +312,86 @@ test('T4 CLI timeout and cancel errors never contain the prompt', { timeout: 150
   const res = await pending;
   assert.ok(typeof res === 'object' && 'error' in res, 'steer must be rejected by shutdown');
   assert.equal(res.error.message, 'aside session steer cancelled');
+});
+
+// ------------------------------------------------------------------ P-w3-runkill (B-104)
+
+/**
+ * Fake `aside` whose run hangs. On SIGTERM it either ignores the signal ('trap': only SIGKILL
+ * ends it) or exits 0 by itself a little later ('graceful'). `runPid` is the run child's pid once
+ * its SIGTERM handler is in place.
+ */
+function runChildAgent(t: TestContext, onTerm: 'trap' | 'graceful') {
+  const dir = mkdtempSync(join(tmpdir(), 'tether-test-runkill-'));
+  const pidFile = join(dir, 'pid');
+  const agent = testAgent(
+    t,
+    `
+    const fs = require('node:fs');
+    process.on('SIGTERM', () => { ${onTerm === 'graceful' ? 'setTimeout(() => process.exit(0), 150);' : ''} });
+    fs.writeFileSync(${JSON.stringify(pidFile)}, String(process.pid));
+    setTimeout(() => {}, 20000);
+  `,
+  );
+  const readPid = (): number | null => (existsSync(pidFile) ? Number(readFileSync(pidFile, 'utf8')) || null : null);
+  t.after(() => {
+    const pid = readPid();
+    if (pid && pidAlive(pid)) process.kill(pid, 'SIGKILL');
+    rmSync(dir, { recursive: true, force: true });
+  });
+  const runPid = async (): Promise<number> => {
+    const until = Date.now() + 10000;
+    for (;;) {
+      const pid = readPid();
+      if (pid) return pid;
+      if (Date.now() > until) assert.fail('timed out waiting for the fake aside run child');
+      await sleep(20);
+    }
+  };
+  return { agent, runPid };
+}
+
+test('R1 a run child that ignores SIGTERM is gone when bridge shutdown resolves (SIGKILL after the grace)', { timeout: 15000 }, async (t) => {
+  const { agent, runPid } = runChildAgent(t, 'trap');
+  agent.run({ prompt: 'long task' });
+  const pid = await runPid();
+  const t0 = Date.now();
+  // grace 1 s + margin; the bound is 2 x grace
+  const res = await settledWithin(agent.shutdown(), 3500);
+  assert.notEqual(res, 'pending', 'shutdown must resolve within the bound');
+  assert.equal(pidAlive(pid), false, 'run child that ignores SIGTERM must be gone when shutdown resolves');
+  assert.ok(Date.now() - t0 >= 900, 'SIGKILL only after the grace');
+});
+
+test('R2 a run child that exits on SIGTERM is waited for by shutdown and never SIGKILLed', { timeout: 15000 }, async (t) => {
+  const kill = t.mock.method(ChildProcess.prototype, 'kill');
+  const { agent, runPid } = runChildAgent(t, 'graceful');
+  const done = new Promise<{ exitCode?: number }>((resolve) => {
+    agent.on('event', (event) => { if (event.kind === 'done') resolve(event); });
+  });
+  agent.run({ prompt: 'long task' });
+  const pid = await runPid();
+  const res = await settledWithin(agent.shutdown(), 3500);
+  assert.notEqual(res, 'pending', 'shutdown must resolve within the bound');
+  assert.equal(pidAlive(pid), false, 'run child must be gone when shutdown resolves');
+  const ev = await settledWithin(done, 3000);
+  assert.ok(typeof ev === 'object' && 'value' in ev, 'the run must report done');
+  assert.equal(ev.value.exitCode, 0, 'the child ended by itself on SIGTERM');
+  // Past the grace: the SIGKILL timer must have been dropped at the exit.
+  await sleep(1300);
+  assert.deepEqual(kill.mock.calls.map((c) => c.arguments[0]), ['SIGTERM']);
+});
+
+test('R3 shutdown resolves within twice the grace even if a run child survives the SIGKILL', { timeout: 15000 }, async (t) => {
+  const realKill = ChildProcess.prototype.kill;
+  // The SIGKILL is swallowed: the child stays alive, as if the kill were never reported.
+  t.mock.method(ChildProcess.prototype, 'kill', function (this: ChildProcess, signal?: NodeJS.Signals | number) {
+    return signal === 'SIGKILL' ? true : realKill.call(this, signal);
+  });
+  const { agent, runPid } = runChildAgent(t, 'trap');
+  agent.run({ prompt: 'long task' });
+  const pid = await runPid();
+  const res = await settledWithin(agent.shutdown(), 3500);
+  assert.notEqual(res, 'pending', 'shutdown must not hang past 2 x grace');
+  assert.equal(pidAlive(pid), true, 'the child of this test survives (it is killed in the cleanup)');
 });

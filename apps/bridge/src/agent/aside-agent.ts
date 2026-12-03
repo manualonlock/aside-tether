@@ -369,12 +369,22 @@ export class AsideAgent extends EventEmitter<{ event: [AgentEvent]; state: [] }>
     return [...this.history];
   }
 
-  /** Resolves once every cancelled CLI child has exited (SIGTERM, SIGKILL after the grace). */
+  /** Resolves once every run child and every cancelled CLI child has exited (SIGTERM, SIGKILL after the grace). */
   async shutdown(): Promise<void> {
+    // No run starts once closed, so a repeated shutdown has no run child left to signal.
+    const first = !this.closed;
     this.closed = true;
     for (const cancel of [...this.fallbackCancels]) cancel();
     // Runs keep going inside Aside even if the CLI dies; we only stop watching them.
-    for (const r of this.runs.values()) r.child.kill('SIGTERM');
+    for (const r of first ? this.runs.values() : []) {
+      if (!r.alive) continue;
+      const child = r.child;
+      child.kill('SIGTERM');
+      const killTimer = setTimeout(() => child.kill('SIGKILL'), KILL_GRACE_MS);
+      killTimer.unref();
+      child.once('exit', () => clearTimeout(killTimer));
+      this.trackTermination(child);
+    }
     this.store.close();
     await Promise.all([...this.terminating]);
   }
