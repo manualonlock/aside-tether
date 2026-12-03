@@ -6,7 +6,7 @@ import { useAgentOptions, useRunPrefs } from './state/options.ts';
 import { caughtUp, noSwitch, passingThrough, sessionProfilePlan, switchTo, type ProfileSwitches } from './state/profile.ts';
 import { BookmarkMemory, type TabSheetMode } from './state/bookmarks.ts';
 import { agentTab, openTab } from './state/tab-sheet.ts';
-import { pairWithLink, rejected, tokenFromHash, unpaired, welcomed, type Pairing } from './state/token.ts';
+import { pairWithLink, rejected, storedPairing, tokenFromHash, unpaired, welcomed, type Pairing } from './state/token.ts';
 import { adoptStream, effectiveChoice, fpsOverlay, htmlBlockedFor, leaveStream, loadDisplay, loadSharpness, loadShowFps, loadView, saveDisplay, saveSharpness, saveShowFps, saveView, streamDpr, streamStats, tapChoice, videoSetting, viewMode, viewSetting, type Display, type Sharpness, type ViewChoice, type ViewPref } from './state/settings.ts';
 import { chooseCodec, chooseTransport, deviceDecodesH264, deviceDoesRtc, effectiveCodec, h264Offered, loadVideoPref, noStats, rtcOffered, saveVideoPref, startCodec, statsLine, type Transport, type VideoPref, type VideoStats } from './state/video.ts';
 import { afterActivate, applied, asking, autoStart, bump, choose, failed, initialView, profileSeen, reduceDialogs, retryAfterClose, sessionAnchor, startFor, started, stopped, switchRefused, unasked, type StartKind, type ViewIntent } from './state/view.ts';
@@ -35,8 +35,9 @@ function takeHashToken(): Pairing | null {
 }
 
 function readPairing(): Pairing {
-  // A malformed hash token is ignored: fall back to the stored one (or the pair screen).
-  return takeHashToken() ?? { token: safe(() => localStorage.getItem(TOKEN_KEY)) ?? null, unproven: false };
+  // A malformed hash token is ignored: fall back to the stored one (or the pair screen). A link's token that
+  // was on trial when the page was loaded again (the bridge had not answered yet) is tried again.
+  return takeHashToken() ?? safe(() => storedPairing(localStorage, TOKEN_KEY)) ?? { token: null, unproven: false };
 }
 
 export function App() {

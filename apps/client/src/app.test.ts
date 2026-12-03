@@ -83,6 +83,8 @@ function mountApp(t: TestContext, hash = '', stored?: string, items: Record<stri
     storedToken: () => tokens.get('tether.token') ?? null,
     /** Any stored setting of this page. */
     item: (key: string) => tokens.get(key) ?? null,
+    /** Everything this page has stored: what a reload of it starts with. */
+    items: () => Object.fromEntries(tokens),
     /** Another tab of the origin stored a token: the storage is shared, this page is not told. */
     storeToken: (value: string) => void tokens.set('tether.token', value),
     /** Every `view.start` this page sent, over all its sockets. */
@@ -264,6 +266,91 @@ function unpairRow(app: ReturnType<typeof mountApp>) {
   assert.equal(rows.at(-1), row, 'it is the last row of the Menu');
   return { tap: () => act(() => (row as unknown as { click(): void }).click()), label: () => row.querySelector('.setting-text span')?.textContent, note: () => row.querySelector('small')?.textContent };
 }
+
+const PENDING = 'tether.token.pending';
+
+/** The page is loaded again (reload, a discarded tab, the PWA reopened): a new page with the same storage, no hash. */
+function reload(t: TestContext, app: ReturnType<typeof mountApp>) {
+  const items = app.items();
+  act(() => render(null, app.root));
+  return mountApp(t, '', undefined, items);
+}
+
+test('B-096 a pairing link opened while the bridge is down survives a reload: the new token is tried, stored when welcomed', (t) => {
+  const app = mountApp(t, '', 'A');
+  app.sockets[0]!.accept();
+  app.sockets[0]!.drop(1006); // the bridge goes down; it will come back with token B
+  app.navigateHash('#token=B'); // the new link, opened while it is down
+  assert.deepEqual([app.storedToken(), app.location.hash], ['A', '']);
+
+  const again = reload(t, app); // before any welcome
+  assert.equal(again.root.querySelector('.pair'), null);
+  assert.equal(again.sockets.length, 1);
+  again.sockets[0]!.onopen!(); // the bridge is back
+  assert.equal(JSON.parse(again.sockets[0]!.sent[0]!).token, 'B', 'the reloaded page says hello with the link token');
+  assert.deepEqual([again.storedToken(), again.item(PENDING)], ['A', 'B'], 'no welcome yet: A is kept, B is still on trial');
+  again.sockets[0]!.accept();
+  assert.deepEqual([again.storedToken(), again.item(PENDING)], ['B', null], 'welcomed: B is the stored token');
+  assert.equal(again.root.querySelector('.pair'), null);
+  assert.equal(toastText(again), null);
+  assert.equal(again.sockets.length, 1);
+
+  const later = reload(t, again);
+  later.sockets[0]!.onopen!();
+  assert.equal(JSON.parse(later.sockets[0]!.sent[0]!).token, 'B');
+});
+
+test('B-096 a pairing link refused after a reload goes back to the stored token, with the notice, and is not tried again', (t) => {
+  const again = reload(t, mountApp(t, '#token=B', 'A')); // an old link; the page is loaded again before the bridge answers
+  again.sockets[0]!.onopen!();
+  assert.equal(JSON.parse(again.sockets[0]!.sent[0]!).token, 'B');
+  act(() => again.sockets[0]!.onclose!({ code: 4001 })); // the bridge refuses it
+
+  assert.deepEqual([again.storedToken(), again.item(PENDING)], ['A', null], 'still paired, the old link is dropped');
+  assert.equal(again.root.querySelector('.pair'), null);
+  assert.equal(toastText(again), OLD_LINK);
+  assert.equal(again.sockets.length, 2);
+  again.sockets[1]!.accept();
+  assert.equal(JSON.parse(again.sockets[1]!.sent[0]!).token, 'A');
+
+  const later = reload(t, again);
+  later.sockets[0]!.onopen!();
+  assert.equal(JSON.parse(later.sockets[0]!.sent[0]!).token, 'A');
+  assert.equal(toastText(later), null);
+});
+
+test('B-096 with no stored token a pairing link is stored at once and survives a reload, nothing is kept on trial', (t) => {
+  const app = mountApp(t, '#token=B');
+  assert.deepEqual([app.storedToken(), app.item(PENDING)], ['B', null]);
+  const again = reload(t, app);
+  again.sockets[0]!.onopen!();
+  assert.equal(JSON.parse(again.sockets[0]!.sent[0]!).token, 'B');
+  act(() => again.sockets[0]!.onclose!({ code: 4001 }));
+  assert.deepEqual([again.storedToken(), again.item(PENDING)], [null, null]);
+  assert.match(again.root.querySelector('.pair .err')?.textContent ?? '', /rejected/);
+});
+
+test('B-096 a link on trial after a reload is refused while another tab paired again: the newer stored token wins (B-020)', (t) => {
+  const again = reload(t, mountApp(t, '#token=B', 'A'));
+  again.sockets[0]!.onopen!();
+  again.storeToken('C'); // another tab opened a newer pairing link and was welcomed
+  act(() => again.sockets[0]!.onclose!({ code: 4001 }));
+  assert.deepEqual([again.storedToken(), again.item(PENDING)], ['C', null]);
+  assert.equal(again.root.querySelector('.pair'), null);
+  again.sockets[1]!.onopen!();
+  assert.equal(JSON.parse(again.sockets[1]!.sent[0]!).token, 'C');
+});
+
+test('B-096 unpairing while a link is on trial leaves nothing for a reload', (t) => {
+  const app = mountApp(t, '#token=B', 'A');
+  const row = unpairRow(app);
+  row.tap();
+  row.tap();
+  assert.deepEqual([app.storedToken(), app.item(PENDING)], [null, null]);
+  const again = reload(t, app);
+  assert.ok(again.root.querySelector('.pair'));
+  assert.equal(again.sockets.length, 0);
+});
 
 test('G-008 the Menu unpairs this phone on a second tap: the token is removed, the connection closed, the pair screen shown', (t) => {
   t.mock.timers.enable({ apis: ['setTimeout', 'setInterval'] });
