@@ -6,7 +6,7 @@ import { useAgentOptions, useRunPrefs } from './state/options.ts';
 import { caughtUp, noSwitch, passingThrough, sessionProfilePlan, switchTo, type ProfileSwitches } from './state/profile.ts';
 import { BookmarkMemory, type TabSheetMode } from './state/bookmarks.ts';
 import { agentTab, openTab } from './state/tab-sheet.ts';
-import { pairWithLink, rejected, storedPairing, tokenFromHash, unpaired, welcomed, type Pairing } from './state/token.ts';
+import { TRYING_LINK_NOTICE, pairWithLink, rejected, storedPairing, tokenFromHash, unpaired, welcomed, type Pairing } from './state/token.ts';
 import { adoptStream, effectiveChoice, fpsOverlay, htmlBlockedFor, leaveStream, loadDisplay, loadSharpness, loadShowFps, loadView, saveDisplay, saveSharpness, saveShowFps, saveView, streamDpr, streamStats, tapChoice, videoSetting, viewMode, viewSetting, type Display, type Sharpness, type ViewChoice, type ViewPref } from './state/settings.ts';
 import { chooseCodec, chooseTransport, deviceDecodesH264, deviceDoesRtc, effectiveCodec, h264Offered, loadVideoPref, noStats, rtcOffered, saveVideoPref, startCodec, statsLine, type Transport, type VideoPref, type VideoStats } from './state/video.ts';
 import { afterActivate, applied, asking, autoStart, bump, choose, failed, initialView, profileSeen, reduceDialogs, retryAfterClose, sessionAnchor, startFor, started, stopped, switchRefused, unasked, type StartKind, type ViewIntent } from './state/view.ts';
@@ -77,6 +77,7 @@ export function App() {
       key={token} // a new pairing link starts over, as a page load with it would
       token={token}
       notice={pairing.notice}
+      trying={pairing.unproven}
       // The bridge took a pairing link's token: only now it replaces the stored one.
       onWelcome={() => {
         const p = safe(() => welcomed(localStorage, TOKEN_KEY, live.current));
@@ -102,13 +103,15 @@ interface RemoteProps {
   token: string;
   /** Shown once when this connection starts (a refused pairing link went back to the stored token). */
   notice?: string;
+  /** The token is a pairing link's, on trial: the bridge has not taken it yet. */
+  trying?: boolean;
   onWelcome: () => void;
   onUnauthorized: (reason: string) => void;
   /** The Menu's "Unpair this phone", confirmed. */
   onUnpair: () => void;
 }
 
-function Remote({ token, notice, onWelcome, onUnauthorized, onUnpair }: RemoteProps) {
+function Remote({ token, notice, trying, onWelcome, onUnauthorized, onUnpair }: RemoteProps) {
   const conn = useMemo(() => new BridgeConnection(token), [token]);
   const [conState, setConState] = useState<ConnState>('connecting');
   const [driver, setDriver] = useState<{ kind: DriverKind | null; status: string; detail?: string; touch: boolean; profileId: string | null; codecs?: VideoCodec[]; rtc?: boolean; dom?: boolean }>({
@@ -673,7 +676,7 @@ function Remote({ token, notice, onWelcome, onUnauthorized, onUnpair }: RemotePr
           </div>
         )}
         {needPick && !switching && conState === 'open' && driver.status === 'ready' && <div class="overlay">That tab was closed. Pick a tab.</div>}
-        {conState !== 'open' && conState !== 'outdated' && <div class="overlay">{connMessage(conState)}</div>}
+        {conState !== 'open' && conState !== 'outdated' && <div class="overlay">{trying ? TRYING_LINK_NOTICE : connMessage(conState)}</div>}
         {conState === 'outdated' && (
           <div class="overlay">
             <div class="overlay-action">

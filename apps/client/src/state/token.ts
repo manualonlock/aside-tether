@@ -36,6 +36,8 @@ export interface Pairing {
 }
 
 export const OLD_LINK_NOTICE = 'This pairing link is old — still paired.';
+/** Shown in place of "Connecting…" / "Reconnecting…" while a link's token is on trial: the link was received. */
+export const TRYING_LINK_NOTICE = 'Trying the new pairing link…';
 
 type TokenStorage = Pick<Storage, 'getItem' | 'setItem' | 'removeItem'>;
 

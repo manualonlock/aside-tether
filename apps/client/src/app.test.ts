@@ -352,6 +352,27 @@ test('B-096 unpairing while a link is on trial leaves nothing for a reload', (t)
   assert.equal(again.sockets.length, 0);
 });
 
+test('G-027 while a pairing link is on trial and the bridge does not answer, the overlay says so, also after a reload', (t) => {
+  const overlay = (app: ReturnType<typeof mountApp>) => app.root.querySelector('.overlay')?.outerHTML ?? null;
+  const app = mountApp(t, '', 'A');
+  app.sockets[0]!.accept();
+  app.sockets[0]!.drop(1006); // the bridge goes down
+  assert.equal(overlay(app), '<div class="overlay">Reconnecting…</div>');
+  app.navigateHash('#token=B');
+  assert.equal(overlay(app), '<div class="overlay">Trying the new pairing link…</div>');
+
+  const again = reload(t, app);
+  assert.equal(overlay(again), '<div class="overlay">Trying the new pairing link…</div>');
+  again.sockets[0]!.onopen!();
+  act(() => again.sockets[0]!.onclose!({ code: 4001 })); // refused: back on the stored token
+  assert.equal(overlay(again), '<div class="overlay">Connecting…</div>');
+  again.sockets[1]!.accept();
+  assert.equal(overlay(again), null);
+
+  const fresh = mountApp(t, '#token=B'); // nothing stored: the link is not on trial
+  assert.equal(overlay(fresh), '<div class="overlay">Connecting…</div>');
+});
+
 test('G-008 the Menu unpairs this phone on a second tap: the token is removed, the connection closed, the pair screen shown', (t) => {
   t.mock.timers.enable({ apis: ['setTimeout', 'setInterval'] });
   const app = mountApp(t, '', 'A');
