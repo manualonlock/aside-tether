@@ -1,0 +1,341 @@
+import { randomUUID } from 'node:crypto';
+import { EventEmitter } from 'node:events';
+import { describe, nextRun, scheduleError, type AgentEvent, type RoutineDraft, type RoutineRun, type RoutineSchedule, type RoutineSummary } from '@aside-tether/protocol';
+import { OptionError, validateRunOptions } from '../agent/prompt.ts';
+import { SUMMARY_MAX, type Routine, type RoutineStore } from './store.ts';
+
+/** The timer is re-armed at least this often, so a sleeping Mac or a clock jump never delays a run by more. */
+export const REARM_MS = 60_000;
+export const NAME_MAX = 80;
+export const PROMPT_MAX = 10_000;
+
+export class RoutineError extends Error {
+  readonly code: 'bad_request' | 'not_found' | 'agent_failed';
+  constructor(code: 'bad_request' | 'not_found' | 'agent_failed', message: string) {
+    super(message);
+    this.code = code;
+  }
+}
+
+export interface SchedulerDeps {
+  /** Start an agent run for the routine (the `agent.run` path); returns its runId, throws when it cannot start. */
+  start: (r: Routine) => string;
+  now?: () => number;
+  setTimer?: (fn: () => void, ms: number) => unknown;
+  clearTimer?: (handle: unknown) => void;
+  log?: (m: string) => void;
+}
+
+/**
+ * Validate what the phone sends to `routines.save` and return a clean draft. `now`: a `once` must be
+ * in the future. Throws RoutineError('bad_request').
+ */
+export function validateDraft(p: unknown, now: Date): RoutineDraft {
+  if (!p || typeof p !== 'object') throw new RoutineError('bad_request', 'routine expected');
+  const v = p as Record<string, unknown>;
+  const name = typeof v.name === 'string' ? v.name.trim() : '';
+  if (!name || name.length > NAME_MAX) throw new RoutineError('bad_request', `name must be 1–${NAME_MAX} characters`);
+  const prompt = typeof v.prompt === 'string' ? v.prompt.trim() : '';
+  if (!prompt || prompt.length > PROMPT_MAX) throw new RoutineError('bad_request', `prompt must be 1–${PROMPT_MAX} characters`);
+  const err = scheduleError(v.schedule, now);
+  if (err) throw new RoutineError('bad_request', `schedule: ${err}`);
+  const opt = (k: string) => (v[k] === undefined || v[k] === null || v[k] === '' ? undefined : v[k]);
+  const run = { profileId: opt('profileId'), model: opt('model'), effort: opt('effort'), speed: opt('speed') } as Record<string, unknown>;
+  for (const [k, x] of Object.entries(run)) if (x !== undefined && typeof x !== 'string') throw new RoutineError('bad_request', `${k} must be a string`);
+  try {
+    validateRunOptions(run as { profileId?: string; model?: string; effort?: string; speed?: string });
+  } catch (e) {
+    throw new RoutineError('bad_request', (e as OptionError).message);
+  }
+  if (v.continueSession !== undefined && typeof v.continueSession !== 'boolean') throw new RoutineError('bad_request', 'continueSession must be a boolean');
+  const s = v.schedule as RoutineSchedule;
+  const schedule: RoutineSchedule =
+    s.kind === 'once' ? { kind: 'once', at: s.at } : s.kind === 'every' ? { kind: 'every', minutes: s.minutes } : s.kind === 'daily' ? { kind: 'daily', time: s.time } : { kind: 'weekly', days: [...s.days].sort((a, b) => a - b), time: s.time };
+  return {
+    name,
+    prompt,
+    schedule,
+    ...(run.profileId ? { profileId: run.profileId as string } : {}),
+    ...(run.model ? { model: run.model as string } : {}),
+    ...(run.effort ? { effort: run.effort as string } : {}),
+    ...(run.speed ? { speed: run.speed as 'default' | 'fast' } : {}),
+    ...(v.continueSession ? { continueSession: true } : {}),
+  };
+}
+
+/** First 200 characters of an answer, whitespace collapsed. */
+export function excerpt(text: string | undefined): string | undefined {
+  const t = text?.replace(/\s+/g, ' ').trim();
+  return t ? t.slice(0, SUMMARY_MAX) : undefined;
+}
+
+/**
+ * Fires Tether routines. One timer, to the earliest next run, re-armed at least every minute. A due
+ * routine whose last run still goes gets a `skipped` row. On start, a run that fell due while the
+ * bridge was off gets one `missed` row (never caught up). A `once` routine switches itself off after
+ * its run. Emits `changed` whenever a routine or run changes.
+ */
+export class RoutineScheduler extends EventEmitter<{ changed: [] }> {
+  private store: RoutineStore;
+  private deps: Required<Omit<SchedulerDeps, 'start'>> & Pick<SchedulerDeps, 'start'>;
+  private timer: unknown = null;
+  private running = false;
+  /** Live bridge runs → the routine and run row they belong to. */
+  private live = new Map<string, { routineId: string; rowId: string }>();
+
+  constructor(store: RoutineStore, deps: SchedulerDeps) {
+    super();
+    this.store = store;
+    this.deps = {
+      start: deps.start,
+      now: deps.now ?? Date.now,
+      setTimer: deps.setTimer ?? ((fn, ms) => setTimeout(fn, ms).unref()),
+      clearTimer: deps.clearTimer ?? ((h) => clearTimeout(h as NodeJS.Timeout)),
+      log: deps.log ?? (() => {}),
+    };
+  }
+
+  start(): void {
+    if (this.running) return;
+    this.running = true;
+    const now = this.deps.now();
+    const iso = new Date(now).toISOString();
+    let changed = false;
+    for (const r of this.store.list()) {
+      for (const run of r.runs) {
+        if (run.status !== 'running') continue;
+        // Left by a bridge that died mid-run: its CLI child is gone, so its outcome is unknown here.
+        run.status = 'failed';
+        run.endedAt ??= iso;
+        run.summary ??= 'The bridge stopped during this run.';
+        delete run.runId;
+        changed = true;
+      }
+      if (!r.enabled) continue;
+      const due = r.nextRunAt ? Date.parse(r.nextRunAt) : NaN;
+      if (Number.isFinite(due) && due <= now) {
+        this.store.addRun(r, { id: randomUUID(), startedAt: r.nextRunAt!, status: 'missed' });
+        this.advance(r, now);
+        changed = true;
+      } else if (!r.nextRunAt) {
+        this.advance(r, now);
+        changed = true;
+      }
+    }
+    if (changed) this.commit();
+    this.arm();
+  }
+
+  stop(): void {
+    this.running = false;
+    if (this.timer !== null) this.deps.clearTimer(this.timer);
+    this.timer = null;
+  }
+
+  summaries(): RoutineSummary[] {
+    return [...this.store.list()].sort((a, b) => b.createdAt.localeCompare(a.createdAt)).map((r) => this.summary(r));
+  }
+
+  get(id: string): Routine | undefined {
+    return this.store.get(id);
+  }
+
+  summary(r: Routine): RoutineSummary {
+    const live = [...r.runs].reverse().find((x) => x.status === 'running');
+    const last = [...r.runs].reverse().find((x) => x.status !== 'skipped') ?? null;
+    return {
+      source: 'tether',
+      id: r.id,
+      name: r.name,
+      prompt: r.prompt,
+      schedule: r.schedule,
+      ...(r.profileId ? { profileId: r.profileId } : {}),
+      ...(r.model ? { model: r.model } : {}),
+      ...(r.effort ? { effort: r.effort } : {}),
+      ...(r.speed ? { speed: r.speed } : {}),
+      ...(r.continueSession ? { continueSession: true } : {}),
+      enabled: r.enabled,
+      scheduleText: describe(r.schedule),
+      nextRunAt: r.enabled ? r.nextRunAt : null,
+      lastRun: last,
+      runningRunId: live?.runId ?? null,
+      runningSessionId: live?.sessionId ?? null,
+      createdAt: r.createdAt,
+      updatedAt: r.updatedAt,
+    };
+  }
+
+  /** Runs newest first. */
+  runs(id: string): RoutineRun[] {
+    return [...(this.store.get(id)?.runs ?? [])].reverse();
+  }
+
+  /** Create (no id) or replace. A new routine starts switched on; a new schedule restarts the `every` grid. */
+  save(draft: RoutineDraft, id?: string): Routine {
+    const now = this.deps.now();
+    const iso = new Date(now).toISOString();
+    const old = id ? this.store.get(id) : undefined;
+    if (id && !old) throw new RoutineError('not_found', 'no such routine');
+    const scheduleChanged = !old || JSON.stringify(old.schedule) !== JSON.stringify(draft.schedule);
+    // A `once` that already ran (off) and gets a new time is meant to run again.
+    const enabled = old ? old.enabled || (scheduleChanged && draft.schedule.kind === 'once') : true;
+    const r: Routine = {
+      ...draft,
+      id: old?.id ?? randomUUID(),
+      enabled,
+      ...(old?.lastSessionId ? { lastSessionId: old.lastSessionId } : {}),
+      anchorAt: scheduleChanged || !old ? iso : old.anchorAt,
+      nextRunAt: null,
+      createdAt: old?.createdAt ?? iso,
+      updatedAt: iso,
+      runs: old?.runs ?? [],
+    };
+    r.nextRunAt = enabled ? this.next(r, now) : null;
+    this.store.put(r);
+    this.changed();
+    return r;
+  }
+
+  delete(id: string): void {
+    if (!this.store.delete(id)) throw new RoutineError('not_found', 'no such routine');
+    this.changed();
+  }
+
+  toggle(id: string, enabled: boolean): Routine {
+    const r = this.store.get(id);
+    if (!r) throw new RoutineError('not_found', 'no such routine');
+    if (r.enabled === enabled) return r;
+    const now = this.deps.now();
+    if (enabled) {
+      const anchorAt = new Date(now).toISOString();
+      const next = this.next({ ...r, anchorAt }, now);
+      if (!next) throw new RoutineError('bad_request', 'This time has passed. Edit the routine to pick a new one.');
+      r.anchorAt = anchorAt;
+      r.nextRunAt = next;
+    } else r.nextRunAt = null;
+    r.enabled = enabled;
+    r.updatedAt = new Date(now).toISOString();
+    this.commit();
+    return r;
+  }
+
+  /** Run now, outside the schedule (the schedule is unchanged). */
+  runNow(id: string): string {
+    const r = this.store.get(id);
+    if (!r) throw new RoutineError('not_found', 'no such routine');
+    if (this.liveRow(r)) throw new RoutineError('agent_failed', 'This routine is already running.');
+    const run = this.launch(r, this.deps.now());
+    this.commit();
+    if (run.status === 'failed') throw new RoutineError('agent_failed', run.summary ?? 'could not start the run');
+    return run.runId!;
+  }
+
+  /** Follow the bridge's agent events for runs this scheduler started. */
+  onAgentEvent(ev: AgentEvent): void {
+    const ref = this.live.get(ev.runId);
+    if (!ref) return;
+    const r = this.store.get(ref.routineId);
+    const row = r?.runs.find((x) => x.id === ref.rowId);
+    if (!r || !row) {
+      if (ev.kind === 'done') this.live.delete(ev.runId);
+      return;
+    }
+    switch (ev.kind) {
+      case 'session':
+        if (!ev.sessionId) return;
+        row.sessionId = ev.sessionId;
+        r.lastSessionId = ev.sessionId;
+        this.commit();
+        return;
+      case 'answer':
+        row.summary = excerpt(ev.text) ?? row.summary;
+        return;
+      case 'error':
+        if (!row.summary) row.summary = excerpt(ev.text);
+        return;
+      case 'done':
+        this.live.delete(ev.runId);
+        row.status = ev.stopped ? 'stopped' : ev.exitCode === 0 ? 'ok' : 'failed';
+        row.endedAt = new Date(this.deps.now()).toISOString();
+        if (row.status === 'failed' && !row.summary) row.summary = `The run ended with exit code ${ev.exitCode ?? '?'}.`;
+        if (ev.sessionId && !row.sessionId) row.sessionId = ev.sessionId;
+        delete row.runId;
+        this.commit();
+        return;
+    }
+  }
+
+  private liveRow(r: Routine): RoutineRun | undefined {
+    return r.runs.find((x) => x.status === 'running' && x.runId && this.live.has(x.runId));
+  }
+
+  private launch(r: Routine, now: number): RoutineRun {
+    const row: RoutineRun = { id: randomUUID(), startedAt: new Date(now).toISOString(), status: 'running' };
+    try {
+      row.runId = this.deps.start(r);
+      this.live.set(row.runId, { routineId: r.id, rowId: row.id });
+    } catch (e) {
+      row.status = 'failed';
+      row.endedAt = row.startedAt;
+      row.summary = excerpt((e as Error).message) ?? 'could not start the run';
+      this.deps.log(`routine "${r.name}": run did not start: ${(e as Error).message}`);
+    }
+    this.store.addRun(r, row);
+    return row;
+  }
+
+  private tick(): void {
+    this.timer = null;
+    if (!this.running) return;
+    const now = this.deps.now();
+    let changed = false;
+    for (const r of this.store.list()) {
+      if (!r.enabled || !r.nextRunAt || Date.parse(r.nextRunAt) > now) continue;
+      if (this.liveRow(r)) this.store.addRun(r, { id: randomUUID(), startedAt: new Date(now).toISOString(), status: 'skipped', summary: 'Previous run still going' });
+      else this.launch(r, now);
+      this.advance(r, now);
+      changed = true;
+    }
+    if (changed) this.commit();
+    else this.arm();
+  }
+
+  /** After a fire (or a miss): the next run, or off for a `once`. */
+  private advance(r: Routine, now: number): void {
+    r.nextRunAt = r.schedule.kind === 'once' ? null : this.next(r, now);
+    if (!r.nextRunAt) r.enabled = false;
+  }
+
+  private next(r: Routine, now: number): string | null {
+    const d = nextRun(r.schedule, new Date(now), new Date(r.anchorAt));
+    return d ? d.toISOString() : null;
+  }
+
+  private arm(): void {
+    if (this.timer !== null) this.deps.clearTimer(this.timer);
+    this.timer = null;
+    if (!this.running) return;
+    let earliest = Infinity;
+    for (const r of this.store.list()) {
+      if (!r.enabled || !r.nextRunAt) continue;
+      earliest = Math.min(earliest, Date.parse(r.nextRunAt));
+    }
+    if (!Number.isFinite(earliest)) return;
+    const delay = Math.max(0, Math.min(REARM_MS, earliest - this.deps.now()));
+    this.timer = this.deps.setTimer(() => this.tick(), delay);
+  }
+
+  private commit(): void {
+    try {
+      this.store.save();
+    } catch (e) {
+      this.deps.log(`routines: could not save (${(e as Error).message})`);
+    }
+    this.changed();
+  }
+
+  private changed(): void {
+    this.arm();
+    this.emit('changed');
+  }
+}

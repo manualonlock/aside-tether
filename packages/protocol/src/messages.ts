@@ -5,6 +5,8 @@
  * Full spec: docs/PROTOCOL.md.
  */
 
+import type { RoutineSchedule } from './schedule.ts';
+
 export const PROTOCOL_VERSION = 1;
 
 /**
@@ -357,6 +359,81 @@ export interface AgentEvent {
   meta?: RunMeta;
 }
 
+// ---------------------------------------------------------------------------
+// Routines (M17)
+// ---------------------------------------------------------------------------
+
+/**
+ * `skipped`: the previous run was still going at fire time. `missed`: due while the bridge was off
+ * (recorded once on start; never caught up).
+ */
+export type RoutineRunStatus = 'running' | 'ok' | 'failed' | 'stopped' | 'skipped' | 'missed';
+
+export interface RoutineRun {
+  id: string;
+  /** ISO time. */
+  startedAt: string;
+  endedAt?: string;
+  status: RoutineRunStatus;
+  sessionId?: string;
+  /** The bridge run (`agent.event` runId) while it is live; Stop sends `agent.stop {runId}`. */
+  runId?: string;
+  /** First 200 characters of the answer, or why it failed. */
+  summary?: string;
+}
+
+/** What the editor saves. `profileId`/`model`/`effort`/`speed` as `agent.run` takes them. */
+export interface RoutineDraft {
+  name: string;
+  prompt: string;
+  schedule: RoutineSchedule;
+  profileId?: string;
+  model?: string;
+  effort?: string;
+  speed?: 'default' | 'fast';
+  /** Each run resumes the routine's last session; off: a new session each run. */
+  continueSession?: boolean;
+}
+
+/** A routine the bridge schedules (Tether's own). */
+export interface RoutineSummary extends RoutineDraft {
+  source: 'tether';
+  id: string;
+  enabled: boolean;
+  /** describe(schedule) in the bridge's time zone. */
+  scheduleText: string;
+  /** ISO; null while switched off or when nothing is left to run. */
+  nextRunAt: string | null;
+  lastRun: RoutineRun | null;
+  /** Live run (the routine card shows Stop). */
+  runningRunId: string | null;
+  runningSessionId: string | null;
+  createdAt: string;
+  updatedAt: string;
+}
+
+/** A routine of Aside's own (read from its state.db; never changed by the bridge). */
+export interface AsideRoutineSummary {
+  source: 'aside';
+  id: string;
+  name: string;
+  prompt: string;
+  /** Aside's state: `active`, `paused`, `deleted`, `finished`, ... */
+  status: string;
+  /** Words for its schedule, or null when the rule is not one we read (the raw `rrule` is then shown). */
+  scheduleText: string | null;
+  rrule: string | null;
+  nextRunAt: string | null;
+  profileId?: string;
+  model?: ModelRef;
+  /** The session that created it ("Open the session that created it"). */
+  originSessionId?: string;
+  lastRun: RoutineRun | null;
+  runningSessionId: string | null;
+}
+
+export type AnyRoutine = RoutineSummary | AsideRoutineSummary;
+
 export type NavAction = 'back' | 'forward' | 'reload' | 'stop' | 'goto';
 
 export type ScreenshotViewport = 'desktop' | 'phone';
@@ -517,6 +594,16 @@ export interface RequestMap {
   /** Point the browser stream and tab list at another profile (REPL driver restarts). */
   'browser.profile': [{ profileId: string }, { profileId: string }];
   'agent.inspect': [{ sessionId: string }, { session: AgentSessionSummary; answer: string | null }];
+  /** Tether's routines (newest first) and Aside's own (read-only; all states, the phone hides finished ones). */
+  'routines.list': [{}, { tether: RoutineSummary[]; aside: AsideRoutineSummary[] }];
+  /** One routine and its runs, newest first (at most 50). */
+  'routines.get': [{ id: string; source: 'tether' | 'aside' }, { routine: AnyRoutine; runs: RoutineRun[] }];
+  /** Create (no `id`) or replace a Tether routine. A new routine starts switched on. */
+  'routines.save': [RoutineDraft & { id?: string }, { routine: RoutineSummary }];
+  'routines.delete': [{ id: string }, {}];
+  'routines.toggle': [{ id: string; enabled: boolean }, { routine: RoutineSummary }];
+  /** Run a Tether routine now (outside its schedule). Fails with `agent_failed` while it runs. */
+  'routines.run': [{ id: string }, { runId: string }];
 }
 
 export type RequestType = keyof RequestMap;
@@ -617,6 +704,8 @@ export type ServerMessage =
     }
   /** Aside's skill folders changed. */
   | { t: 'agent.skills'; skills: SkillInfo[] }
+  /** A routine or one of its runs changed: refetch what is on screen (`routines.list` / `routines.get`). */
+  | { t: 'routines.changed' }
   /**
    * Trickled ICE candidate of the bridge's peer. There is no message the other way: the bridge
    * never dials the phone, it answers the phone's own checks (see rtc-peer.ts).
@@ -672,6 +761,12 @@ const REQUEST_TYPES: ReadonlySet<string> = new Set<RequestType>([
   'agent.options',
   'agent.history',
   'browser.profile',
+  'routines.list',
+  'routines.get',
+  'routines.save',
+  'routines.delete',
+  'routines.toggle',
+  'routines.run',
 ]);
 
 export function isRequestType(t: string): t is RequestType {

@@ -6,6 +6,7 @@ import {
   mergeEnvWithSaved,
   readSavedConfig,
   resolveOrCreateToken,
+  resolveStateDir,
   type SavedConfig,
 } from './saved-config.ts';
 
@@ -46,6 +47,8 @@ export interface Config {
   rtcPorts: [number, number] | null;
   /** Site patches directory (TETHER_SITE_PATCHES, default <repo>/patches; `off` disables). */
   sitePatchesDir: string | null;
+  /** Tether's own state dir (~/.aside-tether or TETHER_HOME): token, config, routines.json. Missing in tests: routines stay in memory. */
+  stateDir?: string;
   /** TETHER_DOM=1 (--dom): HTML mode, a live mirror of the tab's DOM that taps, scrolling and typing go through (REPL driver only). */
   dom: boolean;
 }
@@ -133,6 +136,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env, opts: LoadConfi
     rtcPorts: portRange(effectiveEnv.TETHER_RTC_PORTS),
     sitePatchesDir: resolveSitePatchesDir(here, effectiveEnv),
     dom: effectiveEnv.TETHER_DOM === '1',
+    stateDir: resolveStateDir(stateOpts),
   };
 }
 

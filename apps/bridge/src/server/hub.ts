@@ -18,8 +18,12 @@ import {
   type Viewport,
 } from '@aside-tether/protocol';
 import { promisify } from 'node:util';
+import { join } from 'node:path';
 import { gzip } from 'node:zlib';
 import { AsideAgent } from '../agent/aside-agent.ts';
+import { AsideRoutines } from '../agent/aside-routines.ts';
+import { RoutineError, RoutineScheduler, validateDraft } from '../routines/scheduler.ts';
+import { RoutineStore, type Routine } from '../routines/store.ts';
 import { ModelCatalog, ProfileCatalog, SkillWatcher, readDefaultModel } from '../agent/catalog.ts';
 import { SessionHistory } from '../agent/history.ts';
 import { MAX_QUERY, UrlSuggester } from '../browser/suggest.ts';
@@ -101,6 +105,9 @@ export class Hub {
   readonly agent: AsideAgent;
   readonly history: SessionHistory;
   readonly suggester: UrlSuggester;
+  /** Tether's own routines (M17) and Aside's, read-only. */
+  readonly routines: RoutineScheduler;
+  readonly asideRoutines: AsideRoutines;
   readonly screenshots = new ScreenshotStore();
   /** HTML mode: capability URLs (`/res/<runKey>/<id>`) for the mirror's images, fonts and CSS. */
   readonly resources: ResourceStore;
@@ -189,8 +196,15 @@ export class Hub {
     this.checkFfmpeg = deps.ffmpegHasH264 ?? ffmpegHasH264;
     if (cfg.rtc) this.rtcFactory = deps.rtc ?? null;
     this.agent = new AsideAgent({ asideBin: cfg.asideBin, profile: cfg.asideProfile, asideHome: cfg.asideHome });
+    this.routines = new RoutineScheduler(new RoutineStore(cfg.stateDir ? join(cfg.stateDir, 'routines.json') : null, log), {
+      start: (r) => this.startRoutineRun(r),
+      log,
+    });
+    this.routines.on('changed', () => this.broadcast({ t: 'routines.changed' }));
+    this.asideRoutines = new AsideRoutines(cfg.asideHome);
     this.agent.on('event', (event) => {
       this.broadcast({ t: 'agent.event', event });
+      this.routines.onAgentEvent(event);
       if (event.kind === 'session' || event.kind === 'done') this.triggerAgentStateRefresh();
     });
     this.agent.on('state', () => this.triggerAgentStateRefresh());
@@ -217,6 +231,7 @@ export class Hub {
     }
     if (this.cfg.rtc && !this.rtcFactory) void this.initRtc();
     this.skills.start();
+    this.routines.start();
     void this.connectLoop();
     // What each phone actually got: the numbers for comparing codecs and networks (M4a phase 3).
     this.statsTimer = setInterval(() => this.logVideoStats(STATS_EVERY_MS), STATS_EVERY_MS);
@@ -270,6 +285,8 @@ export class Hub {
     this.refreshDemand();
     this.syncAgentPoll();
     this.skills.stop();
+    this.routines.stop();
+    this.asideRoutines.close();
     this.screenshots.clear();
     for (const s of this.sessions) {
       this.closeRtc(s, 'shutdown');
@@ -741,7 +758,69 @@ export class Hub {
       await this.switchProfile(await this.validateProfile(p.profileId));
       return { profileId: p.profileId };
     },
+    'routines.list': async () => ({ tether: this.routines.summaries(), aside: this.asideRoutines.list() }),
+    'routines.get': async (_s, p) => {
+      validateRoutineId(p.id);
+      if (p.source === 'aside') {
+        const routine = this.asideRoutines.get(p.id);
+        if (!routine) throw new RequestError('not_found', 'no such routine');
+        return { routine, runs: this.asideRoutines.runs(p.id) };
+      }
+      if (p.source !== 'tether') throw new RequestError('bad_request', 'source must be tether or aside');
+      const r = this.routines.get(p.id);
+      if (!r) throw new RequestError('not_found', 'no such routine');
+      return { routine: this.routines.summary(r), runs: this.routines.runs(p.id) };
+    },
+    'routines.save': async (_s, p) => {
+      if (p?.id !== undefined) validateRoutineId(p.id);
+      const draft = routineCall(() => validateDraft(p, new Date()));
+      // A profile that is gone now would fail every run: say so while the editor is open.
+      if (draft.profileId) await this.validateProfile(draft.profileId);
+      const r = routineCall(() => this.routines.save(draft, p.id));
+      return { routine: this.routines.summary(r) };
+    },
+    'routines.delete': async (_s, p) => {
+      validateRoutineId(p.id);
+      routineCall(() => this.routines.delete(p.id));
+      return {};
+    },
+    'routines.toggle': async (_s, p) => {
+      validateRoutineId(p.id);
+      if (typeof p.enabled !== 'boolean') throw new RequestError('bad_request', 'enabled must be a boolean');
+      const r = routineCall(() => this.routines.toggle(p.id, p.enabled));
+      return { routine: this.routines.summary(r) };
+    },
+    'routines.run': async (_s, p) => {
+      validateRoutineId(p.id);
+      return { runId: routineCall(() => this.routines.runNow(p.id)) };
+    },
   });
+
+  /**
+   * A routine's run, the way `agent.run` starts one: same CLI path, same meta on the `started` event.
+   * `continueSession` resumes the routine's last session. The browser stream stays where it is: a
+   * scheduled run must not move what a phone is watching.
+   */
+  private startRoutineRun(r: Routine): string {
+    if (this.closing) throw new Error('bridge is shutting down');
+    const resume = r.continueSession && r.lastSessionId ? r.lastSessionId : undefined;
+    if (resume && this.agent.isRunning(resume)) throw new Error('its session is still running');
+    const opts = resume ? {} : { profileId: r.profileId, model: r.model, effort: r.effort, speed: r.speed };
+    const defModel = !resume && !r.model ? readDefaultModel(this.cfg.asideHome) : null;
+    const profile = resume ? undefined : (r.profileId ?? this.cfg.asideProfile ?? undefined);
+    const model = resume ? undefined : (r.model ?? (defModel ? `${defModel.provider}/${defModel.modelId}` : undefined));
+    const effort = resume ? undefined : (r.effort ?? defModel?.thinkingLevel);
+    const speed = resume ? undefined : (r.speed ?? (defModel?.fastMode ? 'fast' : undefined));
+    const runId = this.agent.run({
+      ...opts,
+      sessionId: resume,
+      prompt: buildPrompt(r.prompt, {}),
+      display: r.prompt,
+      meta: { ...(profile ? { profileId: profile } : {}), ...(model ? { model } : {}), ...(effort ? { effort } : {}), ...(speed ? { speed } : {}) },
+    });
+    this.triggerAgentStateRefresh();
+    return runId;
+  }
 
   /** Resolve tab ids the phone referenced against the current tab list (unknown ids are dropped). */
   private resolveTabRefs(ids: string[] | undefined): TabInfo[] {
@@ -1687,6 +1766,20 @@ function validateSessionId(value: unknown): void {
 
 function validateRunId(value: unknown): void {
   if (typeof value !== 'string' || !/^[A-Za-z0-9][A-Za-z0-9-]{0,63}$/.test(value)) throw new RequestError('bad_request', 'invalid runId');
+}
+
+function validateRoutineId(value: unknown): void {
+  if (typeof value !== 'string' || !/^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/.test(value)) throw new RequestError('bad_request', 'invalid routine id');
+}
+
+/** Scheduler errors as request errors (same code and words). */
+function routineCall<T>(fn: () => T): T {
+  try {
+    return fn();
+  } catch (e) {
+    if (e instanceof RoutineError) throw new RequestError(e.code, e.message);
+    throw e;
+  }
 }
 
 function validatePrompt(value: unknown): void {
