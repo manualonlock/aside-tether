@@ -39,6 +39,15 @@
  * frame's window scroll. Other frames stay `box` placeholders, and every helper names the ones it
  * sent by their window path from the top (`fh`: path -> host id), so the bridge can pair the take
  * of a same-site cross-origin frame (`child: true`, run there through `frame.evaluate`) with its host.
+ *
+ * F2 (canvas and video): every take may carry `px`, pictures for the canvas and video placeholders
+ * near the viewport, decided per element. One the page can read back (a 2D canvas, WebGL with
+ * `preserveDrawingBuffer`, a same-origin video) is `{i, d: 'data:image/jpeg;base64,…', w, h}`: a
+ * JPEG of its pixels, sent when its 16x16 hash changed (a video: when it played on), at most twice
+ * a second per element and within a byte budget per still and per take (the rest waits). One it
+ * cannot (tainted: SecurityError; WebGL without preserve or blank: all transparent) is
+ * `{i, r: [x, y, w, h]}`, its box in the top viewport while visible, and the take ends with `ws: 1`
+ * (`sv`: the viewport size): the driver may then take one viewport screenshot for all of them.
  */
 
 // The helper runs in a browser page; the bridge only type-checks against Node's globals.
@@ -59,6 +68,8 @@ export interface DomTakeArg {
    * of its document (`di`, what the window's scroll and adopted styles belong to).
    */
   child?: boolean;
+  /** F2: stills of canvases and videos (`px`); false turns them off. */
+  pics?: boolean;
 }
 
 export function tetherDomTake(arg: DomTakeArg): string {
@@ -105,8 +116,8 @@ export function tetherDomTake(arg: DomTakeArg): string {
 
   // The state outlives a bridge restart (it lives on the page's window): a helper whose state
   // shape changed must not reuse an older one. Bump STATE on every such change (3: Phase 2's
-  // byId, scrollers, props and focus; 4: elements the laptop hides, `marked`; 5: frames).
-  const STATE = 5;
+  // byId, scrollers, props and focus; 4: elements the laptop hides, `marked`; 5: frames; 6: pictures).
+  const STATE = 6;
   let S = W.__tetherDom;
   let snap = !!arg.snap || typeof arg.ack !== 'number';
   if (!S || S.v !== STATE || S.d !== document) {
@@ -155,6 +166,13 @@ export function tetherDomTake(arg: DomTakeArg): string {
       fscroll: new WeakMap(),
       xhosts: new Set(),
       bars: new Set(),
+      // Pictures (F2): canvases and videos sent as placeholders, and per element what was sent.
+      media: new Set(),
+      pics: new WeakMap(),
+      picGen: 0,
+      rr: 0,
+      hc: null,
+      enc: null,
     };
     S.onScroll = (e: any) => {
       const t = e.target;
@@ -506,6 +524,7 @@ export function tetherDomTake(arg: DomTakeArg): string {
     if (BOX.has(ln)) {
       const r = n.getBoundingClientRect();
       out.box = [Math.round(r.width), Math.round(r.height)];
+      if ((ln === 'canvas' || ln === 'video') && S.media.size < 64) S.media.add(n);
       return out;
     }
     if (ln === 'style') {
@@ -528,6 +547,219 @@ export function tetherDomTake(arg: DomTakeArg): string {
     if (c.length) out.c = c;
     noteScroll(n, out.i);
     return out;
+  };
+
+  /** F2: an element's border box in the top viewport (through readable frames), or null. */
+  const topRect = (el: any): { x: number; y: number; w: number; h: number } | null => {
+    const r = el.getBoundingClientRect();
+    let x = r.left;
+    let y = r.top;
+    try {
+      for (let d = el.ownerDocument, k = 0; d && d !== document; k++) {
+        const host = k < 8 ? d.defaultView?.frameElement : null;
+        if (!host) return null;
+        const hr = host.getBoundingClientRect();
+        const cs = viewOf(host).getComputedStyle(host);
+        x += hr.left + (parseFloat(cs.borderLeftWidth) || 0) + (parseFloat(cs.paddingLeft) || 0);
+        y += hr.top + (parseFloat(cs.borderTopWidth) || 0) + (parseFloat(cs.paddingTop) || 0);
+        d = host.ownerDocument;
+      }
+    } catch {
+      return null;
+    }
+    return { x, y, w: r.width, h: r.height };
+  };
+  /**
+   * F2: pictures for the canvas and video placeholders near the viewport (see the header). Returns
+   * whether a box needs the viewport screenshot. Budgets keep a take cheap: at most HASHES
+   * hashes (NEW_HASHES of them first ones, ~40 ms each) and TAKE_BYTES of JPEG per take, round-robin.
+   */
+  const pictures = (out: any): boolean => {
+    const GAP = 450; // ≤ 2 fps per element (the driver comes back 500 ms after a take with pictures)
+    const STILL_BYTES = 96 * 1024;
+    const TAKE_BYTES = 256 * 1024;
+    const HASHES = 4;
+    const NEW_HASHES = 2;
+    const REPROBE = 3000; // a `shot` canvas is asked again whether it became readable
+    const QUIET = 5000; // unchanged this long: hashed less often
+    const LONG = 1024;
+    const now = Date.now();
+    const vw = W.innerWidth || 0;
+    const vh = W.innerHeight || 0;
+    const px: any[] = [];
+    let bytes = 0;
+    let hashes = 0;
+    let fresh = 0;
+    let shots = false;
+    const cands: any[] = [];
+    for (const el of S.media) {
+      if (!el.isConnected) {
+        S.media.delete(el);
+        continue;
+      }
+      if (!known(el) || !connected(el)) continue;
+      const r = topRect(el);
+      if (!r || r.w < 2 || r.h < 2) continue;
+      if (r.y + r.h < -vh || r.y > 2 * vh || r.x + r.w < -vw || r.x > 2 * vw) continue;
+      cands.push({ el, r });
+    }
+    if (!cands.length) return false;
+    // Round-robin: another start each take when there are more than a take can afford.
+    const start = cands.length > HASHES ? S.rr++ % cands.length : 0;
+    const ctx2d = (c: any, read: boolean) => c.getContext('2d', read ? { willReadFrequently: true } : undefined);
+    /** 'taint' (SecurityError), 'blank' (all transparent: WebGL without preserve, nothing drawn) or a hash. */
+    const hashOf = (el: any): number | 'taint' | 'blank' => {
+      if (!S.hc) {
+        S.hc = document.createElement('canvas');
+        S.hc.width = 16;
+        S.hc.height = 16;
+      }
+      const c = ctx2d(S.hc, true);
+      c.clearRect(0, 0, 16, 16);
+      c.drawImage(el, 0, 0, 16, 16);
+      let d: any;
+      try {
+        d = c.getImageData(0, 0, 16, 16).data;
+      } catch {
+        // Drawing a tainted source taints the hash canvas for good: the next one gets a new one.
+        S.hc = null;
+        return 'taint';
+      }
+      let h = 0;
+      let alpha = 0;
+      for (let k = 0; k < d.length; k++) {
+        h = (Math.imul(h, 31) + d[k]) | 0;
+        if ((k & 3) === 3) alpha += d[k];
+      }
+      return alpha ? h : 'blank';
+    };
+    /** The colour behind a transparent canvas (JPEG has no alpha). */
+    const bgOf = (el: any): string => {
+      try {
+        for (let n = el.parentElement, k = 0; n && k < 32; n = n.parentElement, k++) {
+          const c = String(viewOf(n).getComputedStyle(n).backgroundColor || '');
+          if (c && c !== 'transparent' && !/^rgba\(.*,\s*0\)$/.test(c)) return c;
+        }
+      } catch {}
+      return '#fff';
+    };
+    /** A JPEG data URL of el's pixels, scaled to at most twice its box and LONG px; null when too big. */
+    const encode = (el: any, sw: number, sh: number, r: any, st: any): string | null => {
+      if (!S.enc) S.enc = document.createElement('canvas');
+      for (const [q, f] of [[0.65, 1], [0.45, 0.7]] as [number, number][]) {
+        const s = Math.min(1, (2 * r.w) / sw, (2 * r.h) / sh, LONG / Math.max(sw, sh)) * f;
+        const w = Math.max(1, Math.round(sw * s));
+        const h = Math.max(1, Math.round(sh * s));
+        if (S.enc.width !== w) S.enc.width = w;
+        if (S.enc.height !== h) S.enc.height = h;
+        const c = ctx2d(S.enc, false);
+        c.fillStyle = st.bg ?? (st.bg = bgOf(el));
+        c.fillRect(0, 0, w, h);
+        c.drawImage(el, 0, 0, w, h);
+        let d: string;
+        try {
+          d = S.enc.toDataURL('image/jpeg', q);
+        } catch (e) {
+          S.enc = null; // tainted for good (a cross-origin video): a new one next time
+          throw e;
+        }
+        if (((d.length - 23) * 3) / 4 <= STILL_BYTES) return d;
+      }
+      return null;
+    };
+    const visible = (r: any) => {
+      const iw = Math.min(r.x + r.w, vw) - Math.max(r.x, 0);
+      const ih = Math.min(r.y + r.h, vh) - Math.max(r.y, 0);
+      return iw > 0 && ih > 0 && iw * ih >= 0.3 * Math.min(r.w * r.h, vw * vh);
+    };
+    for (let k = 0; k < cands.length; k++) {
+      const { el, r } = cands[(start + k) % cands.length];
+      let st = S.pics.get(el);
+      if (!st) S.pics.set(el, (st = { mode: null, taint: false, hash: null, at: 0, hashAt: 0, changedAt: now, probeAt: 0, t: -1, gen: -1, w: 0, h: 0, big: 0, bg: null }));
+      const resend = st.gen !== S.picGen || Math.round(r.w) !== st.w || Math.round(r.h) !== st.h;
+      const shot = () => {
+        // The bridge crops a viewport screenshot (Aside's clip screenshots are wrong); a frame helper's viewport is not the top one.
+        if (!arg.child && visible(r)) {
+          px.push({ i: idOf(el), r: [Math.round(r.x), Math.round(r.y), Math.round(r.w), Math.round(r.h)] });
+          shots = true;
+        }
+      };
+      if (now < st.big) continue;
+      const video = String(el.localName).toLowerCase() === 'video';
+      // Tainted stays tainted (a canvas's origin-clean flag never comes back); blank may get drawn on.
+      if (st.mode === 'shot' && (video || st.taint || now - st.probeAt < REPROBE)) {
+        shot();
+        continue;
+      }
+      if (!resend && now - st.at < GAP) continue;
+      let sw: number;
+      let sh: number;
+      if (video) {
+        if (!(el.readyState >= 2) || !(el.videoWidth > 0)) continue;
+        // Playing on, or seeked while paused; else the still the phone has is right.
+        if (!resend && el.currentTime === st.t) continue;
+        sw = el.videoWidth;
+        sh = el.videoHeight;
+      } else {
+        sw = el.width;
+        sh = el.height;
+        if (!(sw > 0 && sh > 0)) continue;
+        if (!resend && now - st.changedAt > QUIET && now - st.hashAt < 4 * GAP) continue;
+        if (hashes >= HASHES || (st.hash === null && fresh >= NEW_HASHES)) continue;
+        hashes++;
+        if (st.hash === null) fresh++;
+        st.hashAt = now;
+        let h: number | 'taint' | 'blank';
+        try {
+          h = hashOf(el);
+        } catch {
+          continue; // drawImage refused this one (a size it cannot draw): try it again later
+        }
+        st.probeAt = now;
+        if (h === 'taint' || h === 'blank') {
+          st.mode = 'shot';
+          st.taint = h === 'taint';
+          shot();
+          continue;
+        }
+        st.mode = 'pic';
+        if (h !== st.hash) st.changedAt = now;
+        if (!resend && h === st.hash) continue;
+        st.hash = h;
+      }
+      if (bytes >= TAKE_BYTES) {
+        if (!video) st.hash = null; // not sent: next take
+        continue;
+      }
+      let d: string | null;
+      try {
+        d = encode(el, sw, sh, r, st);
+      } catch {
+        st.mode = 'shot';
+        shot();
+        continue;
+      }
+      if (!d) {
+        st.big = now + 5000;
+        st.hash = null;
+        continue;
+      }
+      const n = ((d.length - 23) * 3) / 4;
+      if (bytes + n > TAKE_BYTES && bytes > 0) {
+        if (!video) st.hash = null;
+        continue;
+      }
+      bytes += n;
+      st.mode = 'pic';
+      st.at = now;
+      st.t = video ? el.currentTime : -1;
+      st.gen = S.picGen;
+      st.w = Math.round(r.w);
+      st.h = Math.round(r.h);
+      px.push({ i: idOf(el), d, w: st.w, h: st.h });
+    }
+    if (px.length) out.px = px;
+    return shots;
   };
 
   const scroll = { x: Math.round(W.scrollX), y: Math.round(W.scrollY) };
@@ -554,6 +786,20 @@ export function tetherDomTake(arg: DomTakeArg): string {
     if (arg.child) {
       out.path = pathOf(W);
       out.di = idOf(document);
+    }
+    let shots = false;
+    const pics = arg.pics !== false && S.media.size > 0;
+    if (pics) {
+      try {
+        shots = pictures(out);
+      } catch {}
+    }
+    // A page with canvases or videos always says (TETHER_DOM_STATS compares takes with and without pictures).
+    if (out.k !== 'none' || S.media.size) out.ms = Math.round(performance.now() - t0);
+    // Last, so that the REPL can tell without parsing (`endsWith`).
+    if (shots) {
+      out.sv = [Math.round(W.innerWidth), Math.round(W.innerHeight)];
+      out.ws = 1;
     }
     return JSON.stringify(out);
   };
@@ -583,6 +829,9 @@ export function tetherDomTake(arg: DomTakeArg): string {
     }
     S.frames.clear();
     S.xhosts.clear();
+    // The phone builds every placeholder again: every picture goes again (as the budget allows).
+    S.media.clear();
+    S.picGen++;
     S.rev++;
     S.scroll = scroll;
     S.byId = new Map();
@@ -593,7 +842,6 @@ export function tetherDomTake(arg: DomTakeArg): string {
     const styles = adoptedOf(document);
     const out: any = { k: 'snap', doc: S.doc, rev: S.rev, url: location.href, base: document.baseURI, root, styles, scroll };
     if (scrolled.length) out.scrolls = scrolled;
-    out.ms = Math.round(performance.now() - t0);
     return extra(out);
   }
   // Ids of nodes that left the page pile up between snapshots: drop the dead ones now and then.
@@ -818,7 +1066,7 @@ export function tetherDomTake(arg: DomTakeArg): string {
   }
   if (!ops.length) return extra({ k: 'none', doc: S.doc, rev: S.rev });
   S.rev++;
-  return extra({ k: 'patch', doc: S.doc, rev: S.rev, url: location.href, base: document.baseURI, ops, ms: Math.round(performance.now() - t0) });
+  return extra({ k: 'patch', doc: S.doc, rev: S.rev, url: location.href, base: document.baseURI, ops });
 }
 
 export interface DomTapArg {
@@ -866,7 +1114,7 @@ export function tetherDomRelease(): boolean {
       } catch {}
     }
     // Whatever still holds the old state (a listener on a detached root) must not hold the nodes.
-    for (const k of ['kids', 'attrs', 'texts', 'styles', 'shadows', 'hosts', 'scrollers', 'marked', 'byId', 'frames', 'fdocs', 'xhosts', 'bars']) {
+    for (const k of ['kids', 'attrs', 'texts', 'styles', 'shadows', 'hosts', 'scrollers', 'marked', 'byId', 'frames', 'fdocs', 'xhosts', 'bars', 'media']) {
       try {
         S[k]?.clear?.();
       } catch {}
@@ -902,7 +1150,8 @@ export function tetherDomTap(arg: DomTapArg): DomTapPlace {
     if (!host || host.contentDocument !== d) return { ok: false, why: 'gone' };
     d = host.ownerDocument;
   }
-  if (typeof arg.text === 'string' && !arg.at) {
+  // A canvas or video is a placeholder on the phone (no text there); its fallback content is not shown.
+  if (typeof arg.text === 'string' && !arg.at && !/^(?:canvas|video)$/i.test(String(el.localName))) {
     // Same walk as the protocol's domTextKey (the mirror's side).
     const SKIP = /^(?:script|style|noscript|template|canvas|video|audio|iframe|frame|object|embed)$/i;
     let out = '';

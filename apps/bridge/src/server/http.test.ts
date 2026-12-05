@@ -374,3 +374,49 @@ test('M16 at most hostConcurrency Node fetches run per host', async () => {
     upstream.close();
   }
 });
+
+// ---------------------------------------------------------------- F2 canvas/video stills
+
+const JPEG = Buffer.concat([Buffer.from([0xff, 0xd8, 0xff, 0xe0]), Buffer.alloc(32, 7)]);
+const jpegUrl = (b = JPEG) => 'data:image/jpeg;base64,' + b.toString('base64');
+
+test('F2 /res serves a still as image/jpeg with sandbox CSP and nosniff; each version gets a new id; the 3rd version drops the 1st', async (t) => {
+  const { store, get } = await resourceRig(t);
+  const v1 = store.putStill('7:3', jpegUrl(), 96 * 1024)!;
+  assert.match(v1, new RegExp(`^/res/${store.runKey}/S[0-9a-z]+$`));
+  const r = await get(v1);
+  assert.equal(r.status, 200);
+  assert.equal(r.headers.get('content-type'), 'image/jpeg');
+  assert.equal(r.headers.get('content-security-policy'), 'sandbox');
+  assert.equal(r.headers.get('x-content-type-options'), 'nosniff');
+  assert.deepEqual(Buffer.from(await r.arrayBuffer()), JPEG);
+  const v2 = store.putStill('7:3', JPEG, 96 * 1024)!; // a screenshot's bytes
+  assert.notEqual(v2, v1);
+  assert.equal((await get(v1)).status, 200, 'the previous version is kept (the phone may be loading it)');
+  const v3 = store.putStill('7:3', jpegUrl(), 96 * 1024)!;
+  assert.equal((await get(v1)).status, 404);
+  assert.equal((await get(v2)).status, 200);
+  assert.equal((await get(v3)).status, 200);
+  assert.equal((await get(`/res/wrong-key/${v3.split('/')[3]}`)).status, 404);
+  store.clearStills();
+  assert.equal((await get(v3)).status, 404);
+});
+
+test('F2 a still must be a JPEG or PNG data URL whose bytes say so, within its size', () => {
+  const store = new ResourceStore();
+  const PNG1 = Buffer.concat([Buffer.from('\x89PNG\r\n\x1a\n', 'latin1'), Buffer.alloc(8)]);
+  assert.ok(store.putStill('k', 'data:image/png;base64,' + PNG1.toString('base64'), 1024));
+  for (const bad of [
+    'data:image/svg+xml;base64,' + Buffer.from('<svg onload="alert(1)"/>').toString('base64'),
+    'data:text/html;base64,' + Buffer.from('<script>alert(1)</script>').toString('base64'),
+    'data:image/jpeg;base64,' + Buffer.from('<script>alert(1)</script>').toString('base64'), // says JPEG, is not
+    'data:image/png;base64,' + JPEG.toString('base64'), // says PNG, is a JPEG
+    'data:image/jpeg,' + JPEG.toString('latin1'),
+    'javascript:alert(1)',
+    'https://evil.test/a.jpg',
+    jpegUrl() + '"),url(https://evil.test/x',
+    jpegUrl(Buffer.concat([JPEG, Buffer.alloc(2048)])), // over the cap
+  ]) assert.equal(store.putStill('k', bad, 1024), null, bad.slice(0, 40));
+  assert.equal(store.putStill('k', Buffer.from('GIF89a....'), 1024), null);
+  assert.equal(store.putStill('k', Buffer.alloc(0), 1024), null);
+});

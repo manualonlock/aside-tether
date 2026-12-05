@@ -6,6 +6,9 @@ import {
   type Capabilities,
   type ClientEvent,
   type DialogInfo,
+  type DomNode,
+  type DomOp,
+  type DomPic,
   type DomUnavailable,
   type PageState,
   type RequestParams,
@@ -30,7 +33,7 @@ import { SessionHistory } from '../agent/history.ts';
 import { MAX_QUERY, UrlSuggester } from '../browser/suggest.ts';
 import { OptionError, buildPrompt, validateRunOptions } from '../agent/prompt.ts';
 import type { Config } from '../config.ts';
-import type { BrowserDriver, DomTap, DomTapResult, RawDom, RawFrame } from '../browser/driver.ts';
+import type { BrowserDriver, DomTap, DomTapResult, RawDom, RawFrame, RawPic } from '../browser/driver.ts';
 import { connectDriver } from '../browser/select.ts';
 import { RequestError, type ClientSession, type RtcSlot } from './client-session.ts';
 import { rewriteCss, rewriteNode, rewriteOps, type RewriteCtx } from './dom-rewrite.ts';
@@ -85,6 +88,11 @@ const gzipAsync = promisify(gzip);
 /** HTML mode caps (gzip): a bigger snapshot means `dom.state unavailable too_large`; a bigger patch is replaced by a snapshot. */
 const MAX_DOM_SNAPSHOT = 512 * 1024;
 const MAX_DOM_PATCH = 128 * 1024;
+/** F2: bytes of one canvas/video still from the page, and of the viewport screenshot cropped for the others. */
+const MAX_STILL = 96 * 1024;
+const MAX_SHOT_STILL = 320 * 1024;
+/** F2: still bytes per take; the pictures over it wait for a later take (the helper keeps to it already). */
+const MAX_STILLS_PER_TAKE = 384 * 1024;
 /** Patches over the cap this often in CHURN_WINDOW_MS: the page changes too much to mirror. */
 const CHURN_LIMIT = 3;
 const CHURN_WINDOW_MS = 10_000;
@@ -175,7 +183,8 @@ export class Hub {
   private trackKeyAt = 0;
   /** HTML mode: seq of the last DOM batch of this stream, the document it belongs to, and the encode chain. */
   private domSeq = 0;
-  private domDoc: { doc: number; base: string; url: string; tags: Map<number, string>; bases: Map<number, string> } | null = null;
+  /** `pics` (F2): each placeholder's current picture, put on its node again by a later snapshot of the same document. */
+  private domDoc: { doc: number; base: string; url: string; tags: Map<number, string>; bases: Map<number, string>; pics: Map<number, DomPic> } | null = null;
   private domChain: Promise<void> = Promise.resolve();
   private domOverCap: number[] = [];
   private domResyncAt = 0;
@@ -1543,7 +1552,11 @@ export class Hub {
 
   private async sendDom(d: RawDom, streamId: number): Promise<void> {
     if (streamId !== this.streamId || ![...this.sessions].some((s) => domViewer(s))) return;
-    if (d.kind === 'snap') this.domDoc = { doc: d.doc, base: d.base || d.url, url: d.url, tags: new Map(), bases: new Map() };
+    if (d.kind === 'snap') {
+      const prev = this.domDoc;
+      if (prev?.doc !== d.doc) this.resources.clearStills();
+      this.domDoc = { doc: d.doc, base: d.base || d.url, url: d.url, tags: new Map(), bases: new Map(), pics: prev?.doc === d.doc ? prev.pics : new Map() };
+    }
     const doc = this.domDoc;
     if (!doc || doc.doc !== d.doc) return this.resyncDom(false); // a patch of a document the phones never got
     if (d.kind === 'patch') {
@@ -1559,13 +1572,22 @@ export class Hub {
       baseOf: (id) => doc.bases.get(id),
       noteBase: (id, base) => void doc.bases.set(id, base),
     };
+    // F2: stills go to the store first; the batch carries only their capability URLs.
+    const picOps = d.pics?.length ? this.storePics(d.doc, d.pics, d.shot) : [];
+    for (const op of picOps) {
+      if (op.pic) doc.pics.set(op.i, op.pic);
+      else doc.pics.delete(op.i);
+    }
     let json: string;
     if (d.kind === 'snap') {
       rewriteNode(d.root, ctx);
+      if (doc.pics.size) attachPics(d.root, doc.pics);
       json = JSON.stringify({ doc: d.doc, url: d.url, root: d.root, styles: d.styles.map((css) => rewriteCss(css, doc.base, ctx)), scroll: d.scroll, ...(d.scrolls?.length ? { scrolls: d.scrolls } : {}) });
     } else {
       rewriteOps(d.ops, ctx);
-      json = JSON.stringify({ doc: d.doc, ops: d.ops });
+      const ops = picOps.length ? [...d.ops, ...picOps] : d.ops;
+      if (!ops.length) return;
+      json = JSON.stringify({ doc: d.doc, ops });
     }
     const gz = await gzipAsync(json);
     if (streamId !== this.streamId || this.closing) return;
@@ -1615,6 +1637,38 @@ export class Hub {
     // viewer is stalled there is nobody to protect, and they are resynced as a single one is.
     if (starved || (starvedStalled && !answering)) this.resyncDom(true);
     this.refreshDemand();
+  }
+
+  /**
+   * F2: a take's pictures into the still store (resources.ts checks type, magic bytes and size), as
+   * `pic` ops. A still that is refused or over the take's budget is left out (the placeholder keeps
+   * what it shows); the viewport shot is stored once for all of its crops.
+   */
+  private storePics(doc: number, pics: RawPic[], shot: Buffer | undefined): Extract<DomOp, { o: 'pic' }>[] {
+    const ops: Extract<DomOp, { o: 'pic' }>[] = [];
+    let shotSrc: string | null | undefined;
+    let bytes = 0;
+    for (const p of pics) {
+      if (!Number.isSafeInteger(p.i) || !(p.w >= 0) || !(p.h >= 0)) continue;
+      let src: string | null = null;
+      if (p.shot) {
+        if (shotSrc === undefined) {
+          shotSrc = shot && bytes + shot.length <= MAX_STILLS_PER_TAKE ? this.resources.putStill('shot', shot, MAX_SHOT_STILL) : null;
+          if (shotSrc) bytes += shot!.length;
+          else if (shot) this.log(`html: the viewport shot was refused (${shot.length >> 10} KB)`);
+        }
+        src = shotSrc;
+      } else if (typeof p.data === 'string') {
+        const size = Math.floor((p.data.length * 3) / 4);
+        if (bytes + size > MAX_STILLS_PER_TAKE) continue;
+        src = this.resources.putStill(`${doc}:${p.i}`, p.data, MAX_STILL);
+        if (src) bytes += size;
+        else this.log(`html: a still of node ${p.i} was refused (not a JPEG/PNG, or over ${MAX_STILL >> 10} KB)`);
+      }
+      if (!src) continue;
+      ops.push({ o: 'pic', i: p.i, pic: { src, w: p.w, h: p.h, ...(p.crop ? { crop: p.crop } : {}) } });
+    }
+    return ops;
   }
 
   /** The DOM chain is broken: every DOM viewer waits for the next snapshot, which is asked for now. */
@@ -1829,4 +1883,16 @@ function sanitizeClip(c: ScreenshotClip | undefined): ScreenshotClip | undefined
   const height = Math.min(1 - y, Math.max(0, c.height));
   if (width <= 0 || height <= 0) throw new RequestError('bad_request', 'clip width and height must be positive');
   return { x, y, width, height };
+}
+
+/** F2: each placeholder in a snapshot gets the picture the phone had for it (the phone builds them all again). */
+function attachPics(root: DomNode, pics: Map<number, DomPic>): void {
+  const stack = [root];
+  while (stack.length) {
+    const n = stack.pop()!;
+    if (n.box) {
+      const pic = pics.get(n.i);
+      if (pic) n.pic = pic;
+    } else if (n.c) stack.push(...n.c);
+  }
 }

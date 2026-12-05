@@ -16,6 +16,12 @@
  * only in the page, so they go to (3) directly. Responses are limited to images, fonts and CSS
  * (sniffed when the server says octet-stream), CSS is rewritten against its own URL, and everything
  * is kept in an LRU per run.
+ *
+ * F2: canvas and video stills are not fetched: the bridge got their bytes from the page (a JPEG/PNG
+ * data URL) or from a viewport screenshot. `putStill` checks the type and the magic bytes and gives
+ * every version a new immutable id (`S…`, never a fetched resource's); the last STILL_VERSIONS
+ * versions of a key are kept (the phone may still be loading the previous one), and at most
+ * STILL_KEYS keys, the least recently updated forgotten first.
  */
 import { randomBytes, timingSafeEqual } from 'node:crypto';
 import { lookup as dnsLookup, type LookupAddress } from 'node:dns';
@@ -85,7 +91,12 @@ export interface ResourceStoreOptions {
   userAgent?: string;
 }
 
-type Entry = { id: string; url: string; kind: ResourceKind; referer: string | null };
+type Entry = { id: string; url: string; kind: ResourceKind | 'still'; referer: string | null };
+
+/** Versions of a still kept per key, and keys kept. */
+export const STILL_VERSIONS = 2;
+export const STILL_KEYS = 96;
+const STILL_DATA_URL = /^data:image\/(jpeg|png);base64,([A-Za-z0-9+/]*={0,2})$/;
 
 const MAX_REDIRECTS = 5;
 const DEFAULT_UA = 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/141.0.0.0 Safari/537.36';
@@ -159,6 +170,10 @@ export class ResourceStore {
   private browserBusy = 0;
   private browserWaiting: (() => void)[] = [];
   private hosts = new Map<string, { busy: number; waiting: (() => void)[] }>();
+  /** F2: still id -> picture, and key -> its versions' ids (oldest first; the Map's order is the LRU). */
+  private stills = new Map<string, Served>();
+  private stillKeys = new Map<string, string[]>();
+  private nextStill = 1;
 
   constructor(opts: ResourceStoreOptions = {}) {
     this.runKey = opts.runKey ?? randomBytes(16).toString('base64url');
@@ -211,16 +226,62 @@ export class ResourceStore {
     return `/res/${this.runKey}/${e.id}`;
   }
 
+  /**
+   * F2: a new version of a canvas or video still. `data` is a JPEG or PNG data URL (from the page) or
+   * the bytes of one (a screenshot); anything else, a type its bytes do not show, or more than `max`
+   * bytes is refused (null). Returns its capability path, a new id for every version.
+   */
+  putStill(key: string, data: string | Buffer, max: number): string | null {
+    let body: Buffer;
+    let said: string | null = null;
+    if (typeof data === 'string') {
+      // Checked by its size before the regex (a data URL of megabytes is not worth matching).
+      if (data.length > Math.ceil((max * 4) / 3) + 32) return null;
+      const m = STILL_DATA_URL.exec(data);
+      if (!m) return null;
+      said = 'image/' + m[1];
+      body = Buffer.from(m[2]!, 'base64');
+    } else body = data;
+    if (!body.length || body.length > max) return null;
+    const mime = sniffAsset(body);
+    if ((mime !== 'image/jpeg' && mime !== 'image/png') || (said && said !== mime)) return null;
+    const id = 'S' + (this.nextStill++).toString(36);
+    this.stills.set(id, { mime, body });
+    const ids = this.stillKeys.get(key) ?? [];
+    this.stillKeys.delete(key);
+    ids.push(id);
+    while (ids.length > STILL_VERSIONS) this.stills.delete(ids.shift()!);
+    this.stillKeys.set(key, ids);
+    while (this.stillKeys.size > STILL_KEYS) {
+      const [oldKey, old] = this.stillKeys.entries().next().value!;
+      this.stillKeys.delete(oldKey);
+      for (const o of old) this.stills.delete(o);
+    }
+    return `/res/${this.runKey}/${id}`;
+  }
+
+  /** F2: every still goes (a new document, the end of the stream). */
+  clearStills(): void {
+    this.stills.clear();
+    this.stillKeys.clear();
+  }
+
   /** The registered entry for a request path's key and id, or null (wrong key, unknown or forgotten id). */
   lookup(runKey: string, id: string): Entry | null {
     const a = Buffer.from(runKey);
     const b = Buffer.from(this.runKey);
     if (a.length !== b.length || !timingSafeEqual(a, b)) return null;
+    if (id.startsWith('S')) return this.stills.has(id) ? { id, url: '', kind: 'still', referer: null } : null;
     return this.byId.get(id) ?? null;
   }
 
   /** The bytes to serve for an entry; throws ResourceError (403 private address, 415 type, 502 upstream). */
   async serve(e: Entry): Promise<Served> {
+    if (e.kind === 'still') {
+      const still = this.stills.get(e.id);
+      if (!still) throw new ResourceError(404, 'still replaced');
+      return still;
+    }
     const hit = this.cache.get(e.id);
     if (hit) {
       this.cache.delete(e.id);

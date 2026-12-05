@@ -359,3 +359,76 @@ test('F1 a frame that loads another document, a placeholder that gets a #doc, a 
   assert.equal(m.node(70), undefined);
   assert.equal(m.node(2 ** 32 + 20)?.textContent, 'consent');
 });
+
+// ---------------------------------------------------------------- F2 canvas/video pictures
+
+const SRC = '/res/k3y_-AB/S1f';
+
+test('F2 a pic op paints a canvas still into its placeholder; a crop is a background offset by the box in the viewport shot', () => {
+  const { doc, m } = mirror();
+  m.load(snapshot([
+    { i: 30, n: 'canvas', a: { class: 'chart', style: 'margin:4px' }, box: [360, 180] },
+    { i: 31, n: 'canvas', box: [200, 100], pic: { src: SRC, w: 200, h: 100, crop: [10, 400, 411, 800] } },
+    { i: 32, n: 'video', box: [360, 200] },
+  ]));
+  const c = m.node(30) as Element;
+  assert.equal(c.getAttribute('data-tether-box'), 'canvas');
+  assert.ok(m.apply({ doc: 1, ops: [{ o: 'pic', i: 30, pic: { src: SRC, w: 300, h: 150 } }] }).ok);
+  assert.equal(c.getAttribute('style'), `margin:4px;width:300px;height:150px;background:url("${SRC}") 0 0/100% 100% no-repeat border-box`);
+  assert.equal(c.getAttribute('data-tether-pic'), '');
+  assert.equal(c.getAttribute('class'), 'chart');
+  // A snapshot's pic (a shot crop).
+  const s = m.node(31) as Element;
+  assert.match(s.getAttribute('style')!, /background:#eef0f3 url\("\/res\/k3y_-AB\/S1f"\) -10px -400px\/411px 800px no-repeat border-box$/);
+  assert.equal(s.getAttribute('data-tether-pic'), 'shot');
+  // A video still is fitted, on black; the ▶ badge is CSS on [data-tether-box=video][data-tether-pic].
+  m.apply({ doc: 1, ops: [{ o: 'pic', i: 32, pic: { src: SRC, w: 360, h: 200 } }] });
+  assert.match((m.node(32) as Element).getAttribute('style')!, /background:#000 url\(".*"\) center\/contain/);
+  // null: the plain placeholder again, at the last size.
+  m.apply({ doc: 1, ops: [{ o: 'pic', i: 30, pic: null }] });
+  assert.equal(c.getAttribute('style'), 'margin:4px;width:300px;height:150px');
+  assert.equal(c.hasAttribute('data-tether-pic'), false);
+  assert.ok(!doc.documentElement.outerHTML.includes('<img'), 'no image element: the placeholder itself shows it');
+});
+
+test('F2 pic injection: only /res URLs and numbers reach the style; pics on anything but a canvas/video placeholder do nothing', () => {
+  const { doc, m } = mirror();
+  m.load(snapshot([
+    { i: 30, n: 'canvas', box: [100, 100] },
+    { i: 33, n: 'div', a: { style: 'color:red' }, c: [{ i: 34, n: '#t', v: 'x' }] },
+    { i: 35, n: 'iframe', box: [100, 100] },
+    { i: 36, n: 'canvas', box: [10, 10], pic: { src: 'javascript:alert(1)', w: 1, h: 1 } },
+  ]));
+  const c = m.node(30) as Element;
+  const before = c.getAttribute('style');
+  const bad: unknown[] = [
+    { src: 'javascript:alert(1)', w: 1, h: 1 },
+    { src: 'https://evil.test/a.jpg', w: 1, h: 1 },
+    { src: 'data:image/svg+xml,<svg onload=alert(1)>', w: 1, h: 1 },
+    { src: '/res/k/S1"),url(https://evil.test/b', w: 1, h: 1 },
+    { src: '/res/k/S1#x', w: 1, h: 1 },
+    { src: '/res/k/../../ws', w: 1, h: 1 },
+    { src: '//evil.test/res/k/S1', w: 1, h: 1 },
+    { src: SRC, w: '1;background:url(https://evil.test/c)', h: 1 },
+    { src: SRC, w: 1, h: 1, crop: ['0px;behavior:url(x)', 0, 1, 1] },
+    { src: SRC, w: 1, h: 1, crop: [0, 0, 1] },
+    { src: SRC, w: 1, h: 1, crop: 'x' },
+    { src: SRC, w: NaN, h: 1 },
+    'string',
+    42,
+  ];
+  for (const pic of bad) {
+    assert.ok(m.apply({ doc: 1, ops: [{ o: 'pic', i: 30, pic: pic as never }] }).ok);
+    assert.equal(c.getAttribute('style'), before, JSON.stringify(pic));
+    assert.equal(c.hasAttribute('data-tether-pic'), false);
+  }
+  assert.equal((m.node(36) as Element).hasAttribute('data-tether-pic'), false, 'a bad pic in a snapshot is dropped');
+  m.apply({ doc: 1, ops: [{ o: 'pic', i: 33, pic: { src: SRC, w: 1, h: 1 } }, { o: 'pic', i: 35, pic: { src: SRC, w: 1, h: 1 } }, { o: 'pic', i: 34, pic: { src: SRC, w: 1, h: 1 } }] });
+  assert.equal((m.node(33) as Element).getAttribute('style'), 'color:red');
+  assert.equal((m.node(35) as Element).hasAttribute('data-tether-pic'), false);
+  assert.ok(!doc.documentElement.outerHTML.includes('evil'));
+  assert.ok(!doc.documentElement.outerHTML.includes('javascript'));
+  // Huge numbers are clamped, not passed on as written.
+  m.apply({ doc: 1, ops: [{ o: 'pic', i: 30, pic: { src: SRC, w: 1e300, h: 2, crop: [1e300, -1e300, 0, 5] } }] });
+  assert.match(c.getAttribute('style')!, /width:100000px;height:2px;background:#eef0f3 url\("\/res\/k3y_-AB\/S1f"\) -1000000px 1000000px\/1px 5px/);
+});

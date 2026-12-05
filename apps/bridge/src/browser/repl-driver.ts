@@ -3,6 +3,7 @@ import { Codec, type Capabilities, type DialogInfo, type DomNode, type DomOp, ty
 import type { CastFrame, CdpFrames } from './cdp-frames.ts';
 import { tetherDomRelease, tetherDomScroll, tetherDomTake, tetherDomTap, tetherPageFetch, type DomTapPlace, type PageFetched } from './dom-helper.ts';
 import { FrameMerger, type FrameNode, type HelperTake } from './dom-frames.ts';
+import { PIC_TAKE_MS, ShotPacer, rawPics } from './dom-pics.ts';
 import { KEY_CODES, clipToCssRect, navFailure, normalizeUrl, pngDimensions, shotTruncation, type BrowserDriver, type BrowserResource, type CapturedScreenshot, type DomScroll, type DomTap, type DomTapResult, type DriverEvents, type DriverInput, type RawDom, type ScreenshotOptions, type StreamOptions } from './driver.ts';
 import { McpStdioClient } from './mcp-stdio.ts';
 import { needsMobileUa } from './mobile-ua.ts';
@@ -13,6 +14,8 @@ const MARK = '@@TETHER@@';
 const DOM_MARK = '@@TETHER-DOM@@';
 /** HTML mode, F1: the takes of frames of another origin, `[{f: frameId, r: take}]`. */
 const DOMF_MARK = '@@TETHER-DOMF@@';
+/** HTML mode, F2: the viewport screenshot taken for canvases the page cannot read back (base64 JPEG). */
+const DOMS_MARK = '@@TETHER-DOMS@@';
 /** Aside refuses every evaluate in a tab that holds certain frames (its own security control: never worked around). */
 const VAULT_BLOCK = /values filled by Aside Vault/i;
 const HELPER_MISSING = /^(?:MCP error:\s*)?(?:Error:\s*)?(?:ReferenceError:\s*)?['"`]?__tether['"`]?\s+is not defined\b/im;
@@ -625,14 +628,14 @@ __tether.xFrames = (pg) => {
 __tether.frameById = (pg, id) => {
   try { return pg.frames().find((f) => f.frameId === id) ?? null; } catch { return null; }
 };
-__tether.domTakeFrames = async (pg, acks, snap, ms) => {
+__tether.domTakeFrames = async (pg, acks, snap, ms, pics) => {
   const list = __tether.xFrames(pg);
   return Promise.all(list.map(async (f) => {
     const ack = snap ? -1 : (acks[f.frameId] ?? -1);
     let timer;
     try {
       const bound = new Promise((resolve) => { timer = setTimeout(() => resolve('{"k":"err","why":"timeout"}'), ms); });
-      const take = Promise.resolve().then(() => f.evaluate(__tether.domHelper, { ack, snap: ack < 0, child: true })).then(
+      const take = Promise.resolve().then(() => f.evaluate(__tether.domHelper, { ack, snap: ack < 0, child: true, ...(pics === false ? { pics: false } : {}) })).then(
         (r) => typeof r === 'string' ? r : '{"k":"err","why":"no result"}',
         (e) => JSON.stringify({ k: 'err', why: String(e?.message ?? e).slice(0, 200) }));
       return { f: f.frameId, r: await Promise.race([take, bound]) };
@@ -741,6 +744,13 @@ export class ReplDriver extends EventEmitter<DriverEvents> implements BrowserDri
   private domErrors = 0;
   /** F1: takes of frames of another origin, merged into the page's (dom-frames.ts). */
   private domFrames = new FrameMerger();
+  /** F2: canvas and video pictures (off with TETHER_DOM_PICS=0); the viewport shots for the unreadable ones. */
+  private domPics: boolean;
+  private shots = new ShotPacer();
+  /** F2: when the phone last scrolled the mirror (a shot then would not match the boxes). */
+  private domScrollAt = 0;
+  /** TETHER_DOM_STATS=1: in-page take times, logged as p50/p95 every 100 takes. */
+  private domStats: number[] | null;
   /** Times the REPL helper had to be installed again; a take that straddles one is not trusted. */
   private helperRestarts = 0;
   /** A scaled capture that failed has been logged (once: it would repeat with every frame). */
@@ -765,10 +775,12 @@ export class ReplDriver extends EventEmitter<DriverEvents> implements BrowserDri
   /** Bridge log, for REPL calls slow enough to hold up input. */
   private log: ((m: string) => void) | null;
 
-  constructor(opts: { asideBin: string; profile: string | null; maxFps: number; frames?: CdpFrames | null; sitePatchesDir?: string | null; dom?: boolean; domTakeMs?: number; closeCleanupMs?: number; captureBackoffMs?: number; log?: (m: string) => void }) {
+  constructor(opts: { asideBin: string; profile: string | null; maxFps: number; frames?: CdpFrames | null; sitePatchesDir?: string | null; dom?: boolean; domTakeMs?: number; domPics?: boolean; closeCleanupMs?: number; captureBackoffMs?: number; log?: (m: string) => void }) {
     super();
     this.log = opts.log ?? null;
     this.domTakeMs = opts.domTakeMs ?? DOM_TAKE_MS;
+    this.domPics = opts.domPics ?? process.env.TETHER_DOM_PICS !== '0';
+    this.domStats = process.env.TETHER_DOM_STATS === '1' ? [] : null;
     this.captureBackoffMs = opts.captureBackoffMs ?? CAPTURE_BACKOFF_MS;
     this.closeCleanupMs = Math.min(opts.closeCleanupMs ?? CLOSE_CLEANUP_MS, CLOSE_CLEANUP_MS);
     this.sitePatchesDir = opts.sitePatchesDir ?? null;
@@ -1079,6 +1091,7 @@ export class ReplDriver extends EventEmitter<DriverEvents> implements BrowserDri
   private resetDom(): void {
     this.domAck = -1;
     this.domFrames.reset();
+    this.shots.reset();
     this.domTimeouts = 0;
     this.domErrors = 0;
     this.pokeDom();
@@ -1092,6 +1105,7 @@ export class ReplDriver extends EventEmitter<DriverEvents> implements BrowserDri
     const arg = JSON.stringify(route.arg);
     const steps = JSON.stringify(route.steps);
     const queuedAt = Date.now();
+    this.shots.input(queuedAt);
     const place = await this.queue.input(async () => {
       const waited = Date.now() - queuedAt;
       if (waited >= SLOW_REPL_MS) this.log?.(`html: tap waited ${waited} ms for the REPL`);
@@ -1138,6 +1152,8 @@ export class ReplDriver extends EventEmitter<DriverEvents> implements BrowserDri
     let p = this.domScrolls;
     if (!p || p.tabId !== sc.tabId || p.doc !== sc.doc) p = this.domScrolls = { tabId: sc.tabId, doc: sc.doc, items: new Map() };
     p.items.set(sc.node, { node: sc.node, x: sc.x, y: sc.y });
+    this.domScrollAt = Date.now();
+    this.shots.input(this.domScrollAt);
     void this.queue.coalesce('domscroll', () => this.flushDomScroll()).catch(() => {});
   }
 
@@ -1162,6 +1178,7 @@ export class ReplDriver extends EventEmitter<DriverEvents> implements BrowserDri
     const arg = JSON.stringify({ doc: p.doc, items: page });
     const frames = JSON.stringify([...byFrame].map(([f, a]) => ({ f, arg: a })));
     await this.exec(`await __tether.domScroll(__tether.pg, ${arg}, ${DOM_INPUT_MS}, ${frames})`, 'Scroll mirror', DOM_INPUT_MS + 5000);
+    this.domScrollAt = Date.now();
     // A virtual list renders other rows for the new position: look at them now.
     this.pokeDom();
   }
@@ -1236,7 +1253,10 @@ export class ReplDriver extends EventEmitter<DriverEvents> implements BrowserDri
   async input(ev: DriverInput): Promise<void> {
     if (!this.stream) return;
     // The page reacts to input: look at its DOM right after it rather than at the idle pace.
-    if (this.domDemand) this.pokeDom();
+    if (this.domDemand) {
+      this.shots.input(Date.now());
+      this.pokeDom();
+    }
     if (await this.inputViaCdp(this.stream.tabId, ev)) return;
     switch (ev.type) {
       case 'touch': {
@@ -1579,7 +1599,9 @@ export class ReplDriver extends EventEmitter<DriverEvents> implements BrowserDri
         await this.pause(this.domNextAt - started);
         continue;
       }
-      const domArg = takeDom ? { ack: this.domSnapWanted ? -1 : this.domAck, snap: this.domSnapWanted } : null;
+      const domArg = takeDom ? { ack: this.domSnapWanted ? -1 : this.domAck, snap: this.domSnapWanted, ...(this.domPics ? {} : { pics: false }) } : null;
+      // F2: a viewport screenshot for unreadable canvases may follow the take (when it asks for one).
+      const domShot = !!domArg && this.domPics && this.shots.due(started, !!this.domScrolls || started - this.domScrollAt < 1000);
       if (takeDom) {
         this.domSnapWanted = false;
         this.domUsed = true;
@@ -1614,7 +1636,13 @@ export class ReplDriver extends EventEmitter<DriverEvents> implements BrowserDri
                  catch (e) { if (!__tether.hasDialog(pg)) throw e; }
                }
                const dom = ${domArg ? `await __tether.domTake(pg, ${JSON.stringify(domArg)}, ${this.domTakeMs})` : 'undefined'};
-               const domf = typeof dom === 'string' && !dom.startsWith('{"k":"err"') ? await __tether.domTakeFrames(pg, ${JSON.stringify(this.domFrames.acks())}, dom.startsWith('{"k":"snap"'), ${this.domTakeMs}) : undefined;
+               const domf = typeof dom === 'string' && !dom.startsWith('{"k":"err"') ? await __tether.domTakeFrames(pg, ${JSON.stringify(this.domFrames.acks())}, dom.startsWith('{"k":"snap"'), ${this.domTakeMs}, ${this.domPics}) : undefined;
+               // One full-viewport picture, cropped on the phone (clipped screenshots are wrong in Aside).
+               let doms;
+               if (${domShot} && typeof dom === 'string' && dom.endsWith(',"ws":1}') && !__tether.hasDialog(pg)) {
+                 try { doms = await __tether.shot(pg, { type: 'jpeg', quality: 50, timeout: ${SHOT_TIMEOUT_MS}, dpr: 1, maxScale: 1, backoff: ${this.captureBackoffMs} }); } catch {}
+                 doms ??= 'none'; // asked and failed: counts against the shot budget all the same
+               }
                // A dialog of a tab that is closed cannot be answered any more: never announce it (again).
                __tether.dialogs = __tether.dialogs.filter((x) => !x.pg?.isClosed?.());
                const meta = { ...await __tether.pageState(pg), dialogs: __tether.dialogs.map(({ d, pg, ...rest }) => rest), ...(__tether.captureErr ? { captureErr: __tether.captureErr } : {}) };
@@ -1622,7 +1650,8 @@ export class ReplDriver extends EventEmitter<DriverEvents> implements BrowserDri
                console.log('${MARK}' + JSON.stringify(meta));
                if (b) console.log('${MARK}' + b.toString('base64'));
                if (dom !== undefined) console.log('${DOM_MARK}' + dom);
-               if (domf?.length) console.log('${DOMF_MARK}' + JSON.stringify(domf)); }`,
+               if (domf?.length) console.log('${DOMF_MARK}' + JSON.stringify(domf));
+               if (doms) console.log('${DOMS_MARK}' + (doms === 'none' ? '' : doms.toString('base64'))); }`,
             'Frame',
             15_000,
           );
@@ -1793,9 +1822,22 @@ export class ReplDriver extends EventEmitter<DriverEvents> implements BrowserDri
     this.domTimeouts = 0;
     this.domErrors = 0;
     if ((r.ms ?? 0) >= SLOW_TAKE_MS) this.log?.(`html: ${r.k === 'snap' ? 'snapshot' : 'patch'} took ${r.ms} ms in the page (${line.length >> 10} KB)`);
+    this.noteTakeMs(r.ms);
+    // F2: pictures of this take (the page's, its frames', and crops of the viewport shot if one was taken).
+    const sline = out.split('\n').find((l) => l.startsWith(DOMS_MARK));
+    const shotB64 = sline ? sline.slice(DOMS_MARK.length).trim() : '';
+    const sv = Array.isArray(r.sv) && r.sv.length === 2 ? { vw: Number(r.sv[0]) || viewport.width, vh: Number(r.sv[1]) || viewport.height } : { vw: viewport.width, vh: viewport.height };
+    let shotNew = false;
+    if (shotB64) shotNew = this.shots.taken(ts, shotB64, JSON.stringify((r.px ?? []).filter((p) => p.r)));
+    else if (sline) this.shots.attempted(ts);
+    const pics = [...rawPics(r.px, shotNew ? sv : null), ...this.domFrames.pics];
+    const shot = shotNew && pics.some((p) => p.shot) ? Buffer.from(shotB64, 'base64') : undefined;
+    const withPics = pics.length ? { pics, ...(shot ? { shot } : {}) } : {};
     if (r.k === 'none') {
       this.domIdle++;
       this.domNextAt = ts + (this.domIdle >= DOM_IDLE_AFTER ? DOM_IDLE_MS : DOM_BUSY_MS);
+      if (r.px?.some((p) => p.d)) this.domNextAt = Math.min(this.domNextAt, ts + PIC_TAKE_MS);
+      if (pics.length && current) this.emit('dom', { kind: 'patch', doc: r.doc, ops: [], viewport, ts, ...withPics });
       return;
     }
     this.domIdle = 0;
@@ -1808,10 +1850,20 @@ export class ReplDriver extends EventEmitter<DriverEvents> implements BrowserDri
     }
     this.domAck = r.rev;
     if (r.k === 'snap') {
-      this.emit('dom', { kind: 'snap', doc: r.doc, url: r.url ?? '', base: r.base ?? r.url ?? '', root: r.root!, styles: r.styles ?? [], scroll: r.scroll ?? { x: 0, y: 0 }, ...(r.scrolls?.length ? { scrolls: r.scrolls } : {}), viewport, ts });
+      this.emit('dom', { kind: 'snap', doc: r.doc, url: r.url ?? '', base: r.base ?? r.url ?? '', root: r.root!, styles: r.styles ?? [], scroll: r.scroll ?? { x: 0, y: 0 }, ...(r.scrolls?.length ? { scrolls: r.scrolls } : {}), viewport, ts, ...withPics });
     } else if (r.k === 'patch') {
-      this.emit('dom', { kind: 'patch', doc: r.doc, ...(r.base ? { base: r.base } : {}), ...(r.url ? { url: r.url } : {}), ops: r.ops ?? [], viewport, ts });
+      this.emit('dom', { kind: 'patch', doc: r.doc, ...(r.base ? { base: r.base } : {}), ...(r.url ? { url: r.url } : {}), ops: r.ops ?? [], viewport, ts, ...withPics });
     }
+  }
+
+  /** TETHER_DOM_STATS=1: p50/p95 of the in-page take time (pictures included) every 100 takes. */
+  private noteTakeMs(ms: number | undefined): void {
+    if (!this.domStats || typeof ms !== 'number') return;
+    this.domStats.push(ms);
+    if (this.domStats.length < 100) return;
+    const s = this.domStats.sort((a, b) => a - b);
+    this.log?.(`html: take ms p50 ${s[49]} p95 ${s[94]} max ${s[99]} (pictures ${this.domPics ? 'on' : 'off'})`);
+    this.domStats = [];
   }
 
   /** The dpr the stream's next frame is captured at: beside a screencast its scale, otherwise what the phone asked for. */

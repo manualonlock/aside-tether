@@ -47,6 +47,21 @@ export function tapTarget(path: readonly EventTarget[], ids: NodeIds, x: number,
   return null;
 }
 
+/** F2: the corner of a canvas still (its badge) that switches to Picture; elsewhere a tap clicks the canvas. */
+export const PIC_CORNER = 32;
+
+/**
+ * F2: what a tap on a placeholder (`[data-tether-box]`) does. A canvas that shows a still is clicked
+ * on the laptop like any element (maps and charts react to clicks), except in its top-right corner
+ * (the badge), which switches to Picture. A video still, or any placeholder without a still, offers
+ * the picture as before.
+ */
+export function boxTapAction(box: Element, x: number, y: number): 'tap' | 'picture' {
+  if (box.getAttribute('data-tether-box') !== 'canvas' || !box.hasAttribute('data-tether-pic')) return 'picture';
+  const r = box.getBoundingClientRect();
+  return x >= r.right - PIC_CORNER && y < r.top + PIC_CORNER ? 'picture' : 'tap';
+}
+
 const TEXT_TYPES = /^(?:|text|search|email|url|tel|password|number|date|datetime-local|month|time|week)$/;
 
 /** The phone keyboard has a use there: a text field, a textarea or an editable region of the page. */

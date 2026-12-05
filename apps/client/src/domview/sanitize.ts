@@ -166,3 +166,22 @@ export function frameHostAttr(name: string, value: string): SafeAttr | null {
   if (k === 'width' || k === 'height' || k === 'frameborder') return /^\s*\d+(?:\.\d+)?%?\s*$/.test(value) ? { ns: null, name: k, value: value.trim() } : null;
   return { ns: null, name: k, value };
 }
+
+/** F2: a still's URL: a bridge capability URL and nothing else (no fragment, no query, no data: URL). */
+const PIC_SRC = /^\/res\/[A-Za-z0-9_-]{1,64}\/[A-Za-z0-9]{1,32}$/;
+const finite = (v: unknown, lo: number, hi: number): number | null => (typeof v === 'number' && Number.isFinite(v) ? Math.min(hi, Math.max(lo, v)) : null);
+
+/** A canvas or video picture as the mirror shows it, or null for anything else (`pic.src` only `/res/…`, `crop` only numbers). */
+export function safePic(p: unknown): { src: string; w: number; h: number; crop: [number, number, number, number] | null } | null {
+  if (!p || typeof p !== 'object') return null;
+  const o = p as Record<string, unknown>;
+  if (typeof o.src !== 'string' || !PIC_SRC.test(o.src)) return null;
+  const w = finite(o.w, 0, 100_000);
+  const h = finite(o.h, 0, 100_000);
+  if (w === null || h === null) return null;
+  if (o.crop === undefined) return { src: o.src, w, h, crop: null };
+  if (!Array.isArray(o.crop) || o.crop.length !== 4) return null;
+  const c = [finite(o.crop[0], -1e6, 1e6), finite(o.crop[1], -1e6, 1e6), finite(o.crop[2], 1, 100_000), finite(o.crop[3], 1, 100_000)];
+  if (c.some((v) => v === null)) return null;
+  return { src: o.src, w, h, crop: c as [number, number, number, number] };
+}

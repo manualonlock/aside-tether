@@ -17,6 +17,8 @@
  * Pure: no REPL, no timers; the driver feeds it the take lines and asks it for the next acks.
  */
 import { FRAME_ID_BASE, type DomNode, type DomOp } from '@aside-tether/protocol';
+import { rawPics, type HelperPic } from './dom-pics.ts';
+import type { RawPic } from './driver.ts';
 
 /** One take as the helper returns it (dom-helper.ts), with the F1 extras. */
 export interface HelperTake {
@@ -37,6 +39,10 @@ export interface HelperTake {
   /** Child takes: the frame's own window path and the id of its document. */
   path?: string | null;
   di?: number;
+  /** F2: pictures (dom-pics.ts); `ws`: a box wants the viewport screenshot, `sv`: the viewport size. */
+  px?: HelperPic[];
+  ws?: number;
+  sv?: [number, number];
 }
 
 interface Kid {
@@ -65,6 +71,8 @@ export class FrameMerger {
   private nextKey = 1;
   /** Placeholders per helper (key 0: the page), in global ids. */
   private hosts = new Map<number, Record<string, number>>();
+  /** F2: the read-back pictures of the frames placed by the last merge, in global ids (no shots: their viewport is not the page's). */
+  pics: RawPic[] = [];
 
   /** Forget every frame (a new stream, a REPL that lost its helper). */
   reset(): void {
@@ -93,6 +101,7 @@ export class FrameMerger {
    */
   merge(main: HelperTake, frames: { f: string; r: string }[]): { kind: 'snap'; take: HelperTake } | { kind: 'patch'; ops: DomOp[] } | null {
     const snap = main.k === 'snap';
+    this.pics = [];
     if (snap) this.hosts.clear();
     this.hosts.set(0, main.fh ?? {});
     const seen = new Set<string>();
@@ -142,6 +151,7 @@ export class FrameMerger {
       }
       const base = kid.key * FRAME_ID_BASE;
       const g = (id: number) => base + id;
+      const pics = rawPics(t.px, null, g);
       if (t.k === 'snap') {
         const di = g(t.di ?? 0);
         const doc: DomNode = { i: di, n: '#doc', ...(t.url ? { u: t.url } : {}), ...(t.base ? { b: t.base } : {}) };
@@ -166,6 +176,7 @@ export class FrameMerger {
         kid.doc = t.doc ?? 0;
         kid.di = t.di ?? 0;
         kid.ack = t.rev ?? -1;
+        this.pics.push(...pics);
       } else if (t.k === 'patch') {
         if (snap || t.doc !== kid.doc) {
           kid.ack = -1;
@@ -173,9 +184,13 @@ export class FrameMerger {
         }
         for (const op of t.ops ?? []) ops.push(remapOp(op, base, g(kid.di)));
         kid.ack = t.rev ?? -1;
+        this.pics.push(...pics);
       } else if (t.k === 'none') {
         if (snap || t.doc !== kid.doc) kid.ack = -1;
-        else kid.ack = t.rev ?? -1;
+        else {
+          kid.ack = t.rev ?? -1;
+          this.pics.push(...pics);
+        }
       }
     }
     if (snap) return { kind: 'snap', take: main };

@@ -4,7 +4,7 @@ import type { BridgeConnection } from '../net/connection.ts';
 import { idleStats, noStats, STATS_IDLE_MS, type VideoStats } from '../state/video.ts';
 import { FrameGate, type FrameStream } from '../viewport/frame-gate.ts';
 import { DomMirror, FOCUS_ATTR } from './dom-apply.ts';
-import { ScrollSync, TapLedger, isEditable, refusalText, tapTarget, type ScrollPos } from './dom-input.ts';
+import { ScrollSync, TapLedger, boxTapAction, isEditable, refusalText, tapTarget, type ScrollPos } from './dom-input.ts';
 
 interface Props {
   conn: BridgeConnection;
@@ -185,13 +185,13 @@ export function DomView({ conn, onStats, onFirstFrame, onShowPicture, onKeyboard
           const doc = iframe.contentDocument;
           /** Input listeners on the mirror's document, and on each frame document in it (F1: events stay in their frame). */
           const listen = (doc: Document) => {
-            // Nothing in the mirror navigates or submits; a placeholder offers the picture instead.
+            // Nothing in the mirror navigates or submits; a placeholder offers the picture instead (F2: a canvas still is clicked, but its corner badge).
             doc.addEventListener(
               'click',
               (e) => {
                 e.preventDefault();
                 const box = (e.target as Element | null)?.closest?.('[data-tether-box]');
-                if (box) pictureRef.current?.();
+                if (box && boxTapAction(box, e.clientX, e.clientY) === 'picture') pictureRef.current?.();
                 else onTap(e);
               },
               true,

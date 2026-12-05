@@ -28,8 +28,24 @@ export type RawDom =
       scrolls?: { i: number; x: number; y: number }[];
       viewport: { width: number; height: number };
       ts: number;
+      pics?: RawPic[];
+      shot?: Buffer;
     }
-  | { kind: 'patch'; doc: number; base?: string; url?: string; ops: DomOp[]; viewport: { width: number; height: number }; ts: number };
+  | { kind: 'patch'; doc: number; base?: string; url?: string; ops: DomOp[]; viewport: { width: number; height: number }; ts: number; pics?: RawPic[]; shot?: Buffer };
+
+/**
+ * F2: a canvas or video picture of a take, before the hub stores it (dom-pics.ts). `data`: a data URL
+ * the page made (the hub accepts JPEG/PNG only); `shot`: a crop of the take's viewport screenshot
+ * (`RawDom.shot`, a JPEG), `crop` = [x, y, vw, vh] as in the protocol's DomPic.
+ */
+export interface RawPic {
+  i: number;
+  w: number;
+  h: number;
+  data?: string;
+  shot?: true;
+  crop?: [number, number, number, number];
+}
 
 /** HTML mode: a phone tap on mirrored node `node` of document `doc` in tab `tabId` (see `dom.tap`). */
 export interface DomTap {

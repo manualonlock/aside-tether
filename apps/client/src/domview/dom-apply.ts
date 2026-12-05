@@ -10,9 +10,13 @@
  * makes itself: no src, no srcdoc, only the host attributes `frameHostAttr` allows. Its document
  * (about:blank, inheriting the mirror's origin, sandbox and CSP) is filled with the same builder once
  * the host is connected. A host that is moved gets a new document; its content is adopted into it.
+ *
+ * F2: a canvas or video placeholder shows its still (`DomNode.pic`, `pic` op) as its background: the
+ * element's own pixels stretched to the box (a video's fitted, with a ▶ badge), or a crop of the
+ * laptop's viewport screenshot. Only `/res/…` URLs and numbers get there (sanitize.ts `safePic`).
  */
 import type { DomNode, DomOp, DomPatch, DomProps, DomSnapshot } from '@aside-tether/protocol';
-import { BOX_TAGS, allowElement, frameHostAttr, mirrorAttrName, parseTag, safeAttr, sanitizeCss } from './sanitize.ts';
+import { BOX_TAGS, allowElement, frameHostAttr, mirrorAttrName, parseTag, safeAttr, safePic, sanitizeCss } from './sanitize.ts';
 
 /** Marks the mirror's own nodes (adopted styles, placeholders): never part of the page. */
 export const OWN = 'data-tether';
@@ -22,6 +26,10 @@ export const BASE_CSS = `
   background:repeating-linear-gradient(135deg,#eef0f3 0 10px,#e3e6eb 10px 20px);color:#5b6472;font:12px/1.3 system-ui,sans-serif;
   border-radius:6px;overflow:hidden;vertical-align:middle;cursor:pointer}
 [data-tether-box]::after{content:attr(data-tether-box) " — tap for picture";padding:4px 8px}
+[data-tether-box][data-tether-pic]{position:relative;background-color:transparent;border-radius:0;cursor:default}
+[data-tether-box][data-tether-pic]::after{content:none}
+[data-tether-box=video][data-tether-pic]::after{content:"▶";position:absolute;left:6px;bottom:6px;padding:0 7px;border-radius:9px;background:rgba(0,0,0,.5);color:#fff;font:10px/18px system-ui,sans-serif;pointer-events:none}
+[data-tether-box=canvas][data-tether-pic]::after{content:"⤢";position:absolute;right:4px;top:4px;width:20px;height:20px;padding:0;border-radius:10px;background:rgba(0,0,0,.3);color:#fff;font:12px/20px system-ui,sans-serif;text-align:center;pointer-events:none}
 img[data-tether-placeholder]{background:#e3e6eb}
 [data-tether-hidden]{display:none!important}
 textarea[data-tether-focus],input[data-tether-focus]:not([type=checkbox],[type=radio],[type=button],[type=submit],[type=reset],[type=range],[type=color],[type=file],[type=image]),
@@ -34,6 +42,8 @@ select{pointer-events:none!important}
  * that never ended.
  */
 export const FOCUS_ATTR = 'data-tether-focus';
+/** F2: on a canvas or video placeholder that shows a still. */
+export const PIC_ATTR = 'data-tether-pic';
 
 export interface ApplyResult {
   /** false: the patch did not fit this mirror (other document, unknown node); wait for a snapshot. */
@@ -81,6 +91,8 @@ export class DomMirror {
   private announced = new WeakSet<Document>();
   /** F1: placeholders of frames whose document is not mirrored (yet), with the host's attributes as sent. */
   private boxAttrs = new Map<number, Record<string, string> | undefined>();
+  /** F2: a placeholder's page style (sanitized) and size, which its picture's style goes after. */
+  private boxStyle = new WeakMap<Element, { css: string; w: number; h: number }>();
 
   /** Called for every shadow root the mirror attaches (scroll events do not leave one). */
   onShadow: ((root: ShadowRoot) => void) | null = null;
@@ -324,6 +336,10 @@ export class DomMirror {
     const target = this.byId.get(op.i);
     if (!target) return false;
     switch (op.o) {
+      case 'pic':
+        // Only on a canvas or video placeholder; a picture that is not safe changes nothing.
+        if (target.nodeType === 1 && (op.pic === null || safePic(op.pic))) this.setPic(target as Element, op.pic);
+        return true;
       case 'kids': {
         if (target.nodeType === 9) return true; // a frame document itself: the helper sends its host instead
         if (this.frames.has(target as Element)) return this.setFrameKids(target as Element, op.ids, op.add ?? [], removed);
@@ -535,8 +551,40 @@ export class DomMirror {
     for (const k of ['class', 'id']) if (n.a?.[k]) el.setAttribute(k, n.a[k]!);
     const [w, h] = n.box ?? [0, 0];
     const style = n.a?.style ? sanitizeCss(n.a.style) + ';' : '';
-    el.setAttribute('style', `${style}width:${Math.max(0, Math.round(w))}px;height:${Math.max(0, Math.round(h))}px`);
+    const size = { css: style, w: Math.max(0, Math.round(w)), h: Math.max(0, Math.round(h)) };
+    this.boxStyle.set(el, size);
+    el.setAttribute('style', `${style}width:${size.w}px;height:${size.h}px`);
+    if (n.pic) this.setPic(el, n.pic);
     return el;
+  }
+
+  /**
+   * F2: a canvas or video placeholder shows `pic` (null: the plain placeholder again). Its size follows
+   * the picture's box. The style is built here from checked numbers and a `/res/…` path only.
+   */
+  private setPic(el: Element, raw: unknown): void {
+    const kind = el.getAttribute(OWN + '-box');
+    const box = this.boxStyle.get(el);
+    if ((kind !== 'canvas' && kind !== 'video') || !box) return;
+    const p = raw === null ? null : safePic(raw);
+    if (raw !== null && !p) return;
+    if (p) {
+      box.w = Math.round(p.w);
+      box.h = Math.round(p.h);
+    }
+    let bg = '';
+    if (p) {
+      const url = `url("${p.src}")`;
+      const r = (v: number) => Math.round(v * 10) / 10;
+      bg = p.crop
+        ? `;background:#eef0f3 ${url} ${r(-p.crop[0])}px ${r(-p.crop[1])}px/${r(p.crop[2])}px ${r(p.crop[3])}px no-repeat border-box`
+        : kind === 'video'
+          ? `;background:#000 ${url} center/contain no-repeat border-box`
+          : `;background:${url} 0 0/100% 100% no-repeat border-box`;
+    }
+    el.setAttribute('style', `${box.css}width:${box.w}px;height:${box.h}px${bg}`);
+    if (p) el.setAttribute(PIC_ATTR, p.crop ? 'shot' : '');
+    else el.removeAttribute(PIC_ATTR);
   }
 
   private drop(n: DomNode): void {

@@ -134,6 +134,22 @@ export interface DomNode {
   b?: string;
   /** Form state and focus when serialised (never a password or hidden input's value). */
   p?: DomProps;
+  /** F2: a canvas or video placeholder's current picture (see DomPic). */
+  pic?: DomPic;
+}
+
+/**
+ * F2: a still of a canvas or a video, shown in its placeholder. `src` is always a bridge capability
+ * URL (`/res/<runKey>/<id>`, a new immutable id per version); `w`, `h` the element's CSS box. Without
+ * `crop` the still is the element's own pixels (stretched to the box; a video's are fitted). With
+ * `crop` it is a screenshot of the laptop's whole viewport (`vw` x `vh` CSS px) in which the
+ * element's box started at `x`, `y`: shown as the box's background at -x, -y, sized vw x vh.
+ */
+export interface DomPic {
+  src: string;
+  w: number;
+  h: number;
+  crop?: [x: number, y: number, vw: number, vh: number];
 }
 
 /**
@@ -168,6 +184,7 @@ export interface DomSnapshot {
  * subtrees of ids the phone does not have yet. `css`: new text of a `style` element (or `#shadow`).
  * `styles`: the document's adopted stylesheets. `scroll`: scroll position of the window (i = 0) or
  * of an element. `prop`: form state or focus changed (DomProps; only the keys that changed).
+ * `pic` (F2): a canvas or video placeholder's new picture (null: back to the plain placeholder).
  */
 export type DomOp =
   | { o: 'kids'; i: number; ids: number[]; add?: DomNode[] }
@@ -176,7 +193,8 @@ export type DomOp =
   | { o: 'css'; i: number; v: string }
   | { o: 'styles'; v: string[] }
   | { o: 'scroll'; i: number; x: number; y: number }
-  | { o: 'prop'; i: number; p: DomProps };
+  | { o: 'prop'; i: number; p: DomProps }
+  | { o: 'pic'; i: number; pic: DomPic | null };
 
 /**
  * Why the bridge did not click a `dom.tap`. `stale`: the tap was for another stream, tab or

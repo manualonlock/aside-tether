@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { parseHTML } from 'linkedom';
 import { DomMirror } from './dom-apply.ts';
-import { ECHO_MS, LOCAL_MS, ScrollSync, TapLedger, isEditable, refusalText, tapTarget } from './dom-input.ts';
+import { ECHO_MS, LOCAL_MS, PIC_CORNER, ScrollSync, TapLedger, boxTapAction, isEditable, refusalText, tapTarget } from './dom-input.ts';
 
 function mirror() {
   const { document } = parseHTML('<!doctype html><html><head></head><body></body></html>');
@@ -124,4 +124,15 @@ test('B-032 tap ledger: one tap, a bridge that names no tap, and a tap elsewhere
   const two = taps.sent(true);
   assert.deepEqual(taps.refused(one), { keyboard: false, latest: false });
   assert.deepEqual(taps.refused(two), { keyboard: true, latest: true });
+});
+
+test('F2 a tap on a canvas still is a click, but in its corner badge (and on a video or a bare placeholder) it is the picture', () => {
+  const { document } = parseHTML('<!doctype html><html><body><div data-tether-box="canvas" data-tether-pic=""></div><div data-tether-box="video" data-tether-pic=""></div><div data-tether-box="canvas"></div></body></html>');
+  const [c, v, bare] = [...document.querySelectorAll('div')] as unknown as Element[];
+  for (const el of [c, v, bare]) (el as unknown as { getBoundingClientRect: () => object }).getBoundingClientRect = () => ({ left: 0, top: 100, right: 300, bottom: 250, width: 300, height: 150 });
+  assert.equal(boxTapAction(c!, 150, 180), 'tap');
+  assert.equal(boxTapAction(c!, 300 - PIC_CORNER + 1, 105), 'picture');
+  assert.equal(boxTapAction(c!, 300 - PIC_CORNER + 1, 100 + PIC_CORNER + 1), 'tap');
+  assert.equal(boxTapAction(v!, 150, 180), 'picture');
+  assert.equal(boxTapAction(bare!, 150, 180), 'picture');
 });
