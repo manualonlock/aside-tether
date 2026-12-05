@@ -3,7 +3,7 @@ process.env.TZ = 'Europe/Warsaw';
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import type { AsideRoutineSummary, RoutineSummary } from '@aside-tether/protocol';
-import { blankForm, duration, formDraft, formErrors, formFromRoutine, nextRunLine, relIn, runNote, runStart, scheduleLine, visibleAside } from './routines.ts';
+import { blankForm, duration, formDraft, formErrors, formFromRoutine, nextRunLine, relIn, routinePrefs, routineSeed, runDot, runNote, runStart, scheduleLine, seedPrefs, unpinDefault, visibleAside } from './routines.ts';
 
 const now = new Date(2026, 11, 5, 10, 0).getTime(); // Sat 5 Dec 2026 10:00
 const at = (h: number, m = 0, d = 5) => new Date(2026, 11, d, h, m).toISOString();
@@ -71,4 +71,32 @@ test('editor: errors per field, the next-run line, and a round trip through a sa
   assert.equal(back.kind, 'every');
   assert.equal(back.every, '2');
   assert.equal(back.unit, 'h');
+});
+
+test('a stopped run with partial output still says Stopped; each quiet state has its own dot', () => {
+  const run = { id: 'x', startedAt: at(9), status: 'stopped' as const };
+  assert.equal(runNote(run), 'Stopped');
+  assert.equal(runNote({ ...run, summary: '1 2 3' }), 'Stopped — 1 2 3');
+  assert.deepEqual(['stopped', 'skipped', 'missed', 'failed', 'ok', 'running'].map((status) => runDot({ status: status as never })), ['stopped', 'skipped', 'missed', 'bad', 'ok', 'live']);
+});
+
+test('a model that is not pinned stays Default in the editor and in a new routine', () => {
+  const def = { provider: 'openai-codex', modelId: 'gpt-6.2-sol', thinkingLevel: 'low', fastMode: false };
+  const session = { profileId: 'p1', model: 'openai-codex/gpt-6.2-sol', effort: 'low', fast: false, skills: [] };
+  assert.deepEqual(routinePrefs(tether({ profileId: 'p2' }), session), { profileId: 'p2', model: null, effort: null, fast: false, skills: [] });
+  assert.equal(routinePrefs(tether({ model: 'claude-code/haiku' }), session).model, 'claude-code/haiku');
+  assert.deepEqual(unpinDefault(session, def), { ...session, model: null, effort: null });
+  assert.equal(unpinDefault({ ...session, model: 'claude-code/haiku' }, def).model, 'claude-code/haiku');
+  // The draft of an unpinned routine carries no model, effort or speed.
+  const draft = formDraft({ ...blankForm(now), name: 'n', prompt: 'p' }, unpinDefault(session, def), true);
+  assert.equal('model' in draft || 'effort' in draft || 'speed' in draft, false);
+  assert.deepEqual(seedPrefs({ profileId: 'p3', model: 'claude-code/haiku', effort: 'high', speed: 'fast' }, session, def), { profileId: 'p3', model: 'claude-code/haiku', effort: 'high', fast: true, skills: [] });
+});
+
+test('Repeat as routine: the first prompt of a complete chat, the last of a partly loaded one, none when nobody wrote one', () => {
+  const prompts = [null, '  Check the inbox\nand summarise  ', 'thanks'];
+  assert.deepEqual(routineSeed(prompts, true, { profileId: 'p1' }), { name: 'Check the inbox', prompt: 'Check the inbox\nand summarise', meta: { profileId: 'p1' } });
+  assert.equal(routineSeed(prompts, false, undefined)?.prompt, 'thanks');
+  assert.equal(routineSeed([null, ' '], true, undefined), null);
+  assert.equal(routineSeed(['x'.repeat(100)], true, undefined)!.name.length, 60);
 });

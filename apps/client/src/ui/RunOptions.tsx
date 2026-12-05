@@ -39,6 +39,11 @@ export function RunOptions({ opts, prefs, onChange, skills: withSkills = true }:
     return [...groups];
   }, [models]);
   const levels = model?.thinkingLevels.length ? model.thinkingLevels : ['low', 'medium', 'high'];
+  /** Aside's default model: "Default (name)" goes back to it (a routine then follows it, unpinned). */
+  const def = opts?.defaultModel ?? null;
+  const defRef = def ? `${def.provider}/${def.modelId}` : null;
+  const defName = def ? (findModel(models, defRef)?.name ?? def.modelId) : null;
+  const defaultSelected = !prefs.model || prefs.model === defRef;
   const skills = (opts?.skills ?? []).filter((s) => !skillQuery || s.name.includes(skillQuery.toLowerCase()) || s.description.toLowerCase().includes(skillQuery.toLowerCase()));
 
   if (!opts) return <div class="opts muted">Loading options…</div>;
@@ -68,14 +73,17 @@ export function RunOptions({ opts, prefs, onChange, skills: withSkills = true }:
       <div class="row">
         <select
           id="opt-model"
-          value={prefs.model ?? ''}
+          value={defaultSelected && def ? '' : (prefs.model ?? '')}
           onChange={(e) => {
             const ref = (e.target as HTMLSelectElement).value;
+            // Back to the default: it brings its own effort and speed (null: follow it).
+            if (!ref) return onChange({ model: null, effort: null, fast: !!def?.fastMode });
             const m = findModel(models, ref);
             onChange({ model: ref, effort: effortForModel(m, prefs.effort) });
           }}
         >
-          {!model && prefs.model && <option value={prefs.model}>{prefs.model}</option>}
+          {def && <option value="">{`Default (${defName})`}</option>}
+          {!model && prefs.model && prefs.model !== defRef && <option value={prefs.model}>{prefs.model}</option>}
           {byProvider.map(([provider, list]) => (
             <optgroup key={provider} label={provider}>
               {list.map((m) => (
@@ -86,7 +94,7 @@ export function RunOptions({ opts, prefs, onChange, skills: withSkills = true }:
             </optgroup>
           ))}
         </select>
-        <select aria-label="Effort" value={prefs.effort ?? 'medium'} onChange={(e) => onChange({ effort: (e.target as HTMLSelectElement).value })}>
+        <select aria-label="Effort" value={prefs.effort ?? (defaultSelected ? (def?.thinkingLevel ?? 'medium') : 'medium')} onChange={(e) => onChange({ effort: (e.target as HTMLSelectElement).value })}>
           {[...levels, 'ultrabrowse'].map((l) => (
             <option key={l} value={l}>
               {l}

@@ -296,3 +296,111 @@ test('a Mac that slept past a run: one missed row and the grid moves on, no late
   assert.deepEqual(s.runs(r.id).map((x) => x.status), ['missed']);
   assert.ok(Date.parse(s.get(r.id)!.nextRunAt!) > c.now);
 });
+
+test('a failed run shows the CLI reason from its stderr, not the exit code', (t) => {
+  const { s } = setup(t);
+  s.start();
+  const r = s.save(every5);
+  const runId = s.runNow(r.id);
+  s.onAgentEvent(ev(runId, 'log', { text: '• Thinking about the page' }));
+  s.onAgentEvent(ev(runId, 'log', { text: '\u001b[31m• Error The claude-code sign-in has expired here. Add this device to Aside Vault.\u001b[0m' }));
+  s.onAgentEvent(ev(runId, 'done', { exitCode: 1 }));
+  assert.equal(s.runs(r.id)[0]!.summary, 'The claude-code sign-in has expired here. Add this device to Aside Vault.');
+  // No reason on stderr: the exit code is all there is.
+  const id2 = s.runNow(r.id);
+  s.onAgentEvent(ev(id2, 'log', { text: 'Error handling is next' }));
+  s.onAgentEvent(ev(id2, 'done', { exitCode: 2 }));
+  assert.equal(s.runs(r.id)[0]!.summary, 'The run ended with exit code 2.');
+});
+
+test('three scheduled failures in a row pause the routine with the reason; manual failures do not count; switching on clears it', (t) => {
+  const { c, s, started } = setup(t);
+  s.start();
+  const r = s.save(every5);
+  const fail = (runId: string, why = 'Error The sign-in has expired') => {
+    s.onAgentEvent(ev(runId, 'log', { text: `• ${why}` }));
+    s.onAgentEvent(ev(runId, 'done', { exitCode: 1 }));
+  };
+  const scheduled = () => {
+    c.advance(5 * 60_000);
+    fail(s.summary(s.get(r.id)!).runningRunId ?? 'none');
+  };
+  scheduled();
+  fail(s.runNow(r.id)); // a manual failure in between
+  scheduled();
+  assert.equal(s.get(r.id)!.enabled, true, 'two scheduled failures are not enough');
+  scheduled();
+  const paused = s.summary(s.get(r.id)!);
+  assert.equal(paused.enabled, false);
+  assert.equal(paused.nextRunAt, null);
+  assert.equal(paused.pausedReason, 'Paused after 3 failed runs: The sign-in has expired');
+  const count = started.length;
+  c.advance(30 * 60_000);
+  assert.equal(started.length, count, 'a paused routine does not fire');
+
+  s.toggle(r.id, true);
+  const back = s.summary(s.get(r.id)!);
+  assert.equal(back.enabled, true);
+  assert.equal(back.pausedReason, undefined);
+  scheduled(); // the count started over: one failure does not pause again
+  assert.equal(s.get(r.id)!.enabled, true);
+});
+
+test('an ok run starts the failure count again', (t) => {
+  const { c, s } = setup(t);
+  s.start();
+  const r = s.save(every5);
+  const end = (code: number) => {
+    c.advance(5 * 60_000);
+    s.onAgentEvent(ev(s.summary(s.get(r.id)!).runningRunId!, 'done', { exitCode: code }));
+  };
+  end(1);
+  end(1);
+  end(0);
+  end(1);
+  end(1);
+  assert.equal(s.get(r.id)!.enabled, true);
+  assert.equal(s.get(r.id)!.pausedReason, undefined);
+});
+
+test('deleting a routine stops its live run', (t) => {
+  const { s, stopped } = setup(t);
+  s.start();
+  const r = s.save(every5);
+  const runId = s.runNow(r.id);
+  s.delete(r.id);
+  assert.deepEqual(stopped, [runId]);
+  assert.equal(s.get(r.id), undefined);
+  // The run's late `done` finds no routine and changes nothing.
+  s.onAgentEvent(ev(runId, 'done', { exitCode: 1, stopped: true }));
+});
+
+test('a save made from a stale form is refused; a current one goes through, even in the same millisecond', (t) => {
+  const { s } = setup(t);
+  s.start();
+  const r = s.save(every5);
+  const loaded = r.updatedAt;
+  const a = s.save({ ...every5, name: 'Renamed on phone A' }, r.id, loaded);
+  assert.notEqual(a.updatedAt, loaded);
+  assert.throws(() => s.save({ ...every5, prompt: 'Phone B edit' }, r.id, loaded), { code: 'conflict' });
+  assert.equal(s.get(r.id)!.name, 'Renamed on phone A');
+  assert.equal(s.get(r.id)!.prompt, every5.prompt);
+  // Saves without the field (an older PWA) still work.
+  s.save({ ...every5, name: 'Old client' }, r.id);
+  // A toggle on another phone is no edit of the form.
+  const now = s.get(r.id)!.updatedAt;
+  s.toggle(r.id, false);
+  assert.equal(s.get(r.id)!.updatedAt, now);
+});
+
+test('Run now on a routine whose session is busy answers with a message and writes no Skipped row', (t) => {
+  const { s } = setup(t, {
+    startImpl: () => {
+      throw new RoutineSkipped('its session is still running');
+    },
+  });
+  s.start();
+  const r = s.save({ ...every5, name: 'Inbox', continueSession: true });
+  assert.throws(() => s.runNow(r.id), { code: 'agent_failed', message: '"Inbox" can\'t run now: its session is still running.' });
+  assert.deepEqual(s.runs(r.id), []);
+});

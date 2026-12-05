@@ -12,9 +12,9 @@ import { HistoryTurns, ImageViewer, Markdown, UserMessage } from './History.tsx'
 import { RunOptions, RunOptionsSummary } from './RunOptions.tsx';
 import { SessionsList } from './SessionsList.tsx';
 import { RoutinesView } from './RoutinesView.tsx';
-import { loadSessionsMode, saveSessionsMode, type RoutineNav, type SessionsMode } from '../state/routines.ts';
+import { loadSessionsMode, routineSeed, saveSessionsMode, type RoutineNav, type SessionsMode } from '../state/routines.ts';
 import { TabPicker } from './TabPicker.tsx';
-import { IconArrowUp, IconBack, IconChat, IconHandBack, IconList, IconPlus, IconStop } from './icons.tsx';
+import { IconArrowUp, IconBack, IconChat, IconClock, IconHandBack, IconList, IconPlus, IconStop } from './icons.tsx';
 import { TabCards } from './tabs.tsx';
 import { dragHeight, openHeight, releaseHeight, TAP_SLOP, type Bounds, type SheetHeight } from '../state/sheet.ts';
 import { dragDelta, sheetKey, type SheetAxis } from '../state/layout.ts';
@@ -436,6 +436,15 @@ export function ChatSheet({ conn, events, runState, online, opts, prefs, onPrefs
   };
   const stop = (e: Event) => e.stopPropagation();
 
+  /** "Repeat as routine…": the editor, prefilled from this chat's session (its task, profile and model). */
+  const repeatSeed = !isNew && sessionId ? routineSeed(items.map((i) => (i.kind === 'turn' ? i.turn.user : i.run.prompt)), !hist?.hasMore, sessionMeta) : null;
+  const repeatAsRoutine = (seed: NonNullable<typeof repeatSeed>) => {
+    setListMode('routines');
+    setRoutineNav({ kind: 'edit', seed });
+    setView('sessions');
+    toFull();
+  };
+
   const routinePushed = view === 'sessions' && listMode === 'routines' && routineNav.kind !== 'list';
   const routineTitle = routineNav.kind === 'detail' ? routineNav.name : routineNav.kind === 'edit' ? (routineNav.routine ? 'Edit routine' : 'New routine') : 'Routines';
   const title = view === 'sessions' ? (listMode === 'routines' ? routineTitle : 'Sessions') : starting ? 'Starting…' : running ? 'Agent working…' : isNew ? 'New session' : sessionId ? (opened?.id === sessionId ? opened.title : 'Agent') : 'Ask Aside';
@@ -632,6 +641,11 @@ export function ChatSheet({ conn, events, runState, online, opts, prefs, onPrefs
               <button type="button" class="tool" aria-label="Reference a tab" title="Reference a tab (@)" onClick={openPicker}>
                 <IconPlus size={18} />
               </button>
+              {repeatSeed && (
+                <button type="button" class="tool hit" aria-label="Repeat as routine…" title="Repeat as routine…" onClick={() => repeatAsRoutine(repeatSeed)}>
+                  <IconClock size={18} />
+                </button>
+              )}
               {isNew && !optsOpen && <RunOptionsSummary opts={opts} prefs={prefs} onClick={() => setOptsOpen(true)} />}
               <span class="spacer" />
               {running && (

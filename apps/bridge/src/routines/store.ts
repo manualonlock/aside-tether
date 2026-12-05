@@ -12,6 +12,10 @@ export interface Routine extends RoutineDraft {
   enabled: boolean;
   /** Session the last run worked in (resumed when `continueSession`). */
   lastSessionId?: string;
+  /** Scheduled runs that failed in a row (manual runs are not counted); 3 pause the routine. Cleared by an ok run or by switching it on. */
+  failStreak?: number;
+  /** Why the bridge switched the routine off ("Paused after 3 failed runs: ..."); switching it on clears it. */
+  pausedReason?: string;
   /** ISO: when the schedule was set or the routine switched on (the `every` grid starts here). */
   anchorAt: string;
   /** ISO: the run the scheduler waits for; null when off or nothing is left. Kept so a restart can tell a missed run. */

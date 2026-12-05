@@ -3,6 +3,7 @@ import {
   Codec,
   FrameFlags,
   encodeFrame,
+  type AgentSessionSummary,
   type Capabilities,
   type ClientEvent,
   type DialogInfo,
@@ -744,7 +745,7 @@ export class Hub {
     'agent.sessions': async (_s, p) => {
       validatePageNumber('limit', p.limit);
       validatePageNumber('offset', p.offset);
-      return this.agent.sessions({ profileId: p.profileId, limit: p.limit, offset: p.offset });
+      return this.withRoutines(await this.agent.sessions({ profileId: p.profileId, limit: p.limit, offset: p.offset }));
     },
     'agent.inspect': async (_s, p) => {
       validateSessionId(p.sessionId);
@@ -788,10 +789,11 @@ export class Hub {
     },
     'routines.save': async (_s, p) => {
       if (p?.routineId !== undefined) validateRoutineId(p.routineId);
+      if (p?.updatedAt !== undefined && typeof p.updatedAt !== 'string') throw new RequestError('bad_request', 'updatedAt must be a string');
       const draft = routineCall(() => validateDraft(p, new Date(), p.routineId !== undefined ? this.routines.get(p.routineId)?.schedule : undefined));
       // A profile that is gone now would fail every run: say so while the editor is open.
       if (draft.profileId) await this.validateProfile(draft.profileId);
-      const r = routineCall(() => this.routines.save(draft, p.routineId));
+      const r = routineCall(() => this.routines.save(draft, p.routineId, p.updatedAt));
       return { routine: this.routines.summary(r) };
     },
     'routines.delete': async (_s, p) => {
@@ -810,6 +812,21 @@ export class Hub {
       return { runId: routineCall(() => this.routines.runNow(p.routineId)) };
     },
   });
+
+  /** Tag the sessions that a routine (Tether's or Aside's) started, for the "Routine · name" chip on their cards. */
+  private withRoutines<T extends { items: AgentSessionSummary[] }>(page: T): T {
+    const own = this.routines.sessionRoutines();
+    const rest = page.items.filter((s) => !own.has(s.id)).map((s) => s.id);
+    const aside = rest.length ? this.asideRoutines.routinesOf(rest) : new Map<string, { id: string; name: string }>();
+    return {
+      ...page,
+      items: page.items.map((s) => {
+        const t = own.get(s.id);
+        const a = aside.get(s.id);
+        return t ? { ...s, routine: { ...t, source: 'tether' as const } } : a ? { ...s, routine: { ...a, source: 'aside' as const } } : s;
+      }),
+    };
+  }
 
   /**
    * A routine's run, the way `agent.run` starts one: same CLI path, same meta on the `started` event.

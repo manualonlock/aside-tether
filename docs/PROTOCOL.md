@@ -79,19 +79,19 @@ Every request has a string `id` and gets exactly one `{t:'result', id, ok:true, 
 | `agent.steer` / `agent.queue` | `{sessionId, prompt, tabRefs?}` | `{}` |
 | `agent.stop` | `{sessionId}` or `{runId}` | `{}`. `runId` stops a run of this bridge, also before its session id is known (the "Starting…" state): the bridge kills that run's CLI process and stops a session id that still arrives; the run ends with `done.stopped: true`. A run that already has a session id is stopped as with `sessionId`; an unknown or finished run is a no-op. A session Stop that lands before Aside starts the turn is re-issued while the run is still alive (up to 10 s). |
 | `agent.handback` | `{sessionId, note?}` | `{runId \| null}` (`null` when a running session was steered) |
-| `agent.sessions` | `{profileId?, limit?, offset?}` | `{items: AgentSessionSummary[], hasMore}`. Each item includes `profileId`, `model`, `anchorTargetId` and `source`. Newest first, 30 per page by default. |
+| `agent.sessions` | `{profileId?, limit?, offset?}` | `{items: AgentSessionSummary[], hasMore}`. Each item includes `profileId`, `model`, `anchorTargetId`, `source` and, for a session a routine started, `routine: {id, name, source: 'tether'|'aside'}` (the "Routine · name" chip). Newest first, 30 per page by default. |
 | `agent.history` | `{sessionId, before?, limit?}` | `{turns: HistoryTurn[], hasMore}`, newest last, 8 per page. Each turn has the user message, tab attachments, the agent's notes, the step count, the answer (Markdown) and `images` (paths for `/media`). Page backwards with `before` set to the first turn's `index`. |
 | `agent.options` | `{}` | `{profiles, browserProfileId, defaultProfileId, models, defaultModel, skills}` |
 | `browser.profile` | `{profileId}` | `{profileId}`. Restarts the REPL driver on that profile; the stream ends with `driver_lost` and restarts. |
 | `agent.inspect` | `{sessionId}` | `{session, answer}` |
 | `routines.list` | `{}` | `{tether: RoutineSummary[], aside: AsideRoutineSummary[]}` (M17) |
 | `routines.get` | `{routineId, source: 'tether'\|'aside'}` | `{routine, runs}`, runs newest first (≤ 50) |
-| `routines.save` | `RoutineDraft & {routineId?}` | `{routine}`. Name 1–80, prompt 1–10k, every ≥ 5 min, weekly ≥ 1 day, once in the future; a new routine starts switched on |
-| `routines.delete` | `{routineId}` | `{}` |
-| `routines.toggle` | `{routineId, enabled}` | `{routine}`; switching on a `once` whose time passed fails with `bad_request` |
+| `routines.save` | `RoutineDraft & {routineId?, updatedAt?}` | `{routine}`. Name 1–80, prompt 1–10k, every ≥ 5 min, weekly ≥ 1 day, once in the future; a new routine starts switched on. `updatedAt`: the routine's `updatedAt` as the editor loaded it; when the routine was saved since, the save fails with `conflict` and changes nothing |
+| `routines.delete` | `{routineId}` | `{}`. A live run of the routine is stopped first |
+| `routines.toggle` | `{routineId, enabled}` | `{routine}`; switching on a `once` whose time passed fails with `bad_request`. Switching on also clears `pausedReason` (set when three scheduled runs failed in a row) |
 | `routines.run` | `{routineId}` | `{runId}` (an `agent.event` run); `agent_failed` while the routine runs. Stop it with `agent.stop {runId}` |
 
-Error codes: `bad_request`, `unauthorized`, `not_found`, `unsupported`, `driver_unavailable`, `agent_failed`, `timeout`, `internal`.
+Error codes: `bad_request`, `unauthorized`, `not_found`, `unsupported`, `driver_unavailable`, `agent_failed`, `conflict`, `timeout`, `internal`.
 
 ## 4. Fire-and-forget (phone to bridge)
 

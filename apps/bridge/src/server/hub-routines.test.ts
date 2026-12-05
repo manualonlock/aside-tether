@@ -101,3 +101,36 @@ test('an Aside state.db without routine tables lists none', async (t) => {
   new DatabaseSync(join(asideHome, 'state.db')).close();
   assert.deepEqual((await hub.handlers['routines.list'](client, {})).aside, []);
 });
+
+test('routines.save refuses a stale updatedAt with conflict; deleting a running routine stops its run', async (t) => {
+  const { hub } = testHub(t);
+  t.mock.method(hub.agent, 'run', () => 'run-9');
+  const stop = t.mock.method(hub.agent, 'stopRun', async () => {});
+  const { routine } = await hub.handlers['routines.save'](client, draft as never);
+  await hub.handlers['routines.save'](client, { ...draft, name: 'A', routineId: routine.id, updatedAt: routine.updatedAt } as never);
+  await assert.rejects(hub.handlers['routines.save'](client, { ...draft, name: 'B', routineId: routine.id, updatedAt: routine.updatedAt } as never), { code: 'conflict' });
+  await assert.rejects(hub.handlers['routines.save'](client, { ...draft, routineId: routine.id, updatedAt: 5 } as never), { code: 'bad_request' });
+  await hub.handlers['routines.run'](client, { routineId: routine.id });
+  await hub.handlers['routines.delete'](client, { routineId: routine.id });
+  assert.deepEqual(stop.mock.calls.map((c) => c.arguments[0]), ['run-9']);
+});
+
+test('agent.sessions tags sessions that a Tether or an Aside routine started', async (t) => {
+  const { hub, asideHome } = testHub(t);
+  const db = new DatabaseSync(join(asideHome, 'state.db'));
+  db.exec(`
+    CREATE TABLE routines_v1 (id TEXT, name TEXT, prompt TEXT, state TEXT, schedule_kind TEXT, rrule TEXT, run_at INTEGER, model TEXT, browser_binding TEXT, next_run_at INTEGER, created_by_session_id TEXT, created_at INTEGER);
+    CREATE TABLE sessions (id TEXT, title TEXT, status TEXT, routine_id TEXT, created_at INTEGER, updated_at INTEGER);
+    INSERT INTO routines_v1 VALUES ('as1', 'Aside digest', 'Do it', 'active', 'once', NULL, 1796600000, NULL, NULL, 1796600000, NULL, 1793700000);
+    INSERT INTO sessions VALUES ('asideRunSes1', 'x', 'idle', 'as1', 1, 2);
+  `);
+  db.close();
+  t.mock.method(hub.agent, 'run', () => 'run-1');
+  const { routine } = await hub.handlers['routines.save'](client, { ...draft, name: 'Morning check' } as never);
+  const runId = (await hub.handlers['routines.run'](client, { routineId: routine.id })).runId;
+  hub.routines.onAgentEvent({ runId, seq: 1, ts: 0, kind: 'session', sessionId: 'tetherRunSes1' });
+  const item = (id: string) => ({ id, title: id, status: 'idle' as const, createdAt: '', updatedAt: '' });
+  t.mock.method(hub.agent, 'sessions', async () => ({ items: [item('tetherRunSes1'), item('asideRunSes1'), item('plainSession1')], hasMore: false }));
+  const { items } = await hub.handlers['agent.sessions'](client, {});
+  assert.deepEqual(items.map((s) => s.routine), [{ id: routine.id, name: 'Morning check', source: 'tether' }, { id: 'as1', name: 'Aside digest', source: 'aside' }, undefined]);
+});

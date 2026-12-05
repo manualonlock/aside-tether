@@ -16,9 +16,12 @@ import {
   runSession,
   runStart,
   scheduleLine,
+  seedPrefs,
+  unpinDefault,
   visibleAside,
   type RoutineForm,
   type RoutineNav,
+  type RoutineSeed,
   type ScheduleKind,
 } from '../state/routines.ts';
 import { RunOptions } from './RunOptions.tsx';
@@ -47,7 +50,8 @@ interface Props {
 /** Sessions sheet → Routines: the list, a routine with its runs, and the editor (M17). */
 export function RoutinesView(p: Props) {
   if (p.nav.kind === 'detail') return <RoutineDetail key={`${p.nav.source}:${p.nav.id}`} {...p} id={p.nav.id} source={p.nav.source} />;
-  if (p.nav.kind === 'edit') return <RoutineEditor key={p.nav.routine?.id ?? 'new'} {...p} routine={p.nav.routine} copyOf={p.nav.copyOf} />;
+  // The key carries the saved version: a form reloaded after a stale save starts from the fresh routine.
+  if (p.nav.kind === 'edit') return <RoutineEditor key={p.nav.routine ? `${p.nav.routine.id}:${p.nav.routine.updatedAt}` : 'new'} {...p} routine={p.nav.routine} copyOf={p.nav.copyOf} seed={p.nav.seed} />;
   return <RoutineList {...p} />;
 }
 
@@ -110,7 +114,7 @@ function useRoutinesFetch<T>(conn: BridgeConnection, load: () => Promise<T>, onE
 function Dot({ run }: { run: Pick<RoutineRun, 'status'> }) {
   const d = runDot(run);
   if (d === 'live') return <span class="live" aria-label="running" />;
-  return <span class={`dot ${d === 'ok' ? 'ok' : d === 'bad' ? 'bad' : 'quiet'}`} aria-label={run.status} />;
+  return <span class={`dot ${d}`} aria-label={run.status} />;
 }
 
 function StopPill({ label, pending, onClick }: { label: string; pending: boolean; onClick: () => void }) {
@@ -186,6 +190,7 @@ function RoutineList({ conn, nav: _nav, onNav, stopping, onStop, onError }: Prop
               </span>
             )}
           </span>
+          {r.source === 'tether' && r.pausedReason && !enabled && <span class="routine-paused">{r.pausedReason}</span>}
         </button>
         {showStop && <StopPill label={r.name} pending={stopping(key!)} onClick={() => onStop({ sessionId: (r as RoutineSummary).runningSessionId, runId: (r as RoutineSummary).runningRunId })} />}
         {r.source === 'tether' ? <Switch on={enabled} label={`Run ${r.name} on schedule`} busy={toggling.has(r.id)} onToggle={() => toggle(r)} /> : <span class="chip tiny routine-src">Aside</span>}
@@ -277,7 +282,7 @@ function RoutineDetail({ conn, opts, id, source, onNav, stopping, onStop, onOpen
             </button>
             <span class="spacer" />
             <button class={`pill small ${armed ? 'danger' : 'ghost danger-text'}`} disabled={busy === 'delete'} aria-live="polite" onClick={tapDelete}>
-              {armed ? 'Tap again to delete' : 'Delete routine'}
+              {armed ? (live ? 'Tap again to stop and delete' : 'Tap again to delete') : 'Delete routine'}
             </button>
           </>
         ) : (
@@ -300,6 +305,12 @@ function RoutineDetail({ conn, opts, id, source, onNav, stopping, onStop, onOpen
       <button class={`prompt-block ${expanded ? 'open' : ''}`} aria-expanded={expanded} onClick={() => setExpanded((v) => !v)}>
         {r.prompt || '—'}
       </button>
+
+      {tether?.pausedReason && !tether.enabled && (
+        <p class="routine-paused detail" role="status">
+          {tether.pausedReason}
+        </p>
+      )}
 
       <div class="chips routine-chips">
         {r.profileId && <span class="chip tiny">{profileLabel(opts, r.profileId)}</span>}
@@ -368,15 +379,24 @@ const WEEK = [
   { d: 0, l: 'S', n: 'Sunday' },
 ];
 
-function RoutineEditor({ conn, opts, prefs: sessionPrefs, routine, copyOf, onNav, onError }: Props & { routine?: RoutineSummary; copyOf?: AsideRoutineSummary }) {
+function RoutineEditor({ conn, opts, prefs: sessionPrefs, routine, copyOf, seed, onNav, onError }: Props & { routine?: RoutineSummary; copyOf?: AsideRoutineSummary; seed?: RoutineSeed }) {
   const now = useNow(15_000);
   const [form, setForm] = useState<RoutineForm>(() =>
-    routine ? formFromRoutine(routine, Date.now()) : { ...blankForm(Date.now()), ...(copyOf ? { name: copyOf.name.slice(0, 80), prompt: copyOf.prompt } : {}) },
+    routine
+      ? formFromRoutine(routine, Date.now())
+      : { ...blankForm(Date.now()), ...(copyOf ? { name: copyOf.name.slice(0, 80), prompt: copyOf.prompt } : seed ? { name: seed.name, prompt: seed.prompt } : {}) },
   );
-  const [prefs, setPrefs] = useState<RunPrefs>(() => (routine ? routinePrefs(routine, sessionPrefs) : { ...sessionPrefs, ...(copyOf?.profileId ? { profileId: copyOf.profileId } : {}), skills: [] }));
+  const [prefs, setPrefs] = useState<RunPrefs>(() =>
+    routine
+      ? routinePrefs(routine, sessionPrefs)
+      : seed
+        ? seedPrefs(seed.meta, sessionPrefs, opts?.defaultModel)
+        : unpinDefault({ ...sessionPrefs, ...(copyOf?.profileId ? { profileId: copyOf.profileId } : {}), skills: [] }, opts?.defaultModel),
+  );
   const [tried, setTried] = useState(false);
   const [saving, setSaving] = useState(false);
   const [saveError, setSaveError] = useState<string | null>(null);
+  const formEl = useRef<HTMLFormElement>(null);
   const promptRef = useRef<HTMLTextAreaElement>(null);
   const set = (patch: Partial<RoutineForm>) => setForm((f) => ({ ...f, ...patch }));
   const errors = formErrors(form, now, routine?.schedule);
@@ -398,11 +418,25 @@ function RoutineEditor({ conn, opts, prefs: sessionPrefs, routine, copyOf, onNav
     const fastOk = !!findModel(opts?.models ?? [], prefs.model)?.fastMode;
     setSaving(true);
     try {
-      const { routine: saved } = await conn.request('routines.save', { ...formDraft(form, prefs, fastOk), ...(routine ? { routineId: routine.id } : {}) });
+      const { routine: saved } = await conn.request('routines.save', { ...formDraft(form, prefs, fastOk), ...(routine ? { routineId: routine.id, updatedAt: routine.updatedAt } : {}) });
       onNav({ kind: 'detail', id: saved.id, source: 'tether', name: saved.name });
     } catch (err) {
+      if (routine && (err as { code?: string }).code === 'conflict') {
+        // Changed on another device since this form was loaded: show the current routine instead of overwriting it.
+        try {
+          const fresh = await conn.request('routines.get', { routineId: routine.id, source: 'tether' });
+          if (fresh.routine.source === 'tether') {
+            onError('This routine was changed on another device. Its current version is shown; make your edit again.');
+            onNav({ kind: 'edit', routine: fresh.routine });
+            return;
+          }
+        } catch {
+          /* gone, or the bridge is away: the plain error below */
+        }
+      }
+      // One place for the message, under the buttons: a toast on top would cover them.
       setSaveError((err as Error).message);
-      onError((err as Error).message);
+      formEl.current?.querySelector('[role="alert"]')?.scrollIntoView({ block: 'nearest' });
     } finally {
       setSaving(false);
     }
@@ -412,7 +446,7 @@ function RoutineEditor({ conn, opts, prefs: sessionPrefs, routine, copyOf, onNav
   const scheduleBad = !!errors.schedule;
 
   return (
-    <form class="sessions routines routine-editor" onSubmit={save} noValidate>
+    <form ref={formEl} class="sessions routines routine-editor" onSubmit={save} noValidate>
       <label class="opt-label" for="routine-name">
         Name
       </label>
@@ -493,6 +527,7 @@ function RoutineEditor({ conn, opts, prefs: sessionPrefs, routine, copyOf, onNav
         <span>Continue one session</span>
         <span class={`switch ${form.continueSession ? 'on' : ''}`} aria-hidden="true" />
       </button>
+      {form.continueSession && <p class="next-line">Every run resumes the same session, so a profile or model changed later applies only from the next new session.</p>}
 
       {saveError && (
         <p class="field-error" role="alert">

@@ -55,6 +55,26 @@ export class AsideRoutines {
     return rows(db, 'SELECT * FROM sessions WHERE routine_id = ? ORDER BY created_at DESC LIMIT ?', id, RUN_LIMIT).map(mapRun);
   }
 
+  /** Which of these sessions were started by an Aside routine (`routine_id`): session id → the routine's id and name. */
+  routinesOf(sessionIds: string[]): Map<string, { id: string; name: string }> {
+    const out = new Map<string, { id: string; name: string }>();
+    const db = this.open();
+    if (!db || !sessionIds.length) return out;
+    const marks = sessionIds.map(() => '?').join(',');
+    const hits = rows(db, `SELECT id, routine_id FROM sessions WHERE routine_id IS NOT NULL AND id IN (${marks})`, ...sessionIds);
+    if (!hits.length) return out;
+    const names = new Map<string, string>();
+    for (const table of ['routines_v1', 'routines']) for (const row of rows(db, `SELECT * FROM ${table}`)) {
+      const r = mapRoutine(row);
+      if (r && !names.has(r.id)) names.set(r.id, r.name);
+    }
+    for (const h of hits) {
+      const rid = String(h.routine_id);
+      out.set(String(h.id), { id: rid, name: names.get(rid) ?? 'Routine' });
+    }
+    return out;
+  }
+
   close(): void {
     this.closed = true;
     this.db?.close();

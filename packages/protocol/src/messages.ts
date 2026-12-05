@@ -283,6 +283,8 @@ export interface AgentSessionSummary {
   anchorTargetId?: string;
   /** Where the session was started: sidepanel, cli, tasks-page, ... */
   source?: string;
+  /** The routine that started it (Tether's own, or Aside's): the session card shows "Routine · name". */
+  routine?: { id: string; name: string; source: 'tether' | 'aside' };
 }
 
 export interface ProfileInfo {
@@ -437,7 +439,10 @@ export interface RoutineSummary extends RoutineDraft {
   /** Live run (the routine card shows Stop). */
   runningRunId: string | null;
   runningSessionId: string | null;
+  /** "Paused after 3 failed runs: <reason>": the bridge switched it off after repeated failures; switching it on clears this. */
+  pausedReason?: string;
   createdAt: string;
+  /** Changes with every save: `routines.save` sends it back, and a stale one is refused (`conflict`). */
   updatedAt: string;
 }
 
@@ -627,8 +632,12 @@ export interface RequestMap {
   'routines.list': [{}, { tether: RoutineSummary[]; aside: AsideRoutineSummary[] }];
   /** One routine and its runs, newest first (at most 50). (`routineId`, not `id`: `id` is the request's own.) */
   'routines.get': [{ routineId: string; source: 'tether' | 'aside' }, { routine: AnyRoutine; runs: RoutineRun[] }];
-  /** Create (no `routineId`) or replace a Tether routine. A new routine starts switched on. */
-  'routines.save': [RoutineDraft & { routineId?: string }, { routine: RoutineSummary }];
+  /**
+   * Create (no `routineId`) or replace a Tether routine. A new routine starts switched on. `updatedAt`:
+   * the routine's `updatedAt` as the editor loaded it; when the routine has changed since, the save is
+   * refused with `conflict` instead of overwriting the other device's edit.
+   */
+  'routines.save': [RoutineDraft & { routineId?: string; updatedAt?: string }, { routine: RoutineSummary }];
   'routines.delete': [{ routineId: string }, {}];
   'routines.toggle': [{ routineId: string; enabled: boolean }, { routine: RoutineSummary }];
   /** Run a Tether routine now (outside its schedule). Fails with `agent_failed` while it runs. */
@@ -699,6 +708,7 @@ export type ErrorCode =
   | 'unsupported'
   | 'driver_unavailable'
   | 'agent_failed'
+  | 'conflict'
   | 'timeout'
   | 'internal';
 

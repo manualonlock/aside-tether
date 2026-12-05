@@ -10,12 +10,14 @@ export const REARM_MS = 60_000;
 export const RUN_MAX_MS = 2 * 60 * 60_000;
 /** A run found due this much later than planned (a Mac that slept) is `missed`, not run late: at least this, or half the interval. */
 export const LATE_MIN_MS = 5 * 60_000;
+/** This many scheduled runs failing in a row switch the routine off, with the last reason on it. */
+export const FAIL_LIMIT = 3;
 export const NAME_MAX = 80;
 export const PROMPT_MAX = 10_000;
 
 export class RoutineError extends Error {
-  readonly code: 'bad_request' | 'not_found' | 'agent_failed';
-  constructor(code: 'bad_request' | 'not_found' | 'agent_failed', message: string) {
+  readonly code: 'bad_request' | 'not_found' | 'agent_failed' | 'conflict';
+  constructor(code: 'bad_request' | 'not_found' | 'agent_failed' | 'conflict', message: string) {
     super(message);
     this.code = code;
   }
@@ -76,6 +78,17 @@ function normalizeSchedule(s: RoutineSchedule): RoutineSchedule {
   return s.kind === 'once' ? { kind: 'once', at: s.at } : s.kind === 'every' ? { kind: 'every', minutes: s.minutes } : s.kind === 'daily' ? { kind: 'daily', time: s.time } : { kind: 'weekly', days: [...s.days].sort((a, b) => a - b), time: s.time };
 }
 
+/**
+ * The CLI's reason in a stderr line, or undefined: Aside prints failures as `• Error <message>` (or
+ * `Error: <message>`) among its tool-call lines. A plain line that merely starts with the word does not count.
+ */
+export function errorReason(line: string | undefined): string | undefined {
+  // eslint-disable-next-line no-control-regex
+  const t = line?.replace(/\u001b\[[0-9;]*m/g, '').trim();
+  const m = t && /^(?:[•·*>–—-]\s*error\b\s*[:\-]?|error\s*:)\s*(\S.*)$/i.exec(t);
+  return m ? excerpt(m[1]) : undefined;
+}
+
 /** First 200 characters of an answer, whitespace collapsed. */
 export function excerpt(text: string | undefined): string | undefined {
   const t = text?.replace(/\s+/g, ' ').trim();
@@ -96,7 +109,7 @@ export class RoutineScheduler extends EventEmitter<{ changed: [] }> {
   private timer: unknown = null;
   private running = false;
   /** Live bridge runs → the routine and run row they belong to. */
-  private live = new Map<string, { routineId: string; rowId: string; resumed: boolean }>();
+  private live = new Map<string, { routineId: string; rowId: string; resumed: boolean; manual: boolean; reason?: string }>();
 
   constructor(store: RoutineStore, deps: SchedulerDeps) {
     super();
@@ -171,6 +184,7 @@ export class RoutineScheduler extends EventEmitter<{ changed: [] }> {
       ...(r.effort ? { effort: r.effort } : {}),
       ...(r.speed ? { speed: r.speed } : {}),
       ...(r.continueSession ? { continueSession: true } : {}),
+      ...(r.pausedReason ? { pausedReason: r.pausedReason } : {}),
       enabled: r.enabled,
       scheduleText: describe(r.schedule),
       nextRunAt: r.enabled ? r.nextRunAt : null,
@@ -182,24 +196,40 @@ export class RoutineScheduler extends EventEmitter<{ changed: [] }> {
     };
   }
 
+  /** Session id → routine, for the Sessions list's "Routine · name" chip (every session a run or a resume ever used). */
+  sessionRoutines(): Map<string, { id: string; name: string }> {
+    const out = new Map<string, { id: string; name: string }>();
+    for (const r of this.store.list()) {
+      const ref = { id: r.id, name: r.name };
+      if (r.lastSessionId) out.set(r.lastSessionId, ref);
+      for (const run of r.runs) if (run.sessionId) out.set(run.sessionId, ref);
+    }
+    return out;
+  }
+
   /** Runs newest first. */
   runs(id: string): RoutineRun[] {
     return [...(this.store.get(id)?.runs ?? [])].reverse();
   }
 
   /** Create (no id) or replace. A new routine starts switched on; a new schedule restarts the `every` grid. */
-  save(draft: RoutineDraft, id?: string): Routine {
+  save(draft: RoutineDraft, id?: string, expectedUpdatedAt?: string): Routine {
     const now = this.deps.now();
-    const iso = new Date(now).toISOString();
     const old = id ? this.store.get(id) : undefined;
     if (id && !old) throw new RoutineError('not_found', 'no such routine');
+    if (old && expectedUpdatedAt !== undefined && expectedUpdatedAt !== old.updatedAt) throw new RoutineError('conflict', 'This routine was changed on another device. Review it and save again.');
+    // Strictly after the version being replaced, so two saves in one millisecond are still told apart.
+    const iso = new Date(old && Date.parse(old.updatedAt) >= now ? Date.parse(old.updatedAt) + 1 : now).toISOString();
     const scheduleChanged = !old || JSON.stringify(old.schedule) !== JSON.stringify(draft.schedule);
     // A `once` that already ran (off) and gets a new time is meant to run again.
     const enabled = old ? old.enabled || (scheduleChanged && draft.schedule.kind === 'once') : true;
+    const reenabled = !!old && !old.enabled && enabled;
     const r: Routine = {
       ...draft,
       id: old?.id ?? randomUUID(),
       enabled,
+      ...(old?.failStreak && !reenabled ? { failStreak: old.failStreak } : {}),
+      ...(old?.pausedReason && !reenabled ? { pausedReason: old.pausedReason } : {}),
       ...(old?.lastSessionId ? { lastSessionId: old.lastSessionId } : {}),
       anchorAt: scheduleChanged || !old ? iso : old.anchorAt,
       nextRunAt: null,
@@ -214,8 +244,20 @@ export class RoutineScheduler extends EventEmitter<{ changed: [] }> {
     return r;
   }
 
+  /** Delete the routine and stop its live run: a session must not keep going with no routine left to stop it from. */
   delete(id: string): void {
-    if (!this.store.delete(id)) throw new RoutineError('not_found', 'no such routine');
+    const r = this.store.get(id);
+    if (!r) throw new RoutineError('not_found', 'no such routine');
+    for (const row of r.runs) {
+      if (row.status !== 'running' || !row.runId || !this.live.has(row.runId)) continue;
+      this.live.delete(row.runId); // its `done` finds no routine and is dropped
+      try {
+        this.deps.stop?.(row.runId);
+      } catch (e) {
+        this.deps.log(`routine "${r.name}": could not stop the run: ${(e as Error).message}`);
+      }
+    }
+    this.store.delete(id);
     this.commit();
   }
 
@@ -230,9 +272,10 @@ export class RoutineScheduler extends EventEmitter<{ changed: [] }> {
       if (!next) throw new RoutineError('bad_request', 'This time has passed. Edit the routine to pick a new one.');
       r.anchorAt = anchorAt;
       r.nextRunAt = next;
+      delete r.pausedReason;
+      delete r.failStreak;
     } else r.nextRunAt = null;
     r.enabled = enabled;
-    r.updatedAt = new Date(now).toISOString();
     this.commit();
     return r;
   }
@@ -242,7 +285,7 @@ export class RoutineScheduler extends EventEmitter<{ changed: [] }> {
     const r = this.store.get(id);
     if (!r) throw new RoutineError('not_found', 'no such routine');
     if (this.liveRow(r)) throw new RoutineError('agent_failed', 'This routine is already running.');
-    const run = this.launch(r, this.deps.now());
+    const run = this.launch(r, this.deps.now(), true);
     this.commit();
     if (run.status === 'failed' || run.status === 'skipped') throw new RoutineError('agent_failed', run.summary ?? 'could not start the run');
     return run.runId!;
@@ -271,11 +314,18 @@ export class RoutineScheduler extends EventEmitter<{ changed: [] }> {
       case 'error':
         if (!row.summary) row.summary = excerpt(ev.text);
         return;
+      case 'log': {
+        // The CLI's own reason for a failure is on stderr, among the tool-call lines: keep the last one.
+        const reason = errorReason(ev.text);
+        if (reason) ref.reason = reason;
+        return;
+      }
       case 'done':
         this.live.delete(ev.runId);
         row.status = ev.stopped ? 'stopped' : ev.exitCode === 0 ? 'ok' : 'failed';
         row.endedAt = new Date(this.deps.now()).toISOString();
-        if (row.status === 'failed' && !row.summary) row.summary = `The run ended with exit code ${ev.exitCode ?? '?'}.`;
+        if (row.status === 'failed') row.summary = ref.reason ?? row.summary ?? `The run ended with exit code ${ev.exitCode ?? '?'}.`;
+        this.outcome(r, row.status, ref.manual, row.summary);
         if (ev.sessionId && !row.sessionId) row.sessionId = ev.sessionId;
         // The session could not be resumed (gone, archived): next time starts a new one instead of failing forever.
         if (row.status === 'failed' && ref.resumed) delete r.lastSessionId;
@@ -289,19 +339,42 @@ export class RoutineScheduler extends EventEmitter<{ changed: [] }> {
     return r.runs.find((x) => x.status === 'running' && x.runId && this.live.has(x.runId));
   }
 
-  private launch(r: Routine, now: number): RoutineRun {
+  /**
+   * What a finished run means for the routine's failure streak. Scheduled failures count and the
+   * third in a row switches the routine off with the reason; an ok run (also a manual one) or a Stop
+   * of a scheduled run starts the count again; a manual failure is the user's own try and not counted.
+   */
+  private outcome(r: Routine, status: RoutineRun['status'], manual: boolean, reason: string | undefined): void {
+    if (status === 'failed') {
+      if (manual) return;
+      r.failStreak = (r.failStreak ?? 0) + 1;
+      if (r.failStreak >= FAIL_LIMIT && r.enabled) {
+        r.enabled = false;
+        r.nextRunAt = null;
+        r.pausedReason = `Paused after ${FAIL_LIMIT} failed runs: ${reason ?? 'the run failed'}`;
+        this.deps.log(`routine "${r.name}": ${r.pausedReason}`);
+      }
+    } else if (status === 'ok' || !manual) delete r.failStreak;
+  }
+
+  private launch(r: Routine, now: number, manual = false): RoutineRun {
     const row: RoutineRun = { id: randomUUID(), startedAt: new Date(now).toISOString(), status: 'running' };
     const resume = r.continueSession ? r.lastSessionId : undefined;
     try {
       row.runId = this.deps.start(r);
-      this.live.set(row.runId, { routineId: r.id, rowId: row.id, resumed: !!resume });
+      this.live.set(row.runId, { routineId: r.id, rowId: row.id, resumed: !!resume, manual });
       // A resumed run emits no `session` event: the row is tappable from the start.
       if (resume) row.sessionId = resume;
     } catch (e) {
-      if (e instanceof RoutineSkipped) return this.skip(r, now, e.message);
+      if (e instanceof RoutineSkipped) {
+        // A tap on Run now is answered with a message; only the schedule leaves a Skipped row.
+        if (manual) throw new RoutineError('agent_failed', `"${r.name}" can't run now: ${e.message}.`);
+        return this.skip(r, now, e.message);
+      }
       row.status = 'failed';
       row.endedAt = row.startedAt;
       row.summary = excerpt((e as Error).message) ?? 'could not start the run';
+      this.outcome(r, 'failed', manual, row.summary);
       this.deps.log(`routine "${r.name}": run did not start: ${(e as Error).message}`);
     }
     this.store.addRun(r, row);
@@ -330,6 +403,7 @@ export class RoutineScheduler extends EventEmitter<{ changed: [] }> {
       for (const row of r.runs) {
         if (row.status !== 'running' || !row.runId || !this.live.has(row.runId) || now - Date.parse(row.startedAt) < this.deps.runMaxMs) continue;
         const runId = row.runId;
+        const manual = this.live.get(runId)?.manual ?? false;
         this.live.delete(runId); // its `done` (stopped) must not overwrite the reason
         try {
           this.deps.stop?.(runId);
@@ -339,6 +413,7 @@ export class RoutineScheduler extends EventEmitter<{ changed: [] }> {
         row.status = 'failed';
         row.endedAt = new Date(now).toISOString();
         row.summary = `Timed out after ${Math.round(this.deps.runMaxMs / 60_000)} min and was stopped.`;
+        this.outcome(r, 'failed', manual, row.summary);
         delete row.runId;
         changed = true;
       }
@@ -372,6 +447,10 @@ export class RoutineScheduler extends EventEmitter<{ changed: [] }> {
 
   /** After a fire (or a miss): the next run, or off for a `once`. */
   private advance(r: Routine, now: number): void {
+    if (!r.enabled) {
+      r.nextRunAt = null; // switched off by this very run (three failures in a row)
+      return;
+    }
     r.nextRunAt = r.schedule.kind === 'once' ? null : this.next(r, now);
     if (!r.nextRunAt) r.enabled = false;
   }

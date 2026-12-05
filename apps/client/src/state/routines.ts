@@ -8,8 +8,10 @@ import {
   type AgentSessionSummary,
   type AnyRoutine,
   type AsideRoutineSummary,
+  type AgentOptions,
   type RoutineDraft,
   type RoutineRun,
+  type RunMeta,
   type RoutineSchedule,
   type RoutineSummary,
 } from '@aside-tether/protocol';
@@ -39,7 +41,26 @@ export function saveSessionsMode(mode: SessionsMode): void {
 export type RoutineNav =
   | { kind: 'list' }
   | { kind: 'detail'; id: string; source: 'tether' | 'aside'; name: string }
-  | { kind: 'edit'; routine?: RoutineSummary; copyOf?: AsideRoutineSummary };
+  | { kind: 'edit'; routine?: RoutineSummary; copyOf?: AsideRoutineSummary; seed?: RoutineSeed };
+
+/** What "Repeat as routine…" in a chat hands the editor: the session's prompt and run options. */
+export interface RoutineSeed {
+  name: string;
+  prompt: string;
+  meta?: RunMeta;
+}
+
+/**
+ * The editor's start for a chat: the first user prompt when the whole conversation is loaded (the
+ * task as it was given), else the last one loaded (the first is not known). Null when nobody wrote one.
+ */
+export function routineSeed(prompts: (string | null | undefined)[], complete: boolean, meta: RunMeta | undefined): RoutineSeed | null {
+  const asked = prompts.map((p) => p?.trim()).filter((p): p is string => !!p);
+  const prompt = complete ? asked[0] : asked[asked.length - 1];
+  if (!prompt) return null;
+  const line = prompt.split('\n')[0]!.trim();
+  return { name: (line.length > 60 ? `${line.slice(0, 59).trimEnd()}…` : line).slice(0, 80), prompt: prompt.slice(0, 10_000), ...(meta ? { meta } : {}) };
+}
 
 const DAYS = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
 const MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
@@ -78,8 +99,8 @@ export function duration(run: Pick<RoutineRun, 'startedAt' | 'endedAt'> & { stat
   return `${Math.floor(s / 3600)}h ${Math.floor((s % 3600) / 60)}m`;
 }
 
-/** Status dot of a run: green ok, red failed, pulsing live; skipped/missed/stopped are quiet. */
-export type RunDot = 'live' | 'ok' | 'bad' | 'quiet';
+/** Status dot of a run: green ok, red failed, pulsing live; stopped, skipped and missed are quiet, each its own shape. */
+export type RunDot = 'live' | 'ok' | 'bad' | 'stopped' | 'skipped' | 'missed';
 export function runDot(run: Pick<RoutineRun, 'status'>): RunDot {
   switch (run.status) {
     case 'running':
@@ -88,8 +109,12 @@ export function runDot(run: Pick<RoutineRun, 'status'>): RunDot {
       return 'ok';
     case 'failed':
       return 'bad';
+    case 'stopped':
+      return 'stopped';
+    case 'skipped':
+      return 'skipped';
     default:
-      return 'quiet';
+      return 'missed';
   }
 }
 
@@ -103,7 +128,7 @@ export function runNote(run: RoutineRun): string {
   }
   if (run.status === 'missed') return 'Missed while the bridge was off';
   if (run.status === 'running') return run.summary ?? 'Running…';
-  if (run.status === 'stopped' && !run.summary) return 'Stopped';
+  if (run.status === 'stopped') return run.summary ? `Stopped — ${run.summary}` : 'Stopped';
   return run.summary ?? (run.status === 'failed' ? 'Failed' : '');
 }
 
@@ -253,13 +278,27 @@ export function formDraft(f: RoutineForm, prefs: RunPrefs, fastOk: boolean): Rou
   };
 }
 
-/** Run options of a routine for RunOptions (skills are not part of a routine). */
+/**
+ * Run options of a routine for RunOptions (skills are not part of a routine). A model that is not
+ * pinned stays "Default": it follows Aside's default model at every run, and saving does not pin it.
+ */
 export function routinePrefs(r: Pick<RoutineSummary, 'profileId' | 'model' | 'effort' | 'speed'>, fallback: RunPrefs): RunPrefs {
   return {
     profileId: r.profileId ?? fallback.profileId,
-    model: r.model ?? fallback.model,
-    effort: r.effort ?? fallback.effort,
+    model: r.model ?? null,
+    effort: r.effort ?? null,
     fast: r.speed === 'fast',
     skills: [],
   };
+}
+
+/** Options for a routine that starts from a session's or the new-session choices: the default model stays the default (unpinned). */
+export function unpinDefault(p: RunPrefs, defaultModel: AgentOptions['defaultModel'] | undefined): RunPrefs {
+  if (!defaultModel || p.model !== `${defaultModel.provider}/${defaultModel.modelId}`) return p;
+  return { ...p, model: null, effort: p.effort === (defaultModel.thinkingLevel ?? null) ? null : p.effort, fast: false };
+}
+
+/** Options a chat's session was run with, for the editor (an unknown profile falls back to the new-session one). */
+export function seedPrefs(meta: RunMeta | undefined, fallback: RunPrefs, defaultModel: AgentOptions['defaultModel'] | undefined): RunPrefs {
+  return unpinDefault({ profileId: meta?.profileId ?? fallback.profileId, model: meta?.model ?? null, effort: meta?.effort ?? null, fast: meta?.speed === 'fast', skills: [] }, defaultModel);
 }
