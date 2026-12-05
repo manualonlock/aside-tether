@@ -567,7 +567,8 @@ __tether.domTake = async (pg, arg, ms) => {
   let timer;
   try {
     const bound = new Promise((resolve) => { timer = setTimeout(() => resolve('{"k":"err","why":"timeout"}'), ms); });
-    const take = pg.evaluate(__tether.domHelper, arg).then(
+    // Aside throws some refusals at once (not as a rejected promise): never out of this call.
+    const take = Promise.resolve().then(() => pg.evaluate(__tether.domHelper, arg)).then(
       (r) => typeof r === 'string' ? r : '{"k":"err","why":"no result"}',
       (e) => JSON.stringify({ k: 'err', why: String(e?.message ?? e).slice(0, 200) }));
     return await Promise.race([take, bound]);
@@ -581,7 +582,7 @@ __tether.domBounded = async (pg, fn, arg, ms, late) => {
   let timer;
   try {
     const bound = new Promise((resolve) => { timer = setTimeout(() => resolve(late), ms); });
-    return await Promise.race([pg.evaluate(fn, arg).catch(() => late), bound]);
+    return await Promise.race([Promise.resolve().then(() => pg.evaluate(fn, arg)).catch(() => late), bound]);
   } finally { clearTimeout(timer); }
 };
 // Leave HTML mode: every mirrored page but the one to keep gets the helper's state, observer and scrollbar
@@ -631,7 +632,7 @@ __tether.domTakeFrames = async (pg, acks, snap, ms) => {
     let timer;
     try {
       const bound = new Promise((resolve) => { timer = setTimeout(() => resolve('{"k":"err","why":"timeout"}'), ms); });
-      const take = f.evaluate(__tether.domHelper, { ack, snap: ack < 0, child: true }).then(
+      const take = Promise.resolve().then(() => f.evaluate(__tether.domHelper, { ack, snap: ack < 0, child: true })).then(
         (r) => typeof r === 'string' ? r : '{"k":"err","why":"no result"}',
         (e) => JSON.stringify({ k: 'err', why: String(e?.message ?? e).slice(0, 200) }));
       return { f: f.frameId, r: await Promise.race([take, bound]) };
@@ -1673,6 +1674,12 @@ export class ReplDriver extends EventEmitter<DriverEvents> implements BrowserDri
         if (domArg) {
           this.domAck = -1;
           this.domFrames.invalidate();
+          // Aside refused something else in this call for the same reason: the take could not have run either.
+          if (VAULT_BLOCK.test(String(err)) && this.stream === s) {
+            this.onDomTake(`${DOM_MARK}${JSON.stringify({ k: 'err', why: String((err as Error)?.message ?? err).slice(0, 200) })}`, false, { width: vp.width, height: vp.height }, started);
+            await sleep(250);
+            continue;
+          }
         }
         if (/closed|detached|not found|null/i.test(String(err))) {
           const id = s.tabId;

@@ -1127,7 +1127,7 @@ export class Hub {
     d.on('frame', (f) => this.onFrame(f));
     d.on('dom', (dom) => this.onDom(dom));
     d.on('domFail', (reason, detail) => {
-      this.log(`html: takes keep failing (${reason}): ${detail.slice(0, 200)}`);
+      this.log(reason === "blocked" ? `html: Aside refuses to run anything in this tab: ${detail.slice(0, 200)}` : `html: takes keep failing (${reason}): ${detail.slice(0, 200)}`);
       this.domUnavailable(reason);
     });
     d.on('tabs', (tabs) => {
