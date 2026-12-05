@@ -197,6 +197,11 @@ export interface BrowserDriver extends EventEmitter<DriverEvents> {
   /** HTML mode: fetch a page resource with the browser profile's cookies (low priority). */
   fetchResource?(url: string): Promise<BrowserResource | null>;
   /**
+   * HTML mode: read a URL inside the streamed page itself (its service worker, its script's tokens,
+   * its `blob:` URLs), for what neither Node nor the REPL's cookies can get (low priority).
+   */
+  fetchInPage?(url: string): Promise<BrowserResource | null>;
+  /**
    * HTML mode: click a mirrored node. One input job checks, right before the click, that the tab and
    * document are still the ones tapped, that the node is on the page as the phone showed it, and
    * that a click at its point reaches it; then it clicks there with trusted mouse input.

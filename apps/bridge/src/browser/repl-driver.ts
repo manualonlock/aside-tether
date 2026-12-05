@@ -1,7 +1,7 @@
 import { EventEmitter } from 'node:events';
 import { Codec, type Capabilities, type DialogInfo, type DomNode, type DomOp, type NavAction, type PageState, type TabInfo, type Viewport } from '@aside-tether/protocol';
 import type { CastFrame, CdpFrames } from './cdp-frames.ts';
-import { tetherDomRelease, tetherDomScroll, tetherDomTake, tetherDomTap, type DomTapPlace } from './dom-helper.ts';
+import { tetherDomRelease, tetherDomScroll, tetherDomTake, tetherDomTap, tetherPageFetch, type DomTapPlace, type PageFetched } from './dom-helper.ts';
 import { KEY_CODES, clipToCssRect, navFailure, normalizeUrl, pngDimensions, shotTruncation, type BrowserDriver, type BrowserResource, type CapturedScreenshot, type DomScroll, type DomTap, type DomTapResult, type DriverEvents, type DriverInput, type RawDom, type ScreenshotOptions, type StreamOptions } from './driver.ts';
 import { McpStdioClient } from './mcp-stdio.ts';
 import { needsMobileUa } from './mobile-ua.ts';
@@ -592,6 +592,12 @@ __tether.domRelease = async (keep) => {
   }
   if (!keep) __tether.domPg = null;
 };
+// /res fallback (resources.ts): read a URL with the page's own fetch (service worker, tokens, blob: URLs).
+__tether.pageFetchFn = ${tetherPageFetch.toString()};
+__tether.pageFetch = async (pg, arg, ms) => {
+  if (__tether.hasDialog(pg) || __tether.navBusy(pg, ${NAV_PENDING_MS})) return { err: 'page busy' };
+  return __tether.domBounded(pg, __tether.pageFetchFn, arg, ms, { err: 'timed out' });
+};
 __tether.domTap = async (pg, arg, ms) => {
   if (__tether.hasDialog(pg) || __tether.navBusy(pg, ${NAV_PENDING_MS})) return { ok: false, why: 'busy' };
   const place = await __tether.domBounded(pg, __tether.domTapFn, arg, ms, { ok: false, why: 'busy' });
@@ -1095,6 +1101,32 @@ export class ReplDriver extends EventEmitter<DriverEvents> implements BrowserDri
     const meta = JSON.parse(parts[0] ?? 'null') as { status: number; type: string; url: string } | null;
     if (!meta) return null;
     return { ...meta, body: Buffer.from(parts[1] ?? '', 'base64') };
+  }
+
+  async fetchInPage(url: string): Promise<BrowserResource | null> {
+    const tabId = this.stream?.tabId;
+    if (!this.mcp || !tabId || !/^(https?|blob):/i.test(url)) return null;
+    const key = 'page ' + url;
+    const failedUntil = this.resourceFails.get(key);
+    if (failedUntil !== undefined) {
+      if (Date.now() < failedUntil) throw new Error('the page did not answer a moment ago');
+      this.resourceFails.delete(key);
+    }
+    const arg = JSON.stringify({ url, max: MAX_RESOURCE_BYTES, ms: RESOURCE_FETCH_MS });
+    const got = await this.queue.frame(async () => {
+      // Another tab since this was queued: its page cannot read this tab's blob: URLs or tokens.
+      if (this.stream?.tabId !== tabId) return null;
+      return this.json<PageFetched>(`console.log('${MARK}' + JSON.stringify(await __tether.pageFetch(__tether.pg, ${arg}, ${RESOURCE_FETCH_MS + 1000})))`, 'Fetch in page', RESOURCE_FETCH_MS + 7000);
+    });
+    if (!got) return null;
+    if ('err' in got) {
+      if (/timed out/i.test(got.err)) {
+        if (this.resourceFails.size >= RESOURCE_FAILS_MAX) this.resourceFails.delete(this.resourceFails.keys().next().value!);
+        this.resourceFails.set(key, Date.now() + RESOURCE_RETRY_MS);
+      }
+      throw new Error(got.err);
+    }
+    return { status: got.status, type: got.type, url: got.url, body: Buffer.from(got.b64, 'base64') };
   }
 
   async input(ev: DriverInput): Promise<void> {

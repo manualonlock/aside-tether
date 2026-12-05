@@ -38,6 +38,7 @@ declare const window: any;
 declare const document: any;
 declare const location: any;
 declare const MutationObserver: any;
+declare const FileReader: any;
 
 export interface DomTakeArg {
   /** The rev of the last take the bridge received (-1: none). Anything else than the page's rev gives a snapshot. */
@@ -743,4 +744,37 @@ export function tetherDomScroll(arg: DomScrollArg): 'ok' | 'stale' {
     S.spos.set(el, x + ',' + y);
   }
   return 'ok';
+}
+
+export interface PageFetchArg {
+  url: string;
+  max: number;
+  ms: number;
+}
+export type PageFetched = { status: number; type: string; url: string; b64: string } | { err: string };
+
+/**
+ * Runs in the page (injected with `toString()`): reads one URL with the page's own fetch, so a
+ * service worker, a bearer token held by page script, or a `blob:` URL the page made are all in
+ * reach (Teams loads avatars and chat images that way). Self-contained; never throws.
+ */
+export async function tetherPageFetch(arg: PageFetchArg): Promise<PageFetched> {
+  const ctl = new AbortController();
+  const timer = setTimeout(() => ctl.abort(), arg.ms);
+  try {
+    const r = await fetch(arg.url, { signal: ctl.signal });
+    const b = await r.blob();
+    if (b.size > arg.max) return { err: 'resource too large' };
+    const b64 = await new Promise<string>((resolve, reject) => {
+      const fr = new FileReader();
+      fr.onload = () => resolve(String(fr.result).split(',')[1] ?? '');
+      fr.onerror = () => reject(fr.error);
+      fr.readAsDataURL(b);
+    });
+    return { status: r.status, type: r.headers.get('content-type') || b.type || '', url: r.url || arg.url, b64 };
+  } catch (e) {
+    return { err: String((e as Error | undefined)?.message ?? e).slice(0, 120) };
+  } finally {
+    clearTimeout(timer);
+  }
 }

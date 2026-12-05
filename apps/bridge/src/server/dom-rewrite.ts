@@ -4,7 +4,7 @@
  * the bridge registered (`/res/<runKey>/<id>`, see resources.ts), `data:` URLs and `#fragments`.
  *
  * Absolute http(s) URLs (attributes, `srcset`, CSS `url()` and `@import`) are resolved against the
- * document's base and registered; `blob:` URLs (only the laptop page can read them) and oversized
+ * document's base and registered; so are `blob:` images (read inside the page when served); oversized
  * `data:` URLs are dropped with a `data-tether-placeholder` marker; any other scheme is dropped.
  * Links are inert in v1, so `<a href>` goes away. This is not the security boundary (the phone's
  * sanitizer and the frame's sandbox and CSP are), it is what makes resources load at all.
@@ -16,7 +16,7 @@ export type ResourceKind = 'css' | 'asset';
 export interface RewriteCtx {
   /** Base URL of the document (`document.baseURI`). */
   base: string;
-  /** Register an absolute http(s) URL; returns its capability path, or null when it cannot be served. */
+  /** Register an absolute http(s) or `blob:` URL; returns its capability path, or null when it cannot be served. */
   register: (url: string, kind: ResourceKind) => string | null;
   /** Tag of a node the phone already has (patches name nodes by id only). */
   tagOf: (id: number) => string | undefined;
@@ -39,7 +39,11 @@ export function rewriteUrl(raw: string, ctx: Pick<RewriteCtx, 'base' | 'register
   if (!s) return { ok: false, placeholder: false };
   if (s.startsWith('#')) return { ok: true, value: s };
   if (/^data:/i.test(s)) return s.length <= (ctx.maxDataUrl ?? MAX_DATA_URL) ? { ok: true, value: s } : { ok: false, placeholder: true };
-  if (/^blob:/i.test(s)) return { ok: false, placeholder: true };
+  if (/^blob:/i.test(s)) {
+    // The bytes live in the laptop page: /res reads them there (resources.ts). Images only.
+    const path = kind === 'asset' ? ctx.register(s, kind) : null;
+    return path ? { ok: true, value: path } : { ok: false, placeholder: true };
+  }
   let u: URL;
   try {
     u = new URL(s, ctx.base);

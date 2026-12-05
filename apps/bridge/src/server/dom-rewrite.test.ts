@@ -40,18 +40,19 @@ test('M16 rewrite: resource attributes become /res paths, links and URL-only att
   assert.deepEqual(a(3), { rel: 'stylesheet', href: '/res/K/4' });
   assert.equal(a(4), undefined);
   assert.deepEqual(a(5), { href: '#icon', 'xlink:href': '/res/K/5#i' });
-  assert.deepEqual(a(6), { 'data-tether-placeholder': '' }, 'blob: only lives in the laptop page');
+  assert.deepEqual(a(6), { src: '/res/K/6' }, 'a blob: image is read inside the laptop page when /res serves it');
   assert.deepEqual(a(7), { 'data-tether-placeholder': '' }, 'data: over the cap');
   assert.deepEqual(a(8), { src: 'data:image/png;base64,AA' });
-  assert.deepEqual(a(9), { style: 'background:url("/res/K/6")' });
+  assert.deepEqual(a(9), { style: 'background:url("/res/K/7")' });
   assert.equal(a(10), undefined);
-  assert.equal(root.c!.find((n) => n.i === 11)!.v, 'p{background:url("/res/K/7")}');
+  assert.equal(root.c!.find((n) => n.i === 11)!.v, 'p{background:url("/res/K/8")}');
   assert.deepEqual(registered, [
     ['https://site.test/dir/a.png', 'asset'],
     ['https://site.test/dir/a.png', 'asset'],
     ['https://site.test/b.png', 'asset'],
     ['https://cdn.test/s.css', 'css'],
     ['https://site.test/dir/sprite.svg', 'asset'],
+    ['blob:https://site.test/123', 'asset'],
     ['https://site.test/dir/bg.png', 'asset'],
     ['https://site.test/p.png', 'asset'],
   ]);

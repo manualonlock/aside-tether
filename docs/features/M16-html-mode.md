@@ -92,7 +92,7 @@ Problem: the phone sees a JPEG/H.264 picture of the tab. Text is soft, scrolling
   - LRU cache per run. Headers: `Content-Security-Policy: sandbox`, `nosniff`, an image/font/css MIME allowlist, and CORS `*` for fonts.
   - `/res` still goes through `checkUpgrade` (tailnet identity). The `runKey` replaces the Bearer token, which `<img>` cannot send.
   - Exclude `/res/` in `sw.js` and in the `vite.config.ts` dev proxy.
-  - `blob:` and `data:` URLs over the cap become placeholders in v1.
+  - `data:` URLs over the cap become placeholders in v1. `blob:` images no longer do: see the Teams note below.
 - [x] **Client** (`apps/client/src/domview/{DomView.tsx,dom-apply.ts,sanitize.ts}`, `connection.ts`, `app.tsx`, `SettingsSheet.tsx`, `state/settings.ts`):
   - `connection.ts` dispatches on `header.kind`. `app.tsx` mounts `DomView` or `FrameCanvas`, never both.
   - `dom-apply` is pure over a `Document`: `createElement`/`setAttribute` only, never `innerHTML`. It drops `script`, `on*`, `javascript:`, `base`, `meta[http-equiv]`, `object`/`embed`, `form` actions and `target`.
@@ -114,6 +114,8 @@ Problem: the phone sees a JPEG/H.264 picture of the tab. Text is soft, scrolling
   - A canvas/video/iframe placeholder offers "tap for picture" (switches View to Picture), as planned for "Not in scope".
   - First phone test (ChatGPT, Pearson, a university site, GitHub, InPost): pages load; two mismatches came from laptop extensions, not from the mirror. DeepL injects `<deepl-input-controller>` (open shadow root styled from `chrome-extension://`), and a cookie-banner blocker hides `#onetrust-consent-sdk` with CSS the page cannot read. The helper now leaves out extension UI (an extension URL in an attribute or in the shadow root's styles) and marks children of `<html>`/`<body>` that the laptop does not display with `data-tether-hidden`, re-checked on every take. Taps did nothing, as planned for Phase 1.
   - Not done yet: the Jira check (needs a signed-in profile) and the phone's patch-to-apply p95.
+
+- **Teams images (2026-12-05):** on teams.cloud.microsoft 41 of 50 mirrored `<img>` failed: avatars are `https://teams.cloud.microsoft/api/mt/part/…/profilepicturev2/…`, which answered 401 to Node and to the REPL's `fetch()` (no cookie is enough: the page's service worker adds the token), and the three inline chat images were `blob:` URLs, so they were placeholders. A third tier now reads the URL with the page's own `fetch()` (`tetherPageFetch` in `dom-helper.ts`, `ReplDriver.fetchInPage`, low lane): after a 401/403 from the first two tiers (the host is then asked in the page first), and straight away for `blob:` images, which are read when they are registered because a blob can be revoked. After: 48 of 48 mirrored images load.
 
 ### Phase 2: interaction (M16b)
 

@@ -10,8 +10,12 @@
  * addresses when it connects and on every redirect, at most 6 at a time per host like a browser;
  * (2) after a 401/403/429 or a redirect to a login page, the REPL's own fetch() (the profile's
  * cookies, no CORS), on the low lane with a small concurrency limit; the same when the refused
- * private address belongs to the page's own host (a site behind a VPN), and only then. Responses are limited to images, fonts and CSS (sniffed when the server says
- * octet-stream), CSS is rewritten against its own URL, and everything is kept in an LRU per run.
+ * private address belongs to the page's own host (a site behind a VPN), and only then; (3) when that
+ * still says 401/403, the page's own fetch() inside the tab (its service worker or script-held
+ * tokens: Teams avatars), and from then on that host goes to the page first. `blob:` images exist
+ * only in the page, so they go to (3) directly. Responses are limited to images, fonts and CSS
+ * (sniffed when the server says octet-stream), CSS is rewritten against its own URL, and everything
+ * is kept in an LRU per run.
  */
 import { randomBytes, timingSafeEqual } from 'node:crypto';
 import { lookup as dnsLookup, type LookupAddress } from 'node:dns';
@@ -32,6 +36,9 @@ export interface Fetched {
 
 /** The REPL's fetch(): cookies of the browser profile. null when there is no browser to ask. */
 export type BrowserFetch = (url: string) => Promise<Fetched | null>;
+
+/** The streamed page's own fetch(): the same as BrowserFetch, but inside the tab. */
+export type PageFetch = BrowserFetch;
 
 export interface Served {
   mime: string;
@@ -71,6 +78,7 @@ export interface ResourceStoreOptions {
   /** DNS lookup (tests). */
   lookup?: typeof dnsLookup;
   browserFetch?: BrowserFetch | null;
+  pageFetch?: PageFetch | null;
   browserConcurrency?: number;
   /** Node fetches in flight per host (a burst of 60 images makes some CDNs answer 429). */
   hostConcurrency?: number;
@@ -143,8 +151,11 @@ export class ResourceStore {
   private cacheBytes = 0;
   private inflight = new Map<string, Promise<Served>>();
   private nextId = 1;
-  private opts: Required<Omit<ResourceStoreOptions, 'runKey' | 'browserFetch'>>;
+  private opts: Required<Omit<ResourceStoreOptions, 'runKey' | 'browserFetch' | 'pageFetch'>>;
   private browserFetch: BrowserFetch | null;
+  private pageFetch: PageFetch | null;
+  /** Hosts whose images only the page could load (Node and the REPL's cookies got 401/403). */
+  private pageHosts = new Set<string>();
   private browserBusy = 0;
   private browserWaiting: (() => void)[] = [];
   private hosts = new Map<string, { busy: number; waiting: (() => void)[] }>();
@@ -152,6 +163,7 @@ export class ResourceStore {
   constructor(opts: ResourceStoreOptions = {}) {
     this.runKey = opts.runKey ?? randomBytes(16).toString('base64url');
     this.browserFetch = opts.browserFetch ?? null;
+    this.pageFetch = opts.pageFetch ?? null;
     this.opts = {
       maxEntries: opts.maxEntries ?? 50_000,
       maxCacheBytes: opts.maxCacheBytes ?? 96 * 1024 * 1024,
@@ -169,9 +181,14 @@ export class ResourceStore {
     this.browserFetch = fn;
   }
 
-  /** Capability path for an absolute http(s) URL; the same URL keeps its id for this run. */
+  setPageFetch(fn: PageFetch | null): void {
+    this.pageFetch = fn;
+  }
+
+  /** Capability path for an absolute http(s) URL (or a `blob:` image); the same URL keeps its id for this run. */
   register(url: string, kind: ResourceKind, referer: string | null = null): string | null {
-    if (!/^https?:\/\//i.test(url) || url.length > 8192) return null;
+    const blob = /^blob:https?:\/\//i.test(url);
+    if ((!blob && !/^https?:\/\//i.test(url)) || (blob && kind !== 'asset') || url.length > 8192) return null;
     const key = kind + ' ' + url;
     let e = this.byUrl.get(key);
     if (e) {
@@ -182,6 +199,8 @@ export class ResourceStore {
       e = { id: (this.nextId++).toString(36), url, kind, referer };
       this.byUrl.set(key, e);
       this.byId.set(e.id, e);
+      // A blob: URL can be revoked any moment: read it now rather than when the phone asks.
+      if (blob && this.pageFetch) void this.serve(e).catch(() => {});
       while (this.byUrl.size > this.opts.maxEntries) {
         const [oldKey, old] = this.byUrl.entries().next().value!;
         this.byUrl.delete(oldKey);
@@ -219,21 +238,42 @@ export class ResourceStore {
   private async load(e: Entry): Promise<Served> {
     let got: Fetched | null = null;
     let needsCookies = false;
-    try {
-      const r = await this.perHost(new URL(e.url).host, () => this.nodeFetch(e.url, e.referer));
-      // 429: this CDN does not like a burst from a stranger; the browser (its cache, its cookies) asks politely.
-      if (r === 'login' || r.status === 401 || r.status === 403 || r.status === 429) needsCookies = true;
-      else got = r;
-    } catch (err) {
-      // A site behind a VPN or on the LAN: Node never connects to a private address, but the page's
-      // own host is one the browser already loads, so its stylesheets, fonts and images come through
-      // the browser. Any other private host stays refused: a public page cannot point the bridge at the LAN.
-      if (err instanceof ResourceError && err.privateHost && this.browserFetch && err.privateHost === hostOf(e.referer)) needsCookies = true;
-      else if (err instanceof ResourceError) throw err;
-      else throw new ResourceError(502, `fetch failed: ${(err as Error).message}`);
+    const blob = e.url.startsWith('blob:');
+    const host = blob ? '' : new URL(e.url).host;
+    // blob: only exists in the page; a host that refused Node and the REPL's cookies before is asked in the page first.
+    if (blob || this.pageHosts.has(host)) {
+      const r = await this.viaPage(e.url).catch((err: unknown) => {
+        if (blob) throw err;
+        return null;
+      });
+      if (r && r.status >= 200 && r.status <= 299) got = r;
+      else if (blob) throw new ResourceError(502, r ? `the page answered ${r.status}` : 'the page could not read it');
+    }
+    if (!got) {
+      try {
+        const r = await this.perHost(host, () => this.nodeFetch(e.url, e.referer));
+        // 429: this CDN does not like a burst from a stranger; the browser (its cache, its cookies) asks politely.
+        if (r === 'login' || r.status === 401 || r.status === 403 || r.status === 429) needsCookies = true;
+        else got = r;
+      } catch (err) {
+        // A site behind a VPN or on the LAN: Node never connects to a private address, but the page's
+        // own host is one the browser already loads, so its stylesheets, fonts and images come through
+        // the browser. Any other private host stays refused: a public page cannot point the bridge at the LAN.
+        if (err instanceof ResourceError && err.privateHost && this.browserFetch && err.privateHost === hostOf(e.referer)) needsCookies = true;
+        else if (err instanceof ResourceError) throw err;
+        else throw new ResourceError(502, `fetch failed: ${(err as Error).message}`);
+      }
     }
     if (needsCookies) {
       got = await this.viaBrowser(e.url);
+      // Cookies are not what this server wants (a service worker or a token in page script adds it): ask the page itself.
+      if ((!got || got.status === 401 || got.status === 403) && this.pageFetch) {
+        const inPage = await this.viaPage(e.url);
+        if (inPage && inPage.status >= 200 && inPage.status <= 299) {
+          got = inPage;
+          this.pageHosts.add(host);
+        } else got ??= inPage;
+      }
       if (!got) throw new ResourceError(502, 'the server wants a login and the browser could not fetch it');
     }
     if (!got || got.status < 200 || got.status > 299) throw new ResourceError(502, `upstream answered ${got?.status ?? 'nothing'}`);
@@ -288,8 +328,11 @@ export class ResourceStore {
     }
   }
 
-  private async viaBrowser(url: string): Promise<Fetched | null> {
-    const fetchFn = this.browserFetch;
+  private viaPage(url: string): Promise<Fetched | null> {
+    return this.viaBrowser(url, this.pageFetch);
+  }
+
+  private async viaBrowser(url: string, fetchFn: BrowserFetch | null = this.browserFetch): Promise<Fetched | null> {
     if (!fetchFn) return null;
     if (this.browserBusy >= this.opts.browserConcurrency) {
       if (this.browserWaiting.length >= 64) throw new ResourceError(503, 'too many resources waiting for the browser');

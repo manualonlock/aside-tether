@@ -200,7 +200,10 @@ export class Hub {
     this.skills = new SkillWatcher(cfg.asideHome);
     this.history = new SessionHistory(cfg.asideHome);
     this.suggester = new UrlSuggester(cfg.asideUserData);
-    this.resources = new ResourceStore({ browserFetch: (url) => this.driver?.fetchResource?.(url) ?? Promise.resolve(null) });
+    this.resources = new ResourceStore({
+      browserFetch: (url) => this.driver?.fetchResource?.(url) ?? Promise.resolve(null),
+      pageFetch: (url) => this.driver?.fetchInPage?.(url) ?? Promise.resolve(null),
+    });
     this.skills.on('change', (skills) => this.broadcast({ t: 'agent.skills', skills }));
   }
 

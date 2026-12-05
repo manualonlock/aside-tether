@@ -161,7 +161,7 @@ const PNG = Buffer.concat([Buffer.from('\x89PNG\r\n\x1a\n', 'latin1'), Buffer.al
 const WOFF2 = Buffer.concat([Buffer.from('wOF2'), Buffer.alloc(16)]);
 
 /** An upstream site on 127.0.0.1 that tests reach as allowed.test (public) or evil.test (private). */
-async function resourceRig(t: TestContext, opts: { maxEntries?: number; browser?: boolean; allowedTailscaleUsers?: string[] } = {}) {
+async function resourceRig(t: TestContext, opts: { maxEntries?: number; browser?: boolean | 'refused'; page?: boolean; allowedTailscaleUsers?: string[] } = {}) {
   const upstream = createServer((req, res) => {
     const url = req.url ?? '/';
     if (url === '/a.png') return void res.writeHead(200, { 'Content-Type': 'image/png' }).end(PNG);
@@ -171,6 +171,7 @@ async function resourceRig(t: TestContext, opts: { maxEntries?: number; browser?
     if (url === '/to-private') return void res.writeHead(302, { Location: `http://evil.test:${port()}/a.png` }).end();
     if (url === '/to-ok') return void res.writeHead(301, { Location: '/a.png' }).end();
     if (url === '/secret') return void res.writeHead(403).end();
+    if (url.startsWith('/avatar')) return void res.writeHead(401).end();
     if (url === '/busy') return void res.writeHead(429).end();
     if (url === '/members') return void res.writeHead(302, { Location: '/login?next=/members' }).end();
     res.writeHead(404).end();
@@ -180,6 +181,7 @@ async function resourceRig(t: TestContext, opts: { maxEntries?: number; browser?
   t.after(() => upstream.close());
   const port = () => (upstream.address() as AddressInfo).port;
   const browserCalls: string[] = [];
+  const pageCalls: string[] = [];
   const store = new ResourceStore({
     maxEntries: opts.maxEntries,
     lookup: ((host: string, o: unknown, cb: (e: Error | null, a: { address: string; family: number }[]) => void) => cb(null, [{ address: '127.0.0.1', family: 4 }])) as never,
@@ -187,7 +189,14 @@ async function resourceRig(t: TestContext, opts: { maxEntries?: number; browser?
     browserFetch: opts.browser
       ? async (url) => {
           browserCalls.push(url);
-          return { status: 200, type: 'image/png', body: PNG, url };
+          // 'refused': the REPL's cookies are not what the server wants (a service worker adds a token).
+          return opts.browser === 'refused' ? { status: 401, type: '', body: Buffer.alloc(0), url } : { status: 200, type: 'image/png', body: PNG, url };
+        }
+      : null,
+    pageFetch: opts.page
+      ? async (url) => {
+          pageCalls.push(url);
+          return url.includes('revoked') ? null : { status: 200, type: 'image/png', body: PNG, url };
         }
       : null,
   });
@@ -199,7 +208,7 @@ async function resourceRig(t: TestContext, opts: { maxEntries?: number; browser?
   const base = `http://127.0.0.1:${(bridge.address() as AddressInfo).port}`;
   const up = (path: string, host = 'allowed.test') => `http://${host}:${port()}${path}`;
   const get = (path: string | null, init?: RequestInit) => fetch(base + path, init);
-  return { store, get, up, browserCalls };
+  return { store, get, up, browserCalls, pageCalls };
 }
 
 test('M16 /res serves a registered image with sandbox CSP and nosniff; unknown ids and wrong keys are 404', async (t) => {
@@ -216,6 +225,40 @@ test('M16 /res serves a registered image with sandbox CSP and nosniff; unknown i
   assert.equal((await get(`/res/wrong-key/${path.split('/')[3]}`)).status, 404);
   assert.equal((await get('/res/' + store.runKey)).status, 404);
   assert.equal((await get(path, { method: 'POST' })).status, 405);
+});
+
+test('M16 /res asks the page itself when Node and the browser cookies get 401, then goes to the page first for that host', async (t) => {
+  const { store, get, up, browserCalls, pageCalls } = await resourceRig(t, { browser: 'refused', page: true });
+  const a = await get(store.register(up('/avatar?1'), 'asset'));
+  assert.equal(a.status, 200, 'the page read what Node (401) and the REPL fetch (401) could not');
+  assert.equal(a.headers.get('content-type'), 'image/png');
+  assert.deepEqual(browserCalls, [up('/avatar?1')]);
+  assert.deepEqual(pageCalls, [up('/avatar?1')]);
+  assert.equal((await get(store.register(up('/avatar?2'), 'asset'))).status, 200);
+  assert.deepEqual(browserCalls, [up('/avatar?1')], 'the same host no longer goes through Node and the REPL fetch');
+  assert.deepEqual(pageCalls, [up('/avatar?1'), up('/avatar?2')]);
+});
+
+test('M16 /res without a page to ask keeps answering 502 for a 401', async (t) => {
+  const { store, get, up } = await resourceRig(t, { browser: 'refused' });
+  assert.equal((await get(store.register(up('/avatar?1'), 'asset'))).status, 502);
+});
+
+test('M16 /res reads a blob: image inside the page, at once, and never over the network', async (t) => {
+  const { store, get, browserCalls, pageCalls } = await resourceRig(t, { browser: true, page: true });
+  const blob = 'blob:https://teams.test/3ddd9bb9-7160-4927-825e-4bb2456519e1';
+  const path = store.register(blob, 'asset')!;
+  assert.match(path, /^\/res\//);
+  assert.deepEqual(pageCalls, [blob], 'read when registered: a blob: URL can be revoked');
+  const r = await get(path);
+  assert.equal(r.status, 200);
+  assert.deepEqual(Buffer.from(await r.arrayBuffer()), PNG);
+  assert.deepEqual(pageCalls, [blob], 'served from the cache');
+  assert.deepEqual(browserCalls, []);
+  assert.equal(store.register(blob, 'css'), null, 'a blob: stylesheet is not served');
+  assert.equal(store.register('blob:null/1234', 'asset'), null, 'opaque origins are not');
+  const gone = store.register('blob:https://teams.test/revoked', 'asset')!;
+  assert.equal((await get(gone)).status, 502);
 });
 
 test('M16 /res forgets the oldest ids past its limit', async (t) => {
