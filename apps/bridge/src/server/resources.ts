@@ -19,9 +19,11 @@
  *
  * F2: canvas and video stills are not fetched: the bridge got their bytes from the page (a JPEG/PNG
  * data URL) or from a viewport screenshot. `putStill` checks the type and the magic bytes and gives
- * every version a new immutable id (`S…`, never a fetched resource's); the last STILL_VERSIONS
- * versions of a key are kept (the phone may still be loading the previous one), and at most
- * STILL_KEYS keys, the least recently updated forgotten first.
+ * every version a new immutable id (`S…`, never a fetched resource's). Up to STILL_VERSIONS versions
+ * of a key are kept (a phone applying a backlog of ops loads old ids) within a budget of
+ * STILL_KEYS * 2 stills: when it is over, older versions go first (the least recently updated key's
+ * first), so the latest version of a key stays servable; only when every key is down to its latest
+ * (or there are more than STILL_KEYS keys) the least recently updated key is forgotten.
  */
 import { randomBytes, timingSafeEqual } from 'node:crypto';
 import { lookup as dnsLookup, type LookupAddress } from 'node:dns';
@@ -93,8 +95,8 @@ export interface ResourceStoreOptions {
 
 type Entry = { id: string; url: string; kind: ResourceKind | 'still'; referer: string | null };
 
-/** Versions of a still kept per key, and keys kept. */
-export const STILL_VERSIONS = 2;
+/** Versions of a still kept per key at most, and keys kept (the budget is two stills per key). */
+export const STILL_VERSIONS = 4;
 export const STILL_KEYS = 96;
 const STILL_DATA_URL = /^data:image\/(jpeg|png);base64,([A-Za-z0-9+/]*={0,2})$/;
 
@@ -252,7 +254,19 @@ export class ResourceStore {
     ids.push(id);
     while (ids.length > STILL_VERSIONS) this.stills.delete(ids.shift()!);
     this.stillKeys.set(key, ids);
-    while (this.stillKeys.size > STILL_KEYS) {
+    while (this.stills.size > STILL_KEYS * 2 || this.stillKeys.size > STILL_KEYS) {
+      // Over the budget: an older version of some key goes first (not the one just stored, nor any latest).
+      let dropped = false;
+      if (this.stills.size > STILL_KEYS * 2) {
+        for (const ks of this.stillKeys.values()) {
+          if (ks.length > 1) {
+            this.stills.delete(ks.shift()!);
+            dropped = true;
+            break;
+          }
+        }
+      }
+      if (dropped) continue;
       const [oldKey, old] = this.stillKeys.entries().next().value!;
       this.stillKeys.delete(oldKey);
       for (const o of old) this.stills.delete(o);

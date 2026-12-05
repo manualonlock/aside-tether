@@ -2,7 +2,9 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { parseHTML } from 'linkedom';
 import { tetherDomTake } from './dom-helper.ts';
-import { SHOT_GAP_MS, SHOT_IDLE_GAP_MS, ShotPacer, rawPics } from './dom-pics.ts';
+import { FRAME_ID_BASE } from '@aside-tether/protocol';
+import { SHOT_BACKOFF_MS, SHOT_GAP_MS, SHOT_IDLE_GAP_MS, ShotPacer, rawPics } from './dom-pics.ts';
+import { FrameMerger } from './dom-frames.ts';
 
 /**
  * F2: the helper's picture decisions against linkedom with fake canvases (linkedom draws nothing).
@@ -175,4 +177,44 @@ test('F2 rawPics: data stills as they are, shot boxes only with a shot, ids rema
   assert.deepEqual(rawPics(px, null), [{ i: 3, data: 'data:image/jpeg;base64,/9j/', w: 10, h: 20 }]);
   assert.deepEqual(rawPics(px, { vw: 400, vh: 800 }, (i) => 2 ** 32 + i)[1], { i: 2 ** 32 + 4, shot: true, w: 30, h: 40, crop: [5, -6, 400, 800] });
   assert.deepEqual(rawPics('nope', null), []);
+});
+
+test('F2 helper: ids the bridge refused (`pr`) are sent again at once, whatever the hash and the gap say', () => {
+  const p = page('<canvas id=a></canvas><canvas id=b></canvas>');
+  try {
+    p.el('a', [0, 0, 100, 100], { width: 100, height: 100, __px: 50 });
+    p.el('b', [0, 200, 100, 100], { width: 100, height: 100, __px: 60 });
+    const s = p.take();
+    assert.equal(s.px.length, 2);
+    const idOf = (n: string) => {
+      const find = (x: any): any => (x.a?.id === n ? x : (x.c ?? []).map(find).find(Boolean));
+      return find(s.root).i;
+    };
+    assert.equal(p.take().px, undefined, 'unchanged: nothing');
+    const r = p.take({ pr: [idOf('b'), 99999] });
+    assert.deepEqual(r.px.map((x: any) => x.i), [idOf('b')], 'only the refused one, the unknown id is ignored');
+    assert.equal(p.take().px, undefined);
+  } finally {
+    p.restore();
+  }
+});
+
+test('F2 a shot over the size cap backs the pacer off for SHOT_BACKOFF_MS; the hub refusing a shot makes its pictures go out again', () => {
+  const s = new ShotPacer();
+  assert.ok(s.taken(0, 'AAAA', 'b'));
+  s.backoff(10_000);
+  assert.ok(!s.due(10_000 + SHOT_BACKOFF_MS - 1, false));
+  assert.ok(s.due(10_000 + SHOT_BACKOFF_MS, false));
+  s.forget();
+  assert.ok(s.taken(60_000, 'AAAA', 'b'), 'the same shot again: sent, the hub refused the last');
+  s.backoff(70_000);
+  s.reset();
+  assert.ok(s.due(70_001, false), 'a new stream clears the back-off');
+});
+
+test('F2 rawPics: ids at or above FRAME_ID_BASE are dropped (a frame cannot name another one\'s node), frame splitRefused maps global ids back', () => {
+  const px = [{ i: 3, d: 'data:', w: 1, h: 1 }, { i: FRAME_ID_BASE + 3, d: 'data:', w: 1, h: 1 }, { i: 2 * FRAME_ID_BASE, d: 'data:', w: 1, h: 1 }];
+  assert.deepEqual(rawPics(px, null, (i) => 5 * FRAME_ID_BASE + i).map((p) => p.i), [5 * FRAME_ID_BASE + 3]);
+  const m = new FrameMerger();
+  assert.deepEqual(m.splitRefused([4, -1, 2.5, 7 * FRAME_ID_BASE + 2]), { page: [4], frames: {} }, 'an unknown frame key is dropped');
 });

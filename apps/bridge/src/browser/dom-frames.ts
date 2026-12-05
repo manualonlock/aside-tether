@@ -177,6 +177,23 @@ export class FrameMerger {
     this.now = opts.now ?? Date.now;
   }
 
+  /** F2: pictures the hub dropped, by global id, as the local ids each frame helper knows (the page's are `page`). */
+  splitRefused(ids: number[]): { page: number[]; frames: Record<string, number[]> } {
+    const page: number[] = [];
+    const frames: Record<string, number[]> = {};
+    for (const id of ids) {
+      if (!Number.isSafeInteger(id) || id <= 0) continue;
+      if (id < FRAME_ID_BASE) {
+        page.push(id);
+        continue;
+      }
+      const key = Math.floor(id / FRAME_ID_BASE);
+      const f = this.byKey.get(key);
+      if (f !== undefined) (frames[f] ??= []).push(id - key * FRAME_ID_BASE);
+    }
+    return { page, frames };
+  }
+
   /** Forget every frame (a new stream, a REPL that lost its helper). */
   reset(): void {
     this.kids.clear();

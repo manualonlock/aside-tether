@@ -206,6 +206,8 @@ export interface BrowserDriver extends EventEmitter<DriverEvents> {
   setDomDemand?(wanted: boolean): void;
   /** HTML mode: the next take is a full snapshot (a viewer joined or had to drop a patch). */
   requestDomSnapshot?(): void;
+  /** F2: pictures the hub dropped (global node ids) and whether it refused the viewport shot: the helper sends them again. */
+  refusePics?(ids: number[], shot: boolean): void;
   /**
    * HTML mode: no DOM viewer is left (not merely "no capacity"), so the mirrored page gets back
    * what the helper put into it (observer, state, scrollbar sheet). A later take starts over.

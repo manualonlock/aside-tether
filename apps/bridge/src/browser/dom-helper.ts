@@ -70,6 +70,8 @@ export interface DomTakeArg {
   child?: boolean;
   /** F2: stills of canvases and videos (`px`); false turns them off. */
   pics?: boolean;
+  /** F2: ids of pictures the bridge dropped (over its per-take budget): sent again at this take. */
+  pr?: number[];
 }
 
 export function tetherDomTake(arg: DomTakeArg): string {
@@ -587,6 +589,16 @@ export function tetherDomTake(arg: DomTakeArg): string {
     const vw = W.innerWidth || 0;
     const vh = W.innerHeight || 0;
     const px: any[] = [];
+    // What the bridge could not take is sent again, whatever the hash and the gap say.
+    for (const id of Array.isArray(arg.pr) ? arg.pr.slice(0, 256) : []) {
+      const el = S.byId.get(id)?.deref();
+      const st = el && S.pics.get(el);
+      if (st) {
+        st.gen = -1;
+        st.hash = null;
+        st.big = 0;
+      }
+    }
     let bytes = 0;
     let hashes = 0;
     let fresh = 0;

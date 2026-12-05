@@ -31,6 +31,7 @@ import { RoutineStore, type Routine } from '../routines/store.ts';
 import { ModelCatalog, ProfileCatalog, SkillWatcher, readDefaultModel } from '../agent/catalog.ts';
 import { SessionHistory } from '../agent/history.ts';
 import { MAX_QUERY, UrlSuggester } from '../browser/suggest.ts';
+import { MAX_SHOT_BYTES } from '../browser/dom-pics.ts';
 import { OptionError, buildPrompt, validateRunOptions } from '../agent/prompt.ts';
 import type { Config } from '../config.ts';
 import type { BrowserDriver, DomTap, DomTapResult, RawDom, RawFrame, RawPic } from '../browser/driver.ts';
@@ -88,11 +89,14 @@ const gzipAsync = promisify(gzip);
 /** HTML mode caps (gzip): a bigger snapshot means `dom.state unavailable too_large`; a bigger patch is replaced by a snapshot. */
 const MAX_DOM_SNAPSHOT = 512 * 1024;
 const MAX_DOM_PATCH = 128 * 1024;
-/** F2: bytes of one canvas/video still from the page, and of the viewport screenshot cropped for the others. */
+/** F2: bytes of one canvas/video still from the page (the viewport shot has its own cap, MAX_SHOT_BYTES in dom-pics.ts). */
 const MAX_STILL = 96 * 1024;
-const MAX_SHOT_STILL = 320 * 1024;
-/** F2: still bytes per take; the pictures over it wait for a later take (the helper keeps to it already). */
-const MAX_STILLS_PER_TAKE = 384 * 1024;
+/**
+ * F2: still bytes per take, the viewport shot not counted. The page's helper may send 256 KB and each
+ * frame's helper 256 KB more, so this is at least that of the page and three frames; what is over it
+ * is reported back to the driver (`refusePics`) and sent again at a later take.
+ */
+const MAX_STILLS_PER_TAKE = 1024 * 1024;
 /** Patches over the cap this often in CHURN_WINDOW_MS: the page changes too much to mirror. */
 const CHURN_LIMIT = 3;
 const CHURN_WINDOW_MS = 10_000;
@@ -1197,6 +1201,7 @@ export class Hub {
     this.trackKeyAt = 0;
     // HTML mode: the mirror of the new stream starts at a snapshot (the driver forgets its takes too).
     this.domSeq = 0;
+    this.dropStills();
     this.domDoc = null;
     let domViewer = false;
     for (const s of this.sessions) {
@@ -1245,6 +1250,7 @@ export class Hub {
       s.send({ t: 'view.stopped', streamId: this.streamId, reason });
     }
     this.streamTabId = null;
+    this.dropStills();
     this.lastFrame = null;
     this.lastJpeg = null;
     this.h264Held = null;
@@ -1585,6 +1591,8 @@ export class Hub {
       json = JSON.stringify({ doc: d.doc, url: d.url, root: d.root, styles: d.styles.map((css) => rewriteCss(css, doc.base, ctx)), scroll: d.scroll, ...(d.scrolls?.length ? { scrolls: d.scrolls } : {}) });
     } else {
       rewriteOps(d.ops, ctx);
+      // A node a patch adds (a canvas moved by a framework) gets its still too: the helper believes the phone has it.
+      if (doc.pics.size) for (const op of d.ops) if (op.o === 'kids' && op.add) for (const n of op.add) attachPics(n, doc.pics);
       const ops = picOps.length ? [...d.ops, ...picOps] : d.ops;
       if (!ops.length) return;
       json = JSON.stringify({ doc: d.doc, ops });
@@ -1641,26 +1649,34 @@ export class Hub {
 
   /**
    * F2: a take's pictures into the still store (resources.ts checks type, magic bytes and size), as
-   * `pic` ops. A still that is refused or over the take's budget is left out (the placeholder keeps
-   * what it shows); the viewport shot is stored once for all of its crops.
+   * `pic` ops. A still the store refuses is left out (the placeholder keeps what it shows); one over
+   * the take's budget is also reported to the driver, so the helper sends it again at a later take.
+   * The viewport shot is outside the budget and stored once for all of its crops.
    */
   private storePics(doc: number, pics: RawPic[], shot: Buffer | undefined): Extract<DomOp, { o: 'pic' }>[] {
     const ops: Extract<DomOp, { o: 'pic' }>[] = [];
+    const later: number[] = [];
     let shotSrc: string | null | undefined;
+    let shotRefused = false;
     let bytes = 0;
     for (const p of pics) {
       if (!Number.isSafeInteger(p.i) || !(p.w >= 0) || !(p.h >= 0)) continue;
       let src: string | null = null;
       if (p.shot) {
         if (shotSrc === undefined) {
-          shotSrc = shot && bytes + shot.length <= MAX_STILLS_PER_TAKE ? this.resources.putStill('shot', shot, MAX_SHOT_STILL) : null;
-          if (shotSrc) bytes += shot!.length;
-          else if (shot) this.log(`html: the viewport shot was refused (${shot.length >> 10} KB)`);
+          shotSrc = shot ? this.resources.putStill('shot', shot, MAX_SHOT_BYTES) : null;
+          if (!shotSrc && shot) {
+            shotRefused = true;
+            this.log(`html: the viewport shot was refused (${shot.length >> 10} KB)`);
+          }
         }
         src = shotSrc;
       } else if (typeof p.data === 'string') {
         const size = Math.floor((p.data.length * 3) / 4);
-        if (bytes + size > MAX_STILLS_PER_TAKE) continue;
+        if (bytes + size > MAX_STILLS_PER_TAKE) {
+          later.push(p.i);
+          continue;
+        }
         src = this.resources.putStill(`${doc}:${p.i}`, p.data, MAX_STILL);
         if (src) bytes += size;
         else this.log(`html: a still of node ${p.i} was refused (not a JPEG/PNG, or over ${MAX_STILL >> 10} KB)`);
@@ -1668,7 +1684,14 @@ export class Hub {
       if (!src) continue;
       ops.push({ o: 'pic', i: p.i, pic: { src, w: p.w, h: p.h, ...(p.crop ? { crop: p.crop } : {}) } });
     }
+    if (later.length || shotRefused) this.driver?.refusePics?.(later, shotRefused);
     return ops;
+  }
+
+  /** F2: no still of the old mirror stays (a new stream or tab, the end of the stream, the release): the phones' pictures are rebuilt from a snapshot. */
+  private dropStills(): void {
+    this.resources.clearStills();
+    this.domDoc?.pics.clear();
   }
 
   /** The DOM chain is broken: every DOM viewer waits for the next snapshot, which is asked for now. */
@@ -1719,7 +1742,10 @@ export class Hub {
     // The last DOM viewer left (mode switch, stop, disconnect, page not mirrorable): the laptop tab
     // gets its page back. Never tied to `domWanted`, which also drops on every full ack window.
     const held = domViewers.length > 0;
-    if (this.domHeld && !held) void d.releaseDom?.().catch(() => {});
+    if (this.domHeld && !held) {
+      this.dropStills();
+      void d.releaseDom?.().catch(() => {});
+    }
     this.domHeld = held;
     if (d.kind !== 'repl' || !this.streamTabId) return;
 

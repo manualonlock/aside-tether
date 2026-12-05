@@ -11,7 +11,7 @@ import WebSocket from 'ws';
 import type { ClientSession } from './client-session.ts';
 import { createBridgeServer } from './http.ts';
 import type { Hub } from './hub.ts';
-import { ResourceStore } from './resources.ts';
+import { ResourceStore, STILL_KEYS } from './resources.ts';
 
 function request(url: string): IncomingMessage {
   const req = new IncomingMessage(new Socket());
@@ -380,7 +380,7 @@ test('M16 at most hostConcurrency Node fetches run per host', async () => {
 const JPEG = Buffer.concat([Buffer.from([0xff, 0xd8, 0xff, 0xe0]), Buffer.alloc(32, 7)]);
 const jpegUrl = (b = JPEG) => 'data:image/jpeg;base64,' + b.toString('base64');
 
-test('F2 /res serves a still as image/jpeg with sandbox CSP and nosniff; each version gets a new id; the 3rd version drops the 1st', async (t) => {
+test('F2 /res serves a still as image/jpeg with sandbox CSP and nosniff; each version gets a new id; older versions are kept within the budget', async (t) => {
   const { store, get } = await resourceRig(t);
   const v1 = store.putStill('7:3', jpegUrl(), 96 * 1024)!;
   assert.match(v1, new RegExp(`^/res/${store.runKey}/S[0-9a-z]+$`));
@@ -394,12 +394,31 @@ test('F2 /res serves a still as image/jpeg with sandbox CSP and nosniff; each ve
   assert.notEqual(v2, v1);
   assert.equal((await get(v1)).status, 200, 'the previous version is kept (the phone may be loading it)');
   const v3 = store.putStill('7:3', jpegUrl(), 96 * 1024)!;
-  assert.equal((await get(v1)).status, 404);
+  assert.equal((await get(v1)).status, 200, 'older versions stay while the budget allows');
   assert.equal((await get(v2)).status, 200);
   assert.equal((await get(v3)).status, 200);
   assert.equal((await get(`/res/wrong-key/${v3.split('/')[3]}`)).status, 404);
   store.clearStills();
   assert.equal((await get(v3)).status, 404);
+});
+
+test('F2 under budget pressure older versions go first: the latest version of every key stays servable', () => {
+  const store = new ResourceStore();
+  const latest: string[] = [];
+  const ok = (path: string) => !!store.lookup(store.runKey, path.split('/')[3]!);
+  const first: string[] = [];
+  for (let k = 0; k < STILL_KEYS; k++) first.push(store.putStill(`k${k}`, JPEG, 1024)!);
+  for (let k = 0; k < STILL_KEYS; k++) latest.push(store.putStill(`k${k}`, JPEG, 1024)!); // 2 versions each: the budget
+  assert.ok(first.every(ok) && latest.every(ok));
+  // A third version of k0: over the budget, the older version of the least recently updated key (k1) goes, not any latest.
+  const k0 = store.putStill('k0', JPEG, 1024)!;
+  assert.ok(!ok(first[1]!), 'an older version went');
+  assert.ok(ok(first[0]!) && ok(first[2]!), 'the others stay');
+  assert.ok(ok(k0) && ok(latest[0]!) && latest.every(ok), 'every latest is servable');
+  // More than STILL_KEYS keys: the least recently updated key is forgotten (the last resort).
+  const extra = store.putStill('extra', JPEG, 1024)!;
+  assert.ok(ok(extra));
+  assert.ok(!ok(latest[1]!), 'the least recently updated key (k1) went');
 });
 
 test('F2 a still must be a JPEG or PNG data URL whose bytes say so, within its size', () => {

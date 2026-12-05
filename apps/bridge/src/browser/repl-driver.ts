@@ -3,7 +3,7 @@ import { Codec, type Capabilities, type DialogInfo, type DomNode, type DomOp, ty
 import type { CastFrame, CdpFrames } from './cdp-frames.ts';
 import { tetherDomRelease, tetherDomScroll, tetherDomTake, tetherDomTap, tetherPageFetch, type DomTapPlace, type PageFetched } from './dom-helper.ts';
 import { FrameMerger, type FrameNode, type HelperTake } from './dom-frames.ts';
-import { PIC_TAKE_MS, ShotPacer, rawPics } from './dom-pics.ts';
+import { MAX_SHOT_BYTES, PIC_TAKE_MS, ShotPacer, rawPics } from './dom-pics.ts';
 import { KEY_CODES, clipToCssRect, navFailure, normalizeUrl, pngDimensions, shotTruncation, type BrowserDriver, type BrowserResource, type CapturedScreenshot, type DomScroll, type DomTap, type DomTapResult, type DriverEvents, type DriverInput, type RawDom, type ScreenshotOptions, type StreamOptions } from './driver.ts';
 import { McpStdioClient } from './mcp-stdio.ts';
 import { needsMobileUa } from './mobile-ua.ts';
@@ -630,7 +630,7 @@ __tether.xFrames = (pg) => {
 __tether.frameById = (pg, id) => {
   try { return pg.frames().find((f) => f.frameId === id) ?? null; } catch { return null; }
 };
-__tether.domTakeFrames = async (pg, acks, snap, ms, pics, skip) => {
+__tether.domTakeFrames = async (pg, acks, snap, ms, pics, skip, refused) => {
   // Same guard as the page's own take: a dialog would hang evaluate, a navigation only times out.
   if (__tether.hasDialog(pg) || __tether.navBusy(pg, ${NAV_PENDING_MS})) return [];
   const list = __tether.xFrames(pg);
@@ -642,7 +642,7 @@ __tether.domTakeFrames = async (pg, acks, snap, ms, pics, skip) => {
     let timer;
     try {
       const bound = new Promise((resolve) => { timer = setTimeout(() => resolve('{"k":"err","why":"timeout"}'), ms); });
-      const take = Promise.resolve().then(() => f.evaluate(__tether.domHelper, { ack, snap: ack < 0, child: true, ...(pics === false ? { pics: false } : {}) })).then(
+      const take = Promise.resolve().then(() => f.evaluate(__tether.domHelper, { ack, snap: ack < 0, child: true, ...(pics === false ? { pics: false } : {}), ...(refused?.[f.frameId]?.length ? { pr: refused[f.frameId] } : {}) })).then(
         (r) => typeof r === 'string' ? r : '{"k":"err","why":"no result"}',
         (e) => JSON.stringify({ k: 'err', why: String(e?.message ?? e).slice(0, 200) }));
       return { f: f.frameId, r: await Promise.race([take, bound]) };
@@ -754,6 +754,10 @@ export class ReplDriver extends EventEmitter<DriverEvents> implements BrowserDri
   /** F2: canvas and video pictures (off with TETHER_DOM_PICS=0); the viewport shots for the unreadable ones. */
   private domPics: boolean;
   private shots = new ShotPacer();
+  /** F2: pictures the hub dropped (global ids), asked for again in the next take. */
+  private picsRefused: number[] = [];
+  /** F2: a viewport shot over MAX_SHOT_BYTES even after the retake was given up (logged once). */
+  private shotBigWarned = false;
   /** F2: when the phone last scrolled the mirror (a shot then would not match the boxes). */
   private domScrollAt = 0;
   /** TETHER_DOM_STATS=1: in-page take times, logged as p50/p95 every 100 takes. */
@@ -1082,6 +1086,15 @@ export class ReplDriver extends EventEmitter<DriverEvents> implements BrowserDri
     if (wanted) this.kickLoop();
   }
 
+  /** F2: the hub dropped these pictures (over its per-take budget) or refused the viewport shot: the helper sends them again. */
+  refusePics(ids: number[], shot: boolean): void {
+    if (shot) this.shots.forget();
+    if (!ids.length) return;
+    this.picsRefused.push(...ids);
+    if (this.picsRefused.length > 512) this.picsRefused.splice(0, this.picsRefused.length - 512);
+    this.pokeDom();
+  }
+
   requestDomSnapshot(): void {
     this.domSnapWanted = true;
     this.pokeDom();
@@ -1099,6 +1112,7 @@ export class ReplDriver extends EventEmitter<DriverEvents> implements BrowserDri
     this.domAck = -1;
     this.domFrames.reset();
     this.shots.reset();
+    this.picsRefused = [];
     this.domTimeouts = 0;
     this.domErrors = 0;
     this.pokeDom();
@@ -1606,9 +1620,12 @@ export class ReplDriver extends EventEmitter<DriverEvents> implements BrowserDri
         await this.pause(this.domNextAt - started);
         continue;
       }
-      const domArg = takeDom ? { ack: this.domSnapWanted ? -1 : this.domAck, snap: this.domSnapWanted, ...(this.domPics ? {} : { pics: false }) } : null;
-      // F2: a viewport screenshot for unreadable canvases may follow the take (when it asks for one).
-      const domShot = !!domArg && this.domPics && this.shots.due(started, !!this.domScrolls || started - this.domScrollAt < 1000);
+      // F2: pictures the hub dropped go back to the helpers (the page's, and each frame's by its local ids).
+      const refused = takeDom && this.domPics && this.picsRefused.length ? this.domFrames.splitRefused(this.picsRefused.splice(0)) : null;
+      const domArg = takeDom ? { ack: this.domSnapWanted ? -1 : this.domAck, snap: this.domSnapWanted, ...(this.domPics ? {} : { pics: false }), ...(refused?.page.length ? { pr: refused.page } : {}) } : null;
+      // F2: a viewport screenshot for unreadable canvases may follow the take (when it asks for one);
+      // decided when the job runs, after the REPL lane wait (input queued ahead of it counts then).
+      let domShot = false;
       if (takeDom) {
         this.domSnapWanted = false;
         this.domUsed = true;
@@ -1631,6 +1648,7 @@ export class ReplDriver extends EventEmitter<DriverEvents> implements BrowserDri
       try {
         // One round trip returns the frame plus page state and pending dialogs.
         const out = await this.queue.frame(() => {
+          domShot = !!domArg && this.domPics && this.shots.due(Date.now(), !!this.domScrolls || Date.now() - this.domScrollAt < 1000);
           vp = s.viewport;
           dpr = this.frameDpr(s, cast);
           return this.exec(
@@ -1643,11 +1661,15 @@ export class ReplDriver extends EventEmitter<DriverEvents> implements BrowserDri
                  catch (e) { if (!__tether.hasDialog(pg)) throw e; }
                }
                // The page's take and the frames' run side by side (each frame on its own short budget).
-               const [dom, domf] = ${domArg ? `await Promise.all([__tether.domTake(pg, ${JSON.stringify(domArg)}, ${this.domTakeMs}), __tether.domTakeFrames(pg, ${JSON.stringify(this.domFrames.acks())}, ${!!domArg.snap}, ${Math.min(this.domTakeMs, FRAME_TAKE_MS)}, ${this.domPics}, ${JSON.stringify(this.domFrames.backedOff())})])` : '[undefined, undefined]'};
+               const [dom, domf] = ${domArg ? `await Promise.all([__tether.domTake(pg, ${JSON.stringify(domArg)}, ${this.domTakeMs}), __tether.domTakeFrames(pg, ${JSON.stringify(this.domFrames.acks())}, ${!!domArg.snap}, ${Math.min(this.domTakeMs, FRAME_TAKE_MS)}, ${this.domPics}, ${JSON.stringify(this.domFrames.backedOff())}, ${JSON.stringify(refused?.frames ?? {})})])` : '[undefined, undefined]'};
                // One full-viewport picture, cropped on the phone (clipped screenshots are wrong in Aside).
                let doms;
                if (${domShot} && typeof dom === 'string' && dom.endsWith(',"ws":1}') && !__tether.hasDialog(pg)) {
                  try { doms = await __tether.shot(pg, { type: 'jpeg', quality: 50, timeout: ${SHOT_TIMEOUT_MS}, dpr: 1, maxScale: 1, backoff: ${this.captureBackoffMs} }); } catch {}
+                 // Over what the bridge keeps (a big desktop viewport): once more, smaller and rougher (the phone crops by CSS px, so any scale does).
+                 if (doms && doms.length > ${MAX_SHOT_BYTES}) {
+                   try { doms = (await __tether.shot(pg, { type: 'jpeg', quality: 30, timeout: ${SHOT_TIMEOUT_MS}, dpr: 0.5, maxScale: 0.5, backoff: ${this.captureBackoffMs} })) ?? doms; } catch {}
+                 }
                  doms ??= 'none'; // asked and failed: counts against the shot budget all the same
                }
                // A dialog of a tab that is closed cannot be answered any more: never announce it (again).
@@ -1835,7 +1857,14 @@ export class ReplDriver extends EventEmitter<DriverEvents> implements BrowserDri
     const shotB64 = sline ? sline.slice(DOMS_MARK.length).trim() : '';
     const sv = Array.isArray(r.sv) && r.sv.length === 2 ? { vw: Number(r.sv[0]) || viewport.width, vh: Number(r.sv[1]) || viewport.height } : { vw: viewport.width, vh: viewport.height };
     let shotNew = false;
-    if (shotB64) shotNew = this.shots.taken(ts, shotB64, JSON.stringify((r.px ?? []).filter((p) => p.r)));
+    if (shotB64 && Math.floor((shotB64.length * 3) / 4) > MAX_SHOT_BYTES) {
+      // Still too big after the retake: not tried again every few seconds for nothing.
+      this.shots.backoff(ts);
+      if (!this.shotBigWarned) {
+        this.shotBigWarned = true;
+        this.log?.(`html: the viewport shot is ${Math.round(shotB64.length / 1365)} KB, over ${MAX_SHOT_BYTES >> 10} KB even smaller; unreadable canvases stay placeholders (tried again in a while)`);
+      }
+    } else if (shotB64) shotNew = this.shots.taken(ts, shotB64, JSON.stringify((r.px ?? []).filter((p) => p.r)));
     else if (sline) this.shots.attempted(ts);
     const pics = [...rawPics(r.px, shotNew ? sv : null), ...this.domFrames.pics];
     const shot = shotNew && pics.some((p) => p.shot) ? Buffer.from(shotB64, 'base64') : undefined;
