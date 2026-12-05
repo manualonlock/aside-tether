@@ -1,6 +1,6 @@
 import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { dirname } from 'node:path';
-import type { RoutineDraft, RoutineRun } from '@aside-tether/protocol';
+import { scheduleError, type RoutineDraft, type RoutineRun } from '@aside-tether/protocol';
 
 /** Runs kept per routine, newest last in the file. */
 export const MAX_RUNS = 50;
@@ -42,7 +42,11 @@ export class RoutineStore {
     try {
       const data = JSON.parse(readFileSync(path, 'utf8')) as Partial<FileShape>;
       if (!Array.isArray(data.routines)) throw new Error('no routines array');
-      this.routines = data.routines.filter(isRoutine).map((r) => ({ ...r, runs: Array.isArray(r.runs) ? r.runs.slice(-MAX_RUNS) : [] }));
+      this.routines = data.routines.flatMap((raw) => {
+        const r = repair(raw);
+        if (!r) log(`routines: dropped an unreadable routine from ${path}`);
+        return r ? [r] : [];
+      });
     } catch (e) {
       log(`routines: ${path} could not be read (${(e as Error).message}); kept as routines.json.bad, starting empty`);
       try {
@@ -61,20 +65,18 @@ export class RoutineStore {
     return this.routines.find((r) => r.id === id);
   }
 
-  /** Insert or replace by id, then save. */
+  /** Insert or replace by id. Does not save: the caller commits (and survives a failed write). */
   put(r: Routine): void {
     const i = this.routines.findIndex((x) => x.id === r.id);
     if (i === -1) this.routines.push(r);
     else this.routines[i] = r;
-    this.save();
   }
 
+  /** Remove by id (no save, see `put`); false when there was none. */
   delete(id: string): boolean {
     const before = this.routines.length;
     this.routines = this.routines.filter((r) => r.id !== id);
-    if (this.routines.length === before) return false;
-    this.save();
-    return true;
+    return this.routines.length !== before;
   }
 
   /** Append a run (trims to MAX_RUNS) without saving: the caller saves once it is done changing. */
@@ -93,8 +95,26 @@ export class RoutineStore {
   }
 }
 
-function isRoutine(r: unknown): r is Routine {
-  if (!r || typeof r !== 'object') return false;
-  const v = r as Record<string, unknown>;
-  return typeof v.id === 'string' && typeof v.name === 'string' && typeof v.prompt === 'string' && !!v.schedule && typeof v.schedule === 'object';
+const validIso = (v: unknown): v is string => typeof v === 'string' && Number.isFinite(Date.parse(v));
+
+/**
+ * A routine read from the file, made safe for the scheduler: dropped when it has no id/name/prompt or a
+ * schedule that cannot run; a bad timestamp is repaired (anchor → created time → now, next run → recomputed).
+ */
+function repair(raw: unknown): Routine | null {
+  if (!raw || typeof raw !== 'object') return null;
+  const v = raw as Record<string, unknown>;
+  if (typeof v.id !== 'string' || typeof v.name !== 'string' || typeof v.prompt !== 'string' || scheduleError(v.schedule) !== null) return null;
+  const nowIso = new Date().toISOString();
+  const createdAt = validIso(v.createdAt) ? v.createdAt : nowIso;
+  const r = v as unknown as Routine;
+  return {
+    ...r,
+    enabled: typeof v.enabled === 'boolean' ? v.enabled : true,
+    createdAt,
+    updatedAt: validIso(v.updatedAt) ? v.updatedAt : createdAt,
+    anchorAt: validIso(v.anchorAt) ? v.anchorAt : createdAt,
+    nextRunAt: validIso(v.nextRunAt) ? v.nextRunAt : null,
+    runs: Array.isArray(v.runs) ? (v.runs as RoutineRun[]).filter((x) => x && typeof x === 'object' && typeof (x as RoutineRun).id === 'string').slice(-MAX_RUNS) : [],
+  };
 }

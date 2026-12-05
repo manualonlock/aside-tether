@@ -380,6 +380,8 @@ export interface RoutineRun {
   runId?: string;
   /** First 200 characters of the answer, or why it failed. */
   summary?: string;
+  /** A `skipped` row stands for this many consecutive skips (`startedAt` the first, `endedAt` the last). */
+  count?: number;
 }
 
 /** What the editor saves. `profileId`/`model`/`effort`/`speed` as `agent.run` takes them. */

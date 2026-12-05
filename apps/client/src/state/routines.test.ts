@@ -47,6 +47,7 @@ test('run rows: start, duration and note', () => {
   assert.equal(duration({ startedAt: at(9), endedAt: new Date(Date.parse(at(9)) + 192_000).toISOString() }), '3m 12s');
   assert.equal(duration({ startedAt: at(9) }), '');
   assert.equal(runNote({ id: 'x', startedAt: at(9), status: 'skipped' }), 'Skipped — previous run still going');
+  assert.match(runNote({ id: 'x', startedAt: at(9), endedAt: at(10), status: 'skipped', count: 4, summary: 'previous run still going' }), /^Skipped — previous run still going · 4 times, last \d\d:\d\d$/);
   assert.equal(runNote({ id: 'x', startedAt: at(9), status: 'missed' }), 'Missed while the bridge was off');
   assert.equal(relIn(at(10, 0), now), 'now');
 });
@@ -59,6 +60,9 @@ test('editor: errors per field, the next-run line, and a round trip through a sa
   assert.equal(nextRunLine(weekly, now), 'Pick at least one day');
   assert.equal(nextRunLine({ ...weekly, days: [1] }, now), 'Next run: Mon 7 Dec, 09:00');
   assert.equal(formErrors({ ...weekly, kind: 'every', every: '4', unit: 'min' }, now).schedule, 'At least every 5 min');
+  const pastOnce = { ...weekly, kind: 'once' as const, date: '2020-01-01', time: '09:00' };
+  assert.equal(formErrors(pastOnce, now).schedule, 'Pick a time in the future');
+  assert.equal(formErrors(pastOnce, now, { kind: 'once', at: '2020-01-01T09:00' }).schedule, undefined);
 
   const prefs = { profileId: 'p1', model: 'anthropic/x', effort: 'low', fast: true, skills: ['s'] };
   const draft = formDraft({ ...weekly, kind: 'every', every: '2', unit: 'h', continueSession: true }, prefs, false);

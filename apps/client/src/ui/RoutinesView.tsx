@@ -62,7 +62,7 @@ function useNow(everyMs = 30_000): number {
 }
 
 /** Fetch now and again on every `routines.changed` (and on a timer when given); drops replies that a newer fetch overtook. */
-function useRoutinesFetch<T>(conn: BridgeConnection, load: () => Promise<T>, onError: (m: string) => void, pollMs?: number): [T | null, boolean] {
+function useRoutinesFetch<T>(conn: BridgeConnection, load: () => Promise<T>, onError: (m: string) => void, pollMs?: number, onGone?: () => void): [T | null, boolean] {
   const [data, setData] = useState<T | null>(null);
   const [failed, setFailed] = useState(false);
   const seq = useRef(0);
@@ -78,6 +78,12 @@ function useRoutinesFetch<T>(conn: BridgeConnection, load: () => Promise<T>, onE
         },
         (e: Error) => {
           if (!alive || n !== seq.current) return;
+          // Deleted elsewhere: leave the stale detail instead of showing buttons that only error.
+          if (onGone && (e as { code?: string }).code === 'not_found') {
+            onError('This routine was deleted');
+            onGone();
+            return;
+          }
           setFailed(true);
           onError(e.message);
         },
@@ -85,10 +91,16 @@ function useRoutinesFetch<T>(conn: BridgeConnection, load: () => Promise<T>, onE
     };
     fetch();
     const off = conn.on('routines.changed', fetch);
+    // A change pushed while the socket was down or the page asleep is never replayed: catch up on return.
+    const offState = conn.onState((s) => s === 'open' && fetch());
+    const onVisible = () => document.visibilityState === 'visible' && fetch();
+    document.addEventListener('visibilitychange', onVisible);
     const t = pollMs ? window.setInterval(fetch, pollMs) : undefined;
     return () => {
       alive = false;
       off();
+      offState();
+      document.removeEventListener('visibilitychange', onVisible);
       clearInterval(t);
     };
   }, [conn]);
@@ -215,7 +227,7 @@ function RoutineList({ conn, nav: _nav, onNav, stopping, onStop, onError }: Prop
 
 function RoutineDetail({ conn, opts, id, source, onNav, stopping, onStop, onOpen, onError }: Props & { id: string; source: 'tether' | 'aside' }) {
   const now = useNow();
-  const [data, failed] = useRoutinesFetch(conn, () => conn.request('routines.get', { routineId: id, source }), onError, source === 'aside' ? ASIDE_POLL_MS : undefined);
+  const [data, failed] = useRoutinesFetch(conn, () => conn.request('routines.get', { routineId: id, source }), onError, source === 'aside' ? ASIDE_POLL_MS : undefined, () => onNav({ kind: 'list' }));
   const [expanded, setExpanded] = useState(false);
   const [busy, setBusy] = useState<'run' | 'toggle' | 'delete' | null>(null);
   const [armed, setArmed] = useState(false);
@@ -367,7 +379,7 @@ function RoutineEditor({ conn, opts, prefs: sessionPrefs, routine, copyOf, onNav
   const [saveError, setSaveError] = useState<string | null>(null);
   const promptRef = useRef<HTMLTextAreaElement>(null);
   const set = (patch: Partial<RoutineForm>) => setForm((f) => ({ ...f, ...patch }));
-  const errors = formErrors(form, now);
+  const errors = formErrors(form, now, routine?.schedule);
   const shown = tried ? errors : {};
 
   // The prompt grows with its text (up to the CSS max-height).
@@ -382,7 +394,7 @@ function RoutineEditor({ conn, opts, prefs: sessionPrefs, routine, copyOf, onNav
     e.preventDefault();
     setTried(true);
     setSaveError(null);
-    if (Object.keys(formErrors(form, Date.now())).length) return;
+    if (Object.keys(formErrors(form, Date.now(), routine?.schedule)).length) return;
     const fastOk = !!findModel(opts?.models ?? [], prefs.model)?.fastMode;
     setSaving(true);
     try {

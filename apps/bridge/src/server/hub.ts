@@ -22,7 +22,7 @@ import { join } from 'node:path';
 import { gzip } from 'node:zlib';
 import { AsideAgent } from '../agent/aside-agent.ts';
 import { AsideRoutines } from '../agent/aside-routines.ts';
-import { RoutineError, RoutineScheduler, validateDraft } from '../routines/scheduler.ts';
+import { RoutineError, RoutineScheduler, RoutineSkipped, validateDraft } from '../routines/scheduler.ts';
 import { RoutineStore, type Routine } from '../routines/store.ts';
 import { ModelCatalog, ProfileCatalog, SkillWatcher, readDefaultModel } from '../agent/catalog.ts';
 import { SessionHistory } from '../agent/history.ts';
@@ -198,6 +198,7 @@ export class Hub {
     this.agent = new AsideAgent({ asideBin: cfg.asideBin, profile: cfg.asideProfile, asideHome: cfg.asideHome });
     this.routines = new RoutineScheduler(new RoutineStore(cfg.stateDir ? join(cfg.stateDir, 'routines.json') : null, log), {
       start: (r) => this.startRoutineRun(r),
+      stop: (runId) => void this.agent.stopRun(runId).catch(() => {}),
       log,
     });
     this.routines.on('changed', () => this.broadcast({ t: 'routines.changed' }));
@@ -773,7 +774,7 @@ export class Hub {
     },
     'routines.save': async (_s, p) => {
       if (p?.routineId !== undefined) validateRoutineId(p.routineId);
-      const draft = routineCall(() => validateDraft(p, new Date()));
+      const draft = routineCall(() => validateDraft(p, new Date(), p.routineId !== undefined ? this.routines.get(p.routineId)?.schedule : undefined));
       // A profile that is gone now would fail every run: say so while the editor is open.
       if (draft.profileId) await this.validateProfile(draft.profileId);
       const r = routineCall(() => this.routines.save(draft, p.routineId));
@@ -804,7 +805,7 @@ export class Hub {
   private startRoutineRun(r: Routine): string {
     if (this.closing) throw new Error('bridge is shutting down');
     const resume = r.continueSession && r.lastSessionId ? r.lastSessionId : undefined;
-    if (resume && this.agent.isRunning(resume)) throw new Error('its session is still running');
+    if (resume && this.agent.isRunning(resume)) throw new RoutineSkipped('its session is still running');
     const opts = resume ? {} : { profileId: r.profileId, model: r.model, effort: r.effort, speed: r.speed };
     const defModel = !resume && !r.model ? readDefaultModel(this.cfg.asideHome) : null;
     const profile = resume ? undefined : (r.profileId ?? this.cfg.asideProfile ?? undefined);

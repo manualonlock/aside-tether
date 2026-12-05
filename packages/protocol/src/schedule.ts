@@ -161,6 +161,7 @@ const RRULE_DAYS: Record<string, number> = { SU: 0, MO: 1, TU: 2, WE: 3, TH: 4, 
 export function describeRrule(rrule: string): string | null {
   if (typeof rrule !== 'string' || !rrule.trim()) return null;
   let start: { y: number; mo: number; d: number; h: number; mi: number } | null = null;
+  let utc = false;
   let rule: Record<string, string> | null = null;
   for (const raw of rrule.split(/\r?\n/)) {
     const line = raw.trim();
@@ -170,6 +171,8 @@ export function describeRrule(rrule: string): string | null {
     const value = line.slice(colon + 1);
     if (name === 'DTSTART') {
       const m = /^(\d{4})(\d{2})(\d{2})(?:T(\d{2})(\d{2}))?/.exec(value);
+      // A UTC start would be shown as if it were local wall time: let the raw rule speak.
+      if (/Z$/i.test(value.trim())) utc = true;
       if (m) start = { y: +m[1]!, mo: +m[2]!, d: +m[3]!, h: +(m[4] ?? 0), mi: +(m[5] ?? 0) };
     } else if (name === 'RRULE' || (colon === -1 && line.startsWith('FREQ='))) {
       rule = {};
@@ -179,10 +182,13 @@ export function describeRrule(rrule: string): string | null {
       }
     }
   }
+  if (utc) return null;
   if (!rule) {
     if (!start) return null;
     return `Once · ${formatDateTime(new Date(start.y, start.mo - 1, start.d, start.h, start.mi))}`;
   }
+  // "1MO" (first Monday of the month) is not "every Monday".
+  if (rule.BYDAY && /\d/.test(rule.BYDAY)) return null;
   const interval = rule.INTERVAL ? Number(rule.INTERVAL) : 1;
   if (!Number.isInteger(interval) || interval < 1) return null;
   const hour = rule.BYHOUR !== undefined ? Number(rule.BYHOUR) : start?.h;
@@ -200,7 +206,7 @@ export function describeRrule(rrule: string): string | null {
       words = `${interval === 1 ? 'Daily' : `Every ${interval} days`}${clock ? ` · ${clock}` : ''}`;
       break;
     case 'WEEKLY': {
-      const days = rule.BYDAY ? rule.BYDAY.split(',').map((d) => RRULE_DAYS[d.replace(/^[+-]?\d+/, '')]) : start ? [new Date(start.y, start.mo - 1, start.d).getDay()] : [];
+      const days = rule.BYDAY ? rule.BYDAY.split(',').map((d) => RRULE_DAYS[d]) : start ? [new Date(start.y, start.mo - 1, start.d).getDay()] : [];
       if (!days.length || days.some((d) => d === undefined)) return null;
       const label = daysWords(days as number[]);
       words = `${interval === 1 ? label : `Every ${interval} weeks · ${label}`}${clock ? ` · ${clock}` : ''}`;

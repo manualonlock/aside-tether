@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test, type TestContext } from 'node:test';
 import type { AgentEvent, RoutineDraft } from '@aside-tether/protocol';
-import { REARM_MS, RoutineError, RoutineScheduler, validateDraft } from './scheduler.ts';
+import { REARM_MS, RoutineError, RoutineScheduler, RoutineSkipped, validateDraft } from './scheduler.ts';
 import { RoutineStore, type Routine } from './store.ts';
 
 /** A fake clock with one timer slot, as the scheduler uses it. */
@@ -29,22 +29,26 @@ function clock(start: number) {
   return c;
 }
 
-function setup(t: TestContext, opts: { path?: string | null; start?: number } = {}) {
+function setup(t: TestContext, opts: { path?: string | null; start?: number; runMaxMs?: number; startImpl?: (r: Routine) => void } = {}) {
   const c = clock(opts.start ?? Date.parse('2026-12-05T10:00:00Z'));
   const started: Routine[] = [];
+  const stopped: string[] = [];
   let n = 0;
   const store = new RoutineStore(opts.path ?? null);
   const s = new RoutineScheduler(store, {
     start: (r) => {
+      opts.startImpl?.(r);
       started.push(r);
       return `run-${++n}`;
     },
+    stop: (id) => stopped.push(id),
+    ...(opts.runMaxMs ? { runMaxMs: opts.runMaxMs } : {}),
     now: () => c.now,
     setTimer: c.setTimer,
     clearTimer: c.clearTimer,
   });
   t.after(() => s.stop());
-  return { c, s, store, started };
+  return { c, s, store, started, stopped };
 }
 
 const every5: RoutineDraft = { name: 'Every 5 min', prompt: 'Say hi in one word', schedule: { kind: 'every', minutes: 5 } };
@@ -179,4 +183,116 @@ test('validateDraft trims, checks lengths, schedule and run options', () => {
   ]) {
     assert.throws(() => validateDraft(bad, now), { code: 'bad_request' }, JSON.stringify(bad));
   }
+});
+
+test('skips collapse into one row, so a long run never pushes real history out', (t) => {
+  const { c, s } = setup(t);
+  s.start();
+  const r = s.save(every5);
+  c.advance(35 * 60_000);
+  const runs = s.runs(r.id);
+  assert.deepEqual(runs.map((x) => x.status), ['skipped', 'running']);
+  assert.equal(runs[0]!.count, 6);
+  assert.equal(runs[0]!.endedAt, new Date(c.now).toISOString());
+});
+
+test('a run past the maximum is stopped and recorded failed (timed out); its late done changes nothing', (t) => {
+  const { c, s, stopped, started } = setup(t, { runMaxMs: 30 * 60_000 });
+  s.start();
+  const r = s.save(every5);
+  c.advance(5 * 60_000);
+  const runId = s.summary(s.get(r.id)!).runningRunId!;
+  c.advance(31 * 60_000);
+  assert.deepEqual(stopped, [runId]);
+  const row = s.runs(r.id).find((x) => x.status === 'failed')!;
+  assert.match(row.summary!, /Timed out/);
+  s.onAgentEvent(ev(runId, 'done', { exitCode: 1, stopped: true }));
+  assert.equal(s.runs(r.id).filter((x) => x.status === 'stopped').length, 0);
+  c.advance(5 * 60_000);
+  assert.ok(started.length >= 2, 'the routine runs again');
+});
+
+test('a routine file with a bad anchor, next run or schedule never stops the bridge booting', (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'tether-routines-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const path = join(dir, 'routines.json');
+  const base = { prompt: 'p', enabled: true, createdAt: '2026-12-01T00:00:00.000Z', updatedAt: '2026-12-01T00:00:00.000Z', runs: [] };
+  writeFileSync(
+    path,
+    JSON.stringify({
+      version: 1,
+      routines: [
+        { ...base, id: 'a', name: 'bad anchor', schedule: { kind: 'every', minutes: 5 }, anchorAt: 'garbage', nextRunAt: 'nope' },
+        { ...base, id: 'b', name: 'no anchor', schedule: { kind: 'daily', time: '09:00' }, nextRunAt: null },
+        { ...base, id: 'c', name: 'bad schedule', schedule: { kind: 'every', minutes: 'x' }, anchorAt: base.createdAt, nextRunAt: null },
+      ],
+    }),
+  );
+  const { s, store } = setup(t, { path });
+  s.start();
+  assert.deepEqual(store.list().map((r) => r.id), ['a', 'b']);
+  for (const r of store.list()) assert.ok(Number.isFinite(Date.parse(r.nextRunAt!)), r.id);
+});
+
+test('a failed write on save/delete does not undo the change or hide it', (t) => {
+  const { s, store } = setup(t);
+  s.start();
+  store.save = () => {
+    throw new Error('disk full');
+  };
+  let changes = 0;
+  s.on('changed', () => changes++);
+  const r = s.save(every5);
+  assert.ok(s.get(r.id));
+  s.delete(r.id);
+  assert.equal(s.get(r.id), undefined);
+  assert.equal(changes, 2);
+});
+
+test('a once routine in the past can be renamed unchanged, but not moved to another past time', () => {
+  const now = new Date(2026, 11, 5, 10, 0);
+  const past = { kind: 'once', at: '2026-12-05T09:00' } as const;
+  assert.equal(validateDraft({ ...every5, name: 'Renamed', schedule: past }, now, past).schedule.kind, 'once');
+  assert.throws(() => validateDraft({ ...every5, schedule: { kind: 'once', at: '2026-12-05T08:00' } }, now, past), { code: 'bad_request' });
+  assert.throws(() => validateDraft({ ...every5, schedule: past }, now), { code: 'bad_request' });
+});
+
+test('continueSession: a busy session skips; a resumed run shows its session at once; a failed resume forgets it', (t) => {
+  let busy = false;
+  const { c, s } = setup(t, {
+    startImpl: () => {
+      if (busy) throw new RoutineSkipped('its session is still running');
+    },
+  });
+  s.start();
+  const r = s.save({ ...every5, continueSession: true });
+  c.advance(5 * 60_000);
+  let runId = s.summary(s.get(r.id)!).runningRunId!;
+  s.onAgentEvent(ev(runId, 'session', { sessionId: 'sess-A' }));
+  s.onAgentEvent(ev(runId, 'done', { exitCode: 0 }));
+  assert.equal(s.get(r.id)!.lastSessionId, 'sess-A');
+
+  busy = true;
+  c.advance(5 * 60_000);
+  assert.equal(s.runs(r.id)[0]!.status, 'skipped');
+  assert.equal(s.get(r.id)!.lastSessionId, 'sess-A');
+
+  busy = false;
+  c.advance(5 * 60_000);
+  assert.equal(s.runs(r.id)[0]!.status, 'running');
+  assert.equal(s.runs(r.id)[0]!.sessionId, 'sess-A');
+  runId = s.summary(s.get(r.id)!).runningRunId!;
+  s.onAgentEvent(ev(runId, 'done', { exitCode: 1 }));
+  assert.equal(s.get(r.id)!.lastSessionId, undefined);
+});
+
+test('a Mac that slept past a run: one missed row and the grid moves on, no late run', (t) => {
+  const { c, s, started } = setup(t);
+  s.start();
+  const r = s.save({ ...every5, schedule: { kind: 'every', minutes: 60 } });
+  c.now += 3 * 60 * 60_000; // asleep
+  c.timer!.fn();
+  assert.equal(started.length, 0);
+  assert.deepEqual(s.runs(r.id).map((x) => x.status), ['missed']);
+  assert.ok(Date.parse(s.get(r.id)!.nextRunAt!) > c.now);
 });

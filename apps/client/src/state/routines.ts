@@ -69,8 +69,8 @@ export function runStart(iso: string, now: number): string {
 }
 
 /** "45s", "3m 12s", "1h 4m"; empty while running or unknown. */
-export function duration(run: Pick<RoutineRun, 'startedAt' | 'endedAt'>): string {
-  if (!run.endedAt) return '';
+export function duration(run: Pick<RoutineRun, 'startedAt' | 'endedAt'> & { status?: string }): string {
+  if (!run.endedAt || run.status === 'skipped') return '';
   const s = Math.max(0, Math.round((Date.parse(run.endedAt) - Date.parse(run.startedAt)) / 1000));
   if (!Number.isFinite(s)) return '';
   if (s < 60) return `${s}s`;
@@ -95,7 +95,12 @@ export function runDot(run: Pick<RoutineRun, 'status'>): RunDot {
 
 /** Second line of a run row: the answer, the error, or what happened. */
 export function runNote(run: RoutineRun): string {
-  if (run.status === 'skipped') return 'Skipped — previous run still going';
+  if (run.status === 'skipped') {
+    const why = `Skipped — ${run.summary ?? 'previous run still going'}`;
+    if (!run.count || run.count < 2) return why;
+    const last = run.endedAt ? new Date(run.endedAt) : null;
+    return `${why} · ${run.count} times${last && Number.isFinite(last.getTime()) ? `, last ${pad(last.getHours())}:${pad(last.getMinutes())}` : ''}`;
+  }
   if (run.status === 'missed') return 'Missed while the bridge was off';
   if (run.status === 'running') return run.summary ?? 'Running…';
   if (run.status === 'stopped' && !run.summary) return 'Stopped';
@@ -213,14 +218,15 @@ export interface FormErrors {
   schedule?: string;
 }
 
-export function formErrors(f: RoutineForm, now: number): FormErrors {
+/** `current`: the stored schedule of the routine being edited; a `once` left as it is may be in the past (rename, new prompt). */
+export function formErrors(f: RoutineForm, now: number, current?: RoutineSchedule): FormErrors {
   const e: FormErrors = {};
   if (!f.name.trim()) e.name = 'Name the routine';
   else if (f.name.trim().length > 80) e.name = 'At most 80 characters';
   if (!f.prompt.trim()) e.prompt = 'Write what the agent should do';
   else if (f.prompt.trim().length > 10_000) e.prompt = 'At most 10,000 characters';
   const s = formSchedule(f);
-  const err = scheduleError(s, new Date(now));
+  const err = scheduleError(s, current && JSON.stringify(s) === JSON.stringify(current) ? undefined : new Date(now));
   if (err) e.schedule = s.kind === 'every' && err.startsWith('At least') ? `At least every ${MIN_EVERY_MINUTES} min` : err;
   return e;
 }

@@ -56,6 +56,9 @@ test('describeRrule reads what Aside writes, and gives up on what it cannot read
   assert.equal(describeRrule('RRULE:FREQ=HOURLY;INTERVAL=2'), 'Every 2 h');
   assert.equal(describeRrule('DTSTART;TZID=Europe/Warsaw:20261207T100000'), 'Once · Mon 7 Dec 10:00');
   assert.equal(describeRrule('RRULE:FREQ=YEARLY'), null);
+  assert.equal(describeRrule('DTSTART:20261102T090000Z\nRRULE:FREQ=DAILY'), null);
+  assert.equal(describeRrule('DTSTART;TZID=Europe/Warsaw:20261102T090000\nRRULE:FREQ=MONTHLY;BYDAY=1MO'), null);
+  assert.equal(describeRrule('DTSTART;TZID=Europe/Warsaw:20261102T090000\nRRULE:FREQ=WEEKLY;BYDAY=1MO'), null);
   assert.equal(describeRrule(''), null);
 });
 

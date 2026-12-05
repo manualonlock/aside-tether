@@ -15,7 +15,7 @@ Run a prompt on a schedule from the phone. Sessions sheet → **Sessions | Routi
 
 - **Own routines, not Aside's.** Aside has no routine API (no CLI command, no REPL global), and its `state.db` is read-only for us. Tether keeps its own in `<tether home>/routines.json` (`TETHER_HOME` honoured; atomic temp + rename; an unreadable file is kept as `routines.json.bad`). Aside's are listed read-only from `routines` and `routines_v1`, each read with `SELECT *` so a missing table or column only hides what it would give.
 - **Shared schedule math** lives in `packages/protocol/src/schedule.ts` (the bridge fires runs, the phone previews the next one). Dates are built from local fields, never `+24h`, so DST days keep the clock; `every` runs on a grid from the routine's anchor (set when the schedule changes or it is switched on).
-- **Scheduler:** one timer to the earliest next run, re-armed at least every 60 s. A due routine whose previous run still goes gets a `skipped` row; a run that fell due while the bridge was off gets one `missed` row on start (no catch-up); a run a dead bridge left `running` is closed as failed. A `once` switches itself off after its run.
+- **Scheduler:** one timer to the earliest next run, re-armed at least every 60 s. A due routine whose previous run still goes gets a `skipped` row (consecutive skips share one row with a count and the last time, so they never push real runs out of the 50-run history; a `continueSession` routine whose session is busy is skipped the same way); a run that fell due while the bridge was off, or more than max(5 min, half the interval) ago because the Mac slept, gets one `missed` row (no catch-up); a run a dead bridge left `running` is closed as failed; a run longer than 2 h (`RUN_MAX_MS`) is stopped and recorded `failed` ("Timed out"). A resumed session that fails is forgotten (the next run starts a new one). A `once` in the past can be renamed or re-prompted while its time is unchanged. A routines.json with a bad schedule is dropped on load; a bad anchor or next-run time is repaired. A `once` switches itself off after its run.
 - **Runs go through the `agent.run` path** (`AsideAgent.run`, same `started` meta), so the chat shows them like any run. They do **not** move the browser stream to the routine's profile: a scheduled run must not change what a phone is watching.
 - **`routineId`, not `id`:** request params called `id` are overwritten by the request envelope's own `id` (found live: every save answered "no such routine"). A protocol test now fails typecheck if any request gains an `id` parameter.
 - Stop reuses `agent.stop` (by session id when known, else by run id), with the chat's pending "Stopping…" state.
@@ -30,3 +30,10 @@ Run a prompt on a schedule from the phone. Sessions sheet → **Sessions | Routi
 
 - iOS untested (the test phone is Android).
 - No notification when a routine run finishes; no catch-up of missed runs (by design).
+
+## Known limitations (review F4, not fixed)
+
+- `once.at` and the editor's next-run preview are wall-clock in the phone's time zone, while the bridge fires in the Mac's; "Every 1 day" is a fixed 24 h (use Daily across DST).
+- Editing a switched-off `once` routine with a new time re-enables it.
+- The Aside routines reader caches its database handle, swallows a busy database into an empty list for one refresh, and runs one `sessions` query per routine.
+- Editing a routine without a pinned profile/model pins it to the current new-session options; Back from "Copy to Tether" returns to the list, not the Aside detail.
