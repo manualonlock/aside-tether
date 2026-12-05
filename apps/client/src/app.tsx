@@ -7,7 +7,7 @@ import { caughtUp, noSwitch, passingThrough, sessionProfilePlan, switchTo, type 
 import { BookmarkMemory, type TabSheetMode } from './state/bookmarks.ts';
 import { agentTab, openTab } from './state/tab-sheet.ts';
 import { TRYING_LINK_NOTICE, pairWithLink, rejected, storedPairing, tokenFromHash, unpaired, welcomed, type Pairing } from './state/token.ts';
-import { adoptStream, effectiveChoice, fpsOverlay, htmlBlockedFor, retryHtmlAt, isOwnChoice, leaveStream, loadDisplay, loadSharpness, loadShowFps, loadView, saveDisplay, saveSharpness, saveShowFps, saveView, streamDpr, streamStats, tapChoice, videoSetting, viewMode, viewSetting, type Display, type Sharpness, type ViewChoice, type ViewPref } from './state/settings.ts';
+import { adoptStream, effectiveChoice, fpsOverlay, htmlBlockedFor, retryHtmlAt, toastBlockedOnce, isOwnChoice, leaveStream, loadDisplay, loadSharpness, loadShowFps, loadView, saveDisplay, saveSharpness, saveShowFps, saveView, streamDpr, streamStats, tapChoice, videoSetting, viewMode, viewSetting, type Display, type Sharpness, type ViewChoice, type ViewPref } from './state/settings.ts';
 import { chooseCodec, chooseTransport, deviceDecodesH264, deviceDoesRtc, effectiveCodec, h264Offered, loadVideoPref, noStats, rtcOffered, saveVideoPref, startCodec, statsLine, type Transport, type VideoPref, type VideoStats } from './state/video.ts';
 import { afterActivate, applied, asking, autoStart, bump, choose, failed, initialView, profileSeen, reduceDialogs, retryAfterClose, sessionAnchor, startFor, started, stopped, switchRefused, unasked, type StartKind, type ViewIntent } from './state/view.ts';
 import { ChatSheet } from './ui/ChatSheet.tsx';
@@ -198,6 +198,8 @@ function Remote({ token, notice, trying, onWelcome, onUnauthorized, onUnpair }: 
   const [htmlBlocked, setHtmlBlocked] = useState<string | null>(null);
   /** F1: the address Aside refused to read (a frame of another site); HTML is tried again at the next one. */
   const blockedUrl = useRef<string | null>(null);
+  /** Tabs already told about a protected frame. */
+  const blockedToasted = useRef(new Set<string>());
   const pageRef = useRef(page);
   pageRef.current = page;
   const streamTabRef = useRef(streamTab);
@@ -448,9 +450,11 @@ function Remote({ token, notice, trying, onWelcome, onUnauthorized, onUnpair }: 
         setHtmlBlocked(tab);
         if (m.reason === 'blocked') {
           // Aside will not let anything read this page: pictures until the tab shows another address.
+          // The bridge names the address it refused; the page state is the fallback for an older bridge.
           const p = pageRef.current;
-          blockedUrl.current = p && p.tabId === tab ? p.url : null;
-          notify('This page embeds a protected frame — showing the picture.');
+          blockedUrl.current = m.url ?? (p && p.tabId === tab ? p.url : null);
+          // Once per tab: a new address that is blocked again (a SPA pushing URLs) stays silent.
+          if (toastBlockedOnce(blockedToasted.current, tab)) notify('This page embeds a protected frame — showing the picture.');
           return;
         }
         blockedUrl.current = null;

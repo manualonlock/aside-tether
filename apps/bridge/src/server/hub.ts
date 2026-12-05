@@ -1683,12 +1683,14 @@ export class Hub {
   /** This page cannot be mirrored: the DOM viewers are told (they switch to pictures) and get no more takes. */
   private domUnavailable(reason: DomUnavailable): void {
     let n = 0;
+    // A blocked page says which address it refused (the page state of the streamed tab, not another's).
+    const url = reason === 'blocked' && this.page && this.page.tabId === this.streamTabId ? this.page.url : undefined;
     for (const s of this.sessions) {
       if (!domViewer(s)) continue;
       n++;
       s.domBlocked = true;
       s.domPump.reset(this.streamId);
-      s.send({ t: 'dom.state', streamId: this.streamId, status: 'unavailable', reason });
+      s.send({ t: 'dom.state', streamId: this.streamId, status: 'unavailable', reason, ...(url ? { url } : {}) });
     }
     if (n) this.log(reason === 'blocked' ? `html: Aside refuses to read this page (a frame of another site); ${n} phone${n === 1 ? '' : 's'} told to show pictures` : `html: this page cannot be mirrored (${reason}); ${n} phone${n === 1 ? '' : 's'} told to show pictures`);
     this.domOverCap = [];

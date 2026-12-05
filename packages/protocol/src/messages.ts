@@ -754,8 +754,11 @@ export type ServerMessage =
    * (`churn`), takes that do not answer (`timeout`) or fail (`error`)); the phone switches to
    * pictures (`view.mode`).
    */
-  /** `blocked`: Aside refuses to run anything in this tab (a frame of another site; "values filled by Aside Vault"). */
-  | { t: 'dom.state'; streamId: number; status: 'live' | 'unavailable'; reason?: DomUnavailable }
+  /**
+   * `blocked`: Aside refuses to run anything in this tab (a frame of another site; "values filled by Aside Vault");
+   * `url` is the address it refused (the phone tries HTML again at the next one).
+   */
+  | { t: 'dom.state'; streamId: number; status: 'live' | 'unavailable'; reason?: DomUnavailable; url?: string }
   /**
    * HTML mode: what became of this socket's `dom.tap` (`ok`: the laptop clicked it). `tap`: the id
    * that tap carried (answers do not come in tap order); missing when it had none (older bridges:

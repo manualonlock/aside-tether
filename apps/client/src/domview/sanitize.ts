@@ -158,6 +158,11 @@ export function safeAttr(tag: string, name: string, value: string): SafeAttr | n
 /** F1: what a mirrored frame host may carry besides the mirror's own `sandbox` (no src, srcdoc, allow, name…). */
 const FRAME_HOST_ATTRS = new Set(['class', 'id', 'style', 'width', 'height', 'title', 'frameborder', 'data-tether-hidden']);
 
+/** Whether a frame host may carry this attribute at all (so that removing or invalidating it takes it off). */
+export function isFrameHostAttr(name: string): boolean {
+  return FRAME_HOST_ATTRS.has(String(name).toLowerCase());
+}
+
 /** An attribute of a frame host as the mirror may set it, or null to leave it off (also when removing). */
 export function frameHostAttr(name: string, value: string): SafeAttr | null {
   const k = String(name).toLowerCase();

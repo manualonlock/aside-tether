@@ -122,6 +122,16 @@ export function retryHtmlAt(blockedUrl: string | null, url: string | undefined):
   return bare(url) !== bare(blockedUrl);
 }
 
+/**
+ * F1: the "protected frame" toast is shown at most once per tab; a retry on a new address that is
+ * blocked again says nothing. Marks the tab as told and returns whether to toast now.
+ */
+export function toastBlockedOnce(told: Set<string>, tabId: string): boolean {
+  if (told.has(tabId)) return false;
+  told.add(tabId);
+  return true;
+}
+
 /** Whether the HTML block (the tab it was set for; '' = before any tab streamed) is for the tab streamed now. */
 export function htmlBlockedFor(blockedTab: string | null, streamTab: string | null): boolean {
   return blockedTab !== null && blockedTab === (streamTab ?? '');

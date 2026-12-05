@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import type { Viewport } from '@aside-tether/protocol';
-import { FAST_DPR, SHARP_MAX_DPR, adoptStream, effectiveChoice, fpsOverlay, htmlBlockedFor, retryHtmlAt, isOwnChoice, leaveStream, parseDisplay, parseSharpness, parseShowFps, parseView, saveDisplay, saveSharpness, streamChoice, streamDpr, streamStats, tapChoice, videoSetting, viewMode, viewSetting, type ViewChoice } from './settings.ts';
+import { FAST_DPR, SHARP_MAX_DPR, adoptStream, effectiveChoice, fpsOverlay, htmlBlockedFor, retryHtmlAt, toastBlockedOnce, isOwnChoice, leaveStream, parseDisplay, parseSharpness, parseShowFps, parseView, saveDisplay, saveSharpness, streamChoice, streamDpr, streamStats, tapChoice, videoSetting, viewMode, viewSetting, type ViewChoice } from './settings.ts';
 
 const s = { fps: 15, latencyMs: 55, kbps: 714, codec: 'h264' as const };
 
@@ -368,4 +368,11 @@ test('F1 a tab Aside refused to read is tried in HTML again at its next address,
   assert.equal(retryHtmlAt('https://mdn.test/a', 'https://mdn.test/b'), true);
   assert.equal(retryHtmlAt(null, 'https://mdn.test/b'), false, 'blocked for another reason: stays');
   assert.equal(retryHtmlAt('https://mdn.test/a', undefined), false);
+});
+
+test('F1 the protected-frame toast is shown once per tab; a retry on a new address that is blocked again is silent', () => {
+  const told = new Set<string>();
+  assert.equal(toastBlockedOnce(told, 'a'), true);
+  assert.equal(toastBlockedOnce(told, 'a'), false);
+  assert.equal(toastBlockedOnce(told, 'b'), true);
 });

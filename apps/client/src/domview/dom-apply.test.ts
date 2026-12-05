@@ -360,6 +360,31 @@ test('F1 a frame that loads another document, a placeholder that gets a #doc, a 
   assert.equal(m.node(2 ** 32 + 20)?.textContent, 'consent');
 });
 
+test('F1 #4 removing (or invalidating) a size on a frame host takes it off; a placeholder\'s attributes follow too', () => {
+  const { doc, m, docIn } = framedMirror();
+  m.load(snapshot([
+    { i: 30, n: 'iframe', a: { width: '300', height: '200', frameborder: '0', class: 'c' }, c: [frameDoc(40, [{ i: 50, n: 'p' }])] },
+    { i: 31, n: 'iframe', a: { width: '120', class: 'xo' }, box: [120, 60] },
+  ]));
+  const el = doc.querySelector('iframe')!;
+  assert.equal(el.getAttribute('width'), '300');
+  assert.ok(m.apply({ doc: 1, ops: [{ o: 'attr', i: 30, k: 'width', v: null }, { o: 'attr', i: 30, k: 'height', v: 'auto' }, { o: 'attr', i: 30, k: 'frameborder', v: null }, { o: 'attr', i: 30, k: 'src', v: 'https://evil.test/' }] }).ok);
+  assert.equal(el.hasAttribute('width'), false, 'removed on the host');
+  assert.equal(el.hasAttribute('height'), false, 'a value the mirror cannot read is not left at the old size');
+  assert.equal(el.hasAttribute('frameborder'), false);
+  assert.equal(el.getAttribute('class'), 'c');
+  assert.equal(el.hasAttribute('src'), false);
+  assert.equal(el.getAttribute('sandbox'), 'allow-same-origin');
+  // The placeholder of a frame of another origin: its latest attributes are what the frame gets when its document arrives.
+  m.apply({ doc: 1, ops: [{ o: 'attr', i: 31, k: 'width', v: null }, { o: 'attr', i: 31, k: 'height', v: '90' }] });
+  m.apply({ doc: 1, ops: [{ o: 'kids', i: 31, ids: [2 ** 32 + 9], add: [frameDoc(2 ** 32 + 9, [{ i: 2 ** 32 + 20, n: 'b' }])] }] });
+  const up = doc.querySelectorAll('iframe')[1]!;
+  assert.equal(up.hasAttribute('width'), false);
+  assert.equal(up.getAttribute('height'), '90');
+  assert.equal(up.getAttribute('class'), 'xo');
+  assert.ok(docIn(up));
+});
+
 // ---------------------------------------------------------------- F2 canvas/video pictures
 
 const SRC = '/res/k3y_-AB/S1f';

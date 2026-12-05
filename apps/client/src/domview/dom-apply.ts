@@ -16,7 +16,7 @@
  * laptop's viewport screenshot. Only `/res/…` URLs and numbers get there (sanitize.ts `safePic`).
  */
 import type { DomNode, DomOp, DomPatch, DomProps, DomSnapshot } from '@aside-tether/protocol';
-import { BOX_TAGS, allowElement, frameHostAttr, mirrorAttrName, parseTag, safeAttr, safePic, sanitizeCss } from './sanitize.ts';
+import { BOX_TAGS, allowElement, frameHostAttr, isFrameHostAttr, mirrorAttrName, parseTag, safeAttr, safePic, sanitizeCss } from './sanitize.ts';
 
 /** Marks the mirror's own nodes (adopted styles, placeholders): never part of the page. */
 export const OWN = 'data-tether';
@@ -353,10 +353,19 @@ export class DomMirror {
         const el = target as Element;
         if (this.frames.has(el)) {
           // A frame host keeps the mirror's sandbox and never gets a src, srcdoc, allow or name.
-          const a = frameHostAttr(op.k, op.v ?? '');
-          if (!a) return true;
-          if (op.v === null) el.removeAttribute(a.name);
-          else el.setAttribute(a.name, a.value);
+          // Removed, or no longer a value the mirror accepts (a size it cannot read): off it goes,
+          // never left at its stale value.
+          const a = op.v === null ? null : frameHostAttr(op.k, op.v);
+          if (a) el.setAttribute(a.name, a.value);
+          else if (isFrameHostAttr(op.k)) el.removeAttribute(String(op.k).toLowerCase());
+          return true;
+        }
+        if (this.boxAttrs.has(op.i) && el.hasAttribute(OWN + '-box')) {
+          // A placeholder of a frame: what it becomes when its document arrives carries the latest attributes.
+          const next = { ...(this.boxAttrs.get(op.i) ?? {}) };
+          if (op.v === null) delete next[op.k];
+          else next[op.k] = op.v;
+          this.boxAttrs.set(op.i, next);
           return true;
         }
         if (el.hasAttribute(OWN + '-box')) return true; // placeholders keep only their size

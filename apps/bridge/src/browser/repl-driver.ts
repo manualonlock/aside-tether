@@ -78,6 +78,8 @@ const DOM_IDLE_MS = 400;
 const DOM_IDLE_AFTER = 5;
 /** A take that does not answer in this time is given up (the page may still be busy with it). */
 const DOM_TAKE_MS = 4000;
+/** F1: what one frame of another origin gets for its take (the page's own take has DOM_TAKE_MS). */
+const FRAME_TAKE_MS = 600;
 /** Takes that timed out in a row before the hub is told the page cannot be mirrored. */
 const DOM_FAIL_AFTER = 3;
 /** close() gives the streamed tab its page back first; after this long it drops the REPL anyway. */
@@ -628,9 +630,14 @@ __tether.xFrames = (pg) => {
 __tether.frameById = (pg, id) => {
   try { return pg.frames().find((f) => f.frameId === id) ?? null; } catch { return null; }
 };
-__tether.domTakeFrames = async (pg, acks, snap, ms, pics) => {
+__tether.domTakeFrames = async (pg, acks, snap, ms, pics, skip) => {
+  // Same guard as the page's own take: a dialog would hang evaluate, a navigation only times out.
+  if (__tether.hasDialog(pg) || __tether.navBusy(pg, ${NAV_PENDING_MS})) return [];
   const list = __tether.xFrames(pg);
+  // Each frame has its own short budget and they run side by side: one that is stuck costs ms at most,
+  // never the page's take. A frame in \`skip\` (it failed again and again) is not asked at all.
   return Promise.all(list.map(async (f) => {
+    if (skip?.includes(f.frameId)) return { f: f.frameId, r: '{"k":"err","why":"skipped"}' };
     const ack = snap ? -1 : (acks[f.frameId] ?? -1);
     let timer;
     try {
@@ -1635,8 +1642,8 @@ export class ReplDriver extends EventEmitter<DriverEvents> implements BrowserDri
                  try { b = await __tether.shot(pg, { type: 'jpeg', quality: ${s.quality}, timeout: ${SHOT_TIMEOUT_MS}, dpr: ${dpr}, maxScale: ${vp.desktop ? 1 : 0}, backoff: ${this.captureBackoffMs} }); }
                  catch (e) { if (!__tether.hasDialog(pg)) throw e; }
                }
-               const dom = ${domArg ? `await __tether.domTake(pg, ${JSON.stringify(domArg)}, ${this.domTakeMs})` : 'undefined'};
-               const domf = typeof dom === 'string' && !dom.startsWith('{"k":"err"') ? await __tether.domTakeFrames(pg, ${JSON.stringify(this.domFrames.acks())}, dom.startsWith('{"k":"snap"'), ${this.domTakeMs}, ${this.domPics}) : undefined;
+               // The page's take and the frames' run side by side (each frame on its own short budget).
+               const [dom, domf] = ${domArg ? `await Promise.all([__tether.domTake(pg, ${JSON.stringify(domArg)}, ${this.domTakeMs}), __tether.domTakeFrames(pg, ${JSON.stringify(this.domFrames.acks())}, ${!!domArg.snap}, ${Math.min(this.domTakeMs, FRAME_TAKE_MS)}, ${this.domPics}, ${JSON.stringify(this.domFrames.backedOff())})])` : '[undefined, undefined]'};
                // One full-viewport picture, cropped on the phone (clipped screenshots are wrong in Aside).
                let doms;
                if (${domShot} && typeof dom === 'string' && dom.endsWith(',"ws":1}') && !__tether.hasDialog(pg)) {
