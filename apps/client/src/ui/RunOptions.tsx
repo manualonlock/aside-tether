@@ -7,6 +7,8 @@ interface Props {
   opts: AgentOptions | null;
   prefs: RunPrefs;
   onChange: (patch: Partial<RunPrefs>) => void;
+  /** Offer skills (a new session); a routine has none. */
+  skills?: boolean;
 }
 
 /** Compact one-line summary shown above the composer for a new session; tap to expand. */
@@ -27,7 +29,7 @@ export function RunOptionsSummary({ opts, prefs, onClick }: { opts: AgentOptions
 }
 
 /** Profile (required), model + effort + fast (required), skills (optional). */
-export function RunOptions({ opts, prefs, onChange }: Props) {
+export function RunOptions({ opts, prefs, onChange, skills: withSkills = true }: Props) {
   const [skillQuery, setSkillQuery] = useState('');
   const models = opts?.models ?? [];
   const model = findModel(models, prefs.model);
@@ -99,7 +101,7 @@ export function RunOptions({ opts, prefs, onChange }: Props) {
         )}
       </div>
 
-      {opts.skills.length > 0 && (
+      {withSkills && opts.skills.length > 0 && (
         <>
           <label class="opt-label" for="opt-skill-q">
             Skills <small>(optional: a hint to the agent, not enforced)</small>

@@ -760,39 +760,39 @@ export class Hub {
     },
     'routines.list': async () => ({ tether: this.routines.summaries(), aside: this.asideRoutines.list() }),
     'routines.get': async (_s, p) => {
-      validateRoutineId(p.id);
+      validateRoutineId(p.routineId);
       if (p.source === 'aside') {
-        const routine = this.asideRoutines.get(p.id);
+        const routine = this.asideRoutines.get(p.routineId);
         if (!routine) throw new RequestError('not_found', 'no such routine');
-        return { routine, runs: this.asideRoutines.runs(p.id) };
+        return { routine, runs: this.asideRoutines.runs(p.routineId) };
       }
       if (p.source !== 'tether') throw new RequestError('bad_request', 'source must be tether or aside');
-      const r = this.routines.get(p.id);
+      const r = this.routines.get(p.routineId);
       if (!r) throw new RequestError('not_found', 'no such routine');
-      return { routine: this.routines.summary(r), runs: this.routines.runs(p.id) };
+      return { routine: this.routines.summary(r), runs: this.routines.runs(p.routineId) };
     },
     'routines.save': async (_s, p) => {
-      if (p?.id !== undefined) validateRoutineId(p.id);
+      if (p?.routineId !== undefined) validateRoutineId(p.routineId);
       const draft = routineCall(() => validateDraft(p, new Date()));
       // A profile that is gone now would fail every run: say so while the editor is open.
       if (draft.profileId) await this.validateProfile(draft.profileId);
-      const r = routineCall(() => this.routines.save(draft, p.id));
+      const r = routineCall(() => this.routines.save(draft, p.routineId));
       return { routine: this.routines.summary(r) };
     },
     'routines.delete': async (_s, p) => {
-      validateRoutineId(p.id);
-      routineCall(() => this.routines.delete(p.id));
+      validateRoutineId(p.routineId);
+      routineCall(() => this.routines.delete(p.routineId));
       return {};
     },
     'routines.toggle': async (_s, p) => {
-      validateRoutineId(p.id);
+      validateRoutineId(p.routineId);
       if (typeof p.enabled !== 'boolean') throw new RequestError('bad_request', 'enabled must be a boolean');
-      const r = routineCall(() => this.routines.toggle(p.id, p.enabled));
+      const r = routineCall(() => this.routines.toggle(p.routineId, p.enabled));
       return { routine: this.routines.summary(r) };
     },
     'routines.run': async (_s, p) => {
-      validateRoutineId(p.id);
-      return { runId: routineCall(() => this.routines.runNow(p.id)) };
+      validateRoutineId(p.routineId);
+      return { runId: routineCall(() => this.routines.runNow(p.routineId)) };
     },
   });
 

@@ -1,0 +1,32 @@
+# M17: Routines
+
+**Priority:** idea · **Status:** built 2026-12-05 (F4), verified live on an isolated bridge
+
+Run a prompt on a schedule from the phone. Sessions sheet → **Sessions | Routines**.
+
+## What it does
+
+- **List:** "New routine", Tether's routines (name, schedule in words · next run or Paused, last-run dot and time, a switch, Stop while running), then **In Aside** with Aside's own routines (active and paused; the rest behind "Show finished"). One line at the bottom: Tether routines run on this Mac while the bridge is running.
+- **Detail** (pushed inside the sheet, back chevron in the sheet head): Run now / Stop, Edit, Delete routine (second tap within 3 s confirms, as "Unpair this phone"), the prompt (4 lines, tap to expand), chips (profile, model · effort, schedule, next run), an "On schedule" switch, and the runs (status dot, start, duration, first line of the answer or error; tap opens the session in the chat). Skipped and missed runs are muted rows.
+- **Aside routine detail:** read-only, runs are the sessions with that `routine_id`; "Copy to Tether" opens the editor prefilled; "Open origin session".
+- **Editor:** name, prompt (grows), schedule **Once | Every | Daily | Weekly** (date+time; number + min/h, at least 5 min; time; weekday chips + time), a live "Next run: Mon 8 Dec, 09:00" line, the new-session RunOptions without skills, "Continue one session". Errors under their field after the first Save.
+
+## Decisions
+
+- **Own routines, not Aside's.** Aside has no routine API (no CLI command, no REPL global), and its `state.db` is read-only for us. Tether keeps its own in `<tether home>/routines.json` (`TETHER_HOME` honoured; atomic temp + rename; an unreadable file is kept as `routines.json.bad`). Aside's are listed read-only from `routines` and `routines_v1`, each read with `SELECT *` so a missing table or column only hides what it would give.
+- **Shared schedule math** lives in `packages/protocol/src/schedule.ts` (the bridge fires runs, the phone previews the next one). Dates are built from local fields, never `+24h`, so DST days keep the clock; `every` runs on a grid from the routine's anchor (set when the schedule changes or it is switched on).
+- **Scheduler:** one timer to the earliest next run, re-armed at least every 60 s. A due routine whose previous run still goes gets a `skipped` row; a run that fell due while the bridge was off gets one `missed` row on start (no catch-up); a run a dead bridge left `running` is closed as failed. A `once` switches itself off after its run.
+- **Runs go through the `agent.run` path** (`AsideAgent.run`, same `started` meta), so the chat shows them like any run. They do **not** move the browser stream to the routine's profile: a scheduled run must not change what a phone is watching.
+- **`routineId`, not `id`:** request params called `id` are overwritten by the request envelope's own `id` (found live: every save answered "no such routine"). A protocol test now fails typecheck if any request gains an `id` parameter.
+- Stop reuses `agent.stop` (by session id when known, else by run id), with the chat's pending "Stopping…" state.
+
+## Verified
+
+- Unit: schedule math (DST spring/fall in Europe/Warsaw, weekly wrap, once in the past, `describe`, `describeRrule`), store round trip + atomic write + bad file, scheduler on a fake clock (fires on grid, skip while running, missed on restart, once switches off, toggle restarts the grid, re-arm ≤ 60 s), hub validation of every `routines.*` request, Aside routines from a synthetic `state.db` (both schemas), client list/editor helpers.
+- Live (bridge on a scratch `TETHER_HOME`, `--driver=repl --frames=repl`, headless 412×915): create "Every 5 min" → Run now → the run row goes live and ends ok with the answer → tap opens the session in the chat → switch off (Paused) and on → edit to Daily (chips and next run update) → delete (list empty, file updated). A routine left to its schedule fired by itself 5 minutes after saving.
+- Screenshots: `reports/F4-shots/` of the feature run (list, detail with runs, editor; light and dark).
+
+## Not done
+
+- iOS untested (the test phone is Android).
+- No notification when a routine run finishes; no catch-up of missed runs (by design).

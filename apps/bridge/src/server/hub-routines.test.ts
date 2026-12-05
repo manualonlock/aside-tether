@@ -23,18 +23,18 @@ function testHub(t: TestContext): { hub: Hub; asideHome: string } {
 }
 
 const invalid = [
-  ['routines.get', { id: '../x', source: 'tether' }],
-  ['routines.get', { id: 'abc', source: 'other' }],
+  ['routines.get', { routineId: '../x', source: 'tether' }],
+  ['routines.get', { routineId: 'abc', source: 'other' }],
   ['routines.save', { ...draft, name: '' }],
   ['routines.save', { ...draft, prompt: 5 }],
   ['routines.save', { ...draft, schedule: { kind: 'every', minutes: 1 } }],
   ['routines.save', { ...draft, schedule: { kind: 'weekly', days: [], time: '09:00' } }],
   ['routines.save', { ...draft, schedule: { kind: 'once', at: '2020-01-01T10:00' } }],
   ['routines.save', { ...draft, effort: 'turbo' }],
-  ['routines.save', { ...draft, id: '' }],
+  ['routines.save', { ...draft, routineId: '' }],
   ['routines.delete', {}],
-  ['routines.toggle', { id: 'abc', enabled: 'yes' }],
-  ['routines.run', { id: 5 }],
+  ['routines.toggle', { routineId: 'abc', enabled: 'yes' }],
+  ['routines.run', { routineId: 5 }],
 ] as const;
 
 for (const [type, params] of invalid) {
@@ -56,15 +56,15 @@ test('save, list, toggle, run now and delete a routine through the hub; every ch
   assert.ok(routine.nextRunAt);
   assert.equal((await hub.handlers['routines.list'](client, {})).tether.length, 1);
 
-  const off = await hub.handlers['routines.toggle'](client, { id: routine.id, enabled: false });
+  const off = await hub.handlers['routines.toggle'](client, { routineId: routine.id, enabled: false });
   assert.equal(off.routine.nextRunAt, null);
 
-  assert.deepEqual(await hub.handlers['routines.run'](client, { id: routine.id }), { runId: 'run-1' });
-  assert.equal(run.mock.calls[0]!.arguments[0].display, 'Say hi in one word');
-  await assert.rejects(hub.handlers['routines.run'](client, { id: routine.id }), { code: 'agent_failed' });
+  assert.deepEqual(await hub.handlers['routines.run'](client, { routineId: routine.id }), { runId: 'run-1' });
+  assert.equal(run.mock.calls[0]!.arguments[0]!.display, 'Say hi in one word');
+  await assert.rejects(hub.handlers['routines.run'](client, { routineId: routine.id }), { code: 'agent_failed' });
 
-  await hub.handlers['routines.delete'](client, { id: routine.id });
-  await assert.rejects(hub.handlers['routines.get'](client, { id: routine.id, source: 'tether' }), { code: 'not_found' });
+  await hub.handlers['routines.delete'](client, { routineId: routine.id });
+  await assert.rejects(hub.handlers['routines.get'](client, { routineId: routine.id, source: 'tether' }), { code: 'not_found' });
   assert.ok(pushed.filter((x) => x === 'routines.changed').length >= 4);
 });
 
@@ -92,7 +92,7 @@ test("lists Aside's own routines from a copy of state.db (both schemas), with th
   assert.match(aside[0]!.scheduleText!, /^Once · /);
   assert.equal(aside[0]!.profileId, 'prof1');
 
-  const { runs } = await hub.handlers['routines.get'](client, { id: 'old1', source: 'aside' });
+  const { runs } = await hub.handlers['routines.get'](client, { routineId: 'old1', source: 'aside' });
   assert.deepEqual(runs.map((r) => [r.sessionId, r.status]), [['runB0000001', 'running'], ['runA0000001', 'ok']]);
 });
 

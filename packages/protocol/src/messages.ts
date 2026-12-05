@@ -596,14 +596,14 @@ export interface RequestMap {
   'agent.inspect': [{ sessionId: string }, { session: AgentSessionSummary; answer: string | null }];
   /** Tether's routines (newest first) and Aside's own (read-only; all states, the phone hides finished ones). */
   'routines.list': [{}, { tether: RoutineSummary[]; aside: AsideRoutineSummary[] }];
-  /** One routine and its runs, newest first (at most 50). */
-  'routines.get': [{ id: string; source: 'tether' | 'aside' }, { routine: AnyRoutine; runs: RoutineRun[] }];
-  /** Create (no `id`) or replace a Tether routine. A new routine starts switched on. */
-  'routines.save': [RoutineDraft & { id?: string }, { routine: RoutineSummary }];
-  'routines.delete': [{ id: string }, {}];
-  'routines.toggle': [{ id: string; enabled: boolean }, { routine: RoutineSummary }];
+  /** One routine and its runs, newest first (at most 50). (`routineId`, not `id`: `id` is the request's own.) */
+  'routines.get': [{ routineId: string; source: 'tether' | 'aside' }, { routine: AnyRoutine; runs: RoutineRun[] }];
+  /** Create (no `routineId`) or replace a Tether routine. A new routine starts switched on. */
+  'routines.save': [RoutineDraft & { routineId?: string }, { routine: RoutineSummary }];
+  'routines.delete': [{ routineId: string }, {}];
+  'routines.toggle': [{ routineId: string; enabled: boolean }, { routine: RoutineSummary }];
   /** Run a Tether routine now (outside its schedule). Fails with `agent_failed` while it runs. */
-  'routines.run': [{ id: string }, { runId: string }];
+  'routines.run': [{ routineId: string }, { runId: string }];
 }
 
 export type RequestType = keyof RequestMap;

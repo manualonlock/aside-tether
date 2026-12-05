@@ -59,7 +59,7 @@ Interaction (§4): the frame runs no script, so the PWA listens on it. A tap sen
 
 ## 3. Requests (phone to bridge, answered by `result`)
 
-Every request has a string `id` and gets exactly one `{t:'result', id, ok:true, data}` or `{t:'result', id, ok:false, error:{code, message}}` back.
+Every request has a string `id` and gets exactly one `{t:'result', id, ok:true, data}` or `{t:'result', id, ok:false, error:{code, message}}` back. No request has a parameter of its own called `id` (the envelope's would overwrite it): routines use `routineId`.
 
 | `t` | Params | `data` |
 |---|---|---|
@@ -84,6 +84,12 @@ Every request has a string `id` and gets exactly one `{t:'result', id, ok:true, 
 | `agent.options` | `{}` | `{profiles, browserProfileId, defaultProfileId, models, defaultModel, skills}` |
 | `browser.profile` | `{profileId}` | `{profileId}`. Restarts the REPL driver on that profile; the stream ends with `driver_lost` and restarts. |
 | `agent.inspect` | `{sessionId}` | `{session, answer}` |
+| `routines.list` | `{}` | `{tether: RoutineSummary[], aside: AsideRoutineSummary[]}` (M17) |
+| `routines.get` | `{routineId, source: 'tether'\|'aside'}` | `{routine, runs}`, runs newest first (≤ 50) |
+| `routines.save` | `RoutineDraft & {routineId?}` | `{routine}`. Name 1–80, prompt 1–10k, every ≥ 5 min, weekly ≥ 1 day, once in the future; a new routine starts switched on |
+| `routines.delete` | `{routineId}` | `{}` |
+| `routines.toggle` | `{routineId, enabled}` | `{routine}`; switching on a `once` whose time passed fails with `bad_request` |
+| `routines.run` | `{routineId}` | `{runId}` (an `agent.event` run); `agent_failed` while the routine runs. Stop it with `agent.stop {runId}` |
 
 Error codes: `bad_request`, `unauthorized`, `not_found`, `unsupported`, `driver_unavailable`, `agent_failed`, `timeout`, `internal`.
 
@@ -116,6 +122,7 @@ When `capabilities.touch` is `false` (REPL driver), the client sends a tap as `s
 | `welcome` | `protocol, serverVersion, capabilities, user`. `capabilities.codecs` lists the codecs `view.start`/`view.codec` accept (`['jpeg']` or `['jpeg','h264']`; missing on older bridges = `['jpeg']`). |
 | `driver.state` | `driver:'cdp'\|'repl'\|null, status:'connecting'\|'ready'\|'down', detail?, capabilities, profileId` |
 | `agent.skills` | `skills: SkillInfo[]`, pushed when Aside's skill folders change |
+| `routines.changed` | nothing else: a Tether routine or one of its runs changed; refetch what is on screen |
 | `view.started` | `streamId, tabId, viewport, byOther?` — `byOther: true`: another device moved the shared stream to this tab. `viewport` is the stream's: its `desktop` and `dpr` are the Display and Sharp every viewer gets. A viewer shows them as its own setting while it views (without saving them), and reports them in its later `view.resize`. |
 | `view.stopped` | `streamId, reason:'client'\|'tab_closed'\|'driver_lost'\|'replaced'` |
 | `tabs.state` | `tabs: TabInfo[]` |

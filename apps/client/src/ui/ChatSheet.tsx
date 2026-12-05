@@ -11,8 +11,10 @@ import { addReceipt, liveReceipts, liveRunOf, receiptsFor, type Receipt } from '
 import { HistoryTurns, ImageViewer, Markdown, UserMessage } from './History.tsx';
 import { RunOptions, RunOptionsSummary } from './RunOptions.tsx';
 import { SessionsList } from './SessionsList.tsx';
+import { RoutinesView } from './RoutinesView.tsx';
+import { loadSessionsMode, saveSessionsMode, type RoutineNav, type SessionsMode } from '../state/routines.ts';
 import { TabPicker } from './TabPicker.tsx';
-import { IconArrowUp, IconChat, IconHandBack, IconList, IconPlus, IconStop } from './icons.tsx';
+import { IconArrowUp, IconBack, IconChat, IconHandBack, IconList, IconPlus, IconStop } from './icons.tsx';
 import { TabCards } from './tabs.tsx';
 import { dragHeight, openHeight, releaseHeight, TAP_SLOP, type Bounds, type SheetHeight } from '../state/sheet.ts';
 import { dragDelta, sheetKey, type SheetAxis } from '../state/layout.ts';
@@ -67,6 +69,13 @@ export function ChatSheet({ conn, events, runState, online, opts, prefs, onPrefs
   /** The last size the user dragged the sheet to, per axis: a tap or a send reopens it there. */
   const lastOpen = useRef({ bottom: loadLastOpen('bottom'), side: loadLastOpen('side') });
   const [view, setView] = useState<'chat' | 'sessions'>('chat');
+  /** Sessions sheet: the session list or routines (remembered), and where in Routines (M17). */
+  const [listMode, setListModeState] = useState<SessionsMode>(loadSessionsMode);
+  const setListMode = (m: SessionsMode) => {
+    setListModeState(m);
+    saveSessionsMode(m);
+  };
+  const [routineNav, setRoutineNav] = useState<RoutineNav>({ kind: 'list' });
   const [composer, setComposer] = useState<Composer>({ sel: LATEST, draft: '', refs: [] });
   const { sel, draft, refs } = composer;
   // Compose gestures commit the chat target with the input itself (see `compose`); `runs` is what is on screen.
@@ -427,7 +436,9 @@ export function ChatSheet({ conn, events, runState, online, opts, prefs, onPrefs
   };
   const stop = (e: Event) => e.stopPropagation();
 
-  const title = view === 'sessions' ? 'Sessions' : starting ? 'Starting…' : running ? 'Agent working…' : isNew ? 'New session' : sessionId ? (opened?.id === sessionId ? opened.title : 'Agent') : 'Ask Aside';
+  const routinePushed = view === 'sessions' && listMode === 'routines' && routineNav.kind !== 'list';
+  const routineTitle = routineNav.kind === 'detail' ? routineNav.name : routineNav.kind === 'edit' ? (routineNav.routine ? 'Edit routine' : 'New routine') : 'Routines';
+  const title = view === 'sessions' ? (listMode === 'routines' ? routineTitle : 'Sessions') : starting ? 'Starting…' : running ? 'Agent working…' : isNew ? 'New session' : sessionId ? (opened?.id === sessionId ? opened.title : 'Agent') : 'Ask Aside';
 
   return (
     <section
@@ -440,7 +451,27 @@ export function ChatSheet({ conn, events, runState, online, opts, prefs, onPrefs
         <span class="grip" />
         {/* Each control has a word and an icon; the collapsed landscape strip shows only the icons (M16). */}
         <div class="chat-head">
-          <strong class="ellipsis">{title}</strong>
+          {routinePushed && (
+            <button
+              class="head-back"
+              aria-label={routineNav.kind === 'edit' && routineNav.routine ? 'Back to the routine' : 'Back to routines'}
+              onPointerDown={stop}
+              onClick={() => setRoutineNav(routineNav.kind === 'edit' && routineNav.routine ? { kind: 'detail', id: routineNav.routine.id, source: 'tether', name: routineNav.routine.name } : { kind: 'list' })}
+            >
+              <IconBack size={20} />
+            </button>
+          )}
+          {view === 'sessions' && !routinePushed ? (
+            <div class="sheet-mode head-mode" role="tablist" aria-label="List">
+              {(['sessions', 'routines'] as const).map((m) => (
+                <button key={m} role="tab" aria-selected={listMode === m} class={listMode === m ? 'on' : ''} onPointerDown={stop} onClick={() => setListMode(m)}>
+                  {m === 'sessions' ? 'Sessions' : 'Routines'}
+                </button>
+              ))}
+            </div>
+          ) : (
+            <strong class="ellipsis">{title}</strong>
+          )}
           <span class="strip-icon" title={title} aria-hidden="true">
             {view === 'sessions' ? <IconList size={20} /> : <IconChat size={20} />}
             {(running || starting) && <span class="live" />}
@@ -479,7 +510,19 @@ export function ChatSheet({ conn, events, runState, online, opts, prefs, onPrefs
         </div>
       </div>
 
-      {view === 'sessions' ? (
+      {view === 'sessions' && listMode === 'routines' ? (
+        <RoutinesView
+          conn={conn}
+          opts={opts}
+          prefs={prefs}
+          nav={routineNav}
+          onNav={setRoutineNav}
+          stopping={(key) => isStopping(stops, key, true, Date.now())}
+          onStop={({ sessionId: sid, runId }) => (sid ? stopSession(sid) : runId ? stopRun(runId) : undefined)}
+          onOpen={openSession}
+          onError={onError}
+        />
+      ) : view === 'sessions' ? (
         <SessionsList
           conn={conn}
           opts={opts}
