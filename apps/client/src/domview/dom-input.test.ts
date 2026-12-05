@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { parseHTML } from 'linkedom';
 import { DomMirror } from './dom-apply.ts';
-import { ECHO_MS, LOCAL_MS, PIC_CORNER, ScrollSync, TapLedger, boxTapAction, isEditable, refusalText, tapTarget } from './dom-input.ts';
+import { ECHO_MS, FRAME_BADGE, LOCAL_MS, PIC_CORNER, PIN_HOLD_FRAMES, PIN_MS, ScrollPins, ScrollSync, TapLedger, boxTapAction, isEditable, refusalText, tapTarget } from './dom-input.ts';
 
 function mirror() {
   const { document } = parseHTML('<!doctype html><html><head></head><body></body></html>');
@@ -88,6 +88,41 @@ test('M16b scroll sync: only the user\'s scrolls go out, laptop positions wait w
   assert.deepEqual(s.release(20000 + ECHO_MS), [{ i: 0, x: 0, y: 1 }]);
 });
 
+test('H2 a laptop scroll position the mirror clamped (no layout yet) is put back every frame until it holds, a newer one wins, the user ends it', () => {
+  const pins = new ScrollPins();
+  let at = 0; // the list has no overflow yet: every write is clamped to 0
+  let room = false;
+  const writes: number[] = [];
+  const read = () => ({ x: 0, y: at });
+  const write = (p: { y: number }) => {
+    writes.push(p.y);
+    at = room ? p.y : 0;
+  };
+  pins.set([{ i: 7, x: 0, y: 3506 }], 0);
+  assert.equal(pins.tick(16, read, write), true);
+  assert.equal(pins.tick(32, read, write), true);
+  assert.deepEqual(writes, [3506, 3506], 'written again while it does not hold');
+  room = true; // the stylesheets arrived
+  pins.tick(48, read, write);
+  assert.equal(at, 3506);
+  for (let f = 0; f < PIN_HOLD_FRAMES - 1; f++) assert.equal(pins.tick(64 + f * 16, read, write), true);
+  assert.equal(pins.tick(2000, read, write), false, 'held long enough: done');
+  assert.equal(writes.length, 3);
+  // A newer laptop position replaces the pin; the user's touch ends it.
+  pins.set([{ i: 7, x: 0, y: 100 }], 3000);
+  pins.set([{ i: 7, x: 0, y: 200 }], 3001);
+  pins.tick(3016, read, write);
+  assert.equal(at, 200);
+  pins.set([{ i: 7, x: 0, y: 900 }], 3100);
+  pins.clear();
+  assert.equal(pins.tick(3116, read, write), false);
+  assert.equal(at, 200);
+  // Given up after PIN_MS; a node not in the mirror is waited for.
+  pins.set([{ i: 8, x: 0, y: 50 }], 4000);
+  assert.equal(pins.tick(4016, () => null, write), true);
+  assert.equal(pins.tick(4001 + PIN_MS, () => null, write), false);
+});
+
 test('M16b refused taps get a short reason', () => {
   assert.match(refusalText('changed'), /changed/);
   assert.match(refusalText('covered'), /covers/);
@@ -135,4 +170,15 @@ test('F2 a tap on a canvas still is a click, but in its corner badge (and on a v
   assert.equal(boxTapAction(c!, 300 - PIC_CORNER + 1, 100 + PIC_CORNER + 1), 'tap');
   assert.equal(boxTapAction(v!, 150, 180), 'picture');
   assert.equal(boxTapAction(bare!, 150, 180), 'picture');
+});
+
+test('H4 a frame that shows a shot crop is clicked inside on the laptop, but its "Show picture" badge (and a bare frame placeholder) is the picture', () => {
+  const { document } = parseHTML('<!doctype html><html><body><div data-tether-box="iframe" data-tether-pic="shot"></div><div data-tether-box="iframe"></div><div data-tether-box="video" data-tether-pic="poster"></div></body></html>');
+  const [f, bare, poster] = [...document.querySelectorAll('div')] as unknown as Element[];
+  for (const el of [f, bare, poster]) (el as unknown as { getBoundingClientRect: () => object }).getBoundingClientRect = () => ({ left: 0, top: 100, right: 400, bottom: 800, width: 400, height: 700 });
+  assert.equal(boxTapAction(f!, 200, 400), 'tap');
+  assert.equal(boxTapAction(f!, 400 - FRAME_BADGE.w + 2, 104), 'picture');
+  assert.equal(boxTapAction(f!, 400 - FRAME_BADGE.w + 2, 100 + FRAME_BADGE.h + 2), 'tap');
+  assert.equal(boxTapAction(bare!, 200, 400), 'picture');
+  assert.equal(boxTapAction(poster!, 200, 400), 'picture', 'a poster: the picture, as a video still');
 });

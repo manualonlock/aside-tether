@@ -411,6 +411,19 @@ export class FrameMerger {
     return { frameId: f, doc: kid.doc, node: local === kid.di ? 0 : local };
   }
 
+  /**
+   * H4: the page's placeholders of frames of another origin whose document is not on the phone
+   * (no helper of theirs placed: a frame of another site, one that fails, one not paired yet).
+   * The page's helper offers them for the viewport shot.
+   */
+  unplacedHosts(): number[] {
+    const placed = new Set<string>();
+    for (const k of this.kids.values()) if (k.placed && k.path) placed.add(k.path);
+    const out: number[] = [];
+    for (const [p, id] of Object.entries(this.hosts.get(0) ?? {})) if (!placed.has(p) && id < FRAME_ID_BASE) out.push(id);
+    return out.slice(0, 64);
+  }
+
   /** The global id of the host a frame's take goes under (its `<iframe>` placeholder). */
   hostOfFrame(frameId: string): number | undefined {
     const kid = this.kids.get(frameId);

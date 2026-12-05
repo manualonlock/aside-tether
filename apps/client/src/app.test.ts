@@ -487,6 +487,19 @@ test('G-012 "Try HTML again" clears the block and asks the bridge for HTML once'
   assert.ok(row.retry());
 });
 
+test('Gap 2 the "protected frame" notice offers "Try HTML again", which asks the bridge for HTML once', async (t) => {
+  const { app, ws, modes } = await mountHtml(t);
+  ws.receive({ t: 'dom.state', status: 'unavailable', reason: 'blocked', url: 'https://site.test/a' });
+  assert.equal(app.root.querySelector('.toast .toast-msg')?.textContent, 'This page embeds a protected frame — showing the picture.');
+  const button = app.root.querySelector<HTMLButtonElement>('.toast .toast-action');
+  assert.equal(button?.textContent, 'Try HTML again');
+  const before = modes().length;
+  act(() => button!.click());
+  assert.deepEqual(modes().slice(before).map((m) => m.mode), ['dom'], 'one HTML request');
+  assert.equal(app.root.querySelector('.toast'), null, 'the notice is gone');
+  assert.deepEqual(viewRow(app).active(), ['HTML']);
+});
+
 test('G-012 a block for another tab leaves the Menu on HTML, without the note', async (t) => {
   const { app, ws } = await mountHtml(t, 'tab-a');
   ws.receive({ t: 'dom.state', status: 'unavailable', reason: 'timeout' });

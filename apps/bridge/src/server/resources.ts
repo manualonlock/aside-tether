@@ -12,7 +12,10 @@
  * cookies, no CORS), on the low lane with a small concurrency limit; the same when the refused
  * private address belongs to the page's own host (a site behind a VPN), and only then; (3) when that
  * still says 401/403, the page's own fetch() inside the tab (its service worker or script-held
- * tokens: Teams avatars), and from then on that host goes to the page first. `blob:` images exist
+ * tokens: Teams avatars), and from then on that host goes to the page first. An answer of the wrong
+ * type (an HTML page for a font, an image or a stylesheet: a wall for strangers) goes on to (2) and
+ * (3) the same way; when no tier has the asset, it is refused (415). A font or image whose bytes say
+ * so (a binary signature) is served as what it is whatever type it was labelled with. `blob:` images exist
  * only in the page, so they go to (3) directly. Responses are limited to images, fonts and CSS
  * (sniffed when the server says octet-stream), CSS is rewritten against its own URL, and everything
  * is kept in an LRU per run.
@@ -313,6 +316,8 @@ export class ResourceStore {
   private async load(e: Entry): Promise<Served> {
     let got: Fetched | null = null;
     let needsCookies = false;
+    /** Node's answer of the wrong type, kept for the refusal when no tier does better. */
+    let wrong: Fetched | null = null;
     const blob = e.url.startsWith('blob:');
     const host = blob ? '' : new URL(e.url).host;
     // blob: only exists in the page; a host that refused Node and the REPL's cookies before is asked in the page first.
@@ -321,7 +326,7 @@ export class ResourceStore {
         if (blob) throw err;
         return null;
       });
-      if (r && r.status >= 200 && r.status <= 299) got = r;
+      if (r && r.status >= 200 && r.status <= 299 && (blob || this.acceptable(e, r))) got = r;
       else if (blob) throw new ResourceError(502, r ? `the page answered ${r.status}` : 'the page could not read it');
     }
     if (!got) {
@@ -329,7 +334,12 @@ export class ResourceStore {
         const r = await this.perHost(host, () => this.nodeFetch(e.url, e.referer));
         // 429: this CDN does not like a burst from a stranger; the browser (its cache, its cookies) asks politely.
         if (r === 'login' || r.status === 401 || r.status === 403 || r.status === 429) needsCookies = true;
-        else got = r;
+        // A page instead of the font, image or stylesheet (a consent or bot wall for a stranger,
+        // Google's symbol font): the browser, which the server knows, may get the real thing.
+        else if (r.status >= 200 && r.status <= 299 && !this.acceptable(e, r) && (this.browserFetch || this.pageFetch)) {
+          needsCookies = true;
+          wrong = r;
+        } else got = r;
       } catch (err) {
         // A site behind a VPN or on the LAN: Node never connects to a private address, but the page's
         // own host is one the browser already loads, so its stylesheets, fonts and images come through
@@ -340,15 +350,19 @@ export class ResourceStore {
       }
     }
     if (needsCookies) {
+      const ok = (r: Fetched | null): r is Fetched => !!r && r.status >= 200 && r.status <= 299 && this.acceptable(e, r);
       got = await this.viaBrowser(e.url);
-      // Cookies are not what this server wants (a service worker or a token in page script adds it): ask the page itself.
-      if ((!got || got.status === 401 || got.status === 403) && this.pageFetch) {
+      // Cookies are not what this server wants (a service worker or a token in page script adds it),
+      // or the answer is still not of the right type: ask the page itself.
+      if (!ok(got) && this.pageFetch) {
         const inPage = await this.viaPage(e.url);
-        if (inPage && inPage.status >= 200 && inPage.status <= 299) {
+        if (ok(inPage)) {
           got = inPage;
           this.pageHosts.add(host);
         } else got ??= inPage;
       }
+      // No tier had the asset after Node's wrong answer: that answer is refused below (415).
+      if (wrong && !ok(got)) got = wrong;
       if (!got) throw new ResourceError(502, 'the server wants a login and the browser could not fetch it');
     }
     if (!got || got.status < 200 || got.status > 299) throw new ResourceError(502, `upstream answered ${got?.status ?? 'nothing'}`);
@@ -372,6 +386,28 @@ export class ResourceStore {
     this.cacheBytes -= c.body.length;
   }
 
+  /** Would `accept` take this answer (no exception, no CSS rewrite)? */
+  private acceptable(e: Entry, got: Fetched): boolean {
+    const type = got.type.split(';')[0]!.trim().toLowerCase();
+    if (e.kind === 'css') {
+      const head = got.body.toString('utf8', 0, Math.min(got.body.length, 256)).replace(/^﻿/, '').trimStart();
+      return type === 'text/css' || (GENERIC.has(type) && !head.startsWith('<'));
+    }
+    return this.assetType(type, got.body) !== null;
+  }
+
+  /**
+   * The type an image or font is served as, or null. A declared allowlisted type as it is; a generic
+   * one by its first bytes; any other declared type (Google serves its symbol font as text/html)
+   * only by a binary signature (never SVG: markup labelled as a page stays refused).
+   */
+  private assetType(type: string, body: Buffer): string | null {
+    if (ASSET_MIME.has(type)) return type;
+    const sniffed = sniffAsset(body);
+    if (GENERIC.has(type) || type === 'image/jpg') return sniffed;
+    return sniffed && sniffed !== 'image/svg+xml' ? sniffed : null;
+  }
+
   /** Only images, fonts and CSS leave the bridge; CSS is rewritten against its own URL. */
   private accept(e: Entry, got: Fetched): Served {
     const type = got.type.split(';')[0]!.trim().toLowerCase();
@@ -381,10 +417,9 @@ export class ResourceStore {
       const css = rewriteCss(got.body.toString('utf8').replace(/^﻿/, ''), got.url, { register: (u, k) => this.register(u, k, e.referer) });
       return { mime: 'text/css; charset=utf-8', body: Buffer.from(css) };
     }
-    if (ASSET_MIME.has(type)) return { mime: type, body: got.body };
-    const sniffed = GENERIC.has(type) || type === 'image/jpg' ? sniffAsset(got.body) : null;
-    if (!sniffed) throw new ResourceError(415, `not an image or font (${type || 'no type'})`);
-    return { mime: sniffed, body: got.body };
+    const mime = this.assetType(type, got.body);
+    if (!mime) throw new ResourceError(415, `not an image or font (${type || 'no type'})`);
+    return { mime, body: got.body };
   }
 
   private async perHost<T>(host: string, run: () => Promise<T>): Promise<T> {

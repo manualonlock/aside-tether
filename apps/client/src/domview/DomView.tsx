@@ -4,7 +4,7 @@ import type { BridgeConnection } from '../net/connection.ts';
 import { idleStats, noStats, STATS_IDLE_MS, type VideoStats } from '../state/video.ts';
 import { FrameGate, type FrameStream } from '../viewport/frame-gate.ts';
 import { DomMirror, FOCUS_ATTR } from './dom-apply.ts';
-import { ScrollSync, TapLedger, boxTapAction, isEditable, refusalText, tapTarget, type ScrollPos } from './dom-input.ts';
+import { ScrollPins, ScrollSync, TapLedger, boxTapAction, isEditable, refusalText, tapTarget, type ScrollPos } from './dom-input.ts';
 
 interface Props {
   conn: BridgeConnection;
@@ -104,12 +104,33 @@ export function DomView({ conn, onStats, onFirstFrame, onShowPicture, onKeyboard
     const taps = new TapLedger();
 
     const win = () => iframe.contentWindow;
+    const writeScroll = (it: ScrollPos) => {
+      if (it.i === 0) win()?.scrollTo(it.x, it.y);
+      else mirror?.setScroll(it.i, it.x, it.y);
+    };
+    /** H2: laptop positions are put back until they hold (a scroller without its layout yet clamps them to 0). */
+    const pins = new ScrollPins();
+    let pinFrame: number | undefined;
+    const readScroll = (i: number) => {
+      if (i !== 0) return mirror?.scrollOf(i) ?? null;
+      const w = win();
+      return w ? { x: w.scrollX, y: w.scrollY } : null;
+    };
+    const pinTick = () => {
+      pinFrame = undefined;
+      if (pins.tick(performance.now(), readScroll, writeScroll)) pinFrame = requestAnimationFrame(pinTick);
+    };
+    const unpin = () => {
+      pins.clear();
+      if (pinFrame !== undefined) cancelAnimationFrame(pinFrame);
+      pinFrame = undefined;
+    };
     /** Laptop scroll positions on screen (node 0: the window). */
     const applyScrolls = (items: readonly ScrollPos[]) => {
-      for (const it of items) {
-        if (it.i === 0) win()?.scrollTo(it.x, it.y);
-        else mirror?.setScroll(it.i, it.x, it.y);
-      }
+      for (const it of items) writeScroll(it);
+      if (!items.length) return;
+      pins.set(items, performance.now());
+      pinFrame ??= requestAnimationFrame(pinTick);
     };
     const releaseHeld = () => {
       clearTimeout(heldTimer);
@@ -201,13 +222,28 @@ export function DomView({ conn, onStats, onFirstFrame, onShowPicture, onKeyboard
             const touch = (down: boolean | undefined) => (e: Event) => {
               const left = (e as TouchEvent).touches?.length ?? 0;
               sync.gesture(performance.now(), down === false ? left > 0 : down);
+              unpin();
             };
             doc.addEventListener('touchstart', touch(true), { capture: true, passive: true });
             doc.addEventListener('touchmove', touch(undefined), { capture: true, passive: true });
             doc.addEventListener('touchend', touch(false), { capture: true, passive: true });
             doc.addEventListener('touchcancel', touch(false), { capture: true, passive: true });
-            doc.addEventListener('wheel', () => sync.gesture(performance.now()), { capture: true, passive: true });
-            doc.addEventListener('pointerdown', () => sync.gesture(performance.now()), { capture: true, passive: true });
+            doc.addEventListener(
+              'wheel',
+              () => {
+                sync.gesture(performance.now());
+                unpin();
+              },
+              { capture: true, passive: true },
+            );
+            doc.addEventListener(
+              'pointerdown',
+              () => {
+                sync.gesture(performance.now());
+                unpin();
+              },
+              { capture: true, passive: true },
+            );
           };
           if (doc) {
             mirror = new DomMirror(doc);
@@ -261,6 +297,8 @@ export function DomView({ conn, onStats, onFirstFrame, onShowPicture, onKeyboard
         const before = mirror.docId;
         const scroll = mirror.load(snap);
         broken = false;
+        pins.clear(); // the old ids are gone
+
         // Rebuilt elements start at 0,0: theirs apply now. The window keeps the user's place while they scroll.
         applyScrolls(snap.scrolls ?? []);
         laptopScrolls([{ i: 0, ...scroll }]);
@@ -313,6 +351,7 @@ export function DomView({ conn, onStats, onFirstFrame, onShowPicture, onKeyboard
       broken = false;
       mirror?.clear();
       sync.reset();
+      unpin();
       outbox.clear();
     };
     const offs = [
@@ -366,6 +405,7 @@ export function DomView({ conn, onStats, onFirstFrame, onShowPicture, onKeyboard
       clearInterval(idleTimer);
       clearTimeout(heldTimer);
       clearTimeout(outTimer);
+      unpin();
       conn.keyboard.stopped();
       conn.paintedStreamId = null;
       gate.stop();

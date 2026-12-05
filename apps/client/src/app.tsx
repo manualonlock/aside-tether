@@ -219,15 +219,18 @@ function Remote({ token, notice, trying, onWelcome, onUnauthorized, onUnpair }: 
   const [kbd, setKbd] = useState(false);
   /** Bumped to focus the keyboard proxy again although `kbd` did not change (HTML mode: a tap on another field). */
   const [kbdFocus, setKbdFocus] = useState(0);
-  const [toast, setToast] = useState<string | null>(null);
+  /** The notice on screen, with an action button when it offers one (Gap 2: "Try HTML again"). */
+  const [toast, setToast] = useState<{ msg: string; action?: { label: string; run: () => void } } | null>(null);
   const stageRef = useRef<HTMLDivElement>(null);
 
   /** The pending removal of the notice on screen: showing a notice again restarts its five seconds. */
   const toastTimer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
-  const notify = useCallback((msg: string) => {
-    setToast(msg);
+  const notify = useCallback((msg: string, action?: { label: string; run: () => void }) => {
+    const shown = { msg, ...(action ? { action } : {}) };
+    setToast(shown);
     clearTimeout(toastTimer.current);
-    toastTimer.current = setTimeout(() => setToast((t) => (t === msg ? null : t)), 5000);
+    // One with a button stays a little longer: it takes a moment to decide.
+    toastTimer.current = setTimeout(() => setToast((t) => (t === shown ? null : t)), action ? 8000 : 5000);
   }, []);
   useEffect(() => {
     if (notice) notify(notice);
@@ -454,7 +457,7 @@ function Remote({ token, notice, trying, onWelcome, onUnauthorized, onUnpair }: 
           const p = pageRef.current;
           blockedUrl.current = m.url ?? (p && p.tabId === tab ? p.url : null);
           // Once per tab: a new address that is blocked again (a SPA pushing URLs) stays silent.
-          if (toastBlockedOnce(blockedToasted.current, tab)) notify('This page embeds a protected frame — showing the picture.');
+          if (toastBlockedOnce(blockedToasted.current, tab)) notify('This page embeds a protected frame — showing the picture.', { label: 'Try HTML again', run: () => chooseView('html') });
           return;
         }
         blockedUrl.current = null;
@@ -820,7 +823,21 @@ function Remote({ token, notice, trying, onWelcome, onUnauthorized, onUnpair }: 
       )}
       {toast && (
         <div class="toast" role="status" onClick={() => setToast(null)}>
-          {toast}
+          <span class="toast-msg">{toast.msg}</span>
+          {toast.action && (
+            <button
+              type="button"
+              class="pill small toast-action"
+              onClick={(e) => {
+                e.stopPropagation();
+                const run = toast.action!.run;
+                setToast(null);
+                run();
+              }}
+            >
+              {toast.action.label}
+            </button>
+          )}
         </div>
       )}
     </div>

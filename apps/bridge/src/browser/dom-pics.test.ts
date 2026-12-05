@@ -218,3 +218,70 @@ test('F2 rawPics: ids at or above FRAME_ID_BASE are dropped (a frame cannot name
   const m = new FrameMerger();
   assert.deepEqual(m.splitRefused([4, -1, 2.5, 7 * FRAME_ID_BASE + 2]), { page: [4], frames: {} }, 'an unknown frame key is dropped');
 });
+
+test('H4 helper: a frame of another origin the bridge does not mirror (`xf`) is a box for the viewport shot while it is in view', () => {
+  const p = page('<iframe id=cal src="https://outlook.test/cal"></iframe><iframe id=other src="https://x.test/"></iframe><canvas id=c2d></canvas>');
+  try {
+    p.el('cal', [0, 60, 400, 700], {});
+    p.el('other', [0, 900, 400, 300], {});
+    const s = p.take();
+    const find = (x: any, n: string): any => (x.a?.id === n ? x : (x.c ?? []).map((c: any) => find(c, n)).find(Boolean));
+    const cal = find(s.root, 'cal').i;
+    const other = find(s.root, 'other').i;
+    assert.equal(s.ws, undefined, 'not asked for: the bridge may mirror it');
+    let r = p.take({ xf: [cal, other] });
+    assert.deepEqual(r.px, [{ i: cal, r: [0, 60, 400, 700] }], 'only the one in view');
+    assert.equal(r.ws, 1);
+    assert.deepEqual(r.sv, [400, 800]);
+    // Mirrored after all (not in xf any more), or scrolled away: no shot.
+    assert.equal(p.take({ xf: [] }).ws, undefined);
+    p.el('cal', [0, 1000, 400, 700], {});
+    assert.equal(p.take({ xf: [cal] }).ws, undefined);
+    // A child helper never names boxes (its viewport is not the page's).
+    p.el('cal', [0, 60, 400, 700], {});
+    r = JSON.parse(tetherDomTake({ ack: -1, child: true, xf: [cal] }));
+    assert.equal(r.ws, undefined);
+  } finally {
+    p.restore();
+  }
+});
+
+test('C2 helper: a still is scaled for the phone dpr (not a fixed 2x), within the LONG cap', () => {
+  const p = page('<canvas id=c2d></canvas>');
+  try {
+    const made: any[] = [];
+    const doc = (globalThis as any).document;
+    const make = doc.createElement;
+    doc.createElement = (n: string) => {
+      const e = make(n);
+      if (n === 'canvas') made.push(e);
+      return e;
+    };
+    const c = p.el('c2d', [0, 0, 200, 100], { width: 1000, height: 500, __px: 7 });
+    const encWidth = () => made.find((e) => e.width !== 16)?.width;
+    p.take({ dpr: 3 });
+    assert.equal(encWidth(), 600, '3x the 200 px box');
+    p.tick(500);
+    c.__px = 8;
+    p.take({ dpr: 1 });
+    assert.equal(encWidth(), 200);
+    p.tick(500);
+    c.__px = 9;
+    p.el('c2d', [0, 0, 380, 190], {});
+    p.take({ dpr: 3 });
+    assert.equal(encWidth(), 1000, 'never above the canvas itself (and LONG)');
+  } finally {
+    p.restore();
+  }
+});
+
+test('H4 merger: the page placeholders of frames whose document is not placed are the ones offered for the shot', () => {
+  const m = new FrameMerger({ now: () => 0 });
+  const snap = { k: 'snap', doc: 1, rev: 1, root: { i: 1, n: 'html', c: [{ i: 2, n: 'body', c: [{ i: 20, n: 'iframe', box: [100, 50] }, { i: 21, n: 'iframe', box: [100, 50] }] }] }, fh: { '0': 20, '1': 21 } } as const;
+  const child = { k: 'snap', doc: 7, rev: 1, di: 100, path: '0', url: 'https://sub.site.test/', root: { i: 101, n: 'html', c: [{ i: 102, n: 'body' }] } };
+  m.merge(structuredClone(snap) as never, [{ f: 'F0', r: JSON.stringify(child) }]);
+  assert.deepEqual(m.unplacedHosts(), [21], 'path 0 is mirrored through its helper; path 1 (another site) is not');
+  // The mirrored frame fails for good: its host is offered too.
+  for (let k = 0; k < 3; k++) m.merge({ k: 'none', doc: 1, rev: 1, fh: { '0': 20, '1': 21 } } as never, [{ f: 'F0', r: '{"k":"err","why":"refused"}' }]);
+  assert.deepEqual(m.unplacedHosts().sort(), [20, 21]);
+});

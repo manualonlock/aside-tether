@@ -161,11 +161,13 @@ const PNG = Buffer.concat([Buffer.from('\x89PNG\r\n\x1a\n', 'latin1'), Buffer.al
 const WOFF2 = Buffer.concat([Buffer.from('wOF2'), Buffer.alloc(16)]);
 
 /** An upstream site on 127.0.0.1 that tests reach as allowed.test (public) or evil.test (private). */
-async function resourceRig(t: TestContext, opts: { maxEntries?: number; browser?: boolean | 'refused'; page?: boolean; allowedTailscaleUsers?: string[] } = {}) {
+async function resourceRig(t: TestContext, opts: { maxEntries?: number; browser?: boolean | 'refused' | 'html'; page?: boolean | 'html'; allowedTailscaleUsers?: string[] } = {}) {
   const upstream = createServer((req, res) => {
     const url = req.url ?? '/';
     if (url === '/a.png') return void res.writeHead(200, { 'Content-Type': 'image/png' }).end(PNG);
-    if (url === '/page.html') return void res.writeHead(200, { 'Content-Type': 'text/html' }).end('<script>alert(1)</script>');
+    if (url === '/mislabelled-font') return void res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' }).end(WOFF2);
+    if (url === '/svg-page') return void res.writeHead(200, { 'Content-Type': 'text/html' }).end('<svg onload="alert(1)"></svg>');
+    if (url.split('?')[0] === '/page.html') return void res.writeHead(200, { 'Content-Type': 'text/html' }).end('<script>alert(1)</script>');
     if (url === '/font') return void res.writeHead(200, { 'Content-Type': 'application/octet-stream' }).end(WOFF2);
     if (url === '/s.css') return void res.writeHead(200, { 'Content-Type': 'text/css' }).end('.x{background:url(img/b.png)} @import "more.css";');
     if (url === '/to-private') return void res.writeHead(302, { Location: `http://evil.test:${port()}/a.png` }).end();
@@ -190,13 +192,15 @@ async function resourceRig(t: TestContext, opts: { maxEntries?: number; browser?
       ? async (url) => {
           browserCalls.push(url);
           // 'refused': the REPL's cookies are not what the server wants (a service worker adds a token).
+          if (opts.browser === 'html') return { status: 200, type: 'text/html', body: Buffer.from('<html>wall</html>'), url };
           return opts.browser === 'refused' ? { status: 401, type: '', body: Buffer.alloc(0), url } : { status: 200, type: 'image/png', body: PNG, url };
         }
       : null,
     pageFetch: opts.page
       ? async (url) => {
           pageCalls.push(url);
-          return url.includes('revoked') ? null : { status: 200, type: 'image/png', body: PNG, url };
+          if (opts.page === 'html') return { status: 200, type: 'text/html', body: Buffer.from('<html>wall</html>'), url };
+          return url.includes('revoked') ? null : { status: 200, type: url.includes('font') ? 'font/woff2' : 'image/png', body: url.includes('font') ? WOFF2 : PNG, url };
         }
       : null,
   });
@@ -295,6 +299,34 @@ test('M16 /res serves only images, fonts and CSS; generic types are sniffed', as
   assert.equal(font.status, 200);
   assert.equal(font.headers.get('content-type'), 'font/woff2');
   assert.equal(font.headers.get('access-control-allow-origin'), '*');
+});
+
+test('H3 an HTML page instead of a font, image or stylesheet goes on to the REPL and the page fetch; refused (415) when no tier has the asset', async (t) => {
+  // The REPL's fetch gets the real font (Google's symbol font answers Node with an HTML page).
+  const viaRepl = await resourceRig(t, { browser: true });
+  const img = await viaRepl.get(viaRepl.store.register(viaRepl.up('/page.html'), 'asset'));
+  assert.equal(img.status, 200);
+  assert.equal(img.headers.get('content-type'), 'image/png');
+  assert.deepEqual(viaRepl.browserCalls, [viaRepl.up('/page.html')]);
+  // The REPL gets the wall too: the page's own fetch.
+  const viaPage = await resourceRig(t, { browser: 'html', page: true });
+  const font = await viaPage.get(viaPage.store.register(viaPage.up('/page.html?font'), 'asset'));
+  assert.equal(font.status, 200);
+  assert.equal(font.headers.get('content-type'), 'font/woff2');
+  assert.deepEqual(viaPage.pageCalls, [viaPage.up('/page.html?font')]);
+  // Every tier answers HTML: refused as before, for an asset and for a stylesheet.
+  const none = await resourceRig(t, { browser: 'html', page: 'html' });
+  assert.equal((await none.get(none.store.register(none.up('/page.html'), 'asset'))).status, 415);
+  assert.equal((await none.get(none.store.register(none.up('/page.html'), 'css'))).status, 415);
+  assert.equal(none.pageCalls.length, 2);
+  // A font whose bytes say so is served as a font whatever it was labelled (Google's symbol font is text/html); markup is not.
+  const font2 = await none.get(none.store.register(none.up('/mislabelled-font'), 'asset'));
+  assert.equal(font2.status, 200);
+  assert.equal(font2.headers.get('content-type'), 'font/woff2');
+  assert.equal((await none.get(none.store.register(none.up('/svg-page'), 'asset'))).status, 415);
+  // A private destination still never reaches a browser tier.
+  assert.equal((await viaRepl.get(viaRepl.store.register(viaRepl.up('/page.html', 'evil.test'), 'asset'))).status, 403);
+  assert.equal(viaRepl.browserCalls.length, 1);
 });
 
 test('M16 a stylesheet is rewritten against its own URL before it is served', async (t) => {

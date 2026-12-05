@@ -271,6 +271,40 @@ test('M16b tetherDomTap: point inside the box, hit test, text check, gone and st
   }
 });
 
+test('H1 tetherDomTap: a node the laptop does not lay out (a hover-only icon) is clicked through its nearest boxed ancestor, an interactive one first', () => {
+  const p = page('<!doctype html><html><head></head><body><div id="bar"><button id="back"><span id="icon"><svg id="reg"><path id="p1"></path></svg><svg id="filled"><path id="p2"></path></svg></span></button><div id="wrap"><i id="ghost"></i></div></div></body></html>');
+  try {
+    const d = p.doc as unknown as { getElementById(id: string): El };
+    const doc = (globalThis as any).document;
+    Object.assign(p.win, { innerWidth: 390, innerHeight: 700 });
+    const box = (id: string, r: { left: number; top: number; width: number; height: number }) => {
+      d.getElementById(id).getBoundingClientRect = () => ({ ...r, right: r.left + r.width, bottom: r.top + r.height });
+    };
+    const zero = { left: 0, top: 0, width: 0, height: 0 };
+    box('bar', { left: 0, top: 0, width: 390, height: 48 });
+    box('back', { left: 300, top: 60, width: 40, height: 40 });
+    box('icon', { left: 310, top: 70, width: 20, height: 20 });
+    box('reg', { left: 310, top: 70, width: 20, height: 20 });
+    box('p1', { left: 312, top: 72, width: 16, height: 16 });
+    box('filled', zero); // display:none on the laptop, shown on the phone by its sticky :hover
+    box('p2', zero);
+    box('wrap', { left: 0, top: 200, width: 100, height: 50 });
+    box('ghost', zero);
+    // A real elementFromPoint at (0, 0) finds a badge in the corner: what the old check clicked against.
+    doc.elementFromPoint = (x: number, y: number) =>
+      x >= 300 && x < 340 && y >= 60 && y < 100 ? d.getElementById('p1') : x < 100 && y >= 200 && y < 250 ? d.getElementById('wrap') : d.getElementById('bar');
+    const s = p.take({ ack: -1 });
+    const idOf = (id: string) => all(s.root).find((n) => n.a?.id === id)!.i;
+    assert.deepEqual(tetherDomTap({ doc: s.doc, node: idOf('p2'), fx: 0.9, fy: 0.1, text: '' }), { ok: true, x: 320, y: 80 }, 'the button, at its centre');
+    assert.deepEqual(tetherDomTap({ doc: s.doc, node: idOf('p1'), fx: 0.5, fy: 0.5, text: '' }), { ok: true, x: 320, y: 80 }, 'a laid-out node is clicked as before');
+    // No interactive ancestor: the nearest one with a box, at the phone's fractions.
+    assert.deepEqual(tetherDomTap({ doc: s.doc, node: idOf('ghost'), fx: 0.5, fy: 0.5, text: '' }), { ok: true, x: 50, y: 225 });
+  } finally {
+    delete (globalThis as any).document?.elementFromPoint;
+    p.restore();
+  }
+});
+
 test('M16b the in-page text key matches the protocol one the phone uses', () => {
   const p = page(`<!doctype html><html><head></head><body><div id="row">  Ticket <b>PYT-1</b>
      <style>.x{}</style><script>var a = 1</script><video>fallback</video>  — a very long summary that goes on and on beyond forty characters</div></body></html>`);

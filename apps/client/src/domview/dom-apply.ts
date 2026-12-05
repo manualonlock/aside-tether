@@ -14,9 +14,12 @@
  * F2: a canvas or video placeholder shows its still (`DomNode.pic`, `pic` op) as its background: the
  * element's own pixels stretched to the box (a video's fitted, with a ▶ badge), or a crop of the
  * laptop's viewport screenshot. Only `/res/…` URLs and numbers get there (sanitize.ts `safePic`).
+ * A video with no still yet shows its poster (a `/res/…` URL too). H4: a frame the bridge cannot
+ * mirror is a placeholder (also a host whose document went away: never a blank frame) and shows a
+ * crop of the viewport screenshot with a "Show picture" badge.
  */
 import type { DomNode, DomOp, DomPatch, DomProps, DomSnapshot } from '@aside-tether/protocol';
-import { BOX_TAGS, allowElement, frameHostAttr, isFrameHostAttr, mirrorAttrName, parseTag, safeAttr, safePic, sanitizeCss } from './sanitize.ts';
+import { BOX_TAGS, allowElement, frameHostAttr, isFrameHostAttr, mirrorAttrName, parseTag, safeAttr, safePic, safeResSrc, sanitizeCss } from './sanitize.ts';
 
 /** Marks the mirror's own nodes (adopted styles, placeholders): never part of the page. */
 export const OWN = 'data-tether';
@@ -30,6 +33,7 @@ export const BASE_CSS = `
 [data-tether-box][data-tether-pic]::after{content:none}
 [data-tether-box=video][data-tether-pic]::after{content:"▶";position:absolute;left:6px;bottom:6px;padding:0 7px;border-radius:9px;background:rgba(0,0,0,.5);color:#fff;font:10px/18px system-ui,sans-serif;pointer-events:none}
 [data-tether-box=canvas][data-tether-pic]::after{content:"⤢";position:absolute;right:4px;top:4px;width:20px;height:20px;padding:0;border-radius:10px;background:rgba(0,0,0,.3);color:#fff;font:12px/20px system-ui,sans-serif;text-align:center;pointer-events:none}
+[data-tether-box=iframe][data-tether-pic]::after,[data-tether-box=frame][data-tether-pic]::after{content:"Show picture";position:absolute;right:4px;top:4px;height:22px;padding:0 9px;border-radius:11px;background:rgba(0,0,0,.55);color:#fff;font:11px/22px system-ui,sans-serif;pointer-events:none}
 img[data-tether-placeholder]{background:#e3e6eb}
 [data-tether-hidden]{display:none!important}
 textarea[data-tether-focus],input[data-tether-focus]:not([type=checkbox],[type=radio],[type=button],[type=submit],[type=reset],[type=range],[type=color],[type=file],[type=image]),
@@ -57,6 +61,10 @@ export interface ApplyResult {
 }
 
 type Container = Element | ShadowRoot;
+/** A placeholder's look: the page's style, its size, its still and (a video) its poster. */
+type BoxLook = { css: string; w: number; h: number; pic?: ReturnType<typeof safePic>; poster?: string | null };
+/** Placeholders that show stills. */
+const PIC_KINDS = new Set(['canvas', 'video', 'iframe', 'frame']);
 
 /** A frame host of the mirror and the `#doc` it shows. */
 interface MirrorFrame {
@@ -92,7 +100,7 @@ export class DomMirror {
   /** F1: placeholders of frames whose document is not mirrored (yet), with the host's attributes as sent. */
   private boxAttrs = new Map<number, Record<string, string> | undefined>();
   /** F2: a placeholder's page style (sanitized) and size, which its picture's style goes after. */
-  private boxStyle = new WeakMap<Element, { css: string; w: number; h: number }>();
+  private boxStyle = new WeakMap<Element, BoxLook>();
 
   /** Called for every shadow root the mirror attaches (scroll events do not leave one). */
   onShadow: ((root: ShadowRoot) => void) | null = null;
@@ -128,6 +136,17 @@ export class DomMirror {
     (el as Element).scrollLeft = x;
     (el as Element).scrollTop = y;
     return true;
+  }
+
+  /** Where a mirrored element or frame window (a `#doc` id) is scrolled now; null when the id is unknown or neither. */
+  scrollOf(id: number): { x: number; y: number } | null {
+    const el = this.byId.get(id);
+    if (el?.nodeType === 9) {
+      const w = (el as Document).defaultView;
+      return w ? { x: w.scrollX, y: w.scrollY } : null;
+    }
+    if (!el || el.nodeType !== 1) return null;
+    return { x: (el as Element).scrollLeft, y: (el as Element).scrollTop };
   }
 
   /** Nodes currently mapped (tests, stats). */
@@ -302,7 +321,34 @@ export class DomMirror {
     }
     f.docId = -1;
     f.pending = null;
+    this.downgradeHost(host);
     return true;
+  }
+
+  /**
+   * H4: a frame host with no document on the phone any more (it went to another origin, or its
+   * helper failed) becomes a placeholder again: never a blank frame. It keeps the host's size and
+   * attributes, so a `#doc` that comes later makes it a frame again (upgradeBox), and it can show a
+   * crop of the viewport shot.
+   */
+  private downgradeHost(host: Element): void {
+    const id = this.idMap.get(host);
+    if (id === undefined || this.byId.get(id) !== host) return;
+    let w = 0;
+    let h = 0;
+    try {
+      const r = host.getBoundingClientRect();
+      w = r.width;
+      h = r.height;
+    } catch {}
+    if (!(w > 0)) w = parseFloat(host.getAttribute('width') ?? '') || 0;
+    if (!(h > 0)) h = parseFloat(host.getAttribute('height') ?? '') || 0;
+    const attrs: Record<string, string> = {};
+    for (const a of [...host.attributes]) if (a.name !== 'sandbox') attrs[a.name] = a.value;
+    this.frames.delete(host);
+    this.boxAttrs.set(id, attrs);
+    const ph = this.placeholder({ i: id, n: host.localName === 'frame' ? 'frame' : 'iframe', a: attrs, box: [w, h] }, host.ownerDocument);
+    host.parentNode?.replaceChild(ph, host);
   }
 
   /** A placeholder of a frame gets a `#doc` (a frame of another origin was paired with it): it becomes a frame. */
@@ -368,7 +414,15 @@ export class DomMirror {
           this.boxAttrs.set(op.i, next);
           return true;
         }
-        if (el.hasAttribute(OWN + '-box')) return true; // placeholders keep only their size
+        if (el.hasAttribute(OWN + '-box')) {
+          // Placeholders keep only their size, and a video its poster (M3).
+          const look = this.boxStyle.get(el);
+          if (look && op.k === 'poster' && el.getAttribute(OWN + '-box') === 'video') {
+            look.poster = op.v === null ? null : safeResSrc(op.v);
+            this.paintBox(el, look);
+          }
+          return true;
+        }
         const tag = this.tagName(el);
         // A page's readonly and contenteditable live under the mirror's own names (sanitize.ts), so
         // the page can never make the mirror editable by removing them.
@@ -560,10 +614,10 @@ export class DomMirror {
     for (const k of ['class', 'id']) if (n.a?.[k]) el.setAttribute(k, n.a[k]!);
     const [w, h] = n.box ?? [0, 0];
     const style = n.a?.style ? sanitizeCss(n.a.style) + ';' : '';
-    const size = { css: style, w: Math.max(0, Math.round(w)), h: Math.max(0, Math.round(h)) };
-    this.boxStyle.set(el, size);
-    el.setAttribute('style', `${style}width:${size.w}px;height:${size.h}px`);
+    const look: BoxLook = { css: style, w: Math.max(0, Math.round(w)), h: Math.max(0, Math.round(h)), poster: label === 'video' ? safeResSrc(n.a?.poster) : null };
+    this.boxStyle.set(el, look);
     if (n.pic) this.setPic(el, n.pic);
+    else this.paintBox(el, look);
     return el;
   }
 
@@ -574,13 +628,23 @@ export class DomMirror {
   private setPic(el: Element, raw: unknown): void {
     const kind = el.getAttribute(OWN + '-box');
     const box = this.boxStyle.get(el);
-    if ((kind !== 'canvas' && kind !== 'video') || !box) return;
+    if (!kind || !PIC_KINDS.has(kind) || !box) return;
     const p = raw === null ? null : safePic(raw);
     if (raw !== null && !p) return;
+    // A frame only ever shows a crop of the viewport shot (H4).
+    if (p && !p.crop && (kind === 'iframe' || kind === 'frame')) return;
     if (p) {
       box.w = Math.round(p.w);
       box.h = Math.round(p.h);
     }
+    box.pic = p;
+    this.paintBox(el, box);
+  }
+
+  /** A placeholder's style from checked parts only: the page's sanitized style, numbers and `/res/…` paths. */
+  private paintBox(el: Element, box: BoxLook): void {
+    const kind = el.getAttribute(OWN + '-box');
+    const p = box.pic ?? null;
     let bg = '';
     if (p) {
       const url = `url("${p.src}")`;
@@ -590,9 +654,10 @@ export class DomMirror {
         : kind === 'video'
           ? `;background:#000 ${url} center/contain no-repeat border-box`
           : `;background:${url} 0 0/100% 100% no-repeat border-box`;
-    }
+    } else if (kind === 'video' && box.poster) bg = `;background:#000 url("${box.poster}") center/contain no-repeat border-box`;
     el.setAttribute('style', `${box.css}width:${box.w}px;height:${box.h}px${bg}`);
     if (p) el.setAttribute(PIC_ATTR, p.crop ? 'shot' : '');
+    else if (bg) el.setAttribute(PIC_ATTR, 'poster');
     else el.removeAttribute(PIC_ATTR);
   }
 

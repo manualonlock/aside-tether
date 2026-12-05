@@ -352,6 +352,7 @@ textarea.field { height: auto; min-height: 88px; max-height: 40dvh; padding: 10p
 .row { display: flex; gap: 8px; }
 .row.end { justify-content: flex-end; }
 
+.toast-action { margin-left: 10px; vertical-align: middle; }
 .toast { position: fixed; left: 16px; right: 16px; bottom: calc(var(--peek) + 16px + env(safe-area-inset-bottom)); background: var(--raised); color: var(--text); border: 1px solid var(--line); border-radius: 14px; padding: 10px 14px; z-index: 30; box-shadow: 0 8px 24px rgb(0 0 0 / 0.1); font-weight: 400; }
 
 /* Off-screen but focusable, so the phone keyboard opens for it. */

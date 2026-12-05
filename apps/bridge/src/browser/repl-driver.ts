@@ -1622,7 +1622,12 @@ export class ReplDriver extends EventEmitter<DriverEvents> implements BrowserDri
       }
       // F2: pictures the hub dropped go back to the helpers (the page's, and each frame's by its local ids).
       const refused = takeDom && this.domPics && this.picsRefused.length ? this.domFrames.splitRefused(this.picsRefused.splice(0)) : null;
-      const domArg = takeDom ? { ack: this.domSnapWanted ? -1 : this.domAck, snap: this.domSnapWanted, ...(this.domPics ? {} : { pics: false }), ...(refused?.page.length ? { pr: refused.page } : {}) } : null;
+      // H4: frames of another origin that are not mirrored are offered for the viewport shot; C2: stills at the phone's dpr.
+      const xf = takeDom && this.domPics && !this.domSnapWanted ? this.domFrames.unplacedHosts() : [];
+      const picDpr = Math.min(3, Math.max(1, Math.round((s.viewport.desktop ? 1 : s.viewport.dpr || 2) * 4) / 4));
+      const domArg = takeDom
+        ? { ack: this.domSnapWanted ? -1 : this.domAck, snap: this.domSnapWanted, ...(this.domPics ? { dpr: picDpr } : { pics: false }), ...(refused?.page.length ? { pr: refused.page } : {}), ...(xf.length ? { xf } : {}) }
+        : null;
       // F2: a viewport screenshot for unreadable canvases may follow the take (when it asks for one);
       // decided when the job runs, after the REPL lane wait (input queued ahead of it counts then).
       let domShot = false;

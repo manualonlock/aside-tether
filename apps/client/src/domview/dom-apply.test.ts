@@ -416,7 +416,7 @@ test('F2 a pic op paints a canvas still into its placeholder; a crop is a backgr
   assert.ok(!doc.documentElement.outerHTML.includes('<img'), 'no image element: the placeholder itself shows it');
 });
 
-test('F2 pic injection: only /res URLs and numbers reach the style; pics on anything but a canvas/video placeholder do nothing', () => {
+test('F2 pic injection: only /res URLs and numbers reach the style; pics on anything but a canvas/video placeholder (or a frame\'s crop) do nothing', () => {
   const { doc, m } = mirror();
   m.load(snapshot([
     { i: 30, n: 'canvas', box: [100, 100] },
@@ -456,4 +456,57 @@ test('F2 pic injection: only /res URLs and numbers reach the style; pics on anyt
   // Huge numbers are clamped, not passed on as written.
   m.apply({ doc: 1, ops: [{ o: 'pic', i: 30, pic: { src: SRC, w: 1e300, h: 2, crop: [1e300, -1e300, 0, 5] } }] });
   assert.match(c.getAttribute('style')!, /width:100000px;height:2px;background:#eef0f3 url\("\/res\/k3y_-AB\/S1f"\) -1000000px 1000000px\/1px 5px/);
+});
+
+test('H4 a frame host whose document went away is a placeholder again (never a blank frame), shows a shot crop with a badge, and becomes a frame when a #doc comes', () => {
+  const { doc, m, docIn } = framedMirror();
+  m.load(snapshot([{ i: 30, n: 'iframe', a: { class: 'cal', title: 'Calendar', width: '400', height: '700' }, c: [frameDoc(40, [{ i: 50, n: 'p', c: [{ i: 51, n: '#t', v: 'loading' }] }])] }]));
+  assert.ok(docIn(doc.querySelector('iframe')!));
+  // The frame went to another site: the helper sends a kids op with no document.
+  assert.ok(m.apply({ doc: 1, ops: [{ o: 'kids', i: 30, ids: [] }] }).ok);
+  assert.equal(doc.querySelector('iframe'), null, 'no blank frame');
+  const ph = m.node(30) as Element;
+  assert.equal(ph.getAttribute('data-tether-box'), 'iframe');
+  assert.equal(ph.getAttribute('class'), 'cal');
+  assert.match(ph.getAttribute('style')!, /width:400px;height:700px$/);
+  assert.equal(m.node(50), undefined, 'the old document\'s ids are gone');
+  // A crop of the viewport shot; a crop is all a frame takes.
+  m.apply({ doc: 1, ops: [{ o: 'pic', i: 30, pic: { src: SRC, w: 400, h: 700 } }] });
+  assert.equal(ph.hasAttribute('data-tether-pic'), false, 'not a crop: nothing');
+  m.apply({ doc: 1, ops: [{ o: 'pic', i: 30, pic: { src: SRC, w: 400, h: 700, crop: [0, 60, 412, 797] } }] });
+  assert.equal(ph.getAttribute('data-tether-pic'), 'shot');
+  assert.match(ph.getAttribute('style')!, /background:#eef0f3 url\("\/res\/k3y_-AB\/S1f"\) 0px -60px\/412px 797px/);
+  // Its attributes follow, and a document that arrives later makes it a frame again.
+  m.apply({ doc: 1, ops: [{ o: 'attr', i: 30, k: 'title', v: 'Day' }, { o: 'kids', i: 30, ids: [2 ** 32 + 9], add: [frameDoc(2 ** 32 + 9, [{ i: 2 ** 32 + 20, n: 'b', c: [{ i: 2 ** 32 + 21, n: '#t', v: 'agenda' }] }])] }] });
+  const up = doc.querySelector('iframe')!;
+  assert.equal(up.getAttribute('title'), 'Day');
+  assert.equal(up.getAttribute('sandbox'), 'allow-same-origin');
+  assert.equal(docIn(up).body.textContent, 'agenda');
+});
+
+test('M3 a video with no still yet shows its poster (a /res URL only); its still replaces it, and null brings the poster back', () => {
+  const { m } = mirror();
+  m.load(snapshot([
+    { i: 30, n: 'video', a: { poster: SRC, class: 'v' }, box: [360, 200] },
+    { i: 31, n: 'video', a: { poster: 'https://evil.test/p.jpg' }, box: [100, 50] },
+    { i: 32, n: 'video', a: { poster: '/res/k/1"),url(https://evil.test/x' }, box: [100, 50] },
+  ]));
+  const v = m.node(30) as Element;
+  assert.equal(v.getAttribute('style'), `width:360px;height:200px;background:#000 url("${SRC}") center/contain no-repeat border-box`);
+  assert.equal(v.getAttribute('data-tether-pic'), 'poster', 'the ▶ badge, no hatching');
+  for (const id of [31, 32]) {
+    assert.equal((m.node(id) as Element).getAttribute('style'), 'width:100px;height:50px');
+    assert.equal((m.node(id) as Element).hasAttribute('data-tether-pic'), false);
+  }
+  m.apply({ doc: 1, ops: [{ o: 'pic', i: 30, pic: { src: '/res/k3y_-AB/S2a', w: 360, h: 200 } }] });
+  assert.match(v.getAttribute('style')!, /S2a/);
+  assert.equal(v.getAttribute('data-tether-pic'), '');
+  m.apply({ doc: 1, ops: [{ o: 'pic', i: 30, pic: null }] });
+  assert.match(v.getAttribute('style')!, /S1f/);
+  // A new poster from the page; a removed one takes it off.
+  m.apply({ doc: 1, ops: [{ o: 'attr', i: 30, k: 'poster', v: '/res/k3y_-AB/7' }] });
+  assert.match(v.getAttribute('style')!, /\/res\/k3y_-AB\/7/);
+  m.apply({ doc: 1, ops: [{ o: 'attr', i: 30, k: 'poster', v: null }] });
+  assert.equal(v.getAttribute('style'), 'width:360px;height:200px');
+  assert.equal(v.hasAttribute('data-tether-pic'), false);
 });

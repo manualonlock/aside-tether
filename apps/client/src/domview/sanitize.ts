@@ -176,6 +176,11 @@ export function frameHostAttr(name: string, value: string): SafeAttr | null {
 const PIC_SRC = /^\/res\/[A-Za-z0-9_-]{1,64}\/[A-Za-z0-9]{1,32}$/;
 const finite = (v: unknown, lo: number, hi: number): number | null => (typeof v === 'number' && Number.isFinite(v) ? Math.min(hi, Math.max(lo, v)) : null);
 
+/** M3: a bridge capability URL (`/res/<runKey>/<id>`) and nothing else: what a video's poster may show. */
+export function safeResSrc(v: unknown): string | null {
+  return typeof v === 'string' && PIC_SRC.test(v) ? v : null;
+}
+
 /** A canvas or video picture as the mirror shows it, or null for anything else (`pic.src` only `/res/…`, `crop` only numbers). */
 export function safePic(p: unknown): { src: string; w: number; h: number; crop: [number, number, number, number] | null } | null {
   if (!p || typeof p !== 'object') return null;

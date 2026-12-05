@@ -72,6 +72,14 @@ export interface DomTakeArg {
   pics?: boolean;
   /** F2: ids of pictures the bridge dropped (over its per-take budget): sent again at this take. */
   pr?: number[];
+  /**
+   * H4: placeholders of frames of another origin that the bridge does not mirror (no helper of
+   * theirs placed, e.g. a frame of another site): while one is in the viewport it is a box for the
+   * viewport shot, like an unreadable canvas.
+   */
+  xf?: number[];
+  /** C2: the phone's device pixel ratio (1-3): read-back stills are scaled to it, not to 2. */
+  dpr?: number;
 }
 
 export function tetherDomTake(arg: DomTakeArg): string {
@@ -615,7 +623,6 @@ export function tetherDomTake(arg: DomTakeArg): string {
       if (r.y + r.h < -vh || r.y > 2 * vh || r.x + r.w < -vw || r.x > 2 * vw) continue;
       cands.push({ el, r });
     }
-    if (!cands.length) return false;
     // Round-robin: another start each take when there are more than a take can afford.
     const start = cands.length > HASHES ? S.rr++ % cands.length : 0;
     const ctx2d = (c: any, read: boolean) => c.getContext('2d', read ? { willReadFrequently: true } : undefined);
@@ -655,11 +662,13 @@ export function tetherDomTake(arg: DomTakeArg): string {
       } catch {}
       return '#fff';
     };
-    /** A JPEG data URL of el's pixels, scaled to at most twice its box and LONG px; null when too big. */
+    // C2: as sharp as the phone shows it (its dpr), within LONG px and STILL_BYTES.
+    const dpr = typeof arg.dpr === 'number' && arg.dpr >= 1 && arg.dpr <= 3 ? arg.dpr : 2;
+    /** A JPEG data URL of el's pixels, scaled to at most dpr times its box and LONG px; null when too big. */
     const encode = (el: any, sw: number, sh: number, r: any, st: any): string | null => {
       if (!S.enc) S.enc = document.createElement('canvas');
-      for (const [q, f] of [[0.65, 1], [0.45, 0.7]] as [number, number][]) {
-        const s = Math.min(1, (2 * r.w) / sw, (2 * r.h) / sh, LONG / Math.max(sw, sh)) * f;
+      for (const [q, f] of [[0.8, 1], [0.6, 0.8], [0.45, 0.6]] as [number, number][]) {
+        const s = Math.min(1, (dpr * r.w) / sw, (dpr * r.h) / sh, LONG / Math.max(sw, sh)) * f;
         const w = Math.max(1, Math.round(sw * s));
         const h = Math.max(1, Math.round(sh * s));
         if (S.enc.width !== w) S.enc.width = w;
@@ -684,6 +693,17 @@ export function tetherDomTake(arg: DomTakeArg): string {
       const ih = Math.min(r.y + r.h, vh) - Math.max(r.y, 0);
       return iw > 0 && ih > 0 && iw * ih >= 0.3 * Math.min(r.w * r.h, vw * vh);
     };
+    // H4: a frame the bridge does not mirror would be blank: a crop of the viewport shot while it is in view.
+    if (!arg.child && Array.isArray(arg.xf) && arg.xf.length) {
+      const want = new Set(arg.xf.slice(0, 64));
+      for (const h of S.xhosts) {
+        if (!h.isConnected || !known(h) || !connected(h) || !want.has(idOf(h))) continue;
+        const r = topRect(h);
+        if (!r || r.w < 2 || r.h < 2 || !visible(r)) continue;
+        px.push({ i: idOf(h), r: [Math.round(r.x), Math.round(r.y), Math.round(r.w), Math.round(r.h)] });
+        shots = true;
+      }
+    }
     for (let k = 0; k < cands.length; k++) {
       const { el, r } = cands[(start + k) % cands.length];
       let st = S.pics.get(el);
@@ -800,7 +820,7 @@ export function tetherDomTake(arg: DomTakeArg): string {
       out.di = idOf(document);
     }
     let shots = false;
-    const pics = arg.pics !== false && S.media.size > 0;
+    const pics = arg.pics !== false && (S.media.size > 0 || (!arg.child && Array.isArray(arg.xf) && arg.xf.length > 0 && S.xhosts.size > 0));
     if (pics) {
       try {
         shots = pictures(out);
@@ -1152,18 +1172,18 @@ export function tetherDomRelease(): boolean {
 export function tetherDomTap(arg: DomTapArg): DomTapPlace {
   const S = window.__tetherDom;
   if (!S || S.d !== document || S.doc !== arg.doc) return { ok: false, why: 'stale' };
-  const el = S.byId?.get(arg.node)?.deref();
-  if (!el || el.nodeType !== 1 || !el.isConnected || S.removed.has(el) || S.sent.get(el) === undefined) return { ok: false, why: 'gone' };
+  const tapped = S.byId?.get(arg.node)?.deref();
+  if (!tapped || tapped.nodeType !== 1 || !tapped.isConnected || S.removed.has(tapped) || S.sent.get(tapped) === undefined) return { ok: false, why: 'gone' };
   const W = window;
   // F1: a node in a frame document. Its frame must still show that document, all the way up.
-  const d0 = el.ownerDocument ?? document;
+  const d0 = tapped.ownerDocument ?? document;
   for (let d = d0, k = 0; d !== document; k++) {
     const host = k < 8 ? d.defaultView?.frameElement : null;
     if (!host || host.contentDocument !== d) return { ok: false, why: 'gone' };
     d = host.ownerDocument;
   }
-  // A canvas or video is a placeholder on the phone (no text there); its fallback content is not shown.
-  if (typeof arg.text === 'string' && !arg.at && !/^(?:canvas|video)$/i.test(String(el.localName))) {
+  // A canvas, video or frame is a placeholder on the phone (no text there); its fallback content is not shown.
+  if (typeof arg.text === 'string' && !arg.at && !/^(?:canvas|video|iframe|frame)$/i.test(String(tapped.localName))) {
     // Same walk as the protocol's domTextKey (the mirror's side).
     const SKIP = /^(?:script|style|noscript|template|canvas|video|audio|iframe|frame|object|embed)$/i;
     let out = '';
@@ -1179,8 +1199,48 @@ export function tetherDomTap(arg: DomTapArg): DomTapPlace {
       }
       return true;
     };
-    walk(el);
+    walk(tapped);
     if (out.replace(/\s+/g, ' ').trim().slice(0, 40).trimEnd() !== arg.text) return { ok: false, why: 'changed' };
+  }
+  // A node the laptop does not lay out has no box to click: the phone may show it where the laptop
+  // does not (a touch leaves \`:hover\` on in the mirror, and Fluent swaps a button's icon for a
+  // \`display:none\` one on hover). The nearest ancestor that has a box is clicked instead, an
+  // interactive one (a button, a link, a role or a tabindex) first; its centre, for an interactive one.
+  let el = tapped;
+  let centre = false;
+  if (!arg.at) {
+    const boxed = (n: any) => {
+      try {
+        const r = n.getBoundingClientRect();
+        return r.width > 0 && r.height > 0;
+      } catch {
+        return false;
+      }
+    };
+    const interactive = (n: any) =>
+      /^(?:a|button|summary|label|select|input|textarea)$/i.test(String(n.localName)) ||
+      /^(?:button|link|menuitem|menuitemcheckbox|menuitemradio|tab|checkbox|radio|switch|option|treeitem)$/i.test(String(n.getAttribute?.('role') ?? '').trim()) ||
+      !!n.hasAttribute?.('tabindex');
+    if (!boxed(tapped)) {
+      let near: any = null;
+      let inter: any = null;
+      for (let n = tapped.parentNode, k = 0; n && k < 16; k++) {
+        if (n.nodeType === 11) n = n.host; // out of a shadow root
+        if (!n || n.nodeType !== 1 || n === d0.documentElement || n === d0.body) break;
+        if (boxed(n)) {
+          near ??= n;
+          if (interactive(n)) {
+            inter = n;
+            break;
+          }
+        }
+        n = n.parentNode;
+      }
+      if (inter || near) {
+        el = inter ?? near;
+        centre = !!inter;
+      }
+    }
   }
   const clamp01 = (v: number) => (Number.isFinite(v) ? Math.min(1, Math.max(0, v)) : 0.5);
   /** The layout viewport of a document without scrollbars: a point on a scrollbar clicks the scrollbar. */
@@ -1241,7 +1301,7 @@ export function tetherDomTap(arg: DomTapArg): DomTapPlace {
     const r = el.getBoundingClientRect();
     // One pixel inside the box: its very edge may belong to a neighbour.
     const inset = (lo: number, size: number, f: number) => (size > 2 ? Math.min(lo + size - 1, Math.max(lo + 1, lo + f * size)) : lo + size / 2);
-    return { x: inset(r.left, r.width, clamp01(arg.fx)), y: inset(r.top, r.height, clamp01(arg.fy)) };
+    return { x: inset(r.left, r.width, centre ? 0.5 : clamp01(arg.fx)), y: inset(r.top, r.height, centre ? 0.5 : clamp01(arg.fy)) };
   };
   /** The top-level point of a click at q (d0's viewport) that reaches el, or null. */
   const reach = (q: { x: number; y: number }): { x: number; y: number } | null => {
