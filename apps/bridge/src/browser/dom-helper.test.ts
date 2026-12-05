@@ -393,3 +393,118 @@ test('B-002 tetherDomRelease gives the page back: observer, scroll listeners, st
     p.restore();
   }
 });
+
+/** F1: an <iframe id="f"> whose document is `child` (same origin as far as the helper can tell). */
+function withFrame(p: ReturnType<typeof page>, html: string) {
+  const host = (p.doc as any).getElementById('f');
+  const child = parseHTML(html).document as any;
+  let cd = child;
+  Object.defineProperty(child, 'URL', { value: 'about:srcdoc', configurable: true });
+  Object.defineProperty(child, 'baseURI', { value: 'https://site.test/frames/', configurable: true });
+  Object.defineProperty(host, 'contentDocument', { get: () => cd, configurable: true });
+  // Its own window (linkedom's documents share one).
+  const win: Record<string, unknown> = { scrollX: 0, scrollY: 0, frameElement: host };
+  Object.defineProperty(child, 'defaultView', { value: win, configurable: true });
+  return { host, child, win, set: (d: unknown) => void (cd = d) };
+}
+
+test('F1 helper: a same-origin frame is its host plus one #doc child, in one id space; a frame that loads another document is a host kids op', () => {
+  const p = page('<!doctype html><html><head></head><body><p>top</p><iframe id="f" class="ad" src="https://site.test/inner" srcdoc="<b>x</b>" sandbox="allow-scripts"></iframe></body></html>');
+  try {
+    const f = withFrame(p, '<!doctype html><html><head><style>b{color:red}</style></head><body><button id="go">Go</button></body></html>');
+    const s = p.take({ ack: -1 });
+    assert.equal(s.k, 'snap');
+    const host = find(s.root, (n) => n.n === 'iframe')!;
+    assert.equal(host.box, undefined, 'a readable frame is not a placeholder');
+    assert.equal(host.c?.length, 1);
+    const doc = host.c![0]!;
+    assert.equal(doc.n, '#doc');
+    assert.equal(doc.u, 'about:srcdoc');
+    assert.equal(doc.b, 'https://site.test/frames/');
+    assert.equal(doc.c?.[0]?.n, 'html');
+    assert.ok(find(doc, (n) => n.a?.id === 'go'), 'the frame content goes along');
+    const ids = all(s.root).map((n) => n.i);
+    assert.equal(new Set(ids).size, ids.length, 'one id space across documents');
+    assert.deepEqual(p.take({ ack: s.rev }), { k: 'none', doc: s.doc, rev: s.rev });
+    // Another document in the frame (a navigation): its host's #doc, not a snapshot.
+    f.set(parseHTML('<!doctype html><html><head></head><body><i id="next">next</i></body></html>').document);
+    const nav = p.take({ ack: s.rev });
+    assert.equal(nav.k, 'patch');
+    const op = nav.ops.find((o: any) => o.o === 'kids' && o.i === host.i);
+    assert.ok(op, 'a kids op on the host');
+    assert.equal(op.add[0].n, '#doc');
+    assert.notEqual(op.add[0].i, doc.i, 'a new #doc id');
+    assert.deepEqual(op.ids, [op.add[0].i]);
+    assert.ok(find(op.add[0], (n) => n.a?.id === 'next'));
+    assert.deepEqual(p.take({ ack: nav.rev }).k, 'none', 'and then nothing');
+    // Another origin now: no document to read, the host is emptied (and named in fh once it has a window path).
+    f.set(null);
+    const gone = p.take({ ack: nav.rev });
+    assert.deepEqual(gone.ops.find((o: any) => o.o === 'kids' && o.i === host.i), { o: 'kids', i: host.i, ids: [] });
+  } finally {
+    p.restore();
+  }
+});
+
+test('F1 helper: a frame that cannot be read stays a placeholder; frame window scroll is a #doc scroll op, echo-free after tetherDomScroll', () => {
+  const p = page('<!doctype html><html><head></head><body><iframe id="f"></iframe><iframe id="x"></iframe></body></html>');
+  try {
+    const f = withFrame(p, '<!doctype html><html><head></head><body><p>long</p></body></html>');
+    const x = (p.doc as any).getElementById('x');
+    Object.defineProperty(x, 'contentDocument', { get: () => null, configurable: true });
+    const win = f.win as any;
+    let sy = 0;
+    Object.defineProperty(win, 'scrollY', { get: () => sy, configurable: true });
+    Object.defineProperty(win, 'scrollX', { get: () => 0, configurable: true });
+    const asked: unknown[] = [];
+    win.scrollTo = (o: { top: number }) => {
+      asked.push(o);
+      sy = o.top;
+    };
+    const s = p.take({ ack: -1 });
+    const xs = all(s.root).filter((n) => n.n === 'iframe');
+    assert.ok(xs[1]!.box, 'another origin: a placeholder');
+    const docId = xs[0]!.c![0]!.i;
+    sy = 120;
+    const pt = p.take({ ack: s.rev });
+    assert.deepEqual(pt.ops, [{ o: 'scroll', i: docId, x: 0, y: 120 }]);
+    assert.equal(tetherDomScroll({ doc: s.doc, items: [{ node: docId, x: 0, y: 300 }] }), 'ok');
+    assert.equal(asked.length, 1, 'the frame window was scrolled');
+    assert.equal(p.take({ ack: pt.rev }).k, 'none', 'no echo of what the phone asked for');
+  } finally {
+    p.restore();
+  }
+});
+
+test('F1 tetherDomTap: a node in a frame is clicked at its point plus the frame content box, checked at both levels; at:{x,y} names a point inside a host', () => {
+  const p = page('<!doctype html><html><head></head><body><iframe id="f"></iframe><div id="overlay"></div></body></html>');
+  try {
+    const g = globalThis as any;
+    const f = withFrame(p, '<!doctype html><html><head></head><body><button id="go">Go</button></body></html>');
+    Object.assign(p.win, { innerWidth: 390, innerHeight: 700, getComputedStyle: () => ({ display: 'block', borderLeftWidth: '2px', borderTopWidth: '2px', paddingLeft: '3px', paddingTop: '0px' }) });
+    const btn = f.child.getElementById('go');
+    btn.getBoundingClientRect = () => ({ left: 10, top: 10, width: 100, height: 20, right: 110, bottom: 30 });
+    btn.getClientRects = () => [];
+    f.host.getBoundingClientRect = () => ({ left: 50, top: 200, width: 300, height: 150, right: 350, bottom: 350 });
+    Object.defineProperty(f.child.documentElement, 'clientWidth', { value: 295 });
+    Object.defineProperty(f.child.documentElement, 'clientHeight', { value: 146 });
+    f.child.elementFromPoint = (x: number, y: number) => (x >= 10 && x < 110 && y >= 10 && y < 30 ? btn : f.child.body);
+    let covered = false;
+    g.document.elementFromPoint = () => (covered ? (p.doc as any).getElementById('overlay') : f.host);
+    const s = p.take({ ack: -1 });
+    const id = all(s.root).find((n) => n.a?.id === 'go')!.i;
+    const hostId = all(s.root).find((n) => n.n === 'iframe')!.i;
+    // 50 + 2 + 3 = 55 across, 200 + 2 down.
+    assert.deepEqual(tetherDomTap({ doc: s.doc, node: id, fx: 0.5, fy: 0.5, text: 'Go' }), { ok: true, x: 115, y: 222 });
+    assert.deepEqual(tetherDomTap({ doc: s.doc, node: hostId, fx: 0, fy: 0, at: { x: 7, y: 8 } }), { ok: true, x: 62, y: 210 }, 'a point inside a frame of another origin');
+    covered = true;
+    assert.deepEqual(tetherDomTap({ doc: s.doc, node: id, fx: 0.5, fy: 0.5 }), { ok: false, why: 'covered', by: 'div#overlay' }, 'an overlay over the frame');
+    covered = false;
+    // The frame shows another document now: the node is gone with its document.
+    f.set(parseHTML('<html><body></body></html>').document);
+    assert.deepEqual(tetherDomTap({ doc: s.doc, node: id, fx: 0.5, fy: 0.5 }), { ok: false, why: 'gone' });
+  } finally {
+    delete (globalThis as any).document?.elementFromPoint;
+    p.restore();
+  }
+});

@@ -8,6 +8,10 @@
  * `data:` URLs are dropped with a `data-tether-placeholder` marker; any other scheme is dropped.
  * Links are inert in v1, so `<a href>` goes away. This is not the security boundary (the phone's
  * sanitizer and the frame's sandbox and CSP are), it is what makes resources load at all.
+ *
+ * F1: a frame's document (`#doc`) has its own base (`b`). Its subtree resolves against it, and the
+ * base of every node under it is remembered (`noteBase`) for later ops that name those nodes. A
+ * frame host's own `src`, `srcdoc`, `sandbox`, `allow` and `name` never leave the Mac.
  */
 import type { DomNode, DomOp } from '@aside-tether/protocol';
 
@@ -22,6 +26,10 @@ export interface RewriteCtx {
   tagOf: (id: number) => string | undefined;
   /** Remember the tag of a node that is being sent. */
   noteTag: (id: number, tag: string) => void;
+  /** F1: the base of a node inside a frame document (undefined: the page's `base`). */
+  baseOf?: (id: number) => string | undefined;
+  /** F1: remember the base of a node inside a frame document. */
+  noteBase?: (id: number, base: string) => void;
   /** `data:` URLs longer than this become placeholders. */
   maxDataUrl?: number;
 }
@@ -30,6 +38,8 @@ const MAX_DATA_URL = 256 * 1024;
 /** Attributes that only point somewhere the mirror never goes (navigation, forms, pings, plugins). */
 const DROP = new Set(['action', 'formaction', 'ping', 'manifest', 'codebase', 'archive', 'cite', 'longdesc', 'srcdoc', 'integrity', 'nonce', 'target', 'download']);
 const PLACEHOLDER = 'data-tether-placeholder';
+/** A frame host's attributes that would load, name or empower something: the phone's frame has none. */
+const FRAME_DROP = new Set(['src', 'srcdoc', 'sandbox', 'allow', 'name', 'allowfullscreen', 'allowpaymentrequest', 'csp', 'credentialless', 'loading', 'referrerpolicy', 'fetchpriority', 'browsingtopics']);
 
 type Url = { ok: true; value: string } | { ok: false; placeholder: boolean };
 
@@ -119,6 +129,7 @@ const placeholderWanted = new WeakSet<object>();
 function rewriteAttr(tag: string, name: string, value: string, ctx: RewriteCtx, owner?: Record<string, string>): string | null | undefined {
   const k = name.toLowerCase();
   if (DROP.has(k) || k.startsWith('on')) return null;
+  if ((tag === 'iframe' || tag === 'frame') && FRAME_DROP.has(k)) return null;
   if (k === 'style') return rewriteCss(value, ctx.base, ctx);
   if (k === 'srcset' || k === 'imagesrcset') return rewriteSrcset(value, ctx);
   if (k === 'crossorigin') return null; // capability URLs are same-origin for the mirror
@@ -137,9 +148,38 @@ function rewriteAttr(tag: string, name: string, value: string, ctx: RewriteCtx, 
   return undefined;
 }
 
-/** A DomNode subtree, rewritten in place; also records the tag of every node in it. */
-export function rewriteNode(n: DomNode, ctx: RewriteCtx): void {
+/** The context for nodes under `id` (a frame document's base, if it is in one). */
+function ctxFor(id: number, ctx: RewriteCtx): RewriteCtx {
+  const b = ctx.baseOf?.(id);
+  return b && b !== ctx.base ? { ...ctx, base: b } : ctx;
+}
+
+/** A frame document's base, when it is one that resolves (about:srcdoc has its parent's). */
+function docBase(b: string | undefined, ctx: RewriteCtx): string {
+  if (!b) return ctx.base;
+  try {
+    const u = new URL(b);
+    return u.protocol === 'http:' || u.protocol === 'https:' ? u.href : ctx.base;
+  } catch {
+    return ctx.base;
+  }
+}
+
+/**
+ * A DomNode subtree, rewritten in place; also records the tag of every node in it (and the base of
+ * every node inside a frame document). `inDoc`: the subtree is inside one.
+ */
+export function rewriteNode(n: DomNode, ctx: RewriteCtx, inDoc = false): void {
+  if (n.n === '#doc') {
+    const c = { ...ctx, base: docBase(n.b, ctx) };
+    c.noteTag(n.i, n.n);
+    c.noteBase?.(n.i, c.base);
+    if (n.v !== undefined) n.v = rewriteCss(n.v, c.base, c);
+    for (const k of n.c ?? []) rewriteNode(k, c, true);
+    return;
+  }
   ctx.noteTag(n.i, n.n);
+  if (inDoc) ctx.noteBase?.(n.i, ctx.base);
   if (n.a) {
     const a = n.a;
     for (const k of Object.keys(a)) {
@@ -155,25 +195,29 @@ export function rewriteNode(n: DomNode, ctx: RewriteCtx): void {
     if (!Object.keys(a).length) delete n.a;
   }
   if (n.v !== undefined && (n.n === 'style' || n.n === 'svg:style' || n.n === '#shadow')) n.v = rewriteCss(n.v, ctx.base, ctx);
-  for (const c of n.c ?? []) rewriteNode(c, ctx);
+  for (const c of n.c ?? []) rewriteNode(c, ctx, inDoc);
 }
 
 /** A patch's ops, rewritten in place (attribute ops need the tag the phone has for that node). */
 export function rewriteOps(ops: DomOp[], ctx: RewriteCtx): void {
   for (const op of ops) {
     switch (op.o) {
-      case 'kids':
-        for (const n of op.add ?? []) rewriteNode(n, ctx);
+      case 'kids': {
+        const c = ctxFor(op.i, ctx);
+        for (const n of op.add ?? []) rewriteNode(n, c, ctx.baseOf?.(op.i) !== undefined);
         break;
+      }
       case 'attr': {
         if (op.v === null) break;
-        const v = rewriteAttr(ctx.tagOf(op.i) ?? '', op.k, op.v, ctx);
+        const v = rewriteAttr(ctx.tagOf(op.i) ?? '', op.k, op.v, ctxFor(op.i, ctx));
         if (v !== undefined) op.v = v;
         break;
       }
-      case 'css':
-        op.v = rewriteCss(op.v, ctx.base, ctx);
+      case 'css': {
+        const c = ctxFor(op.i, ctx);
+        op.v = rewriteCss(op.v, c.base, c);
         break;
+      }
       case 'styles':
         op.v = op.v.map((s) => rewriteCss(s, ctx.base, ctx));
         break;

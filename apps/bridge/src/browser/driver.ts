@@ -152,9 +152,10 @@ export interface DriverEvents {
   dom: [RawDom];
   /**
    * HTML mode: takes of this tab keep failing: `timeout` (the page does not answer them) or `error`
-   * (the helper throws there); `detail` is the last error, for the log.
+   * (the helper throws there); `blocked` at the first take Aside refuses ("values filled by Aside
+   * Vault": the tab holds a frame of another site). `detail` is the last error, for the log.
    */
-  domFail: [reason: 'timeout' | 'error', detail: string];
+  domFail: [reason: 'timeout' | 'error' | 'blocked', detail: string];
 }
 
 /**

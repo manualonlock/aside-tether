@@ -43,8 +43,35 @@ function newDocument(big = false) {
   return { doc: ++docSeq, rev: 0, fresh: true, pending: 0, changes: 0, big };
 }
 
+/** F1: what the helper in the frame of another origin answers (`dom-frame-mutate` changes its text). */
+function childTake(tab, fr, arg) {
+  if (arg?.snap || arg?.ack !== fr.rev) {
+    fr.rev++;
+    fr.pending = 0;
+    trace(`frame snap ${tab.targetId} rev ${fr.rev}`);
+    return JSON.stringify({ k: 'snap', doc: 900, rev: fr.rev, url: 'https://consent.' + tab.targetId + '.test/banner', base: 'https://consent.' + tab.targetId + '.test/', root: { i: 1, n: 'html', c: [{ i: 2, n: 'body', c: [{ i: 3, n: '#t', v: 'accept?' }] }] }, styles: [], scroll: { x: 0, y: 0 }, path: '0', di: 9 });
+  }
+  if (fr.pending) {
+    fr.pending = 0;
+    fr.rev++;
+    trace(`frame patch ${tab.targetId} rev ${fr.rev}`);
+    return JSON.stringify({ k: 'patch', doc: 900, rev: fr.rev, ops: [{ o: 'text', i: 3, v: 'accepted' }], path: '0', di: 9 });
+  }
+  return JSON.stringify({ k: 'none', doc: 900, rev: fr.rev, path: '0', di: 9 });
+}
+
 /** What tetherDomTake would answer for this tab (see dom-helper.ts for the shapes). */
 function domTake(tab, arg) {
+  const t = domTakeMain(tab, arg);
+  if (!tab.frame) return t;
+  // The page's placeholder of that frame (id 8), named by its window path.
+  const r = JSON.parse(t);
+  if (r.k === 'snap') r.root.c[1].c.push({ i: 8, n: 'iframe', box: [300, 150] });
+  r.fh = { 0: 8 };
+  return JSON.stringify(r);
+}
+
+function domTakeMain(tab, arg) {
   const d = tab.dom;
   if (arg?.snap || arg?.ack !== d.rev || d.fresh) {
     d.fresh = false;
@@ -115,8 +142,31 @@ function newIsolate() {
     targetId: tab.targetId,
     pending: false,
     url: () => tab.url,
-    main: {},
+    main: { frameId: 'main-' + tab.targetId, url: () => tab.url },
     mainFrame() { return this.main; },
+    // F1: the page's frames; `dom-frame` adds one of another origin on the same site (its own helper).
+    frames() {
+      const main = this.main;
+      if (!tab.frame) return [main];
+      const fr = tab.frame;
+      return [main, {
+        frameId: 'child-' + tab.targetId,
+        url: () => 'https://consent.' + tab.targetId + '.test/banner',
+        parentFrame: () => ({ frameId: main.frameId, url: () => tab.url }),
+        async evaluate(fn, arg) {
+          if (typeof fn === 'function' && fn.name === 'tetherDomTake') return childTake(tab, fr, arg);
+          if (typeof fn === 'function' && fn.name === 'tetherDomTap') {
+            trace(`frame tap ${tab.targetId} node ${arg.node}`);
+            return { ok: true, x: 5, y: 6 };
+          }
+          if (typeof fn === 'function' && fn.name === 'tetherDomScroll') {
+            trace(`frame scroll ${tab.targetId} ${arg.items.map((it) => `${it.node}:${it.x},${it.y}`).join(' ')}`);
+            return 'ok';
+          }
+          return true;
+        },
+      }];
+    },
     async title() {
       if (tab.hang || tab.nav?.uncommitted) return new Promise(() => {});
       if (this.pending) throw new Error('page.title timed out');
@@ -214,6 +264,11 @@ function newIsolate() {
       }
       if (typeof fn === 'function' && fn.name === 'tetherDomTap') {
         if (tab.hang || tab.domHang) return new Promise(() => {});
+        // F1: a click inside the frame's host (the frame's own helper answered first).
+        if (arg.at) {
+          trace(`host tap ${tab.targetId} node ${arg.node} at ${arg.at.x},${arg.at.y}`);
+          return { ok: true, x: 100 + arg.at.x, y: 200 + arg.at.y };
+        }
         return domTap(tab, arg);
       }
       if (typeof fn === 'function' && fn.name === 'tetherDomScroll') {
@@ -244,6 +299,7 @@ function newIsolate() {
       if (typeof fn === 'function' && String(fn).includes('__tetherDom')) {
         if (tab.hang || tab.domHang) return new Promise(() => {});
         if (tab.domError) throw new Error("TypeError: Cannot read properties of undefined (reading 'set')");
+        if (tab.domVault) throw new Error('page.evaluate: Page evaluation is unavailable while a tab contains values filled by Aside Vault');
         if (this.pending) throw new Error('page.evaluate timed out');
         return domTake(tab, arg);
       }
@@ -475,6 +531,10 @@ for await (const line of createInterface({ input: process.stdin })) {
       if (command === 'dom-big') current.dom = newDocument(true);
       if (command === 'dom-hang') current.domHang = true;
       if (command === 'dom-error') current.domError = true;
+      // F1: Aside refuses every evaluate in the tab (a frame of another site); a frame of the same site appears or changes.
+      if (command === 'dom-vault') current.domVault = true;
+      if (command === 'dom-frame') current.frame = { rev: 0, pending: 0 };
+      if (command === 'dom-frame-mutate') current.frame.pending++;
       // HTML mode taps: the body shows another row than the phone has (a virtual list reused it), the
       // img left the page, or an overlay covers the page; none of them reported to the phone yet.
       if (command === 'dom-recycle') current.dom.recycled = true;

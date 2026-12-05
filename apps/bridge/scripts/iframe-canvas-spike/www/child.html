@@ -1,0 +1,8 @@
+<!doctype html><html><head><meta charset=utf-8><style>body{font:13px system-ui;margin:6px;background:#eef}#box{height:60px;overflow:auto;border:1px solid #888}</style></head>
+<body><b id=who></b> <button id=cb onclick="this.textContent='child clicked '+(++window.n||(window.n=1))">child btn</button>
+<div id=box><p>scroll 1</p><p>scroll 2</p><p>scroll 3</p><p>scroll 4</p><p>scroll 5</p></div>
+<span id=tick></span>
+<iframe id=nested src="/grand.html" width=200 height=40 style="border:1px dashed red"></iframe>
+<canvas id=cc width=120 height=30></canvas>
+<script>document.getElementById('who').textContent=location.host+location.search;let i=0;setInterval(()=>{document.getElementById('tick').textContent='tick '+(++i)},1000);
+const x=document.getElementById('cc').getContext('2d');setInterval(()=>{x.fillStyle=`hsl(${i*30%360},80%,50%)`;x.fillRect(0,0,120,30)},500)</script></body></html>

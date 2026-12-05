@@ -144,6 +144,12 @@ export function DomView({ conn, onStats, onFirstFrame, onShowPicture, onKeyboard
       if (t === doc || t === doc.documentElement || t === doc.scrollingElement) {
         const w = win();
         if (w) outbox.set(0, { x: w.scrollX, y: w.scrollY });
+      } else if (t.nodeType === 9) {
+        // A frame's window (F1): its #doc id.
+        const node = mirror.idOf(t);
+        const w = (t as Document).defaultView;
+        if (node === undefined || !w) return;
+        outbox.set(node, { x: w.scrollX, y: w.scrollY });
       } else if (t.nodeType === 1) {
         const node = mirror.idOf(t);
         if (node === undefined) return;
@@ -157,7 +163,8 @@ export function DomView({ conn, onStats, onFirstFrame, onShowPicture, onKeyboard
       const doc = mirror?.docId;
       if (!mirror || streamId === null || doc === null || doc === undefined) return;
       // Native drop-downs would open on the phone only (the mirror's select is inert).
-      const sel = [...mirror.doc.querySelectorAll('select')].find((s) => {
+      const at = (e.target as Node | null)?.ownerDocument ?? mirror.doc;
+      const sel = [...at.querySelectorAll('select')].find((s) => {
         const r = s.getBoundingClientRect();
         return e.clientX >= r.left && e.clientX < r.right && e.clientY >= r.top && e.clientY < r.bottom;
       });
@@ -176,9 +183,8 @@ export function DomView({ conn, onStats, onFirstFrame, onShowPicture, onKeyboard
         'load',
         () => {
           const doc = iframe.contentDocument;
-          if (doc) {
-            mirror = new DomMirror(doc);
-            mirror.onShadow = (root) => root.addEventListener('scroll', onScroll, { capture: true, passive: true });
+          /** Input listeners on the mirror's document, and on each frame document in it (F1: events stay in their frame). */
+          const listen = (doc: Document) => {
             // Nothing in the mirror navigates or submits; a placeholder offers the picture instead.
             doc.addEventListener(
               'click',
@@ -202,6 +208,12 @@ export function DomView({ conn, onStats, onFirstFrame, onShowPicture, onKeyboard
             doc.addEventListener('touchcancel', touch(false), { capture: true, passive: true });
             doc.addEventListener('wheel', () => sync.gesture(performance.now()), { capture: true, passive: true });
             doc.addEventListener('pointerdown', () => sync.gesture(performance.now()), { capture: true, passive: true });
+          };
+          if (doc) {
+            mirror = new DomMirror(doc);
+            mirror.onShadow = (root) => root.addEventListener('scroll', onScroll, { capture: true, passive: true });
+            mirror.onFrameDoc = listen;
+            listen(doc);
           }
           resolve();
         },

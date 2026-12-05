@@ -264,3 +264,98 @@ test('M16b element scroll ops come back in order for the view to apply; ids map 
   assert.equal(m.idOf(div), 160);
   assert.equal(m.idOf(m.doc.querySelector('[data-tether]')!), undefined, "the mirror's own nodes have no id");
 });
+
+/** F1: a mirror whose frame elements get their own (linkedom) documents, as about:blank frames do in a browser. */
+function framedMirror() {
+  const t = mirror();
+  const docs = new Map<Element, Document>();
+  t.m.frameDocOf = (host) => {
+    let d = docs.get(host);
+    if (!d) docs.set(host, (d = parseHTML('<!doctype html><html><head></head><body></body></html>').document as unknown as Document));
+    return d;
+  };
+  const docIn = (host: Element) => docs.get(host)!;
+  return { ...t, docs, docIn };
+}
+
+const frameDoc = (i: number, body: DomNode[]): DomNode => ({ i, n: '#doc', u: 'about:srcdoc', b: 'https://site.test/', v: 'p{color:red}', c: [{ i: i + 1, n: 'html', c: [{ i: i + 2, n: 'head' }, { i: i + 3, n: 'body', c: body }] }] });
+
+test('F1 a frame host is the mirror\'s own sandboxed iframe (no src, srcdoc, allow, name); its #doc is built in the frame document, scripts and handlers dead there too', () => {
+  const { doc, m, docIn } = framedMirror();
+  const host: DomNode = {
+    i: 30,
+    n: 'iframe',
+    a: { class: 'consent', id: 'f', src: '/res/k/1', srcdoc: '<script>alert(1)</script>', sandbox: 'allow-scripts allow-same-origin', allow: 'camera', name: 'x', onload: 'alert(1)', style: 'border:0;background:url(https://evil.test/x.png)', width: '300', height: 'javascript:1' },
+    c: [frameDoc(40, [{ i: 50, n: 'p', a: { id: 'inside', onclick: 'alert(1)' }, c: [{ i: 51, n: '#t', v: 'Accept' }] }, ...EVIL.map((n) => ({ ...n, i: n.i + 1000 }))])],
+  };
+  m.load(snapshot([host]));
+  const el = doc.querySelector('iframe')!;
+  assert.ok(el, 'a real frame element');
+  assert.equal(el.getAttribute('sandbox'), 'allow-same-origin', 'the mirror sandbox, never the page one');
+  for (const k of ['src', 'srcdoc', 'allow', 'name', 'onload']) assert.equal(el.getAttribute(k), null, k);
+  assert.equal(el.getAttribute('class'), 'consent');
+  assert.equal(el.getAttribute('width'), '300');
+  assert.equal(el.getAttribute('height'), null, 'only numbers for a size');
+  assert.doesNotMatch(el.getAttribute('style') ?? '', /evil/);
+  const fd = docIn(el);
+  const p = fd.getElementById('inside')!;
+  assert.equal(p.textContent, 'Accept');
+  assert.equal(p.getAttribute('onclick'), null);
+  assert.equal(m.node(50), p, 'one id space with the page');
+  assert.equal(m.node(40), fd, 'the #doc id is the frame document');
+  assert.equal(m.idOf(fd), 40);
+  const html = fd.documentElement.outerHTML;
+  assert.doesNotMatch(html, /<script|onerror|onclick|javascript:|evil\.test|<base|http-equiv|<object/i);
+  assert.match(fd.querySelector('style[data-tether]')!.textContent!, /p\{color:red\}/, 'its adopted CSS');
+  // A later op cannot give the host a source or another sandbox, nor take the sandbox off.
+  const r = m.apply({ doc: 1, ops: [
+    { o: 'attr', i: 30, k: 'src', v: '/res/k/2' },
+    { o: 'attr', i: 30, k: 'sandbox', v: 'allow-scripts' },
+    { o: 'attr', i: 30, k: 'sandbox', v: null },
+    { o: 'attr', i: 30, k: 'srcdoc', v: '<script>alert(1)</script>' },
+    { o: 'attr', i: 30, k: 'class', v: 'shown' },
+    { o: 'attr', i: 50, k: 'onclick', v: 'alert(2)' },
+    { o: 'kids', i: 43, ids: [50, 60], add: [{ i: 60, n: 'script', c: [{ i: 61, n: '#t', v: 'alert(3)' }] }] },
+  ] });
+  assert.equal(r.ok, true);
+  assert.equal(el.getAttribute('src'), null);
+  assert.equal(el.getAttribute('srcdoc'), null);
+  assert.equal(el.getAttribute('sandbox'), 'allow-same-origin');
+  assert.equal(el.getAttribute('class'), 'shown');
+  assert.equal(p.getAttribute('onclick'), null);
+  assert.equal(fd.querySelector('script'), null);
+});
+
+test('F1 a frame that loads another document, a placeholder that gets a #doc, a #doc anywhere else, and a removed host', () => {
+  const { doc, m, docIn } = framedMirror();
+  m.load(snapshot([
+    { i: 30, n: 'iframe', c: [frameDoc(40, [{ i: 50, n: 'p', c: [{ i: 51, n: '#t', v: 'one' }] }])] },
+    { i: 31, n: 'iframe', a: { class: 'xo', src: 'https://other.test/' }, box: [300, 150] },
+    { i: 32, n: 'div' },
+  ]));
+  const el = doc.querySelector('iframe')!;
+  // Navigation inside the frame: a new #doc replaces the old one; the old ids are gone.
+  let r = m.apply({ doc: 1, ops: [{ o: 'kids', i: 30, ids: [70], add: [frameDoc(70, [{ i: 80, n: 'p', c: [{ i: 81, n: '#t', v: 'two' }] }])] }, { o: 'text', i: 81, v: 'two!' }] });
+  assert.equal(r.ok, true);
+  assert.equal(docIn(el).body.textContent, 'two!');
+  assert.equal(m.node(50), undefined);
+  // The placeholder of a frame of another origin becomes a frame when its document arrives.
+  assert.ok(doc.querySelector('[data-tether-box]'));
+  r = m.apply({ doc: 1, ops: [{ o: 'kids', i: 31, ids: [2 ** 32 + 9], add: [frameDoc(2 ** 32 + 9, [{ i: 2 ** 32 + 20, n: 'b', c: [{ i: 2 ** 32 + 21, n: '#t', v: 'consent' }] }])] }] });
+  assert.equal(r.ok, true);
+  const up = doc.querySelectorAll('iframe')[1]!;
+  assert.equal(up.getAttribute('class'), 'xo');
+  assert.equal(up.getAttribute('src'), null);
+  assert.equal(up.getAttribute('sandbox'), 'allow-same-origin');
+  assert.equal(docIn(up).body.textContent, 'consent');
+  assert.equal(doc.querySelector('[data-tether-box]'), null);
+  // A #doc under anything but a frame host is never built.
+  r = m.apply({ doc: 1, ops: [{ o: 'kids', i: 32, ids: [90], add: [frameDoc(90, [{ i: 95, n: 'p' }])] }] });
+  assert.equal(m.node(90), undefined);
+  // The host leaves: its document's ids go with it.
+  r = m.apply({ doc: 1, ops: [{ o: 'kids', i: 5, ids: [31, 32] }] });
+  assert.equal(r.ok, true);
+  assert.equal(m.node(80), undefined);
+  assert.equal(m.node(70), undefined);
+  assert.equal(m.node(2 ** 32 + 20)?.textContent, 'consent');
+});

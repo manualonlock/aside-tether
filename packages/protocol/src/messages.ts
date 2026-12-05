@@ -113,16 +113,25 @@ export interface DomNode {
   i: number;
   /**
    * Lower-case tag (`svg:` prefix for SVG elements), `#t` for a text node, `#shadow` for an open
-   * shadow root (the first entry of its host's `c`; its `v` is the root's adopted CSS).
+   * shadow root (the first entry of its host's `c`; its `v` is the root's adopted CSS), `#doc` for
+   * a frame's document (the only child of its `iframe`/`frame` host; `v` is its adopted CSS, `c` is
+   * its `<html>`). A `scroll` op naming a `#doc` is that frame's window scroll.
    */
   n: string;
   /** Attributes; every URL in them is a bridge capability URL (`/res/…`), a `data:` URL or a `#fragment`. */
   a?: Record<string, string>;
-  /** Text of a `#t`, CSS text of a `style` element or a `#shadow`. */
+  /** Text of a `#t`, CSS text of a `style` element, a `#shadow` or a `#doc`. */
   v?: string;
   c?: DomNode[];
-  /** canvas, video, audio, iframe, object, embed: a placeholder of this CSS size; no children. */
+  /**
+   * canvas, video, audio, object, embed, and frames whose document is not mirrored: a placeholder of
+   * this CSS size; no children. A later `kids` op that adds a `#doc` to such a frame makes it a frame.
+   */
   box?: [number, number];
+  /** `#doc`: the frame document's URL (informational). */
+  u?: string;
+  /** `#doc`: its base URL; the bridge resolves the URLs of that subtree against it. */
+  b?: string;
   /** Form state and focus when serialised (never a password or hidden input's value). */
   p?: DomProps;
 }
@@ -727,7 +736,8 @@ export type ServerMessage =
    * (`churn`), takes that do not answer (`timeout`) or fail (`error`)); the phone switches to
    * pictures (`view.mode`).
    */
-  | { t: 'dom.state'; streamId: number; status: 'live' | 'unavailable'; reason?: 'too_large' | 'churn' | 'timeout' | 'error' }
+  /** `blocked`: Aside refuses to run anything in this tab (a frame of another site; "values filled by Aside Vault"). */
+  | { t: 'dom.state'; streamId: number; status: 'live' | 'unavailable'; reason?: DomUnavailable }
   /**
    * HTML mode: what became of this socket's `dom.tap` (`ok`: the laptop clicked it). `tap`: the id
    * that tap carried (answers do not come in tap order); missing when it had none (older bridges:
@@ -780,6 +790,15 @@ export function isRequestType(t: string): t is RequestType {
  * on the laptop (dom-helper.ts has its own copy, since it runs in the page) and in the mirror: light
  * DOM text only, nothing under script, style, noscript, template or a canvas/video/iframe box.
  */
+/** Why a tab cannot be mirrored (`dom.state unavailable`). */
+export type DomUnavailable = 'too_large' | 'churn' | 'timeout' | 'error' | 'blocked';
+
+/**
+ * Node ids of frames of another origin (same site) are their own helper's ids plus `key * FRAME_ID_BASE`
+ * (bridge-remapped, key >= 1): one id space for the phone, routed back by the bridge.
+ */
+export const FRAME_ID_BASE = 2 ** 32;
+
 export function domTextKey(el: object): string {
   const SKIP = /^(?:script|style|noscript|template|canvas|video|audio|iframe|frame|object|embed)$/i;
   let out = '';

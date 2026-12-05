@@ -6,6 +6,7 @@ import {
   type Capabilities,
   type ClientEvent,
   type DialogInfo,
+  type DomUnavailable,
   type PageState,
   type RequestParams,
   type RequestResult,
@@ -174,7 +175,7 @@ export class Hub {
   private trackKeyAt = 0;
   /** HTML mode: seq of the last DOM batch of this stream, the document it belongs to, and the encode chain. */
   private domSeq = 0;
-  private domDoc: { doc: number; base: string; url: string; tags: Map<number, string> } | null = null;
+  private domDoc: { doc: number; base: string; url: string; tags: Map<number, string>; bases: Map<number, string> } | null = null;
   private domChain: Promise<void> = Promise.resolve();
   private domOverCap: number[] = [];
   private domResyncAt = 0;
@@ -1542,7 +1543,7 @@ export class Hub {
 
   private async sendDom(d: RawDom, streamId: number): Promise<void> {
     if (streamId !== this.streamId || ![...this.sessions].some((s) => domViewer(s))) return;
-    if (d.kind === 'snap') this.domDoc = { doc: d.doc, base: d.base || d.url, url: d.url, tags: new Map() };
+    if (d.kind === 'snap') this.domDoc = { doc: d.doc, base: d.base || d.url, url: d.url, tags: new Map(), bases: new Map() };
     const doc = this.domDoc;
     if (!doc || doc.doc !== d.doc) return this.resyncDom(false); // a patch of a document the phones never got
     if (d.kind === 'patch') {
@@ -1555,6 +1556,8 @@ export class Hub {
       register: (url, kind) => this.resources.register(url, kind, doc.url),
       tagOf: (id) => doc.tags.get(id),
       noteTag: (id, tag) => void doc.tags.set(id, tag),
+      baseOf: (id) => doc.bases.get(id),
+      noteBase: (id, base) => void doc.bases.set(id, base),
     };
     let json: string;
     if (d.kind === 'snap') {
@@ -1624,7 +1627,7 @@ export class Hub {
   }
 
   /** This page cannot be mirrored: the DOM viewers are told (they switch to pictures) and get no more takes. */
-  private domUnavailable(reason: 'too_large' | 'churn' | 'timeout' | 'error'): void {
+  private domUnavailable(reason: DomUnavailable): void {
     let n = 0;
     for (const s of this.sessions) {
       if (!domViewer(s)) continue;
@@ -1633,7 +1636,7 @@ export class Hub {
       s.domPump.reset(this.streamId);
       s.send({ t: 'dom.state', streamId: this.streamId, status: 'unavailable', reason });
     }
-    if (n) this.log(`html: this page cannot be mirrored (${reason}); ${n} phone${n === 1 ? '' : 's'} told to show pictures`);
+    if (n) this.log(reason === 'blocked' ? `html: Aside refuses to read this page (a frame of another site); ${n} phone${n === 1 ? '' : 's'} told to show pictures` : `html: this page cannot be mirrored (${reason}); ${n} phone${n === 1 ? '' : 's'} told to show pictures`);
     this.domOverCap = [];
     this.refreshDemand();
   }

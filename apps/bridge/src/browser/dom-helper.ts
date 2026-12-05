@@ -31,6 +31,14 @@
  * `tetherDomScroll`, which run the same way. Element scroll is tracked through a capture `scroll`
  * listener plus a poll of the elements known to scroll; form state that has no attribute (value,
  * checked, selected) and the focused element travel as `prop` ops.
+ *
+ * Phase 3 (frames, F1): an `<iframe>`/`<frame>` whose document this realm can read (same origin,
+ * `srcdoc`, `about:blank`; at most 16 of them, 3 deep) is the host of one `#doc` child: that
+ * document's `<html>`, in the same id space and under the same observer. A frame that loads another
+ * document gets a `kids` op on its host with the new `#doc`; `{o:'scroll', i: <#doc id>}` is that
+ * frame's window scroll. Other frames stay `box` placeholders, and every helper names the ones it
+ * sent by their window path from the top (`fh`: path -> host id), so the bridge can pair the take
+ * of a same-site cross-origin frame (`child: true`, run there through `frame.evaluate`) with its host.
  */
 
 // The helper runs in a browser page; the bridge only type-checks against Node's globals.
@@ -45,6 +53,12 @@ export interface DomTakeArg {
   ack: number;
   /** Force a snapshot (a phone joined, a patch did not fit). */
   snap?: boolean;
+  /**
+   * F1: run in a cross-origin frame. A frame its parent can read is walked by the parent's helper
+   * and answers `{k:'inline'}`; otherwise the take also names its window path (`path`) and the id
+   * of its document (`di`, what the window's scroll and adopted styles belong to).
+   */
+  child?: boolean;
 }
 
 export function tetherDomTake(arg: DomTakeArg): string {
@@ -53,19 +67,53 @@ export function tetherDomTake(arg: DomTakeArg): string {
   const MATH_NS = 'http://www.w3.org/1998/Math/MathML';
   const SKIP = new Set(['script', 'noscript', 'template']);
   const BOX = new Set(['canvas', 'video', 'audio', 'iframe', 'frame', 'object', 'embed']);
+  const FRAME = new Set(['iframe', 'frame']);
+  const MAX_FRAMES = 16;
+  const MAX_DEPTH = 3;
   const OBSERVE = { childList: true, attributes: true, characterData: true, subtree: true };
   const t0 = performance.now();
+  /** Window path from the top (`1.0`: top.frames[1].frames[0]; '' is the top); null when it cannot be told. */
+  const pathOf = (w0: any): string | null => {
+    const p: number[] = [];
+    let w = w0;
+    try {
+      for (let k = 0; w && w !== w.top; k++) {
+        if (k > 8) return null;
+        const par = w.parent;
+        let j = -1;
+        for (let q = 0; q < par.length && q < 64; q++) {
+          if (par[q] === w) {
+            j = q;
+            break;
+          }
+        }
+        if (j < 0) return null;
+        p.unshift(j);
+        w = par;
+      }
+    } catch {
+      return null;
+    }
+    return w ? p.join('.') : null;
+  };
+  if (arg.child) {
+    // The parent's helper walks this document itself when it can read it.
+    try {
+      if (W.parent !== W && W.parent.document) return '{"k":"inline"}';
+    } catch {}
+  }
 
   // The state outlives a bridge restart (it lives on the page's window): a helper whose state
   // shape changed must not reuse an older one. Bump STATE on every such change (3: Phase 2's
-  // byId, scrollers, props and focus; 4: elements the laptop hides, `marked`).
-  const STATE = 4;
+  // byId, scrollers, props and focus; 4: elements the laptop hides, `marked`; 5: frames).
+  const STATE = 5;
   let S = W.__tetherDom;
   let snap = !!arg.snap || typeof arg.ack !== 'number';
   if (!S || S.v !== STATE || S.d !== document) {
     try {
       S?.mo?.disconnect();
       S?.d?.removeEventListener('scroll', S.onScroll, true);
+      for (const d of S?.fdocs ?? []) d.removeEventListener('scroll', S.onScroll, true);
     } catch {}
     S = W.__tetherDom = {
       v: STATE,
@@ -99,10 +147,19 @@ export function tetherDomTake(arg: DomTakeArg): string {
       focus: null,
       // Elements sent with data-tether-hidden because the laptop does not display them.
       marked: new Set(),
+      // Frames (F1): host -> the document sent as its #doc, and back; documents observed and their
+      // window scroll as sent; hosts sent as placeholders (another origin); the no-scrollbar sheets.
+      frames: new Map(),
+      docHost: new WeakMap(),
+      fdocs: new Set(),
+      fscroll: new WeakMap(),
+      xhosts: new Set(),
+      bars: new Set(),
     };
     S.onScroll = (e: any) => {
       const t = e.target;
-      if (t?.nodeType === 1 && t !== document.documentElement && t !== document.scrollingElement && S.scrollers.size < 2000) S.scrollers.add(t);
+      const od = t?.ownerDocument;
+      if (t?.nodeType === 1 && t !== od?.documentElement && t !== od?.scrollingElement && S.scrollers.size < 2000) S.scrollers.add(t);
     };
     try {
       document.addEventListener('scroll', S.onScroll, { capture: true, passive: true });
@@ -128,16 +185,49 @@ export function tetherDomTake(arg: DomTakeArg): string {
   S.onRecs(S.mo.takeRecords());
   // The laptop draws classic scrollbars (15 px each) where the phone's overlay ones take no room. JS
   // that measures the page (a virtual list placing its rows) would then lay out for another width
-  // than the phone shows: while mirroring, the laptop draws none. This sheet is not mirrored.
-  try {
-    let bars = W.__tetherNoScrollbars;
-    if (!bars) {
-      bars = W.__tetherNoScrollbars = new W.CSSStyleSheet();
-      bars.replaceSync('*{scrollbar-width:none!important}');
+  // than the phone shows: while mirroring, the laptop draws none. This sheet is not mirrored. Each
+  // frame document gets one made in its own realm (a sheet cannot be adopted across documents).
+  const noBars = (d: any, v: any) => {
+    try {
+      let bars = v.__tetherNoScrollbars;
+      if (!bars) {
+        bars = v.__tetherNoScrollbars = new v.CSSStyleSheet();
+        bars.replaceSync('*{scrollbar-width:none!important}');
+      }
+      S.bars.add(bars);
+      if (!d.adoptedStyleSheets.includes(bars)) d.adoptedStyleSheets = [...d.adoptedStyleSheets, bars];
+    } catch {}
+  };
+  noBars(document, W);
+  const ownSheet = (sh: any): boolean => sh === W.__tetherNoScrollbars || S.bars.has(sh);
+  /** The window an element's styles are computed in (the top one for the top document). */
+  const viewOf = (el: any): any => {
+    const d = el.ownerDocument;
+    return d && d !== document ? (d.defaultView ?? W) : W;
+  };
+  /** The document of a frame element when this realm may read it (same origin), else null. */
+  const frameDoc = (el: any): any => {
+    try {
+      const d = el.contentDocument;
+      return d && d.nodeType === 9 ? d : null;
+    } catch {
+      return null;
     }
-    if (!document.adoptedStyleSheets.includes(bars)) document.adoptedStyleSheets = [...document.adoptedStyleSheets, bars];
-  } catch {}
-  const ownSheet = (sh: any): boolean => sh === W.__tetherNoScrollbars;
+  };
+  /** How many frames deep a document is (0: this window's document). */
+  const depthOf = (d: any): number => {
+    let k = 0;
+    try {
+      for (let w = d?.defaultView; w && w.frameElement && k < 8; w = w.frameElement.ownerDocument?.defaultView) k++;
+    } catch {}
+    return k;
+  };
+  /** A document whose nodes the phone shows now: this one, or a frame document still in its host. */
+  const docLive = (d: any, k = 0): boolean => {
+    if (d === document) return true;
+    const h = S.docHost.get(d);
+    return !!h && k < 8 && S.frames.get(h) === d && h.isConnected && frameDoc(h) === d && docLive(h.ownerDocument, k + 1);
+  };
 
   const gen = ++S.gen;
   const idOf = (n: any): number => {
@@ -158,7 +248,13 @@ export function tetherDomTake(arg: DomTakeArg): string {
   };
   /** Sent in this take or an earlier one, and not detached since. */
   const known = (n: any): boolean => S.sent.get(n) !== undefined && !S.removed.has(n);
-  const connected = (n: any): boolean => (n.nodeType === 11 ? !!n.host?.isConnected : n.isConnected);
+  const connected = (n: any): boolean => {
+    if (n.nodeType === 9) return docLive(n);
+    const x = n.nodeType === 11 ? n.host : n;
+    if (!x?.isConnected) return false;
+    const d = x.ownerDocument;
+    return !d || d === document || docLive(d);
+  };
   const nameOf = (el: any): string => {
     const ln = String(el.localName);
     if (el.namespaceURI === SVG_NS) return 'svg:' + ln;
@@ -199,7 +295,7 @@ export function tetherDomTake(arg: DomTakeArg): string {
   const laptopHidden = (el: any): boolean => {
     if (el.namespaceURI !== HTML_NS || NO_MARK.has(String(el.localName).toLowerCase())) return false;
     try {
-      return W.getComputedStyle(el).display === 'none';
+      return viewOf(el).getComputedStyle(el).display === 'none';
     } catch {
       return false;
     }
@@ -207,19 +303,25 @@ export function tetherDomTake(arg: DomTakeArg): string {
   /** A child of <html> or <body> the laptop does not display (also when an extension's CSS hides it). */
   const topHidden = (el: any): boolean | null => {
     const p = el.parentNode;
-    if ((p !== document.body && p !== document.documentElement) || TOP_SKIP.has(String(el.localName).toLowerCase())) return null;
+    const d = el.ownerDocument ?? document;
+    if ((p !== d.body && p !== d.documentElement) || TOP_SKIP.has(String(el.localName).toLowerCase())) return null;
     try {
-      return W.getComputedStyle(el).display === 'none';
+      return viewOf(el).getComputedStyle(el).display === 'none';
     } catch {
       return false;
     }
   };
   const secret = (el: any): boolean => el.localName === 'input' && String(el.type).toLowerCase() === 'password';
-  /** The focused element, inside open shadow roots too; null when nothing (or the body) has focus. */
+  /** The focused element, inside open shadow roots and readable frames too; null when nothing (or a body) has focus. */
   const deepActive = (): any => {
     let a = document.activeElement;
-    for (let k = 0; a?.shadowRoot?.activeElement && k < 32; k++) a = a.shadowRoot.activeElement;
-    return a && a !== document.body && a !== document.documentElement ? a : null;
+    for (let k = 0; a && k < 32; k++) {
+      if (a.shadowRoot?.activeElement) a = a.shadowRoot.activeElement;
+      else if (FRAME.has(String(a.localName).toLowerCase()) && frameDoc(a)?.activeElement) a = frameDoc(a).activeElement;
+      else break;
+    }
+    const d = a?.ownerDocument ?? document;
+    return a && a !== d.body && a !== d.documentElement ? a : null;
   };
   const active = deepActive();
   /** Form state of a control, without focus (never a password's value). */
@@ -236,7 +338,7 @@ export function tetherDomTake(arg: DomTakeArg): string {
     if (secret(el)) return {};
     return { value: String(el.value ?? '') };
   };
-  const SCROLL_SKIP = (el: any) => el === document.documentElement || el === document.scrollingElement;
+  const SCROLL_SKIP = (el: any) => el === (el.ownerDocument ?? document).documentElement || el === (el.ownerDocument ?? document).scrollingElement;
   /** Element scroll positions found while serialising (a snapshot's `scrolls`, or ops after a patch's kids). */
   const scrolled: any[] = [];
   const noteScroll = (el: any, i: number) => {
@@ -321,6 +423,52 @@ export function tetherDomTake(arg: DomTakeArg): string {
     }
     return c;
   };
+  /** Observe a frame document like this one (mutations, element scroll, no scrollbars). */
+  const watchDoc = (d: any) => {
+    if (S.fdocs.has(d)) return;
+    S.fdocs.add(d);
+    try {
+      S.mo.observe(d, OBSERVE);
+      d.addEventListener('scroll', S.onScroll, { capture: true, passive: true });
+    } catch {}
+    if (d.defaultView) noBars(d, d.defaultView);
+  };
+  const unwatchDoc = (d: any) => {
+    S.fdocs.delete(d);
+    try {
+      d.removeEventListener('scroll', S.onScroll, true);
+    } catch {}
+  };
+  /** The window scroll of a frame document as `x,y`. */
+  const winScroll = (d: any): { x: number; y: number } => {
+    const v = d.defaultView;
+    return { x: Math.round(v?.scrollX || 0), y: Math.round(v?.scrollY || 0) };
+  };
+  /** A frame's document as its host's only child. */
+  const serDoc = (host: any, d: any, shown: boolean): any => {
+    S.sent.set(d, gen);
+    S.removed.delete(d);
+    S.frames.set(host, d);
+    S.docHost.set(d, host);
+    watchDoc(d);
+    S.sig.set(d, adoptedSig(d));
+    const out: any = { i: reg(d), n: '#doc', u: String(d.URL ?? ''), b: String(d.baseURI ?? '') };
+    const css = adoptedOf(d).join('\n');
+    if (css) out.v = css;
+    const de = d.documentElement;
+    const r = de ? ser(de, shown) : null;
+    if (r) out.c = [r];
+    const ws = winScroll(d);
+    S.fscroll.set(d, ws.x + ',' + ws.y);
+    if (ws.x || ws.y) scrolled.push({ i: out.i, ...ws });
+    return out;
+  };
+  /** A frame whose document may go along (readable, and within the count and depth limits). */
+  const inlineDoc = (host: any): any => {
+    const d = frameDoc(host);
+    if (!d || (!S.frames.has(host) && S.frames.size >= MAX_FRAMES) || depthOf(host.ownerDocument) >= MAX_DEPTH) return null;
+    return d;
+  };
   const ser = (n: any, shown = true): any => {
     if (n.nodeType === 3 || n.nodeType === 4) {
       S.sent.set(n, gen);
@@ -345,6 +493,15 @@ export function tetherDomTake(arg: DomTakeArg): string {
       S.marked.add(n);
       out.a = { ...out.a, 'data-tether-hidden': '' };
       hiddenHere = true;
+    }
+    if (FRAME.has(ln)) {
+      const d = inlineDoc(n);
+      if (d) {
+        out.c = [serDoc(n, d, shown && !hiddenHere)];
+        return out;
+      }
+      // Another origin: a placeholder, which a child helper's take may fill (fh).
+      if (S.xhosts.size < 64) S.xhosts.add(n);
     }
     if (BOX.has(ln)) {
       const r = n.getBoundingClientRect();
@@ -379,6 +536,27 @@ export function tetherDomTake(arg: DomTakeArg): string {
     S.attrs.clear();
     S.texts.clear();
   };
+  /** F1: what goes with every result: the placeholders of other-origin frames by window path, and in a child its own path. */
+  const extra = (out: any): string => {
+    const fh: Record<string, number> = {};
+    let any = false;
+    for (const h of S.xhosts) {
+      if (!h.isConnected) S.xhosts.delete(h);
+      else if (known(h) && connected(h)) {
+        const p = pathOf(h.contentWindow);
+        if (p) {
+          fh[p] = idOf(h);
+          any = true;
+        }
+      }
+    }
+    if (any) out.fh = fh;
+    if (arg.child) {
+      out.path = pathOf(W);
+      out.di = idOf(document);
+    }
+    return JSON.stringify(out);
+  };
 
   // The document element itself was replaced: no parent the phone has can carry that.
   const rootGone = S.kids.has(document) || !has(document.documentElement);
@@ -394,6 +572,17 @@ export function tetherDomTake(arg: DomTakeArg): string {
     }
     S.shadows.clear();
     S.hosts.clear();
+    // Frame documents get their observer and listener back when the snapshot walks them (a frame
+    // gone since then is no longer observed: an observer cannot drop a single target).
+    if (S.fdocs.size) {
+      for (const d of [...S.fdocs]) unwatchDoc(d);
+      try {
+        S.mo.disconnect();
+        S.mo.observe(document, OBSERVE);
+      } catch {}
+    }
+    S.frames.clear();
+    S.xhosts.clear();
     S.rev++;
     S.scroll = scroll;
     S.byId = new Map();
@@ -405,7 +594,7 @@ export function tetherDomTake(arg: DomTakeArg): string {
     const out: any = { k: 'snap', doc: S.doc, rev: S.rev, url: location.href, base: document.baseURI, root, styles, scroll };
     if (scrolled.length) out.scrolls = scrolled;
     out.ms = Math.round(performance.now() - t0);
-    return JSON.stringify(out);
+    return extra(out);
   }
   // Ids of nodes that left the page pile up between snapshots: drop the dead ones now and then.
   if (S.byId.size > S.pruneAt) {
@@ -441,8 +630,37 @@ export function tetherDomTake(arg: DomTakeArg): string {
     ops.push(add.length ? { o: 'kids', i: idOf(p), ids, add } : { o: 'kids', i: idOf(p), ids });
   };
   const cssOp = (st: any) => ops.push({ o: 'css', i: idOf(st), v: styleText(st) });
+  /** A frame host's #doc again: another document loaded in it (or its document element was replaced). */
+  const frameKids = (host: any) => {
+    const prev = S.frames.get(host);
+    if (prev) {
+      S.frames.delete(host);
+      unwatchDoc(prev);
+    }
+    const d = inlineDoc(host);
+    if (d) {
+      const s = serDoc(host, d, !S.marked.has(host));
+      ops.push({ o: 'kids', i: idOf(host), ids: [s.i], add: [s] });
+    } else {
+      if (S.xhosts.size < 64) S.xhosts.add(host);
+      ops.push({ o: 'kids', i: idOf(host), ids: [] });
+    }
+  };
+  // Frames that navigated since the last take (no mutation record for that).
+  for (const [host, d] of S.frames) {
+    if (!host.isConnected) {
+      S.frames.delete(host);
+      unwatchDoc(d);
+    } else if (has(host) && connected(host) && frameDoc(host) !== d) frameKids(host);
+  }
 
   for (const p of S.kids) {
+    if (p.nodeType === 9) {
+      // A frame document's own children changed (its document element was replaced).
+      const host = p !== document ? S.docHost.get(p) : null;
+      if (host && connected(p) && has(host)) frameKids(host);
+      continue;
+    }
     if (!connected(p) || !has(p)) continue;
     if (p.nodeType === 1) {
       const ln = String(p.localName).toLowerCase();
@@ -510,7 +728,7 @@ export function tetherDomTake(arg: DomTakeArg): string {
   // CSSOM-only changes (insertRule, adoptedStyleSheets) fire no mutations: compare rule counts.
   for (const st of S.styles) {
     if (!st.isConnected) S.styles.delete(st);
-    else if (has(st) && st.sheet && ruleCount(st.sheet) !== S.sig.get(st)) cssOp(st);
+    else if (has(st) && connected(st) && st.sheet && ruleCount(st.sheet) !== S.sig.get(st)) cssOp(st);
   }
   for (const sr of S.shadows) {
     if (!connected(sr)) {
@@ -531,10 +749,21 @@ export function tetherDomTake(arg: DomTakeArg): string {
     S.adopted = docSig;
     ops.push({ o: 'styles', v: adoptedOf(document) });
   }
+  // A frame document's adopted styles travel as its #doc's CSS.
+  const liveDocs: any[] = [];
+  for (const d of S.fdocs) {
+    if (!has(d) || !connected(d)) continue;
+    liveDocs.push(d);
+    const sig = adoptedSig(d);
+    if (sig !== S.sig.get(d)) {
+      S.sig.set(d, sig);
+      ops.push({ o: 'css', i: idOf(d), v: adoptedOf(d).join('\n') });
+    }
+  }
   clearDirty();
   // Form state has no mutation records (typing, a click on a checkbox, a script setting .value):
   // compare every control the phone has with what it was sent.
-  const roots: any[] = [document];
+  const roots: any[] = [document, ...liveDocs];
   for (const sr of S.shadows) roots.push(sr);
   let seen = 0;
   for (const r of roots) {
@@ -564,6 +793,14 @@ export function tetherDomTake(arg: DomTakeArg): string {
   const moved = !S.scroll || S.scroll.x !== scroll.x || S.scroll.y !== scroll.y;
   S.scroll = scroll;
   if (moved) ops.push({ o: 'scroll', i: 0, x: scroll.x, y: scroll.y });
+  // Frame windows (their #doc id).
+  for (const d of liveDocs) {
+    const ws = winScroll(d);
+    const key = ws.x + ',' + ws.y;
+    if (S.fscroll.get(d) === key) continue;
+    S.fscroll.set(d, key);
+    ops.push({ o: 'scroll', i: idOf(d), ...ws });
+  }
   // Element scroll: subtrees sent in this take, then every element known to scroll.
   for (const sc of scrolled) ops.push({ o: 'scroll', i: sc.i, x: sc.x, y: sc.y });
   for (const el of S.scrollers) {
@@ -571,7 +808,7 @@ export function tetherDomTake(arg: DomTakeArg): string {
       S.scrollers.delete(el);
       continue;
     }
-    if (!has(el)) continue;
+    if (!has(el) || !connected(el)) continue;
     const x = Math.round(el.scrollLeft || 0);
     const y = Math.round(el.scrollTop || 0);
     const key = x + ',' + y;
@@ -579,9 +816,9 @@ export function tetherDomTake(arg: DomTakeArg): string {
     S.spos.set(el, key);
     ops.push({ o: 'scroll', i: idOf(el), x, y });
   }
-  if (!ops.length) return JSON.stringify({ k: 'none', doc: S.doc, rev: S.rev });
+  if (!ops.length) return extra({ k: 'none', doc: S.doc, rev: S.rev });
   S.rev++;
-  return JSON.stringify({ k: 'patch', doc: S.doc, rev: S.rev, url: location.href, base: document.baseURI, ops, ms: Math.round(performance.now() - t0) });
+  return extra({ k: 'patch', doc: S.doc, rev: S.rev, url: location.href, base: document.baseURI, ops, ms: Math.round(performance.now() - t0) });
 }
 
 export interface DomTapArg {
@@ -592,6 +829,11 @@ export interface DomTapArg {
   fy: number;
   /** The node's text as the phone shows it (protocol `domTextKey`); missing: not checked. */
   text?: string;
+  /**
+   * F1: the node is the host of a frame of another origin, and the click goes to this point of
+   * that frame's document (CSS px, its own viewport). fx, fy and text are not used then.
+   */
+  at?: { x: number; y: number };
 }
 
 /** Where to click (viewport CSS px), or why not. */
@@ -615,8 +857,16 @@ export function tetherDomRelease(): boolean {
       S.d?.removeEventListener('scroll', S.onScroll, true);
       for (const sr of S.shadows ?? []) sr.removeEventListener('scroll', S.onScroll, true);
     } catch {}
+    // Frame documents (F1): their listener and their own no-scrollbar sheet.
+    for (const d of S.fdocs ?? []) {
+      try {
+        d.removeEventListener('scroll', S.onScroll, true);
+        const bars = d.defaultView?.__tetherNoScrollbars;
+        if (bars && d.adoptedStyleSheets.includes(bars)) d.adoptedStyleSheets = d.adoptedStyleSheets.filter((x: any) => x !== bars);
+      } catch {}
+    }
     // Whatever still holds the old state (a listener on a detached root) must not hold the nodes.
-    for (const k of ['kids', 'attrs', 'texts', 'styles', 'shadows', 'hosts', 'scrollers', 'marked', 'byId']) {
+    for (const k of ['kids', 'attrs', 'texts', 'styles', 'shadows', 'hosts', 'scrollers', 'marked', 'byId', 'frames', 'fdocs', 'xhosts', 'bars']) {
       try {
         S[k]?.clear?.();
       } catch {}
@@ -644,7 +894,15 @@ export function tetherDomTap(arg: DomTapArg): DomTapPlace {
   if (!S || S.d !== document || S.doc !== arg.doc) return { ok: false, why: 'stale' };
   const el = S.byId?.get(arg.node)?.deref();
   if (!el || el.nodeType !== 1 || !el.isConnected || S.removed.has(el) || S.sent.get(el) === undefined) return { ok: false, why: 'gone' };
-  if (typeof arg.text === 'string') {
+  const W = window;
+  // F1: a node in a frame document. Its frame must still show that document, all the way up.
+  const d0 = el.ownerDocument ?? document;
+  for (let d = d0, k = 0; d !== document; k++) {
+    const host = k < 8 ? d.defaultView?.frameElement : null;
+    if (!host || host.contentDocument !== d) return { ok: false, why: 'gone' };
+    d = host.ownerDocument;
+  }
+  if (typeof arg.text === 'string' && !arg.at) {
     // Same walk as the protocol's domTextKey (the mirror's side).
     const SKIP = /^(?:script|style|noscript|template|canvas|video|audio|iframe|frame|object|embed)$/i;
     let out = '';
@@ -664,47 +922,107 @@ export function tetherDomTap(arg: DomTapArg): DomTapPlace {
     if (out.replace(/\s+/g, ' ').trim().slice(0, 40).trimEnd() !== arg.text) return { ok: false, why: 'changed' };
   }
   const clamp01 = (v: number) => (Number.isFinite(v) ? Math.min(1, Math.max(0, v)) : 0.5);
-  const W = window;
-  // The layout viewport without scrollbars: a point on a scrollbar clicks the scrollbar.
-  const vw = document.documentElement?.clientWidth || W.innerWidth;
-  const vh = document.documentElement?.clientHeight || W.innerHeight;
-  const inView = (x: number, y: number) => x >= 0 && y >= 0 && x < vw && y < vh;
+  /** The layout viewport of a document without scrollbars: a point on a scrollbar clicks the scrollbar. */
+  const size = (d: any) => (d === document ? { w: d.documentElement?.clientWidth || W.innerWidth, h: d.documentElement?.clientHeight || W.innerHeight } : { w: d.documentElement?.clientWidth || d.defaultView?.innerWidth || 0, h: d.documentElement?.clientHeight || d.defaultView?.innerHeight || 0 });
+  const inView = (d: any, x: number, y: number) => {
+    const s = size(d);
+    return x >= 0 && y >= 0 && x < s.w && y < s.h;
+  };
+  /** What a click at x, y of document d reaches (open shadow roots included). */
+  const at = (d: any, x: number, y: number): any => {
+    if (!inView(d, x, y)) return null;
+    let h = d.elementFromPoint(x, y);
+    for (let k = 0; h?.shadowRoot && k < 32; k++) {
+      const e = h.shadowRoot.elementFromPoint(x, y);
+      if (!e || e === h) break;
+      h = e;
+    }
+    return h;
+  };
+  const within = (h: any, target: any): boolean => {
+    for (let n = h; n; n = n.parentNode ?? n.host) if (n === target) return true;
+    return false;
+  };
+  const num = (v: string) => parseFloat(v) || 0;
+  /** Where a frame element's document starts in its own document's viewport (inside border and padding). */
+  const content = (host: any) => {
+    const r = host.getBoundingClientRect();
+    let cs: any = null;
+    try {
+      const od = host.ownerDocument;
+      cs = (od && od !== document ? (od.defaultView ?? W) : W).getComputedStyle(host);
+    } catch {}
+    return { x: r.left + (cs ? num(cs.borderLeftWidth) + num(cs.paddingLeft) : 0), y: r.top + (cs ? num(cs.borderTopWidth) + num(cs.paddingTop) : 0) };
+  };
+  /**
+   * A point of document d in the top viewport; at every frame on the way up, that frame must be what a
+   * click there reaches (`by`: what is there instead).
+   */
+  const toTop = (d: any, x: number, y: number): { x: number; y: number } | { by: any; d: any; x: number; y: number } => {
+    for (let k = 0; d !== document && k < 8; k++) {
+      const host = d.defaultView?.frameElement;
+      if (!host) return { by: null, d, x, y };
+      const o = content(host);
+      x += o.x;
+      y += o.y;
+      d = host.ownerDocument;
+      const h = at(d, x, y);
+      if (!within(h, host)) return { by: h, d, x, y };
+    }
+    return { x, y };
+  };
   const point = () => {
+    // F1: el is a frame of another origin and the point is inside its document (arg.at).
+    if (arg.at) {
+      const o = content(el);
+      return { x: o.x + (Number(arg.at.x) || 0), y: o.y + (Number(arg.at.y) || 0) };
+    }
     const r = el.getBoundingClientRect();
     // One pixel inside the box: its very edge may belong to a neighbour.
     const inset = (lo: number, size: number, f: number) => (size > 2 ? Math.min(lo + size - 1, Math.max(lo + 1, lo + f * size)) : lo + size / 2);
     return { x: inset(r.left, r.width, clamp01(arg.fx)), y: inset(r.top, r.height, clamp01(arg.fy)) };
   };
-  /** The node or one of its descendants is what a click at x, y reaches (open shadow roots included). */
-  const hits = (x: number, y: number): boolean => {
-    if (!inView(x, y)) return false;
-    let h = document.elementFromPoint(x, y);
-    for (let k = 0; h?.shadowRoot && k < 32; k++) {
-      const d = h.shadowRoot.elementFromPoint(x, y);
-      if (!d || d === h) break;
-      h = d;
-    }
-    for (let n = h; n; n = n.parentNode ?? n.host) if (n === el) return true;
-    return false;
+  /** The top-level point of a click at q (d0's viewport) that reaches el, or null. */
+  const reach = (q: { x: number; y: number }): { x: number; y: number } | null => {
+    if (!within(at(d0, q.x, q.y), el)) return null;
+    const t = toTop(d0, q.x, q.y);
+    return 'by' in t || !inView(document, t.x, t.y) ? null : t;
+  };
+  const visible = (q: { x: number; y: number }) => {
+    if (!inView(d0, q.x, q.y)) return false;
+    const t = toTop(d0, q.x, q.y);
+    return 'by' in t ? !!t.by : inView(document, t.x, t.y);
   };
   let p = point();
-  if (!inView(p.x, p.y)) {
+  if (!visible(p)) {
     try {
       el.scrollIntoView({ block: 'nearest', inline: 'nearest' });
     } catch {}
     p = point();
   }
   const round = (q: { x: number; y: number }) => ({ ok: true as const, x: Math.round(q.x * 10) / 10, y: Math.round(q.y * 10) / 10 });
-  if (hits(p.x, p.y)) return round(p);
+  const hit = reach(p);
+  if (hit) return round(hit);
   // A link that wraps: the same fraction of its whole box can fall between its lines. Try each line.
-  for (const r of el.getClientRects()) {
-    const c = { x: r.left + r.width / 2, y: r.top + r.height / 2 };
-    if (r.width > 0 && r.height > 0 && hits(c.x, c.y)) return round(c);
+  if (!arg.at) {
+    for (const r of el.getClientRects()) {
+      if (!(r.width > 0 && r.height > 0)) continue;
+      const c = reach({ x: r.left + r.width / 2, y: r.top + r.height / 2 });
+      if (c) return round(c);
+    }
   }
   // For the bridge log: what the laptop shows at that point instead (an overlay, an extension's pop-up).
-  let by = inView(p.x, p.y) ? 'nothing' : 'off screen';
+  let by = 'off screen';
   try {
-    const h = inView(p.x, p.y) ? document.elementFromPoint(p.x, p.y) : null;
+    let h: any = null;
+    if (inView(d0, p.x, p.y)) {
+      h = at(d0, p.x, p.y);
+      if (within(h, el)) {
+        const t = toTop(d0, p.x, p.y);
+        h = 'by' in t ? t.by : null;
+      }
+      by = 'nothing';
+    }
     if (h) by = String(h.localName) + (h.id ? '#' + h.id : '') + (typeof h.className === 'string' && h.className.trim() ? '.' + h.className.trim().split(/\s+/).slice(0, 2).join('.') : '');
   } catch {}
   return { ok: false, why: 'covered', by: by.slice(0, 80) };
@@ -712,7 +1030,7 @@ export function tetherDomTap(arg: DomTapArg): DomTapPlace {
 
 export interface DomScrollArg {
   doc: number;
-  /** Node 0 is the window. Absolute CSS px. */
+  /** Node 0 is the window; a frame's #doc id is that frame's window. Absolute CSS px. */
   items: { node: number; x: number; y: number }[];
 }
 
@@ -734,6 +1052,14 @@ export function tetherDomScroll(arg: DomScrollArg): 'ok' | 'stale' {
       continue;
     }
     const el = S.byId?.get(it.node)?.deref();
+    if (el?.nodeType === 9 && el !== document) {
+      // A frame's window (F1).
+      try {
+        el.defaultView?.scrollTo({ left: x, top: y, behavior: 'instant' });
+      } catch {}
+      S.fscroll?.set(el, x + ',' + y);
+      continue;
+    }
     if (!el || el.nodeType !== 1 || !el.isConnected) continue;
     if (typeof el.scrollTo === 'function') el.scrollTo({ left: x, top: y, behavior: 'instant' });
     else {

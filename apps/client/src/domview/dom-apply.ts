@@ -5,9 +5,14 @@
  * Only createElement / setAttribute / text nodes: never innerHTML, so nothing is ever parsed as
  * markup, and everything goes through sanitize.ts first. Node ids (DomNode.i) map to the nodes
  * built for them; a `kids` op puts exactly the listed ids, in order, under their parent.
+ *
+ * F1: a frame host with a `#doc` child becomes an `<iframe sandbox="allow-same-origin">` the mirror
+ * makes itself: no src, no srcdoc, only the host attributes `frameHostAttr` allows. Its document
+ * (about:blank, inheriting the mirror's origin, sandbox and CSP) is filled with the same builder once
+ * the host is connected. A host that is moved gets a new document; its content is adopted into it.
  */
 import type { DomNode, DomOp, DomPatch, DomProps, DomSnapshot } from '@aside-tether/protocol';
-import { BOX_TAGS, allowElement, mirrorAttrName, parseTag, safeAttr, sanitizeCss } from './sanitize.ts';
+import { BOX_TAGS, allowElement, frameHostAttr, mirrorAttrName, parseTag, safeAttr, sanitizeCss } from './sanitize.ts';
 
 /** Marks the mirror's own nodes (adopted styles, placeholders): never part of the page. */
 export const OWN = 'data-tether';
@@ -43,6 +48,18 @@ export interface ApplyResult {
 
 type Container = Element | ShadowRoot;
 
+/** A frame host of the mirror and the `#doc` it shows. */
+interface MirrorFrame {
+  /** Its `#doc` id (-1: none). */
+  docId: number;
+  /** A `#doc` still to build (the host was not connected yet). */
+  pending: DomNode | null;
+  /** The document it was filled in (another one after a move). */
+  doc: Document | null;
+}
+
+const isFrameName = (n: string) => n === 'iframe' || n === 'frame';
+
 export class DomMirror {
   readonly doc: Document;
   /** Document id of the snapshot on display; null: none yet. */
@@ -56,8 +73,27 @@ export class DomMirror {
   /** A shadow root's adopted CSS (`#shadow` v), by shadow id. */
   private shadowCss = new Map<number, HTMLStyleElement>();
 
+  /** F1: the mirror's frame hosts. */
+  private frames = new Map<Element, MirrorFrame>();
+  /** F1: the adopted-styles element of each frame document. */
+  private docStyle = new WeakMap<Document, HTMLStyleElement>();
+  /** F1: frame documents onFrameDoc was called for (a frame that shows another #doc keeps its document). */
+  private announced = new WeakSet<Document>();
+  /** F1: placeholders of frames whose document is not mirrored (yet), with the host's attributes as sent. */
+  private boxAttrs = new Map<number, Record<string, string> | undefined>();
+
   /** Called for every shadow root the mirror attaches (scroll events do not leave one). */
   onShadow: ((root: ShadowRoot) => void) | null = null;
+  /** F1: called for every frame document the mirror fills (events do not leave a frame either). */
+  onFrameDoc: ((doc: Document) => void) | null = null;
+  /** The document of a frame element of the mirror (tests: linkedom has none). */
+  frameDocOf: (host: Element) => Document | null = (host) => {
+    try {
+      return (host as HTMLIFrameElement).contentDocument;
+    } catch {
+      return null;
+    }
+  };
 
   constructor(doc: Document) {
     this.doc = doc;
@@ -69,9 +105,13 @@ export class DomMirror {
     return id !== undefined && this.byId.get(id) === n ? id : undefined;
   }
 
-  /** Scroll a mirrored element (CSS px); false when the id is unknown or not an element. */
+  /** Scroll a mirrored element or frame window (a `#doc` id) (CSS px); false when the id is unknown or neither. */
   setScroll(id: number, x: number, y: number): boolean {
     const el = this.byId.get(id);
+    if (el?.nodeType === 9) {
+      (el as Document).defaultView?.scrollTo(x, y);
+      return true;
+    }
     if (!el || el.nodeType !== 1) return false;
     (el as Element).scrollLeft = x;
     (el as Element).scrollTop = y;
@@ -93,6 +133,8 @@ export class DomMirror {
     this.idMap = new WeakMap();
     this.dropped.clear();
     this.shadowCss.clear();
+    this.frames.clear();
+    this.boxAttrs.clear();
     this.docId = null;
     this.adoptedEl = null;
     const html = this.doc.documentElement;
@@ -106,6 +148,8 @@ export class DomMirror {
     this.idMap = new WeakMap();
     this.dropped.clear();
     this.shadowCss.clear();
+    this.frames.clear();
+    this.boxAttrs.clear();
     this.docId = s.doc;
     const html = this.doc.documentElement;
     for (const a of [...html.attributes]) html.removeAttribute(a.name);
@@ -113,13 +157,14 @@ export class DomMirror {
     this.register(s.root.i, html);
     this.setAttrs(html, 'html', s.root.a);
     for (const c of s.root.c ?? []) {
-      const n = this.build(c, html);
+      const n = this.build(c, this.doc);
       if (n) html.appendChild(n);
     }
     this.adoptedEl = this.doc.createElement('style');
     this.adoptedEl.setAttribute(OWN, 'adopted');
     this.setAdopted(s.styles);
     html.appendChild(this.adoptedEl);
+    this.syncFrames();
     return s.scroll;
   }
 
@@ -154,7 +199,122 @@ export class DomMirror {
       if (!this.applyOp(op, removed)) ok = false;
     }
     this.forget(removed);
+    this.syncFrames();
     return { ok, scroll, scrolls, focused };
+  }
+
+  /**
+   * F1: fill the frames whose host is connected now, and give a moved host (a new, empty document)
+   * its content back. Hosts built while filling are handled in the same pass.
+   */
+  private syncFrames(): void {
+    for (const [host, f] of this.frames) {
+      if (!host.isConnected) continue;
+      const fd = this.frameDocOf(host);
+      if (!fd) continue;
+      if (f.pending) this.fillFrame(f, fd);
+      else if (f.doc && f.doc !== fd) this.readopt(f, fd);
+    }
+  }
+
+  private fillFrame(f: MirrorFrame, fd: Document): void {
+    const node = f.pending!;
+    f.pending = null;
+    if (f.doc) this.forgetDoc(f);
+    let html = fd.documentElement;
+    if (!html) html = fd.appendChild(fd.createElement('html'));
+    for (const a of [...html.attributes]) html.removeAttribute(a.name);
+    while (html.firstChild) html.removeChild(html.firstChild);
+    f.doc = fd;
+    f.docId = node.i;
+    this.register(node.i, fd);
+    const root = (node.c ?? []).find((c) => c.n === 'html');
+    if (root) {
+      this.register(root.i, html);
+      this.setAttrs(html, 'html', root.a);
+      for (const c of root.c ?? []) {
+        const k = this.build(c, fd);
+        if (k) html.appendChild(k);
+      }
+    }
+    const st = fd.createElement('style');
+    st.setAttribute(OWN, 'adopted');
+    st.textContent = BASE_CSS + sanitizeCss(node.v ?? '');
+    html.appendChild(st);
+    this.docStyle.set(fd, st);
+    if (!this.announced.has(fd)) {
+      this.announced.add(fd);
+      this.onFrameDoc?.(fd);
+    }
+  }
+
+  /** A moved host has a new browsing context: its old document's content goes into the new one. */
+  private readopt(f: MirrorFrame, fd: Document): void {
+    const old = f.doc!;
+    const html = old.documentElement;
+    f.doc = fd;
+    if (!html) return;
+    const moved = fd.adoptNode(html);
+    if (fd.documentElement) fd.replaceChild(moved, fd.documentElement);
+    else fd.appendChild(moved);
+    this.register(f.docId, fd);
+    const st = this.docStyle.get(old);
+    if (st) this.docStyle.set(fd, st);
+    if (!this.announced.has(fd)) {
+      this.announced.add(fd);
+      this.onFrameDoc?.(fd);
+    }
+  }
+
+  /** The ids of what a frame showed (another document comes, or the host goes). */
+  private forgetDoc(f: MirrorFrame): void {
+    if (f.docId >= 0 && f.doc && this.byId.get(f.docId) === f.doc) this.byId.delete(f.docId);
+    const html = f.doc?.documentElement;
+    if (html) this.forgetTree(html);
+  }
+
+  /** A `kids` op on a frame host: a new `#doc`, none (the frame went to another origin), or the same. */
+  private setFrameKids(host: Element, ids: number[], add: DomNode[], removed: Node[]): boolean {
+    const f = this.frames.get(host)!;
+    const doc = add.find((n) => n.n === '#doc');
+    if (doc) {
+      f.pending = doc;
+      if (host.isConnected) this.syncFrames();
+      return true;
+    }
+    if (ids.length) return ids.length === 1 && ids[0] === f.docId;
+    if (f.doc) {
+      this.forgetDoc(f);
+      const html = f.doc.documentElement;
+      if (html) while (html.firstChild) removed.push(html.removeChild(html.firstChild));
+    }
+    f.docId = -1;
+    f.pending = null;
+    return true;
+  }
+
+  /** A placeholder of a frame gets a `#doc` (a frame of another origin was paired with it): it becomes a frame. */
+  private upgradeBox(ph: Element, id: number, doc: DomNode): boolean {
+    const host = this.buildHost({ i: id, n: 'iframe', ...(this.boxAttrs.get(id) ? { a: this.boxAttrs.get(id)! } : {}), c: [doc] }, ph.ownerDocument);
+    this.boxAttrs.delete(id);
+    ph.parentNode?.replaceChild(host, ph);
+    this.syncFrames();
+    return true;
+  }
+
+  /** The mirror's own frame element for a frame host (filled later, see syncFrames). */
+  private buildHost(n: DomNode, d: Document): Element {
+    const el = d.createElement('iframe');
+    // Before anything else and before it is connected: its document never gets scripts.
+    el.setAttribute('sandbox', 'allow-same-origin');
+    for (const [k, v] of Object.entries(n.a ?? {})) {
+      const a = frameHostAttr(k, v);
+      if (a) el.setAttribute(a.name, a.value);
+    }
+    this.register(n.i, el);
+    const doc = (n.c ?? []).find((c) => c.n === '#doc') ?? null;
+    this.frames.set(el, { docId: doc?.i ?? -1, pending: doc, doc: null });
+    return el;
   }
 
   // -------------------------------------------------------------------------
@@ -164,11 +324,25 @@ export class DomMirror {
     const target = this.byId.get(op.i);
     if (!target) return false;
     switch (op.o) {
-      case 'kids':
+      case 'kids': {
+        if (target.nodeType === 9) return true; // a frame document itself: the helper sends its host instead
+        if (this.frames.has(target as Element)) return this.setFrameKids(target as Element, op.ids, op.add ?? [], removed);
+        const doc = (op.add ?? []).find((n) => n.n === '#doc');
+        if (doc && this.boxAttrs.has(op.i)) return this.upgradeBox(target as Element, op.i, doc);
+        if (doc) return true; // a #doc goes only under a frame host
         return this.setKids(target as Container, op.ids, op.add ?? [], removed);
+      }
       case 'attr': {
         if (target.nodeType !== 1) return true;
         const el = target as Element;
+        if (this.frames.has(el)) {
+          // A frame host keeps the mirror's sandbox and never gets a src, srcdoc, allow or name.
+          const a = frameHostAttr(op.k, op.v ?? '');
+          if (!a) return true;
+          if (op.v === null) el.removeAttribute(a.name);
+          else el.setAttribute(a.name, a.value);
+          return true;
+        }
         if (el.hasAttribute(OWN + '-box')) return true; // placeholders keep only their size
         const tag = this.tagName(el);
         // A page's readonly and contenteditable live under the mirror's own names (sanitize.ts), so
@@ -188,7 +362,10 @@ export class DomMirror {
       case 'css': {
         const css = sanitizeCss(op.v);
         if (target.nodeType === 11) this.shadowStyle(op.i, target as ShadowRoot).textContent = css;
-        else target.textContent = css;
+        else if (target.nodeType === 9) {
+          const st = this.docStyle.get(target as Document);
+          if (st) st.textContent = BASE_CSS + css;
+        } else target.textContent = css;
         return true;
       }
     }
@@ -197,13 +374,14 @@ export class DomMirror {
   /** The container's children become exactly `ids` (the `#shadow` among them is attached, not inserted). */
   private setKids(parent: Container, ids: number[], add: DomNode[], removed: Node[]): boolean {
     let ok = true;
+    const d = parent.ownerDocument ?? this.doc;
     for (const n of add) {
       if (n.n === '#shadow') {
         if (parent.nodeType === 1) this.attachShadow(parent as Element, n);
         continue;
       }
       // Built now, inserted below in the order of `ids`.
-      this.build(n, parent);
+      this.build(n, d);
     }
     const want: Node[] = [];
     for (const id of ids) {
@@ -228,6 +406,12 @@ export class DomMirror {
     }
     // The document's adopted styles stay last, after whatever the page put in <html>.
     if (parent === this.doc.documentElement && this.adoptedEl) parent.appendChild(this.adoptedEl);
+    else if (parent === d.documentElement && d !== this.doc) {
+      const st = this.docStyle.get(d);
+      if (st) parent.appendChild(st);
+    }
+    // Frame hosts that were just inserted (or moved: a new document) get their content.
+    if (this.frames.size) this.syncFrames();
     return ok;
   }
 
@@ -239,37 +423,53 @@ export class DomMirror {
 
   /** Ids of nodes that left the mirror in this patch and did not come back. */
   private forget(removed: Node[]): void {
-    for (const n of removed) {
-      if (n.parentNode) continue;
-      const stack: Node[] = [n];
-      while (stack.length) {
-        const x = stack.pop()!;
-        const id = this.idMap.get(x);
-        if (id !== undefined && this.byId.get(id) === x) this.byId.delete(id);
-        for (let c = x.firstChild; c; c = c.nextSibling) stack.push(c);
-        const sr = (x as Element).shadowRoot;
-        if (sr) stack.push(sr);
+    for (const n of removed) if (!n.parentNode) this.forgetTree(n);
+  }
+
+  private forgetTree(n: Node): void {
+    const stack: Node[] = [n];
+    while (stack.length) {
+      const x = stack.pop()!;
+      const id = this.idMap.get(x);
+      if (id !== undefined && this.byId.get(id) === x) {
+        this.byId.delete(id);
+        this.boxAttrs.delete(id);
+      }
+      for (let c = x.firstChild; c; c = c.nextSibling) stack.push(c);
+      const sr = (x as Element).shadowRoot;
+      if (sr) stack.push(sr);
+      // A frame host takes its document's ids along.
+      const f = x.nodeType === 1 ? this.frames.get(x as Element) : undefined;
+      if (f) {
+        this.frames.delete(x as Element);
+        if (f.doc && this.byId.get(f.docId) === f.doc) this.byId.delete(f.docId);
+        const html = f.doc?.documentElement;
+        if (html) stack.push(html);
       }
     }
   }
 
-  private build(n: DomNode, _parent?: Container): Node | null {
+  private build(n: DomNode, d: Document): Node | null {
     if (n.n === '#t') {
-      const t = this.doc.createTextNode(n.v ?? '');
+      const t = d.createTextNode(n.v ?? '');
       this.register(n.i, t);
       return t;
     }
-    if (n.n === '#shadow') return null;
-    if (n.box) return this.placeholder(n);
+    if (n.n === '#shadow' || n.n === '#doc') return null;
+    if (isFrameName(n.n) && !n.box && (n.c ?? []).some((c) => c.n === '#doc')) return this.buildHost(n, d);
+    if (n.box) {
+      if (isFrameName(n.n)) this.boxAttrs.set(n.i, n.a);
+      return this.placeholder(n, d);
+    }
     const tag = parseTag(n.n);
     if (!tag || !allowElement(tag, n.a)) {
       this.drop(n);
       return null;
     }
-    if (tag.ns === null && BOX_TAGS.has(tag.local)) return this.placeholder({ ...n, box: [0, 0] });
+    if (tag.ns === null && BOX_TAGS.has(tag.local)) return this.placeholder({ ...n, box: [0, 0] }, d);
     let el: Element;
     try {
-      el = tag.ns ? this.doc.createElementNS(tag.ns, tag.local) : this.doc.createElement(tag.local);
+      el = tag.ns ? d.createElementNS(tag.ns, tag.local) : d.createElement(tag.local);
     } catch {
       this.drop(n);
       return null;
@@ -286,7 +486,7 @@ export class DomMirror {
         this.attachShadow(el, c);
         continue;
       }
-      const k = this.build(c, el);
+      const k = this.build(c, d);
       if (k) el.appendChild(k);
     }
     return el;
@@ -310,7 +510,7 @@ export class DomMirror {
     this.onShadow?.(root);
     if (n.v) this.shadowStyle(n.i, root).textContent = sanitizeCss(n.v);
     for (const c of n.c ?? []) {
-      const k = this.build(c, root);
+      const k = this.build(c, host.ownerDocument);
       if (k) root.appendChild(k);
     }
   }
@@ -318,7 +518,7 @@ export class DomMirror {
   private shadowStyle(id: number, root: ShadowRoot): HTMLStyleElement {
     let st = this.shadowCss.get(id);
     if (!st || st.parentNode !== root) {
-      st = this.doc.createElement('style');
+      st = (root.ownerDocument ?? this.doc).createElement('style');
       st.setAttribute(OWN, 'adopted');
       root.insertBefore(st, root.firstChild);
       this.shadowCss.set(id, st);
@@ -327,8 +527,8 @@ export class DomMirror {
   }
 
   /** A box the size the element had on the laptop; tapping it offers the picture. */
-  private placeholder(n: DomNode): Element {
-    const el = this.doc.createElement('div');
+  private placeholder(n: DomNode, d: Document): Element {
+    const el = d.createElement('div');
     this.register(n.i, el);
     const label = (parseTag(n.n)?.local ?? n.n).replace(/^(svg|math):/, '');
     el.setAttribute(OWN + '-box', label);

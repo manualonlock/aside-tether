@@ -111,6 +111,17 @@ export function viewSetting(pref: ViewPref, bridgeDom: boolean | undefined, disp
   return { value, htmlEnabled, lockHint, blockedNote: null };
 }
 
+/**
+ * F1: a tab Aside refused to read (`dom.state unavailable blocked`: it held a frame of another site)
+ * is tried in HTML again once it shows another address (the fragment does not count). `blockedUrl`
+ * null: the block was for another reason, and stays.
+ */
+export function retryHtmlAt(blockedUrl: string | null, url: string | undefined): boolean {
+  if (blockedUrl === null || url === undefined) return false;
+  const bare = (u: string) => u.replace(/#.*$/, '');
+  return bare(url) !== bare(blockedUrl);
+}
+
 /** Whether the HTML block (the tab it was set for; '' = before any tab streamed) is for the tab streamed now. */
 export function htmlBlockedFor(blockedTab: string | null, streamTab: string | null): boolean {
   return blockedTab !== null && blockedTab === (streamTab ?? '');
