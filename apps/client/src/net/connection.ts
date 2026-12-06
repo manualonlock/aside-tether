@@ -64,6 +64,8 @@ export class BridgeConnection {
   /** Close reason from the last WebSocket close (e.g. token source on CloseCode.Unauthorized). */
   closeReason = '';
   capabilities: Capabilities | null = null;
+  /** The bridge's time zone from `welcome` (routine times are its wall times); null from an older bridge. */
+  timeZone: string | null = null;
   rttMs = 0;
   /** Set by the canvas only after a frame has been painted. */
   paintedStreamId: number | null = null;
@@ -274,6 +276,7 @@ export class BridgeConnection {
   private dispatch(msg: ServerMessage): void {
     if (msg.t === 'welcome') {
       this.capabilities = msg.capabilities;
+      this.timeZone = typeof msg.timeZone === 'string' && msg.timeZone ? msg.timeZone : null;
       this.retry = 0;
       clearTimeout(this.connectTimer);
       this.lastSeen = performance.now();

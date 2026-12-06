@@ -237,7 +237,10 @@ export class RoutineScheduler extends EventEmitter<{ changed: [] }> {
       updatedAt: iso,
       runs: old?.runs ?? [],
     };
-    r.nextRunAt = enabled ? this.next(r, now) : null;
+    // A run already due (the timer has not fired yet) still happens once, with this version: recomputing
+    // from now would skip it without a row.
+    const due = old && !scheduleChanged && old.enabled && enabled && old.nextRunAt ? Date.parse(old.nextRunAt) : NaN;
+    r.nextRunAt = enabled ? (Number.isFinite(due) && due <= now ? old!.nextRunAt : this.next(r, now)) : null;
     if (!r.nextRunAt) r.enabled = false; // a `once` left in the past stays off
     this.store.put(r);
     this.commit();

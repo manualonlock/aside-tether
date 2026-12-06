@@ -10,6 +10,7 @@ import {
   formFromRoutine,
   nextRunLine,
   relIn,
+  routineFastOk,
   routinePrefs,
   runDot,
   runNote,
@@ -381,10 +382,12 @@ const WEEK = [
 
 function RoutineEditor({ conn, opts, prefs: sessionPrefs, routine, copyOf, seed, onNav, onError }: Props & { routine?: RoutineSummary; copyOf?: AsideRoutineSummary; seed?: RoutineSeed }) {
   const now = useNow(15_000);
+  // Routine times are the bridge's wall clock (it schedules them); an older bridge does not say its zone.
+  const zone = conn.timeZone ?? undefined;
   const [form, setForm] = useState<RoutineForm>(() =>
     routine
-      ? formFromRoutine(routine, Date.now())
-      : { ...blankForm(Date.now()), ...(copyOf ? { name: copyOf.name.slice(0, 80), prompt: copyOf.prompt } : seed ? { name: seed.name, prompt: seed.prompt } : {}) },
+      ? formFromRoutine(routine, Date.now(), zone)
+      : { ...blankForm(Date.now(), zone), ...(copyOf ? { name: copyOf.name.slice(0, 80), prompt: copyOf.prompt } : seed ? { name: seed.name, prompt: seed.prompt } : {}) },
   );
   const [prefs, setPrefs] = useState<RunPrefs>(() =>
     routine
@@ -399,7 +402,7 @@ function RoutineEditor({ conn, opts, prefs: sessionPrefs, routine, copyOf, seed,
   const formEl = useRef<HTMLFormElement>(null);
   const promptRef = useRef<HTMLTextAreaElement>(null);
   const set = (patch: Partial<RoutineForm>) => setForm((f) => ({ ...f, ...patch }));
-  const errors = formErrors(form, now, routine?.schedule);
+  const errors = formErrors(form, now, routine?.schedule, zone);
   const shown = tried ? errors : {};
 
   // The prompt grows with its text (up to the CSS max-height).
@@ -414,8 +417,8 @@ function RoutineEditor({ conn, opts, prefs: sessionPrefs, routine, copyOf, seed,
     e.preventDefault();
     setTried(true);
     setSaveError(null);
-    if (Object.keys(formErrors(form, Date.now(), routine?.schedule)).length) return;
-    const fastOk = !!findModel(opts?.models ?? [], prefs.model)?.fastMode;
+    if (Object.keys(formErrors(form, Date.now(), routine?.schedule, zone)).length) return;
+    const fastOk = routineFastOk(opts, prefs);
     setSaving(true);
     try {
       const { routine: saved } = await conn.request('routines.save', { ...formDraft(form, prefs, fastOk), ...(routine ? { routineId: routine.id, updatedAt: routine.updatedAt } : {}) });
@@ -442,7 +445,7 @@ function RoutineEditor({ conn, opts, prefs: sessionPrefs, routine, copyOf, seed,
     }
   };
 
-  const nextLine = nextRunLine(form, now);
+  const nextLine = nextRunLine(form, now, routine?.schedule, zone);
   const scheduleBad = !!errors.schedule;
 
   return (

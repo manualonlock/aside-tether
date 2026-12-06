@@ -3,7 +3,7 @@ process.env.TZ = 'Europe/Warsaw';
 
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { describe, describeRrule, nextRun, parseLocal, scheduleError, toLocalInput } from './schedule.ts';
+import { describe, describeRrule, formatNextRun, nextRun, parseLocal, scheduleError, toLocalInput } from './schedule.ts';
 
 const local = (s: string) => parseLocal(s)!;
 const iso = (d: Date | null) => (d ? toLocalInput(d) : null);
@@ -71,4 +71,44 @@ test('scheduleError: every at least 5 min, weekly needs a day, once must be in t
   assert.equal(scheduleError({ kind: 'once', at: '2026-02-30T10:00' }, now), 'Pick a date and time');
   assert.equal(scheduleError({ kind: 'daily', time: '24:00' }), 'Pick a time');
   assert.equal(scheduleError({ kind: 'hourly' }), 'Choose a schedule');
+});
+
+test('an explicit time zone (the bridge\'s) wins over the caller\'s: wall times, DST gap and fold, validation and words', () => {
+  const ny = 'America/New_York';
+  const now = new Date('2026-12-06T15:44:00Z'); // 10:44 in New York, 16:44 in Warsaw (this process)
+  // 09:00 tomorrow in New York is 14:00Z; in this process's zone it would be 08:00Z.
+  assert.equal(nextRun({ kind: 'once', at: '2026-12-07T09:00' }, now, undefined, ny)?.toISOString(), '2026-12-07T14:00:00.000Z');
+  assert.equal(nextRun({ kind: 'once', at: '2026-12-07T09:00' }, now)?.toISOString(), '2026-12-07T08:00:00.000Z');
+  // Noon today: still ahead in New York, already past here.
+  assert.equal(scheduleError({ kind: 'once', at: '2026-12-06T12:00' }, now, ny), null);
+  assert.equal(scheduleError({ kind: 'once', at: '2026-12-06T12:00' }, now), 'Pick a time in the future');
+  assert.equal(scheduleError({ kind: 'once', at: '2026-02-30T10:00' }, now, ny), 'Pick a date and time');
+  // New York springs forward on 14 Mar 2027 (02:00 -> 03:00): daily 09:00 keeps its clock, 23 h later.
+  const sat = new Date('2027-03-13T14:00:00Z'); // Sat 09:00 EST
+  assert.equal(nextRun({ kind: 'daily', time: '09:00' }, sat, undefined, ny)?.toISOString(), '2027-03-14T13:00:00.000Z');
+  // A wall time in the gap rolls forward (as a local Date does); one in the fall-back fold is its first occurrence.
+  assert.equal(parseLocal('2027-03-14T02:30', ny)?.toISOString(), '2027-03-14T07:30:00.000Z');
+  assert.equal(parseLocal('2026-11-01T01:30', ny)?.toISOString(), '2026-11-01T05:30:00.000Z');
+  // Weekly picks the weekday in that zone: 01:00Z Mon 7 Dec is still Sunday evening in New York.
+  assert.equal(nextRun({ kind: 'weekly', days: [0], time: '21:00' }, new Date('2026-12-07T01:00:00Z'), undefined, ny)?.toISOString(), '2026-12-07T02:00:00.000Z');
+  assert.equal(toLocalInput(new Date('2026-12-07T14:00:00Z'), ny), '2026-12-07T09:00');
+  assert.equal(formatNextRun(new Date('2026-12-07T14:00:00Z'), ny), 'Mon 7 Dec, 09:00');
+  assert.equal(describe({ kind: 'once', at: '2026-12-07T09:00' }, ny), 'Once · Mon 7 Dec 09:00');
+  // An unknown zone falls back to the caller's.
+  assert.equal(nextRun({ kind: 'once', at: '2026-12-07T09:00' }, now, undefined, 'Not/AZone')?.toISOString(), '2026-12-07T08:00:00.000Z');
+});
+
+test('describeRrule gives up on rules it only half reads instead of naming another schedule', () => {
+  assert.equal(describeRrule('DTSTART:20261102T090000\nRRULE:FREQ=DAILY;BYDAY=MO,WE'), null);
+  assert.equal(describeRrule('DTSTART:20261102T090000\nRRULE:FREQ=HOURLY;BYMINUTE=0,30'), null);
+  assert.equal(describeRrule('DTSTART:20261102T090000\nRRULE:FREQ=WEEKLY;BYDAY=MO;BYSETPOS=1'), null);
+  assert.equal(describeRrule('DTSTART:20261102T090000\nRRULE:FREQ=WEEKLY;INTERVAL=2;BYDAY=MO,TU,WE,TH,FR,SA,SU'), null);
+  assert.equal(describeRrule('DTSTART:20260230T090000'), null);
+  assert.equal(describeRrule('DTSTART;TZID=America/New_York:20261102T090000\nRRULE:FREQ=DAILY'), null);
+  assert.equal(describeRrule('DTSTART:20261102T090000\nRRULE:FREQ=DAILY;BYHOUR=25'), null);
+  assert.equal(describeRrule('DTSTART:20261102T090000\nRRULE:FREQ=DAILY;UNTIL=soon'), null);
+  assert.equal(describeRrule('DTSTART:20261102T090000\nRRULE:FREQ=DAILY\nEXDATE:20261103T090000'), null);
+  // Still read: same-zone TZID, plain weekly days, single clock overrides, COUNT / UNTIL.
+  assert.equal(describeRrule('DTSTART;TZID=Europe/Warsaw:20261102T090000\nRRULE:FREQ=DAILY;INTERVAL=2;COUNT=3'), 'Every 2 days · 09:00 · 3 times');
+  assert.equal(describeRrule('DTSTART:20261102T090000\nRRULE:FREQ=WEEKLY;INTERVAL=2;BYDAY=MO,WE'), 'Every 2 weeks · Mon, Wed · 09:00');
 });

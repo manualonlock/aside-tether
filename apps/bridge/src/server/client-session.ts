@@ -1,4 +1,4 @@
-import { CloseCode, PROTOCOL_VERSION, isRequestType, type ClientEvent, type ErrorCode, type RequestMessage, type ServerMessage, type VideoCodec, type ViewMode, type Viewport } from '@aside-tether/protocol';
+import { CloseCode, PROTOCOL_VERSION, isRequestType, localTimeZone, type ClientEvent, type ErrorCode, type RequestMessage, type ServerMessage, type VideoCodec, type ViewMode, type Viewport } from '@aside-tether/protocol';
 import WebSocket from 'ws';
 import { tokenMatches } from './auth.ts';
 import { FramePump } from './frame-pump.ts';
@@ -188,7 +188,8 @@ export class ClientSession {
     }
     clearTimeout(this.helloTimer);
     this.authed = true;
-    this.send({ t: 'welcome', protocol: PROTOCOL_VERSION, serverVersion: SERVER_VERSION, capabilities: this.hub.capabilities, user: this.user });
+    const timeZone = localTimeZone();
+    this.send({ t: 'welcome', protocol: PROTOCOL_VERSION, serverVersion: SERVER_VERSION, capabilities: this.hub.capabilities, user: this.user, ...(timeZone ? { timeZone } : {}) });
     for (const m of this.hub.snapshot(this)) this.send(m);
     this.hub.onClientAuthed();
   }

@@ -1,10 +1,12 @@
 import {
   MIN_EVERY_MINUTES,
   formatNextRun,
+  localTimeZone,
   nextRun,
   parseLocal,
   scheduleError,
   toLocalInput,
+  zonePlace,
   type AgentSessionSummary,
   type AnyRoutine,
   type AsideRoutineSummary,
@@ -16,6 +18,7 @@ import {
   type RoutineSummary,
 } from '@aside-tether/protocol';
 import type { RunPrefs } from './options.ts';
+import { shownModel } from './run-pickers.ts';
 
 /** Sessions sheet: the list on screen (M17). */
 export type SessionsMode = 'sessions' | 'routines';
@@ -186,11 +189,15 @@ export interface RoutineForm {
   continueSession: boolean;
 }
 
-/** A blank form: daily at the next full hour, once tomorrow at that hour. */
-export function blankForm(now: number): RoutineForm {
-  const d = new Date(now);
-  const nextHour = new Date(d.getFullYear(), d.getMonth(), d.getDate(), d.getHours() + 1, 0);
-  const tomorrow = new Date(d.getFullYear(), d.getMonth(), d.getDate() + 1, 9, 0);
+/**
+ * A blank form: daily at the next full hour, once tomorrow at that hour. `timeZone`: the bridge's, whose
+ * wall clock a routine's times are (the phone's own when not given).
+ */
+export function blankForm(now: number, timeZone?: string): RoutineForm {
+  // The bridge's wall clock now, as fields of a plain Date (only its fields are used).
+  const [y, mo, dd, hh] = toLocalInput(new Date(now), timeZone).split(/[-T:]/).map(Number) as [number, number, number, number];
+  const nextHour = new Date(y, mo - 1, dd, hh + 1, 0);
+  const tomorrow = new Date(y, mo - 1, dd + 1, 9, 0);
   return {
     name: '',
     prompt: '',
@@ -204,8 +211,8 @@ export function blankForm(now: number): RoutineForm {
   };
 }
 
-export function formFromRoutine(r: Pick<RoutineSummary, 'name' | 'prompt' | 'schedule' | 'continueSession'>, now: number): RoutineForm {
-  const f = { ...blankForm(now), name: r.name, prompt: r.prompt, continueSession: !!r.continueSession };
+export function formFromRoutine(r: Pick<RoutineSummary, 'name' | 'prompt' | 'schedule' | 'continueSession'>, now: number, timeZone?: string): RoutineForm {
+  const f = { ...blankForm(now, timeZone), name: r.name, prompt: r.prompt, continueSession: !!r.continueSession };
   const s = r.schedule;
   switch (s.kind) {
     case 'once': {
@@ -243,26 +250,44 @@ export interface FormErrors {
   schedule?: string;
 }
 
-/** `current`: the stored schedule of the routine being edited; a `once` left as it is may be in the past (rename, new prompt). */
-export function formErrors(f: RoutineForm, now: number, current?: RoutineSchedule): FormErrors {
+/**
+ * `current`: the stored schedule of the routine being edited; a `once` left as it is may be in the past (rename, new prompt).
+ * `timeZone`: the bridge's; a `once` must be in the future on its clock, as the bridge checks it.
+ */
+export function formErrors(f: RoutineForm, now: number, current?: RoutineSchedule, timeZone?: string): FormErrors {
   const e: FormErrors = {};
   if (!f.name.trim()) e.name = 'Name the routine';
   else if (f.name.trim().length > 80) e.name = 'At most 80 characters';
   if (!f.prompt.trim()) e.prompt = 'Write what the agent should do';
   else if (f.prompt.trim().length > 10_000) e.prompt = 'At most 10,000 characters';
-  const s = formSchedule(f);
-  const err = scheduleError(s, current && JSON.stringify(s) === JSON.stringify(current) ? undefined : new Date(now));
-  if (err) e.schedule = s.kind === 'every' && err.startsWith('At least') ? `At least every ${MIN_EVERY_MINUTES} min` : err;
+  const err = scheduleCheck(f, now, current, timeZone);
+  if (err) e.schedule = f.kind === 'every' && err.startsWith('At least') ? `At least every ${MIN_EVERY_MINUTES} min` : err;
   return e;
 }
 
-/** "Next run: Mon 8 Dec, 09:00", or the schedule's problem. */
-export function nextRunLine(f: RoutineForm, now: number): string {
+/** The form's schedule problem, with the same exemption for an unchanged stored schedule as the bridge. */
+function scheduleCheck(f: RoutineForm, now: number, current: RoutineSchedule | undefined, timeZone: string | undefined): string | null {
   const s = formSchedule(f);
-  const err = scheduleError(s, new Date(now));
+  return scheduleError(s, current && JSON.stringify(s) === JSON.stringify(current) ? undefined : new Date(now), timeZone);
+}
+
+/**
+ * "Next run: Mon 8 Dec, 09:00", or the schedule's problem. With the bridge's `timeZone` the time is its
+ * wall clock, and named so when the phone is in another zone: "… 09:00 (Mac's time, Warsaw)".
+ */
+export function nextRunLine(f: RoutineForm, now: number, current?: RoutineSchedule, timeZone?: string): string {
+  const s = formSchedule(f);
+  const err = scheduleCheck(f, now, current, timeZone);
   if (err) return err;
-  const next = nextRun(s, new Date(now), new Date(now));
-  return next ? `Next run: ${formatNextRun(next)}` : 'No run left';
+  const next = nextRun(s, new Date(now), new Date(now), timeZone);
+  if (!next) return 'No run left';
+  const zone = timeZone && timeZone !== localTimeZone() ? ` (Mac's time, ${zonePlace(timeZone)})` : '';
+  return `Next run: ${formatNextRun(next, timeZone)}${zone}`;
+}
+
+/** Whether Fast can go with the routine: the model it will run on (the pinned one, else Aside's default) has fast mode, as the chip is offered. */
+export function routineFastOk(opts: AgentOptions | null, prefs: RunPrefs): boolean {
+  return !!shownModel(opts, prefs).model?.fastMode;
 }
 
 export function formDraft(f: RoutineForm, prefs: RunPrefs, fastOk: boolean): RoutineDraft {

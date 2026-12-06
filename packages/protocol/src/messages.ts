@@ -737,7 +737,8 @@ export type ErrorCode =
   | 'internal';
 
 export type ServerMessage =
-  | { t: 'welcome'; protocol: number; serverVersion: string; capabilities: Capabilities; user: string | null }
+  /** `timeZone`: the bridge's IANA zone ("Europe/Warsaw"); routine schedules are wall times in it. Absent from older bridges. */
+  | { t: 'welcome'; protocol: number; serverVersion: string; capabilities: Capabilities; user: string | null; timeZone?: string }
   | { t: 'pong'; ts: number; serverTs: number }
   | { t: 'result'; id: string; ok: true; data: unknown }
   | { t: 'result'; id: string; ok: false; error: ErrorBody }

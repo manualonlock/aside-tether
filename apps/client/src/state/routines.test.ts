@@ -2,10 +2,11 @@ process.env.TZ = 'Europe/Warsaw';
 
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import type { AsideRoutineSummary, RoutineSummary } from '@aside-tether/protocol';
-import { blankForm, duration, formDraft, formErrors, formFromRoutine, nextRunLine, relIn, routinePrefs, routineSeed, runDot, runNote, runStart, scheduleLine, seedPrefs, unpinDefault, visibleAside } from './routines.ts';
+import { nextRun, type AgentOptions, type AsideRoutineSummary, type RoutineSummary } from '@aside-tether/protocol';
+import { blankForm, duration, formDraft, formErrors, formFromRoutine, nextRunLine, relIn, routineFastOk, routinePrefs, routineSeed, runDot, runNote, runStart, scheduleLine, seedPrefs, unpinDefault, visibleAside } from './routines.ts';
 
 const now = new Date(2026, 11, 5, 10, 0).getTime(); // Sat 5 Dec 2026 10:00
+const prefsNone = { profileId: 'p1', model: null, effort: null, fast: false, skills: [] };
 const at = (h: number, m = 0, d = 5) => new Date(2026, 11, d, h, m).toISOString();
 
 const tether = (patch: Partial<RoutineSummary> = {}): RoutineSummary => ({
@@ -99,4 +100,49 @@ test('Repeat as routine: the first prompt of a complete chat, the last of a part
   assert.equal(routineSeed(prompts, false, undefined)?.prompt, 'thanks');
   assert.equal(routineSeed([null, ' '], true, undefined), null);
   assert.equal(routineSeed(['x'.repeat(100)], true, undefined)!.name.length, 60);
+});
+
+test('a phone in New York edits a routine of a bridge in Warsaw: preview, validation and save use the Mac\'s zone', (t) => {
+  process.env.TZ = 'America/New_York';
+  t.after(() => (process.env.TZ = 'Europe/Warsaw'));
+  const bridge = 'Europe/Warsaw';
+  const phoneNow = Date.parse('2026-12-06T15:44:00Z'); // 10:44 on the phone, 16:44 on the Mac
+  const f = { ...blankForm(phoneNow, bridge), name: 'Inbox', prompt: 'Check mail', kind: 'once' as const, date: '2026-12-07', time: '09:00' };
+  // What the bridge schedules for this wall time (it runs in its own zone).
+  const bridgeNext = nextRun(formDraft(f, prefsNone, false).schedule, new Date(phoneNow), undefined, bridge)!;
+  assert.equal(bridgeNext.toISOString(), '2026-12-07T08:00:00.000Z');
+  assert.equal(nextRunLine(f, phoneNow, undefined, bridge), 'Next run: Mon 7 Dec, 09:00 (Mac\'s time, Warsaw)');
+  assert.deepEqual(formErrors(f, phoneNow, undefined, bridge), {});
+  // Noon today is still ahead on the phone but past on the Mac: refused here as the bridge would refuse it.
+  const noon = { ...f, date: '2026-12-06', time: '12:00' };
+  assert.equal(formErrors(noon, phoneNow, undefined, bridge).schedule, 'Pick a time in the future');
+  assert.equal(nextRunLine(noon, phoneNow, undefined, bridge), 'Pick a time in the future');
+  // The blank form's once default is in the future on the Mac.
+  assert.deepEqual(formErrors({ ...blankForm(phoneNow, bridge), name: 'n', prompt: 'p', kind: 'once' }, phoneNow, undefined, bridge), {});
+});
+
+test('Fast picked on a routine that follows a fast-capable default model is saved', () => {
+  const opts = {
+    profiles: [],
+    models: [{ ref: 'openai-codex/fixture-sol', provider: 'openai-codex', id: 'fixture-sol', name: 'Fixture Sol', fastMode: true }],
+    defaultModel: { provider: 'openai-codex', modelId: 'fixture-sol', thinkingLevel: 'low' },
+  } as unknown as AgentOptions;
+  const prefs = { ...prefsNone, fast: true };
+  assert.equal(routineFastOk(opts, prefs), true);
+  const draft = formDraft({ ...blankForm(now), name: 'n', prompt: 'p' }, prefs, routineFastOk(opts, prefs));
+  assert.equal(draft.speed, 'fast');
+  assert.equal('model' in draft, false);
+  // A pinned model without fast mode still drops it.
+  assert.equal(routineFastOk({ ...opts, models: [...opts.models, { ref: 'x/slow', provider: 'x', id: 'slow', name: 'Slow', thinkingLevels: [], fastMode: false }] } as AgentOptions, { ...prefs, model: 'x/slow' }), false);
+});
+
+test('a finished one-off opened for a rename says No run left, not Pick a time in the future', () => {
+  const stored = { kind: 'once' as const, at: '2020-01-01T09:00' };
+  const f = { ...formFromRoutine({ name: 'Old', prompt: 'p', schedule: stored }, now), name: 'Renamed' };
+  assert.deepEqual(formErrors(f, now, stored), {});
+  assert.equal(nextRunLine(f, now, stored), 'No run left');
+  // Moved to another past time: both say so.
+  const moved = { ...f, date: '2020-02-01' };
+  assert.equal(formErrors(moved, now, stored).schedule, 'Pick a time in the future');
+  assert.equal(nextRunLine(moved, now, stored), 'Pick a time in the future');
 });

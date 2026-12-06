@@ -1,3 +1,6 @@
+// The Aside routine fixture below has a Warsaw TZID: its words are read only in that zone.
+process.env.TZ = 'Europe/Warsaw';
+
 import assert from 'node:assert/strict';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';

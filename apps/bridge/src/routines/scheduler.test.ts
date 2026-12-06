@@ -404,3 +404,27 @@ test('Run now on a routine whose session is busy answers with a message and writ
   assert.throws(() => s.runNow(r.id), { code: 'agent_failed', message: '"Inbox" can\'t run now: its session is still running.' });
   assert.deepEqual(s.runs(r.id), []);
 });
+
+test('a save that lands between the due time and the timer keeps the due run: it fires once, under the new name', (t) => {
+  for (const schedule of [{ kind: 'every', minutes: 5 }, { kind: 'once', at: '2026-12-05T11:01' }] as const) {
+    for (const late of [0, 400]) {
+      const { c, s, started } = setup(t, { start: Date.parse('2026-12-05T10:00:00Z') });
+      s.start();
+      const r = s.save({ ...every5, name: 'Before', schedule });
+      const due = Date.parse(r.nextRunAt!);
+      c.now = due + late; // the clock passed the due time; the timer has not run yet
+      const renamed = s.save({ ...every5, name: 'After', schedule }, r.id, r.updatedAt);
+      assert.equal(renamed.nextRunAt, new Date(due).toISOString(), `${schedule.kind} +${late}ms keeps the due time`);
+      c.advance(0);
+      assert.equal(started.length, 1, `${schedule.kind} +${late}ms runs once`);
+      assert.equal(started[0]!.name, 'After');
+      const runs = s.runs(r.id);
+      assert.equal(runs.length, 1);
+      assert.equal(runs[0]!.status, 'running');
+      const after = s.get(r.id)!;
+      if (schedule.kind === 'once') assert.equal(after.enabled, false);
+      else assert.equal(after.nextRunAt, new Date(due + 5 * 60_000).toISOString(), 'every stays on its grid');
+      s.stop();
+    }
+  }
+});
