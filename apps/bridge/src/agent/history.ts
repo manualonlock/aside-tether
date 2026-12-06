@@ -290,7 +290,7 @@ export function groupTurns(rows: Row[]): HistoryTurn[] {
   // `as` keeps TS from narrowing to null: `open()` reassigns it inside a closure.
   let cur = null as Open | null;
   const open = (ts: number) => {
-    cur = { index: turns.length, startedAt: ts, user: null, attachments: [], notes: [], steps: 0, answer: null, images: [] };
+    cur = { index: turns.length, startedAt: ts, user: null, attachments: [], notes: [], steps: 0, trail: [], answer: null, images: [] };
     turns.push(cur);
     return cur;
   };
@@ -322,10 +322,15 @@ export function groupTurns(rows: Row[]): HistoryTurn[] {
       case 'assistant': {
         const t = cur ?? open(ts);
         for (const p of Array.isArray(r.content) ? r.content : []) {
-          if (p?.type === 'toolCall') t.steps++;
-          else if (p?.type === 'text' && typeof p.text === 'string' && p.text.trim()) {
+          if (p?.type === 'toolCall') {
+            t.steps++;
+            if (t.trail!.length < MAX_TRAIL) t.trail!.push({ kind: 'step', text: stepTitle(p) });
+          } else if (p?.type === 'text' && typeof p.text === 'string' && p.text.trim()) {
             if (t.final) t.answer = t.answer ? `${t.answer}\n\n${p.text.trim()}` : p.text.trim();
-            else t.notes.push(p.text.trim());
+            else {
+              t.notes.push(p.text.trim());
+              if (t.trail!.length < MAX_TRAIL) t.trail!.push({ kind: 'note', text: p.text.trim() });
+            }
           }
         }
         break;
@@ -337,7 +342,12 @@ export function groupTurns(rows: Row[]): HistoryTurn[] {
   // `final-started` only for turns that succeeded, so a lifecycle turn without it (failed, stopped,
   // still running) keeps its notes as notes: a progress note is not shown as the agent's reply.
   for (const t of turns) {
-    if (t.answer === null && t.notes.length && !t.lifecycle) t.answer = t.notes.pop()!;
+    if (t.answer === null && t.notes.length && !t.lifecycle) {
+      t.answer = t.notes.pop()!;
+      // The promoted note is the answer now, not a trail entry.
+      const last = t.trail!.findLastIndex((x) => x.kind === 'note');
+      if (last >= 0 && t.trail![last]!.text === t.answer) t.trail!.splice(last, 1);
+    }
     delete t.final;
     delete t.lifecycle;
   }
@@ -353,6 +363,24 @@ function attachImages(turns: HistoryTurn[], images: (HistoryImage & { mtime: num
     for (const t of turns) if (t.startedAt <= img.mtime) target = t;
     target.images.push({ path: img.path, name: img.name });
   }
+}
+
+/** Trail entries kept per turn (a long run still shows its first steps). */
+const MAX_TRAIL = 300;
+
+/** A tool call as Aside titles it (`arguments.title`, e.g. "Verify sidebar checkmarks"), else its tool name. */
+export function stepTitle(call: { name?: unknown; arguments?: unknown }): string {
+  let args = call.arguments;
+  if (typeof args === 'string') {
+    try {
+      args = JSON.parse(args);
+    } catch {
+      args = null;
+    }
+  }
+  const title = args && typeof args === 'object' && typeof (args as { title?: unknown }).title === 'string' ? (args as { title: string }).title.trim() : '';
+  const text = title || (typeof call.name === 'string' && call.name.trim()) || 'Step';
+  return text.length > 160 ? `${text.slice(0, 159)}…` : text;
 }
 
 function textOf(content: unknown): string {

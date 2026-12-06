@@ -329,6 +329,12 @@ export interface HistoryImage {
 }
 
 /** One user turn of a session transcript, as stored by Aside. */
+/** One entry of a turn's trail: a progress note or a tool call. */
+export interface TrailItem {
+  kind: 'note' | 'step';
+  text: string;
+}
+
 export interface HistoryTurn {
   /** Position in the session; pass as `before` to page further back. */
   index: number;
@@ -340,6 +346,8 @@ export interface HistoryTurn {
   notes: string[];
   /** Tool calls the agent made in this turn. */
   steps: number;
+  /** Notes and steps (each tool call's title, else its name) in the order they happened. Older bridges omit it. */
+  trail?: TrailItem[];
   answer: string | null;
   images: HistoryImage[];
 }
