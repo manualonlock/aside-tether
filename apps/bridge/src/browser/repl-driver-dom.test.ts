@@ -81,6 +81,22 @@ test('M16 requestDomSnapshot makes the next take a snapshot of the same document
   assert.equal(doms[1]!.doc, doms[0]!.doc);
 });
 
+test('B-108 a page restored from the back/forward cache at the rev the bridge acked last is sent as a snapshot', { timeout: 5000 }, async (t) => {
+  const { fake, driver, doms } = setup(t);
+  await driver.connect();
+  await driver.startStream(stream);
+  driver.setDomDemand(true);
+  await waitFor(t, () => doms.length === 1, 'first snapshot', 2000);
+  const first = doms[0]!.doc;
+  fake.command('dom-navigate');
+  await waitFor(t, () => doms.length === 2, 'snapshot of the new document', 2000);
+  // Back: the first document comes back with its helper state (same rev as the second one's).
+  fake.command('dom-restore');
+  await waitFor(t, () => doms.length === 3, 'snapshot of the restored document', 2000);
+  assert.equal(doms[2]!.kind, 'snap');
+  assert.equal(doms[2]!.doc, first);
+});
+
 test('M16 no take while a dialog is open; takes resume after the answer', { timeout: 5000 }, async (t) => {
   const { fake, driver, doms, takes } = setup(t);
   const dialogs: DialogInfo[] = [];

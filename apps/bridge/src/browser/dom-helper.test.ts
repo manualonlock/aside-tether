@@ -15,7 +15,7 @@ function page(html: string) {
   const saved = { window: g.window, document: g.document, location: g.location, MutationObserver: g.MutationObserver };
   const win = { scrollX: 0, scrollY: 0 } as Record<string, unknown> & { getComputedStyle?: (el: { id?: string }) => { display: string } };
   Object.assign(g, { window: win, document: w.document, location: { href: 'https://site.test/a' }, MutationObserver: w.MutationObserver });
-  const take = (arg: { ack: number; snap?: boolean }) => JSON.parse(tetherDomTake(arg));
+  const take = (arg: { ack: number; snap?: boolean; doc?: number }) => JSON.parse(tetherDomTake(arg));
   return { doc: w.document as unknown as { getElementById(id: string): { setAttribute(k: string, v: string): void } | null }, win, take, restore: () => Object.assign(g, saved) };
 }
 
@@ -80,6 +80,21 @@ test('B-031 helper: a patch names the base and URL the document has now (pushSta
     assert.equal(again.k, 'snap');
     assert.equal(again.base, 'https://site.test/two/');
     assert.equal(again.url, 'https://site.test/two/x');
+  } finally {
+    p.restore();
+  }
+});
+
+test('B-108 helper: an ack for another document is a snapshot even when the revs match (a page back from the back/forward cache)', () => {
+  const p = page('<!doctype html><html><head></head><body><p id="x">hi</p></body></html>');
+  try {
+    const s = p.take({ ack: -1 });
+    assert.deepEqual(p.take({ ack: s.rev, doc: s.doc }), { k: 'none', doc: s.doc, rev: s.rev }, 'the same document at the same rev: nothing to send');
+    // The bridge last took another document that happened to reach the same rev; this window kept its state.
+    const back = p.take({ ack: s.rev, doc: s.doc + 1 });
+    assert.equal(back.k, 'snap');
+    assert.equal(back.doc, s.doc);
+    assert.equal(back.rev, s.rev + 1);
   } finally {
     p.restore();
   }

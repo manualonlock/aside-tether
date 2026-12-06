@@ -807,6 +807,8 @@ export class ReplDriver extends EventEmitter<DriverEvents> implements BrowserDri
   /** HTML mode: DOM viewers want takes; `domAck` is the helper rev the last take returned (-1: none, so a snapshot). */
   private domDemand = false;
   private domAck = -1;
+  /** B-108: the document `domAck` belongs to (sent with it: a rev alone matches across documents). */
+  private domDoc = 0;
   private domSnapWanted = false;
   private domIdle = 0;
   private domNextAt = 0;
@@ -1808,7 +1810,7 @@ export class ReplDriver extends EventEmitter<DriverEvents> implements BrowserDri
       const xf = takeDom && this.domPics && !this.domSnapWanted ? this.domFrames.unplacedHosts() : [];
       const picDpr = Math.min(3, Math.max(1, Math.round((s.viewport.desktop ? 1 : s.viewport.dpr || 2) * 4) / 4));
       const domArg = takeDom
-        ? { ack: this.domSnapWanted ? -1 : this.domAck, snap: this.domSnapWanted, ...(this.domPics ? { dpr: picDpr } : { pics: false }), ...(refused?.page.length ? { pr: refused.page } : {}), ...(xf.length ? { xf } : {}) }
+        ? { ack: this.domSnapWanted ? -1 : this.domAck, ...(this.domSnapWanted || this.domAck < 0 ? {} : { doc: this.domDoc }), snap: this.domSnapWanted, ...(this.domPics ? { dpr: picDpr } : { pics: false }), ...(refused?.page.length ? { pr: refused.page } : {}), ...(xf.length ? { xf } : {}) }
         : null;
       // F2: a viewport screenshot for unreadable canvases may follow the take (when it asks for one);
       // decided when the job runs, after the REPL lane wait (input queued ahead of it counts then).
@@ -2080,6 +2082,7 @@ export class ReplDriver extends EventEmitter<DriverEvents> implements BrowserDri
       return;
     }
     this.domAck = r.rev;
+    this.domDoc = r.doc;
     if (r.k === 'snap') {
       this.emit('dom', { kind: 'snap', doc: r.doc, url: r.url ?? '', base: r.base ?? r.url ?? '', root: r.root!, styles: r.styles ?? [], scroll: r.scroll ?? { x: 0, y: 0 }, ...(r.scrolls?.length ? { scrolls: r.scrolls } : {}), viewport, ts, ...withPics });
     } else if (r.k === 'patch') {

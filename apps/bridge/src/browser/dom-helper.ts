@@ -23,7 +23,8 @@
  *   {k:'snap', doc, rev, url, base, root, styles, scroll}   keyframe (DomSnapshot + `base`)
  *   {k:'patch', doc, rev, url, base, ops}                  delta on top of rev - 1 (DomPatch + `url`, `base`)
  *   {k:'none', doc, rev}                                   nothing changed
- * Any doubt (no state, another document, `snap`, `ack` that is not the last rev) gives a snapshot.
+ * Any doubt (no state, another document, `snap`, `ack` that is not the last rev, `doc` that is not this
+ * document's) gives a snapshot.
  * A patch names `url` and `base` as they are now: history.pushState and a new `<base href>` change
  * what the URLs in its ops resolve against, in the same document and so without a snapshot.
  *
@@ -69,6 +70,12 @@ declare const FileReader: any;
 export interface DomTakeArg {
   /** The rev of the last take the bridge received (-1: none). Anything else than the page's rev gives a snapshot. */
   ack: number;
+  /**
+   * B-108: the `doc` of that take. A page back from the back/forward cache keeps its window and with
+   * it this helper's state, at a rev that can equal the one the bridge acked for the page it left:
+   * the rev alone then answers "none" for a document the phones do not have.
+   */
+  doc?: number;
   /** Force a snapshot (a phone joined, a patch did not fit). */
   snap?: boolean;
   /**
@@ -935,7 +942,7 @@ export function tetherDomTake(arg: DomTakeArg): string {
 
   // The document element itself was replaced: no parent the phone has can carry that.
   const rootGone = S.kids.has(document) || !has(document.documentElement);
-  if (snap || arg.ack !== S.rev || rootGone) {
+  if (snap || arg.ack !== S.rev || (typeof arg.doc === 'number' && arg.doc !== S.doc) || rootGone) {
     clearDirty();
     S.removed = new WeakSet();
     S.styles.clear();

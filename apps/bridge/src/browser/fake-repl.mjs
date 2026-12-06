@@ -84,7 +84,7 @@ function domTake(tab, arg) {
 
 function domTakeMain(tab, arg) {
   const d = tab.dom;
-  if (arg?.snap || arg?.ack !== d.rev || d.fresh) {
+  if (arg?.snap || arg?.ack !== d.rev || (typeof arg?.doc === 'number' && arg.doc !== d.doc) || d.fresh) {
     d.fresh = false;
     d.pending = 0;
     d.rev++;
@@ -578,7 +578,12 @@ for await (const line of createInterface({ input: process.stdin })) {
       // HTML mode: the streamed page changes, loads another document, loads a document too big to
       // mirror, or stops answering DOM takes.
       if (command === 'dom-mutate') current.dom.pending++;
-      if (command === 'dom-navigate') current.dom = newDocument();
+      if (command === 'dom-navigate') {
+        current.prevDom = current.dom;
+        current.dom = newDocument();
+      }
+      // B-108: Back to the document before, from the back/forward cache: its window (and helper state) is the old one.
+      if (command === 'dom-restore' && current.prevDom) [current.dom, current.prevDom] = [current.prevDom, current.dom];
       if (command === 'dom-big') current.dom = newDocument(true);
       if (command === 'dom-hang') current.domHang = true;
       if (command === 'dom-error') current.domError = true;
