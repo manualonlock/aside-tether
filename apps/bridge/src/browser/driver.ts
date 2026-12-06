@@ -295,14 +295,14 @@ const DIGIT_SCHEMES = /^(about|blob|callto|data|facetime|fax|file|ftp|geo|https?
 
 /**
  * `user:pass@host` in the authority (the text before the first `/`, `?` or `#`), whatever the path and
- * even with spaces: a colon, later an @ with no space on either side, or ending the authority before
- * the host was typed (`admin:pass@`, B-076). A real scheme's `mailto:a@b` is not.
+ * even with spaces: a colon, later an @ with no space before it, whatever follows (`admin:pass@`,
+ * `admin:pass@ localhost`, B-076). A real scheme's `mailto:a@b` is not.
  */
 function credentialShaped(s: string): boolean {
   const authority = /^[^/?#]*/.exec(s)![0];
   const prefix = /^([a-z][a-z0-9+.-]*):/i.exec(authority);
   if (prefix && (DIGIT_SCHEMES.test(prefix[1]!) || /^chrome$/i.test(prefix[1]!))) return false;
-  return /:.*\S@(\S|$)/.test(authority);
+  return /:.*\S@/.test(authority);
 }
 
 /** Turn what the user typed in the URL bar into a navigable URL. */

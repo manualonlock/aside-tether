@@ -211,3 +211,75 @@ test('B-079 a working encoder on a page that stops changing is not restarted', n
   assert.ok(!logs.some((l) => /stopped answering/.test(l)));
   assert.equal(enc.failing, false);
 });
+
+/** An "ffmpeg" that sends the first RTP packet of a frame (no marker) and then hangs mid-frame. */
+function hungMidFrameFfmpeg(t: TestContext): string {
+  const dir = mkdtempSync(join(tmpdir(), 'tether-hung-ffmpeg-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const bin = join(dir, 'ffmpeg');
+  writeFileSync(
+    bin,
+    `#!${process.execPath}
+const sock = require('node:dgram').createSocket('udp4');
+const port = Number(/rtp:\\/\\/127\\.0\\.0\\.1:(\\d+)/.exec(process.argv.join(' '))[1]);
+let sent = false;
+process.stdin.on('data', () => {
+  if (sent) return;
+  sent = true;
+  sock.send(Buffer.from([0x80, 96, 0, 1, 0, 0, 3, 232, 0, 0, 0, 1, 0x65, 0x88]), port, '127.0.0.1');
+});
+`,
+  );
+  chmodSync(bin, 0o755);
+  return bin;
+}
+
+test('B-079 a stalled encoder holds no frames: a queued frame is dropped with it, so the next push is not held back', async (t) => {
+  const logs: string[] = [];
+  const enc = new H264Encoder<number>({ onUnit: () => {}, ffmpeg: hungFfmpeg(t), stallMs: 300, log: (m) => logs.push(m) });
+  t.after(() => enc.stop());
+  const jpeg = fakeJpeg(64, 96);
+  for (let i = 0; i < 3; i++) enc.push(jpeg, i); // two in ffmpeg, one waiting
+  assert.equal(enc.inside, 3);
+  await until(t, () => logs.some((l) => /stopped answering/.test(l)), 'the stall is noticed');
+  assert.equal(enc.inside, 0, 'nothing is in flight in a killed encoder');
+});
+
+test('B-079 an encoder that hangs halfway through a frame holds no frames once it is killed', async (t) => {
+  const logs: string[] = [];
+  const enc = new H264Encoder<number>({ onUnit: () => {}, ffmpeg: hungMidFrameFfmpeg(t), stallMs: 300, log: (m) => logs.push(m) });
+  t.after(() => enc.stop());
+  const jpeg = fakeJpeg(64, 96);
+  enc.push(jpeg, 0);
+  enc.push(jpeg, 1);
+  await until(t, () => logs.some((l) => /stopped answering/.test(l)), 'the stall is noticed');
+  assert.equal(enc.inside, 0, 'the frame being reassembled went with the killed encoder');
+});
+
+test('B-079 an encoder that stalled into failing goes back to H.264 once ffmpeg answers again', needsFfmpeg, async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'tether-flaky-ffmpeg-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const hang = join(dir, 'hang');
+  writeFileSync(hang, '');
+  const bin = join(dir, 'ffmpeg');
+  writeFileSync(bin, `#!/bin/sh\nif [ -e '${hang}' ]; then exec cat > /dev/null; fi\nexec ffmpeg "$@"\n`);
+  chmodSync(bin, 0o755);
+  const failing: boolean[] = [];
+  const units: EncodedUnit<number>[] = [];
+  const enc = new H264Encoder<number>({ onUnit: (u) => units.push(u), ffmpeg: bin, stallMs: 300, onFailing: (f) => failing.push(f) });
+  t.after(() => enc.stop());
+  const frames = testJpegs(160, 120, 4);
+  let i = 0;
+  const pushUntil = async (cond: () => boolean, what: string) => {
+    const end = Date.now() + 8000;
+    while (!cond()) {
+      assert.ok(Date.now() < end, what);
+      enc.push(frames[i % frames.length]!, i++);
+      await sleep(66, undefined, { signal: t.signal });
+    }
+  };
+  await pushUntil(() => enc.failing, 'stalls in a row mark the encoder as failing');
+  rmSync(hang);
+  await pushUntil(() => units.length > 0 && !enc.failing, 'a working encoder brings H.264 back');
+  assert.deepEqual(failing, [true, false]);
+});

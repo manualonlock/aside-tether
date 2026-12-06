@@ -92,6 +92,7 @@ export function TopBar({ page, tabCount, status, keyboardOpen, onNav, onTabs, on
     typedRef.current = '';
     setTyped('');
     setPages([]);
+    inline.forget(); // a completion left behind is not opened by a later Enter (B-075)
   };
 
   const onType = (e: Event) => {

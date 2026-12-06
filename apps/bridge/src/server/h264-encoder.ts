@@ -195,6 +195,8 @@ export class H264Encoder<M> implements FrameEncoder<M> {
       if (this.epoch !== e) return;
       // Dead: ffmpeg did not start, exited or hung (not a lost RTP packet, which only needs a keyframe).
       if (e.dead) {
+        // A frame waiting for a slot in the dead ffmpeg is gone with it: nothing is in flight now.
+        this.waiting = null;
         this.failures++;
         const wait = retryDelayMs(this.failures);
         this.retryAt = Date.now() + wait;
@@ -289,6 +291,7 @@ class Epoch<M> {
     this.dead = true;
     this.unwatch();
     this.fifo = [];
+    this.assembling = false;
     this.beforeSpawn = [];
     try {
       this.sock.close();

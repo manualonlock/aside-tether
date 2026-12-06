@@ -92,6 +92,7 @@ export function TabSheet({
     typedRef.current = '';
     setTyped('');
     setPages([]);
+    inline.forget(); // a completion left behind is not opened by a later Enter (B-075)
   };
 
   /** Cancel: clear the field, drop the keyboard, the tabs come back. */

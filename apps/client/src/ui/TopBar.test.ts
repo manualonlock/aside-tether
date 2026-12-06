@@ -23,12 +23,12 @@ const jsx = registerHooks({
 const { TopBar } = await import('./TopBar.tsx');
 jsx.deregister();
 
-async function mount(t: TestContext, suggestions: UrlSuggestion[] | (() => Promise<UrlSuggestion[]>)) {
+async function mount(t: TestContext, suggestions: UrlSuggestion[] | (() => Promise<UrlSuggestion[]>), pageUrl = 'https://a.test/') {
   const { document, Event: DomEvent } = parseHTML('<html><body><div id="app"></div></body></html>');
   const root = document.getElementById('app')!;
   Object.assign(globalThis, { document, requestAnimationFrame: () => 0 });
   const goto: (string | undefined)[] = [];
-  const page = { tabId: 'a', url: 'https://a.test/', title: 'A', canGoBack: false, canGoForward: false, loading: false } as unknown as PageState;
+  const page = { tabId: 'a', url: pageUrl, title: 'A', canGoBack: false, canGoForward: false, loading: false } as unknown as PageState;
   t.after(() => act(() => render(null, root)));
   await act(async () =>
     render(
@@ -177,4 +177,20 @@ test('B-075 an edited completion opens what the field holds', async (t) => {
   assert.equal(input.value, 'docs.example.org/g');
   await submit();
   assert.deepEqual(goto, ['docs.example.org/g']);
+});
+
+test('B-075 a completion cancelled by leaving the field is forgotten: Enter after refocusing opens the field text', async (t) => {
+  const { input, caret, type, submit, goto, fire } = await mount(
+    t,
+    [{ url: 'https://docs.example.org/Guide/GettingStarted', title: 'Guide', source: 'history' } as UrlSuggestion],
+    'https://docs.example.org/guide/GettingStarted',
+  );
+  await type('https://docs.example.org/g');
+  assert.equal(input.value, 'https://docs.example.org/guide/GettingStarted');
+  await fire('blur'); // Cancel: the field shows the page's address again, which equals the completion's text
+  await act(async () => caret.focus());
+  await fire('focus');
+  assert.equal(input.value, 'https://docs.example.org/guide/GettingStarted');
+  await submit();
+  assert.deepEqual(goto, ['https://docs.example.org/guide/GettingStarted']);
 });
