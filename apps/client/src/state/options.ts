@@ -16,8 +16,9 @@ export function useAgentOptions(conn: BridgeConnection, state: ConnState): Agent
       alive = false;
       offSkills();
       offDriver();
-      // This connection's skills list no longer counts: none is counted or sent until the next one lists them (B-039).
-      setOpts((o) => (o ? { ...o, skills: [] } : o));
+      // This connection's skills and models lists no longer count: none is counted or sent until the next one
+      // lists them (B-039, B-073).
+      setOpts((o) => (o ? { ...o, skills: [], models: [] } : o));
     };
   }, [conn, state]);
   return opts;
@@ -95,9 +96,12 @@ export function useRunPrefs(opts: AgentOptions | null): [RunPrefs, (patch: Parti
   // brief empty or partial one while Aside updates its folders (B-039).
   const listed = new Set(opts?.skills.map((k) => k.name) ?? []);
   const defaultRef = opts?.defaultModel ? `${opts.defaultModel.provider}/${opts.defaultModel.modelId}` : null;
+  // A chosen model counts only while this connection lists it (its provider can be disconnected); else the run
+  // follows Aside's default and sends no model. The saved choice is kept for when it is listed again (B-073).
+  const chosen = per?.model ?? null;
   const prefs: RunPrefs = {
     profileId,
-    model: per?.model ?? defaultRef,
+    model: chosen ? (opts?.models.some((m) => m.ref === chosen) ? chosen : null) : defaultRef,
     effort: per?.effort ?? opts?.defaultModel?.thinkingLevel ?? null,
     fast: per?.fast ?? opts?.defaultModel?.fastMode ?? false,
     // Only skills the Mac lists on this connection: none until its list has arrived (count, runs; B-039).

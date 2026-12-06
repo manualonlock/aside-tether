@@ -176,3 +176,72 @@ test('B-039 a saved skills field that is not a list of names is read as none, wi
     await p.end();
   }
 });
+
+test('B-073 a chosen model the current list lacks is not sent and the chip shows Aside default; listed again, it is sent', async () => {
+  const { h, render } = await import('preact');
+  const { act } = await import('preact/test-utils');
+  const { useRunPrefs, newRunParams } = await import('./options.ts');
+  const { shownModel, followsDefault } = await import('./run-pickers.ts');
+  const { root } = await domWithSaved({ model: 'openai-codex/fixture-sol', effort: null, fast: false, skills: [] });
+  const sol = { ref: 'openai-codex/fixture-sol', provider: 'openai-codex', id: 'fixture-sol', name: 'Fixture Sol', thinkingLevels: [], fastMode: false };
+  const opus = { ref: 'claude-code/opus', provider: 'claude-code', id: 'opus', name: 'Opus', thinkingLevels: [], fastMode: false };
+  const withModels = (models: (typeof sol)[]) =>
+    ({ ...(optsWith([]) as object), models, defaultModel: { provider: 'claude-code', modelId: 'opus', thinkingLevel: 'medium', fastMode: false } }) as unknown as AgentOptions;
+  let sent: string | undefined;
+  let chip = '';
+  let usesDefault = false;
+  let change: ((p: { effort: string }) => void) | null = null;
+  function Probe({ o }: { o: AgentOptions | null }) {
+    const [prefs, update] = useRunPrefs(o);
+    sent = newRunParams(prefs, o).model;
+    chip = shownModel(o, prefs).name;
+    usesDefault = followsDefault(o, prefs);
+    change = update;
+    return null;
+  }
+  const show = (o: AgentOptions | null) => act(async () => render(h(Probe, { o }), root));
+  await show(null);
+  assert.equal(sent, undefined, 'before the list loads, the saved model is not sent');
+  await show(withModels([opus, sol]));
+  assert.equal(sent, 'openai-codex/fixture-sol', 'listed: sent');
+  assert.equal(chip, 'Fixture Sol');
+  await show(withModels([opus]));
+  assert.equal(sent, undefined, 'no longer listed (provider disconnected): no model is sent, Aside picks its default');
+  assert.equal(chip, 'Opus', 'the chip shows the default model');
+  assert.equal(usesDefault, true, 'and the picker ticks "Aside default"');
+  await act(async () => change!({ effort: 'high' }));
+  assert.equal(JSON.parse(localStorage.getItem('x')!).byProfile.p1.model, 'openai-codex/fixture-sol', 'the saved choice is kept');
+  await show(withModels([opus, sol]));
+  assert.equal(sent, 'openai-codex/fixture-sol', 'listed again (provider reconnected): sent again');
+  await act(async () => render(null, root));
+});
+
+test('B-073 after a reconnect, a chosen model is sent only once this connection has listed it', async () => {
+  const { h, render } = await import('preact');
+  const { act } = await import('preact/test-utils');
+  const { useAgentOptions, useRunPrefs, newRunParams } = await import('./options.ts');
+  const { root } = await domWithSaved({ model: 'p/m', effort: null, fast: false, skills: [] });
+  const replies: ((o: AgentOptions) => void)[] = [];
+  const conn = {
+    request: (t: string) => (t === 'agent.options' ? new Promise<AgentOptions>((r) => replies.push(r)) : Promise.reject(new Error(t))),
+    on: () => () => {},
+  } as unknown as BridgeConnection;
+  const listed = { ...(optsWith([]) as object), models: [{ ref: 'p/m', provider: 'p', id: 'm', name: 'M', thinkingLevels: [], fastMode: false }] } as unknown as AgentOptions;
+  let sent: string | undefined;
+  function Probe({ state }: { state: ConnState }) {
+    const o = useAgentOptions(conn, state);
+    const [prefs] = useRunPrefs(o);
+    sent = newRunParams(prefs, o).model;
+    return null;
+  }
+  const show = (state: ConnState) => act(async () => render(h(Probe, { state }), root));
+  await show('open');
+  await act(async () => replies.shift()!(listed));
+  assert.equal(sent, 'p/m');
+  await show('reconnecting');
+  await show('open');
+  assert.equal(sent, undefined, 'the old connection\'s model list does not count');
+  await act(async () => replies.shift()!(listed));
+  assert.equal(sent, 'p/m', 'the new connection lists it: sent');
+  await act(async () => render(null, root));
+});

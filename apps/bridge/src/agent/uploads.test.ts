@@ -146,3 +146,45 @@ test('the staging cap also stops a single body without a length that would pass 
   await assert.rejects(store.put('b.bin', 'application/octet-stream', body(Buffer.alloc(400))), { status: 507 });
   await store.put('c.bin', 'application/octet-stream', body(Buffer.alloc(200)));
 });
+
+test('names APFS folds together (ligatures, ß, final sigma, case) get distinct files, every byte kept (B-071)', async (t) => {
+  const store = new UploadStore();
+  const session = mkdtempSync(join(tmpdir(), 'tether-upload-session-'));
+  t.after(() => {
+    store.clear();
+    rmSync(session, { recursive: true, force: true });
+  });
+  const names = ['ﬁle.txt', 'file.txt', 'straße.txt', 'STRASSE.txt', 'ẞ.txt', 'ss.txt', 'λόγος.txt', 'ΛΌΓΟΣ.txt', 'Å.txt', 'å.txt'];
+  const infos = [];
+  for (const [i, n] of names.entries()) infos.push(await store.put(n, 'text/plain', body(`bytes ${i}`)));
+  const staged = store.resolve(infos.map((i) => i.id));
+  const out = store.deliver(staged, store.plan(staged, takenIn(session)), session);
+  assert.equal(out.length, names.length, 'every file attached');
+  assert.equal(new Set(out.map((f) => f.name)).size, names.length, 'distinct names');
+  assert.deepEqual(out.map((f) => f.name).slice(0, 4), ['ﬁle.txt', 'file (2).txt', 'straße.txt', 'STRASSE (2).txt']);
+  assert.equal(readdirSync(join(session, 'attachments')).length, names.length, 'one file on disk per upload');
+  out.forEach((f, i) => assert.equal(readFileSync(f.abs!, 'utf8'), `bytes ${i}`));
+});
+
+test('a copy error on one file leaves the other files of the message attached (B-071)', async (t) => {
+  const store = new UploadStore();
+  const session = mkdtempSync(join(tmpdir(), 'tether-upload-session-'));
+  t.after(() => {
+    store.clear();
+    rmSync(session, { recursive: true, force: true });
+  });
+  const a = await store.put('a.txt', 'text/plain', body('A'));
+  const b = await store.put('b.txt', 'text/plain', body('B'));
+  const c = await store.put('c.txt', 'text/plain', body('C'));
+  const staged = store.resolve([a.id, b.id, c.id]);
+  const planned = store.plan(staged, takenIn(session));
+  mkdirSync(join(session, 'attachments'));
+  writeFileSync(join(session, 'attachments', 'b.txt'), 'someone else');
+  const { copied, failed } = store.copyEach(staged, planned, session);
+  assert.deepEqual(copied.map((f) => f.name), ['a.txt', 'c.txt']);
+  assert.deepEqual(failed.map((f) => f.planned.name), ['b.txt']);
+  assert.match(failed[0]!.error.message, /EEXIST/);
+  assert.equal(readFileSync(join(session, 'attachments', 'a.txt'), 'utf8'), 'A');
+  assert.equal(readFileSync(join(session, 'attachments', 'b.txt'), 'utf8'), 'someone else', 'an existing file is never replaced');
+  assert.equal(readFileSync(join(session, 'attachments', 'c.txt'), 'utf8'), 'C');
+});

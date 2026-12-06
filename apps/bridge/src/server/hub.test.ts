@@ -377,10 +377,12 @@ test('a send naming a gone upload reports that id so only its card asks for a ne
 });
 
 /** Late delivery for a new session, with a fake clock; the run's `started` is in the agent's replay. */
-async function lateRun(t: TestContext) {
+async function lateRun(t: TestContext, extra: string[] = []) {
   t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: Date.parse('2026-12-06T12:00:00Z') });
   const hub = testHub(t);
   const info = await hub.uploads.put('photo.jpg', 'image/jpeg', Readable.from([Buffer.from('jpeg')]));
+  const extras = [];
+  for (const n of extra) extras.push(await hub.uploads.put(n, 'text/plain', Readable.from([Buffer.from(n)])));
   t.mock.method(hub.agent, 'run', () => 'run-1');
   const push = (hub.agent as unknown as { push: (r: { id: string; sessionId?: string; seq: number }, k: string, x?: object) => void }).push.bind(hub.agent);
   const run = { id: 'run-1', sessionId: undefined as string | undefined, seq: 0 };
@@ -388,7 +390,7 @@ async function lateRun(t: TestContext) {
   const runs = (hub.agent as unknown as { runs: Map<string, unknown> }).runs;
   runs.set('run-1', run);
   push(run, 'started', { text: 'Upload this' });
-  await hub.handlers['agent.run'](client, { prompt: 'Upload this', uploads: [info.id] });
+  await hub.handlers['agent.run'](client, { prompt: 'Upload this', uploads: [info.id, ...extras.map((x) => x.id)] });
   const events = () => hub.agent.replay().filter((e) => e.runId === 'run-1');
   const warnings = () => events().filter((e) => e.kind === 'warning');
   const session = () => {
@@ -400,7 +402,7 @@ async function lateRun(t: TestContext) {
     push(run, 'done', { exitCode: 0 });
   };
   const dir = join(hub.cfg.asideHome, 'sessions', '2026-12-06_newSession001');
-  return { hub, info, events, warnings, session, done, dir };
+  return { hub, info, extras, events, warnings, session, done, dir };
 }
 
 const flush = () => new Promise<void>((r) => queueMicrotask(r));
@@ -448,6 +450,29 @@ test("a new session's folder that appears in time gets the files and no warning 
   assert.equal(warnings().length, 0);
   assert.throws(() => hub.uploads.resolve([info.id]), { status: 410 });
   assert.ok(existsSync(dir));
+});
+
+test("a new session's file that cannot be copied is the only one reported; the message's other files reach the session (B-071)", async (t) => {
+  const { hub, info, extras, warnings, session, done, dir } = await lateRun(t, ['a.txt', 'b.txt']);
+  session();
+  t.mock.timers.tick(150);
+  mkdirSync(join(dir, 'attachments'), { recursive: true });
+  writeFileSync(join(dir, 'attachments', 'photo.jpg'), 'not ours');
+  t.mock.timers.tick(100);
+  await flush();
+  assert.equal(readFileSync(join(dir, 'attachments', 'a.txt'), 'utf8'), 'a.txt');
+  assert.equal(readFileSync(join(dir, 'attachments', 'b.txt'), 'utf8'), 'b.txt');
+  assert.equal(readFileSync(join(dir, 'attachments', 'photo.jpg'), 'utf8'), 'not ours', 'never replaced');
+  assert.equal(warnings().length, 1);
+  assert.match(warnings()[0]!.text!, /Files not attached: photo\.jpg\./);
+  assert.match(warnings()[0]!.text!, /EEXIST/);
+  for (const x of extras) assert.throws(() => hub.uploads.resolve([x.id]), { status: 410 }, 'delivered files are retired');
+  assert.equal(hub.uploads.resolve([info.id]).length, 1, 'the failed file is left to normal expiry');
+  done();
+  await flush();
+  t.mock.timers.tick(20_000);
+  await flush();
+  assert.equal(warnings().length, 1, 'exactly one warning');
 });
 
 test("a new session's files delivered in time give no warning even when dropping the staged copies fails", async (t) => {

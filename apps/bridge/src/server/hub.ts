@@ -994,12 +994,24 @@ export class Hub {
     const dir = sessionId ? this.history.sessionDir(sessionId) : null;
     if (!dir) return this.lateUploadsFailed(runId, late, sessionId ? 'the session folder did not appear' : 'Aside did not start a session');
     this.lateUploads.delete(runId);
+    this.copyLateUploads(runId, late, dir);
+  }
+
+  /** Copies a new session's files one by one: one that fails is reported, the others still reach the session (B-071). */
+  private copyLateUploads(runId: string, late: { files: Staged[]; planned: Delivered[] }, dir: string): void {
+    let result: ReturnType<UploadStore['copyEach']>;
     try {
-      this.uploads.copy(late.files, late.planned, dir);
+      result = this.uploads.copyEach(late.files, late.planned, dir);
     } catch (e) {
       return this.lateUploadsFailed(runId, late, `copy failed: ${(e as Error).message}`);
     }
-    this.retireUploads(late.files);
+    const { failed } = result;
+    const failedIds = new Set(failed.map((f) => f.staged.id));
+    this.retireUploads(late.files.filter((f) => !failedIds.has(f.id)));
+    if (failed.length) {
+      const why = [...new Set(failed.map((f) => f.error.message))].join('; ');
+      this.lateUploadsFailed(runId, { planned: failed.map((f) => f.planned) }, `copy failed: ${why}`);
+    }
   }
 
   /**
@@ -1018,12 +1030,7 @@ export class Hub {
         return this.lateUploadsFailed(runId, late, 'the session folder did not appear');
       }
       this.lateUploads.delete(runId);
-      try {
-        this.uploads.copy(late.files, late.planned, dir);
-      } catch (e) {
-        return this.lateUploadsFailed(runId, late, `copy failed: ${(e as Error).message}`);
-      }
-      this.retireUploads(late.files);
+      this.copyLateUploads(runId, late, dir);
     };
     attempt();
   }

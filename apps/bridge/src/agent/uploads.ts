@@ -131,8 +131,6 @@ export class UploadStore {
 
   /** Names the files will get in `attachments/` (no clash with each other or with what `taken` reports). */
   plan(files: Staged[], taken: (name: string) => boolean = () => false): Delivered[] {
-    // APFS treats names that differ in case or Unicode normalization (NFC/NFD) as one name.
-    const key = (n: string) => n.normalize('NFC').toLowerCase();
     const used = new Set<string>();
     return files.map((f) => {
       const name = uniqueName(f.name, (n) => used.has(key(n)) || taken(n));
@@ -160,6 +158,27 @@ export class UploadStore {
       throw e;
     }
     return out;
+  }
+
+  /**
+   * Copies the planned files one by one into `<sessionDir>/attachments/` (they stay staged here). A
+   * file that cannot be copied is reported in `failed`; the others are still copied (B-071).
+   */
+  copyEach(files: Staged[], planned: Delivered[], sessionDir: string): { copied: Delivered[]; failed: { planned: Delivered; staged: Staged; error: Error }[] } {
+    const dest = join(sessionDir, 'attachments');
+    mkdirSync(dest, { recursive: true });
+    const copied: Delivered[] = [];
+    const failed: { planned: Delivered; staged: Staged; error: Error }[] = [];
+    planned.forEach((p, i) => {
+      const abs = join(dest, p.name);
+      try {
+        copyFileSync(files[i]!.path, abs, constants.COPYFILE_EXCL);
+        copied.push({ ...p, abs });
+      } catch (e) {
+        failed.push({ planned: p, staged: files[i]!, error: e as Error });
+      }
+    });
+    return { copied, failed };
   }
 
   /** Removes copies `copy` made (the message they were for was not taken). */
@@ -239,6 +258,15 @@ export function safeFileName(raw: string): string {
     n = base + ext;
   }
   return n;
+}
+
+/**
+ * One key per name APFS treats as the same: it compares names normalized and fully case-folded
+ * (`ß` = `SS`, `ﬁ` = `FI`, `ς` = `σ`), not only NFC + lower case (B-071). Upper- then lower-casing
+ * twice applies the full folds JavaScript has (`ẞ` → `ß` → `SS` → `ss`).
+ */
+function key(n: string): string {
+  return n.normalize('NFC').toUpperCase().toLowerCase().toUpperCase().toLowerCase().normalize('NFC');
 }
 
 function uniqueName(name: string, taken: (n: string) => boolean): string {
