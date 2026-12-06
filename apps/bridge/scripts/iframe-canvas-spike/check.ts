@@ -62,7 +62,7 @@ function dump(t: ReturnType<typeof newMirror>): string {
     return s + `</${el.localName}>`;
   };
   // The fixture's tickers change every second: a snapshot may be a tick ahead of the last patch.
-  return walk(t.doc.documentElement).replace(/tick \d+/g, 'tick N');
+  return walk(t.doc.documentElement).replace(/tick \d+/g, "tick N").replace(/\/res\/[\w-]+\/S\w+/g, "/res/STILL");
 }
 
 let live = newMirror();

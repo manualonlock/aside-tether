@@ -542,3 +542,68 @@ test('F1 tetherDomTap: a node in a frame is clicked at its point plus the frame 
     p.restore();
   }
 });
+
+test('Teams churn: two bridges taking one page each keep their own state (patches, not a snapshot per take), see each other (rv) and release only their own', () => {
+  const p = page('<!doctype html><html><head></head><body><p id="x" class="a">hi</p></body></html>');
+  try {
+    const a = p.take({ ack: -1, owner: 'bridgeA' } as never);
+    const b = p.take({ ack: -1, owner: 'bridgeB' } as never);
+    assert.equal(a.k, 'snap');
+    assert.equal(b.k, 'snap');
+    assert.notEqual(a.doc, b.doc, 'each bridge has its own document id');
+    assert.equal(b.rv, 1, 'B sees that A took a moment ago');
+    // Interleaved takes: with one shared state each take made the other's ack stale (a snapshot every take).
+    let ra = a.rev;
+    let rb = b.rev;
+    for (let k = 0; k < 4; k++) {
+      const ta = p.take({ ack: ra, owner: 'bridgeA' } as never);
+      const tb = p.take({ ack: rb, owner: 'bridgeB' } as never);
+      assert.equal(ta.k, 'none', `A take ${k}`);
+      assert.equal(tb.k, 'none', `B take ${k}`);
+      assert.equal(ta.rv, 1);
+      ra = ta.rev;
+      rb = tb.rev;
+    }
+    p.doc.getElementById('x')!.setAttribute('class', 'b');
+    const pa = p.take({ ack: ra, owner: 'bridgeA' } as never);
+    const pb = p.take({ ack: rb, owner: 'bridgeB' } as never);
+    assert.equal(pa.k, 'patch');
+    assert.equal(pb.k, 'patch', 'both observers saw the change');
+    assert.ok(p.win['__tetherDom:bridgeA'] && p.win['__tetherDom:bridgeB'], 'one slot per bridge');
+    // A's taps and scrolls use A's ids; B's release leaves A's state and the scrollbar sheet alone.
+    const pid = find(a.root, (n) => n.n === 'p')!.i;
+    p.win.scrollTo = () => {};
+    assert.equal(tetherDomScroll({ doc: a.doc, owner: 'bridgeA', items: [{ node: 0, x: 0, y: 0 }] }), 'ok');
+    assert.equal(tetherDomScroll({ doc: a.doc, owner: 'bridgeB', items: [{ node: 0, x: 0, y: 0 }] }), 'stale');
+    assert.deepEqual(tetherDomTap({ doc: a.doc, node: pid, fx: 0.5, fy: 0.5, owner: 'bridgeB' }), { ok: false, why: 'stale' }, "B's slot does not know A's document");
+    assert.equal(tetherDomRelease({ owner: 'bridgeB' }), true);
+    assert.equal(p.win['__tetherDom:bridgeB'], undefined);
+    assert.ok(p.win['__tetherDom:bridgeA'], "A's state stays");
+    assert.equal(p.take({ ack: pa.rev, owner: 'bridgeA' } as never).k, 'none', 'A goes on with patches');
+  } finally {
+    p.restore();
+  }
+});
+
+test('Teams churn: a slot nobody took for a minute (a bridge that went away) is dropped, its observer disconnected', async () => {
+  const p = page('<!doctype html><html><head></head><body><p id="x">hi</p></body></html>');
+  const realNow = Date.now;
+  let now = 1_000_000;
+  Date.now = () => now;
+  try {
+    p.take({ ack: -1, owner: 'gone' } as never);
+    const old = p.win['__tetherDom:gone'] as { attrs: Map<unknown, unknown> };
+    now += 61_000;
+    const t = p.take({ ack: -1, owner: 'live' } as never);
+    assert.equal(t.rv, undefined, 'a bridge silent for a minute is no rival');
+    assert.equal(p.win['__tetherDom:gone'], undefined, 'its slot is dropped');
+    assert.deepEqual(Object.keys(p.win.__tetherDomOwners as object), ['__tetherDom:live']);
+    p.doc.getElementById('x')!.setAttribute('class', 'b');
+    await new Promise((r) => setTimeout(r, 5));
+    assert.equal(old.attrs.size, 0, 'its observer no longer collects mutations');
+    assert.ok((p.win['__tetherDom:live'] as { attrs: Map<unknown, unknown> }).attrs.size > 0, 'the live one does');
+  } finally {
+    Date.now = realNow;
+    p.restore();
+  }
+});

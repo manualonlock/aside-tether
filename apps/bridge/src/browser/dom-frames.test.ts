@@ -174,3 +174,25 @@ test('F1 #3 a frame below a frame that was not placed is not placed either (no k
   assert.deepEqual(third, { kind: 'patch', ops: [{ o: 'kids', i: 20, ids: [] }] });
   assert.equal(m.acks().C, -1);
 });
+
+test('Teams churn: a frame whose host the laptop does not display rests (not taken, nothing sent) and goes on with a patch once displayed; a page snapshot meanwhile asks it again', () => {
+  const m = new FrameMerger();
+  m.merge(mainSnap(), [line('A', childSnap('0')), line('B', childSnap('1'))]);
+  assert.deepEqual(m.resting(), []);
+  // The page says the host at path 0 has no box (a display:none ancestor): A rests, B does not.
+  const hidden = (): HelperTake => ({ ...mainNone(), fz: ['0'] });
+  assert.equal(m.merge(hidden(), [line('A', { k: 'none', doc: 7, rev: 1, path: '0', di: 100 }), line('B', { k: 'none', doc: 7, rev: 1, path: '1', di: 100 })]), null);
+  assert.deepEqual(m.resting(), ['A']);
+  // Resting takes (the driver does not ask the frame) change nothing: same ack, still placed, no op.
+  for (let k = 0; k < 3; k++) assert.equal(m.merge(hidden(), [line('A', { k: 'rest' }), line('B', { k: 'none', doc: 7, rev: 1, path: '1', di: 100 })]), null);
+  assert.equal(m.acks().A, 1, 'its chain is intact');
+  // Displayed again: asked with its old ack; what changed meanwhile is one patch on the same #doc.
+  const shown = m.merge(mainNone(), [line('A', childPatch('0', [{ o: 'attr', i: 103, k: 'class', v: 'now' }])), line('B', { k: 'none', doc: 7, rev: 1, path: '1', di: 100 })]);
+  assert.deepEqual(m.resting(), []);
+  assert.deepEqual((shown as { ops: DomOp[] }).ops, [{ o: 'attr', i: FRAME_ID_BASE + 103, k: 'class', v: 'now' }]);
+  // Hidden again, then a page snapshot (its host is a placeholder in it): a snapshot of A is due.
+  m.merge(hidden(), [line('A', { k: 'none', doc: 7, rev: 2, path: '0', di: 100 }), line('B', { k: 'none', doc: 7, rev: 1, path: '1', di: 100 })]);
+  m.merge({ ...mainSnap(), fz: ['0'] }, [line('A', { k: 'rest' }), line('B', childSnap('1', { rev: 2 }))]);
+  assert.equal(m.acks().A, -1);
+  assert.deepEqual(m.resting(), ['A'], 'still hidden: still resting');
+});

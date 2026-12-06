@@ -3,8 +3,14 @@
  *
  * `tetherDomTake` runs INSIDE the page through `pg.evaluate(fn, arg)` (the REPL serialises it with
  * toString()), so it must stay self-contained: no imports, no closures over module scope, no
- * TypeScript that needs more than type stripping. Its state lives on `window.__tetherDom` and dies
- * with the document; a new document starts over with a new `doc` id and a snapshot. When nobody
+ * TypeScript that needs more than type stripping. Its state lives on the page's window and dies
+ * with the document; a new document starts over with a new `doc` id and a snapshot. The state is
+ * per bridge (`owner`, slot `__tetherDom:<owner>`): two bridges mirroring the same tab each keep
+ * their own revs, ids and observer. With one shared state each take of one bridge made the other's
+ * `ack` stale, so both sent a full snapshot every take, ~8 a second, and the phones rebuilt the page
+ * each time (the Teams "shaking" of 2026-12-06). Slots are listed in `__tetherDomOwners` with the
+ * time of their last take; a take reports `rv: 1` while another bridge took within RIVAL_MS and
+ * drops a slot nobody took for STALE_MS (a bridge that went away without releasing). When nobody
  * mirrors the page any more (the last HTML viewer left, another tab, bridge shutdown)
  * `tetherDomRelease` takes the state, the observer and the scrollbar sheet out of the page again.
  *
@@ -80,6 +86,13 @@ export interface DomTakeArg {
   xf?: number[];
   /** C2: the phone's device pixel ratio (1-3): read-back stills are scaled to it, not to 2. */
   dpr?: number;
+  /** The bridge this take is for: its state slot on the page (missing: the shared legacy slot). */
+  owner?: string;
+}
+
+/** The window property a bridge's helper state lives in (self-contained copies sit in each in-page function). */
+export function domSlot(owner: unknown): string {
+  return typeof owner === 'string' && /^[\w-]{1,40}$/.test(owner) ? `__tetherDom:${owner}` : '__tetherDom';
 }
 
 export function tetherDomTake(arg: DomTakeArg): string {
@@ -128,15 +141,46 @@ export function tetherDomTake(arg: DomTakeArg): string {
   // shape changed must not reuse an older one. Bump STATE on every such change (3: Phase 2's
   // byId, scrollers, props and focus; 4: elements the laptop hides, `marked`; 5: frames; 6: pictures).
   const STATE = 6;
-  let S = W.__tetherDom;
+  // Per bridge (see the file comment); same rule as domSlot(), inlined (the helper is self-contained).
+  const SLOT = typeof arg.owner === 'string' && /^[\w-]{1,40}$/.test(arg.owner) ? `__tetherDom:${arg.owner}` : '__tetherDom';
+  /** Another bridge took within this long: both mirror this tab (reported as `rv`). */
+  const RIVAL_MS = 3000;
+  /** A slot nobody took for this long belongs to a bridge that is gone: its observer comes off. */
+  const STALE_MS = 60000;
+  let S = W[SLOT];
   let snap = !!arg.snap || typeof arg.ack !== 'number';
+  let rival = false;
+  {
+    const now = Date.now();
+    let reg = W.__tetherDomOwners;
+    if (!reg || typeof reg !== 'object') reg = W.__tetherDomOwners = {};
+    reg[SLOT] = now;
+    for (const k of Object.keys(reg)) {
+      if (k === SLOT) continue;
+      const at = Number(reg[k]) || 0;
+      if (now - at < RIVAL_MS) rival = true;
+      else if (now - at > STALE_MS) {
+        const o = W[k];
+        try {
+          o?.mo?.disconnect();
+          o?.d?.removeEventListener('scroll', o.onScroll, true);
+          for (const r of o?.shadows ?? []) r.removeEventListener('scroll', o.onScroll, true);
+          for (const d of o?.fdocs ?? []) d.removeEventListener('scroll', o.onScroll, true);
+        } catch {}
+        try {
+          W[k] = undefined;
+        } catch {}
+        delete reg[k];
+      }
+    }
+  }
   if (!S || S.v !== STATE || S.d !== document) {
     try {
       S?.mo?.disconnect();
       S?.d?.removeEventListener('scroll', S.onScroll, true);
       for (const d of S?.fdocs ?? []) d.removeEventListener('scroll', S.onScroll, true);
     } catch {}
-    S = W.__tetherDom = {
+    S = W[SLOT] = {
       v: STATE,
       d: document,
       doc: (Math.random() * 2 ** 31) | 0,
@@ -804,6 +848,7 @@ export function tetherDomTake(arg: DomTakeArg): string {
   const extra = (out: any): string => {
     const fh: Record<string, number> = {};
     let any = false;
+    const fz: string[] = [];
     for (const h of S.xhosts) {
       if (!h.isConnected) S.xhosts.delete(h);
       else if (known(h) && connected(h)) {
@@ -811,10 +856,20 @@ export function tetherDomTake(arg: DomTakeArg): string {
         if (p) {
           fh[p] = idOf(h);
           any = true;
+          // Not displayed on the laptop (a display:none ancestor, or no size): nothing of it shows
+          // on the phone either, so the driver leaves that frame alone until it is displayed. A
+          // hidden frame taken every 120 ms never idles: a preloaded Outlook calendar in Teams
+          // redraws its "now" line at each take (2026-12-06).
+          try {
+            const r = h.getBoundingClientRect();
+            if (!h.getClientRects().length || (r.width < 1 && r.height < 1)) fz.push(p);
+          } catch {}
         }
       }
     }
     if (any) out.fh = fh;
+    if (fz.length) out.fz = fz;
+    if (rival) out.rv = 1;
     if (arg.child) {
       out.path = pathOf(W);
       out.di = idOf(document);
@@ -1103,6 +1158,8 @@ export function tetherDomTake(arg: DomTakeArg): string {
 
 export interface DomTapArg {
   doc: number;
+  /** The bridge whose helper state names the ids (DomTakeArg.owner). */
+  owner?: string;
   node: number;
   /** Where on the node, as fractions of its box (0..1). */
   fx: number;
@@ -1124,11 +1181,13 @@ export type DomTapPlace = { ok: true; x: number; y: number } | { ok: false; why:
  * take). The observer and the capture scroll listeners (document and shadow roots) come off, the
  * dirty sets are emptied, the state is dropped and the scrollbar sheet is taken out of
  * `adoptedStyleSheets` (the site's own sheets stay). Safe to call twice or on a page that was never
- * mirrored; the next take starts over with a new `doc` id and a snapshot.
+ * mirrored; the next take starts over with a new `doc` id and a snapshot. Only this bridge's state
+ * (`owner`) goes; the scrollbar sheet stays while another bridge still mirrors the page.
  */
-export function tetherDomRelease(): boolean {
+export function tetherDomRelease(arg?: { owner?: string }): boolean {
   const W = window;
-  const S = W.__tetherDom;
+  const SLOT = typeof arg?.owner === 'string' && /^[\w-]{1,40}$/.test(arg.owner) ? `__tetherDom:${arg.owner}` : '__tetherDom';
+  const S = W[SLOT];
   if (S) {
     try {
       S.mo?.disconnect();
@@ -1153,7 +1212,14 @@ export function tetherDomRelease(): boolean {
     }
     S.focus = null;
   }
-  W.__tetherDom = undefined;
+  W[SLOT] = undefined;
+  // Another bridge that took recently still mirrors this page: its no-scrollbar sheets stay.
+  const reg = W.__tetherDomOwners;
+  if (reg && typeof reg === 'object') {
+    delete reg[SLOT];
+    const now = Date.now();
+    if (Object.keys(reg).some((k) => now - (Number(reg[k]) || 0) < 60000 && W[k])) return true;
+  }
   try {
     const bars = W.__tetherNoScrollbars;
     if (bars && document.adoptedStyleSheets.includes(bars)) document.adoptedStyleSheets = document.adoptedStyleSheets.filter((x: any) => x !== bars);
@@ -1170,7 +1236,7 @@ export function tetherDomRelease(): boolean {
  * its descendants (no overlay on top). The node is scrolled into view only when the point is not.
  */
 export function tetherDomTap(arg: DomTapArg): DomTapPlace {
-  const S = window.__tetherDom;
+  const S = window[typeof arg.owner === 'string' && /^[\w-]{1,40}$/.test(arg.owner) ? `__tetherDom:${arg.owner}` : '__tetherDom'];
   if (!S || S.d !== document || S.doc !== arg.doc) return { ok: false, why: 'stale' };
   const tapped = S.byId?.get(arg.node)?.deref();
   if (!tapped || tapped.nodeType !== 1 || !tapped.isConnected || S.removed.has(tapped) || S.sent.get(tapped) === undefined) return { ok: false, why: 'gone' };
@@ -1351,6 +1417,8 @@ export function tetherDomTap(arg: DomTapArg): DomTapPlace {
 
 export interface DomScrollArg {
   doc: number;
+  /** The bridge whose helper state names the ids (DomTakeArg.owner). */
+  owner?: string;
   /** Node 0 is the window; a frame's #doc id is that frame's window. Absolute CSS px. */
   items: { node: number; x: number; y: number }[];
 }
@@ -1361,7 +1429,7 @@ export interface DomScrollArg {
  * a position the laptop cannot reach (shorter content) is reported by the next take instead.
  */
 export function tetherDomScroll(arg: DomScrollArg): 'ok' | 'stale' {
-  const S = window.__tetherDom;
+  const S = window[typeof arg.owner === 'string' && /^[\w-]{1,40}$/.test(arg.owner) ? `__tetherDom:${arg.owner}` : '__tetherDom'];
   if (!S || S.d !== document || S.doc !== arg.doc) return 'stale';
   const W = window;
   for (const it of arg.items) {

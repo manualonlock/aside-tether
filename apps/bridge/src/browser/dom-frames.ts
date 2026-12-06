@@ -30,7 +30,7 @@ import type { RawPic } from './driver.ts';
 
 /** One take as the helper returns it (dom-helper.ts), with the F1 extras. */
 export interface HelperTake {
-  k: 'snap' | 'patch' | 'none' | 'err' | 'inline';
+  k: 'snap' | 'patch' | 'none' | 'err' | 'inline' | 'rest';
   doc?: number;
   rev?: number;
   why?: string;
@@ -44,6 +44,8 @@ export interface HelperTake {
   ms?: number;
   /** Placeholders of other-origin frames this helper sent: window path -> host id. */
   fh?: Record<string, number>;
+  /** Window paths of those placeholders the laptop does not display (no box): their frames rest. */
+  fz?: string[];
   /** Child takes: the frame's own window path and the id of its document. */
   path?: string | null;
   di?: number;
@@ -51,6 +53,8 @@ export interface HelperTake {
   px?: HelperPic[];
   ws?: number;
   sv?: [number, number];
+  /** Another bridge took this page within the last seconds (dom-helper.ts, per-bridge state). */
+  rv?: number;
 }
 
 interface Kid {
@@ -167,6 +171,8 @@ export class FrameMerger {
   private nextKey = 1;
   /** Placeholders per helper (key 0: the page), in global ids. */
   private hosts = new Map<number, Record<string, number>>();
+  /** Window paths of hosts not displayed, per helper (key 0: the page), from their last take. */
+  private hidden = new Map<number, string[]>();
   /** The frame that owns each window path (the first to claim it keeps it until it is gone). */
   private owners = new Map<string, string>();
   private now: () => number;
@@ -200,6 +206,7 @@ export class FrameMerger {
     this.byKey.clear();
     this.hosts.clear();
     this.owners.clear();
+    this.hidden.clear();
     this.nextKey = 1;
   }
 
@@ -210,6 +217,30 @@ export class FrameMerger {
       k.placed = false;
       k.clear = false;
     }
+  }
+
+  /**
+   * Frames whose host the laptop does not display (named by the last takes' `fz`, or under such a
+   * frame): the driver does not take them. Their helper keeps its state and observer, so the first
+   * take once the host is displayed again is a patch of everything that changed meanwhile.
+   */
+  resting(): string[] {
+    const hidden = new Set<string>();
+    for (const [key, list] of this.hidden) {
+      if (key === 0 || this.byKey.has(key)) for (const p of list) hidden.add(p);
+    }
+    if (!hidden.size) return [];
+    const out: string[] = [];
+    for (const [f, k] of this.kids) {
+      if (k.path === null) continue;
+      for (const p of hidden) {
+        if (k.path === p || k.path.startsWith(p + '.')) {
+          out.push(f);
+          break;
+        }
+      }
+    }
+    return out;
   }
 
   /** The frames to leave alone now (they failed again and again): the driver does not ask them. */
@@ -257,6 +288,7 @@ export class FrameMerger {
       }
     }
     this.hosts.set(0, main.fh ?? {});
+    this.hidden.set(0, Array.isArray(main.fz) ? main.fz.filter((p) => typeof p === 'string') : []);
     const seen = new Set<string>();
     const takes: { f: string; kid: Kid; t: HelperTake; mine: Set<number>; depth: number }[] = [];
     for (const { f, r } of frames) {
@@ -268,6 +300,16 @@ export class FrameMerger {
       }
       if (!t || typeof t !== 'object' || t.k === 'inline') continue;
       seen.add(f);
+      // Resting (its host is not displayed): what the phone has of it stays as it is. A page
+      // snapshot shows its host as a placeholder again: a snapshot of it is due once it is displayed.
+      if (t.k === 'rest') {
+        const kid = this.kids.get(f);
+        if (kid && snap) {
+          kid.ack = -1;
+          this.hosts.delete(kid.key);
+        }
+        continue;
+      }
       let kid = this.kids.get(f);
       if (!kid) {
         if (this.nextKey >= MAX_KEY) continue;
@@ -298,6 +340,7 @@ export class FrameMerger {
       this.kids.delete(f);
       this.byKey.delete(kid.key);
       this.hosts.delete(kid.key);
+      this.hidden.delete(kid.key);
     }
     for (const [p, f] of this.owners) if (!this.kids.has(f)) this.owners.delete(p);
     // A window path belongs to one frame (the first to claim it): a take that names another's is not trusted.
@@ -317,6 +360,7 @@ export class FrameMerger {
       const fh: Record<string, number> = {};
       for (const [p, id] of Object.entries(t.fh ?? {})) fh[p] = base + id;
       this.hosts.set(kid.key, fh);
+      this.hidden.set(kid.key, Array.isArray(t.fz) ? t.fz.filter((p) => typeof p === 'string') : []);
       claimed.push(take);
     }
     // Parents before their frames: a host inside a frame's document is in the tree once that frame is.

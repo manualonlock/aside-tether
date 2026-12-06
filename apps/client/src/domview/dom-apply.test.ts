@@ -510,3 +510,45 @@ test('M3 a video with no still yet shows its poster (a /res URL only); its still
   assert.equal(v.getAttribute('style'), 'width:360px;height:200px');
   assert.equal(v.hasAttribute('data-tether-pic'), false);
 });
+
+test('Teams calendar flicker: a new still replaces the old one only once its image has loaded (no blank box between shots); the latest wins; a failed load keeps the old one', async () => {
+  const { doc, m } = mirror();
+  const SRC2 = '/res/k3y_-AB/S2f';
+  const SRC3 = '/res/k3y_-AB/S3f';
+  m.load(snapshot([{ i: 31, n: 'iframe', box: [411, 600], pic: { src: SRC, w: 411, h: 600, crop: [0, 50, 411, 690] } }]));
+  const el = m.node(31) as Element;
+  const style = () => el.getAttribute('style') ?? '';
+  assert.match(style(), /S1f/, 'the first picture is shown at once');
+  // Images the mirror preloads: each decode is settled by the test.
+  const loads: { src: string; ok: () => void; fail: () => void }[] = [];
+  const create = doc.createElement.bind(doc);
+  (doc as unknown as { createElement: (t: string) => unknown }).createElement = (t: string) => {
+    if (t !== 'img') return create(t);
+    const img = { src: '', decode: () => new Promise<void>((ok, fail) => loads.push({ get src() { return img.src; }, ok, fail })) };
+    return img;
+  };
+  const next = (src: string) => m.apply({ doc: 1, ops: [{ o: 'pic', i: 31, pic: { src, w: 411, h: 600, crop: [0, 50, 411, 690] } }] });
+  next(SRC2);
+  assert.match(style(), /S1f/, 'the old shot stays while the new one loads');
+  assert.equal(loads[0]!.src, SRC2);
+  loads[0]!.ok();
+  await new Promise((r) => setTimeout(r, 0));
+  assert.match(style(), /S2f/, 'swapped once loaded');
+  // Two quick shots: the older one loading late does not overwrite the newer.
+  next(SRC3);
+  next(SRC);
+  loads[2]!.ok();
+  await new Promise((r) => setTimeout(r, 0));
+  assert.match(style(), /S1f/);
+  loads[1]!.ok();
+  await new Promise((r) => setTimeout(r, 0));
+  assert.match(style(), /S1f/, 'a stale load is ignored');
+  // A shot that does not load: the last good one stays.
+  next(SRC2);
+  loads[3]!.fail();
+  await new Promise((r) => setTimeout(r, 0));
+  assert.match(style(), /S1f/);
+  // Back to the plain placeholder: at once.
+  m.apply({ doc: 1, ops: [{ o: 'pic', i: 31, pic: null }] });
+  assert.equal(el.hasAttribute('data-tether-pic'), false);
+});

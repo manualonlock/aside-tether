@@ -1,6 +1,7 @@
 import { EventEmitter } from 'node:events';
 import { Codec, type Capabilities, type DialogInfo, type DomNode, type DomOp, type NavAction, type PageState, type TabInfo, type Viewport } from '@aside-tether/protocol';
 import type { CastFrame, CdpFrames } from './cdp-frames.ts';
+import { ChurnGuard } from './dom-churn.ts';
 import { tetherDomRelease, tetherDomScroll, tetherDomTake, tetherDomTap, tetherPageFetch, type DomTapPlace, type PageFetched } from './dom-helper.ts';
 import { FrameMerger, type FrameNode, type HelperTake } from './dom-frames.ts';
 import { MAX_SHOT_BYTES, PIC_TAKE_MS, ShotPacer, rawPics } from './dom-pics.ts';
@@ -556,6 +557,9 @@ __tether.refreshPatch = async (pg) => {
 // starts over with a snapshot by itself. A take that does not answer in time is given up, never
 // waited for (a dialog opening during it would hang evaluate()).
 __tether.domHelper = ${tetherDomTake.toString()};
+// This bridge's slot for the helper's state on the page: another bridge mirroring the same tab keeps
+// its own (with one shared state, each one's takes made the other's ack stale: a snapshot per take).
+__tether.domOwner ??= 'b' + Math.random().toString(36).slice(2, 12);
 // The pages a take ran in (dom-helper.ts leaves an observer, listeners and a stylesheet there)
 // until tetherDomRelease gave them back.
 __tether.domPgs ??= new Set();
@@ -573,7 +577,7 @@ __tether.domTake = async (pg, arg, ms) => {
   try {
     const bound = new Promise((resolve) => { timer = setTimeout(() => resolve('{"k":"err","why":"timeout"}'), ms); });
     // Aside throws some refusals at once (not as a rejected promise): never out of this call.
-    const take = Promise.resolve().then(() => pg.evaluate(__tether.domHelper, arg)).then(
+    const take = Promise.resolve().then(() => pg.evaluate(__tether.domHelper, { ...arg, owner: __tether.domOwner })).then(
       (r) => typeof r === 'string' ? r : '{"k":"err","why":"no result"}',
       (e) => JSON.stringify({ k: 'err', why: String(e?.message ?? e).slice(0, 200) }));
     return await Promise.race([take, bound]);
@@ -587,7 +591,8 @@ __tether.domBounded = async (pg, fn, arg, ms, late) => {
   let timer;
   try {
     const bound = new Promise((resolve) => { timer = setTimeout(() => resolve(late), ms); });
-    return await Promise.race([Promise.resolve().then(() => pg.evaluate(fn, arg)).catch(() => late), bound]);
+    const owned = arg && typeof arg === 'object' ? { ...arg, owner: __tether.domOwner } : { owner: __tether.domOwner };
+    return await Promise.race([Promise.resolve().then(() => pg.evaluate(fn, owned)).catch(() => late), bound]);
   } finally { clearTimeout(timer); }
 };
 // Leave HTML mode: every mirrored page but the one to keep gets the helper's state, observer and scrollbar
@@ -630,7 +635,7 @@ __tether.xFrames = (pg) => {
 __tether.frameById = (pg, id) => {
   try { return pg.frames().find((f) => f.frameId === id) ?? null; } catch { return null; }
 };
-__tether.domTakeFrames = async (pg, acks, snap, ms, pics, skip, refused) => {
+__tether.domTakeFrames = async (pg, acks, snap, ms, pics, skip, refused, rest) => {
   // Same guard as the page's own take: a dialog would hang evaluate, a navigation only times out.
   if (__tether.hasDialog(pg) || __tether.navBusy(pg, ${NAV_PENDING_MS})) return [];
   const list = __tether.xFrames(pg);
@@ -638,11 +643,13 @@ __tether.domTakeFrames = async (pg, acks, snap, ms, pics, skip, refused) => {
   // never the page's take. A frame in \`skip\` (it failed again and again) is not asked at all.
   return Promise.all(list.map(async (f) => {
     if (skip?.includes(f.frameId)) return { f: f.frameId, r: '{"k":"err","why":"skipped"}' };
+    // Its host is not displayed (dom-frames.ts resting): not taken; a page snapshot asks it all the same.
+    if (!snap && rest?.includes(f.frameId)) return { f: f.frameId, r: '{"k":"rest"}' };
     const ack = snap ? -1 : (acks[f.frameId] ?? -1);
     let timer;
     try {
       const bound = new Promise((resolve) => { timer = setTimeout(() => resolve('{"k":"err","why":"timeout"}'), ms); });
-      const take = Promise.resolve().then(() => f.evaluate(__tether.domHelper, { ack, snap: ack < 0, child: true, ...(pics === false ? { pics: false } : {}), ...(refused?.[f.frameId]?.length ? { pr: refused[f.frameId] } : {}) })).then(
+      const take = Promise.resolve().then(() => f.evaluate(__tether.domHelper, { ack, snap: ack < 0, child: true, owner: __tether.domOwner, ...(pics === false ? { pics: false } : {}), ...(refused?.[f.frameId]?.length ? { pr: refused[f.frameId] } : {}) })).then(
         (r) => typeof r === 'string' ? r : '{"k":"err","why":"no result"}',
         (e) => JSON.stringify({ k: 'err', why: String(e?.message ?? e).slice(0, 200) }));
       return { f: f.frameId, r: await Promise.race([take, bound]) };
@@ -751,6 +758,10 @@ export class ReplDriver extends EventEmitter<DriverEvents> implements BrowserDri
   private domErrors = 0;
   /** F1: takes of frames of another origin, merged into the page's (dom-frames.ts). */
   private domFrames = new FrameMerger();
+  /** Unasked snapshots of the same document and other bridges on the tab: logged loudly (dom-churn.ts). */
+  private churn: ChurnGuard;
+  /** The take in flight asked for a snapshot (ack -1 or snap). */
+  private domAskedSnap = false;
   /** F2: canvas and video pictures (off with TETHER_DOM_PICS=0); the viewport shots for the unreadable ones. */
   private domPics: boolean;
   private shots = new ShotPacer();
@@ -789,6 +800,7 @@ export class ReplDriver extends EventEmitter<DriverEvents> implements BrowserDri
   constructor(opts: { asideBin: string; profile: string | null; maxFps: number; frames?: CdpFrames | null; sitePatchesDir?: string | null; dom?: boolean; domTakeMs?: number; domPics?: boolean; closeCleanupMs?: number; captureBackoffMs?: number; log?: (m: string) => void }) {
     super();
     this.log = opts.log ?? null;
+    this.churn = new ChurnGuard(this.log);
     this.domTakeMs = opts.domTakeMs ?? DOM_TAKE_MS;
     this.domPics = opts.domPics ?? process.env.TETHER_DOM_PICS !== '0';
     this.domStats = process.env.TETHER_DOM_STATS === '1' ? [] : null;
@@ -1110,6 +1122,7 @@ export class ReplDriver extends EventEmitter<DriverEvents> implements BrowserDri
   /** A new stream: whatever the helper has is not what the phones have. */
   private resetDom(): void {
     this.domAck = -1;
+    this.churn.reset();
     this.domFrames.reset();
     this.shots.reset();
     this.picsRefused = [];
@@ -1632,6 +1645,7 @@ export class ReplDriver extends EventEmitter<DriverEvents> implements BrowserDri
       // decided when the job runs, after the REPL lane wait (input queued ahead of it counts then).
       let domShot = false;
       if (takeDom) {
+        this.domAskedSnap = !!domArg && (domArg.snap || domArg.ack < 0);
         this.domSnapWanted = false;
         this.domUsed = true;
       }
@@ -1666,7 +1680,7 @@ export class ReplDriver extends EventEmitter<DriverEvents> implements BrowserDri
                  catch (e) { if (!__tether.hasDialog(pg)) throw e; }
                }
                // The page's take and the frames' run side by side (each frame on its own short budget).
-               const [dom, domf] = ${domArg ? `await Promise.all([__tether.domTake(pg, ${JSON.stringify(domArg)}, ${this.domTakeMs}), __tether.domTakeFrames(pg, ${JSON.stringify(this.domFrames.acks())}, ${!!domArg.snap}, ${Math.min(this.domTakeMs, FRAME_TAKE_MS)}, ${this.domPics}, ${JSON.stringify(this.domFrames.backedOff())}, ${JSON.stringify(refused?.frames ?? {})})])` : '[undefined, undefined]'};
+               const [dom, domf] = ${domArg ? `await Promise.all([__tether.domTake(pg, ${JSON.stringify(domArg)}, ${this.domTakeMs}), __tether.domTakeFrames(pg, ${JSON.stringify(this.domFrames.acks())}, ${!!domArg.snap}, ${Math.min(this.domTakeMs, FRAME_TAKE_MS)}, ${this.domPics}, ${JSON.stringify(this.domFrames.backedOff())}, ${JSON.stringify(refused?.frames ?? {})}, ${JSON.stringify(this.domFrames.resting())})])` : '[undefined, undefined]'};
                // One full-viewport picture, cropped on the phone (clipped screenshots are wrong in Aside).
                let doms;
                if (${domShot} && typeof dom === 'string' && dom.endsWith(',"ws":1}') && !__tether.hasDialog(pg)) {
@@ -1850,6 +1864,7 @@ export class ReplDriver extends EventEmitter<DriverEvents> implements BrowserDri
         frames = JSON.parse(fline.slice(DOMF_MARK.length));
       } catch {}
     }
+    if (r.k === 'snap' || r.k === 'patch' || r.k === 'none') this.churn.take(r, this.domAskedSnap, ts);
     const merged = r.k === 'snap' || r.k === 'patch' || r.k === 'none' ? this.domFrames.merge(r, frames) : null;
     if (r.k === 'none' && merged?.kind === 'patch') r = { ...r, k: 'patch', ops: merged.ops };
     else if (r.k === 'patch' && merged?.kind === 'patch') r.ops = merged.ops;

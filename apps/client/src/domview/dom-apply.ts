@@ -101,6 +101,8 @@ export class DomMirror {
   private boxAttrs = new Map<number, Record<string, string> | undefined>();
   /** F2: a placeholder's page style (sanitized) and size, which its picture's style goes after. */
   private boxStyle = new WeakMap<Element, BoxLook>();
+  /** The latest picture asked for per placeholder while its image loads (a newer one replaces it). */
+  private picWanted = new WeakMap<Element, unknown>();
 
   /** Called for every shadow root the mirror attaches (scroll events do not leave one). */
   onShadow: ((root: ShadowRoot) => void) | null = null;
@@ -633,12 +635,27 @@ export class DomMirror {
     if (raw !== null && !p) return;
     // A frame only ever shows a crop of the viewport shot (H4).
     if (p && !p.crop && (kind === 'iframe' || kind === 'frame')) return;
-    if (p) {
-      box.w = Math.round(p.w);
-      box.h = Math.round(p.h);
-    }
-    box.pic = p;
-    this.paintBox(el, box);
+    const show = () => {
+      if (this.picWanted.get(el) !== raw) return;
+      this.picWanted.delete(el);
+      if (p) {
+        box.w = Math.round(p.w);
+        box.h = Math.round(p.h);
+      }
+      box.pic = p;
+      this.paintBox(el, box);
+    };
+    this.picWanted.set(el, raw);
+    // A picture that replaces another is loaded first: a new background URL paints nothing until its
+    // image is there, so swapping at once blanked the placeholder at every new still (the calendar's
+    // shot crop flashed grey every few seconds). The first picture and a clear go on at once.
+    const img = p && box.pic && box.pic.src !== p.src ? (el.ownerDocument.createElement('img') as HTMLImageElement) : null;
+    if (!img || typeof img.decode !== 'function') return show();
+    img.src = p!.src;
+    // Not loadable: the old picture stays (better than an empty box) until the next one.
+    img.decode().then(show, () => {
+      if (this.picWanted.get(el) === raw) this.picWanted.delete(el);
+    });
   }
 
   /** A placeholder's style from checked parts only: the page's sanitized style, numbers and `/res/…` paths. */
