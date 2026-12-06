@@ -62,6 +62,13 @@ const BULLET = /^(\s*)[-*+•]\s+(.*)$/;
 const NUMBERED = /^(\s*)(\d{1,9})[.)]\s+(.*)$/;
 const TABLE_SEP = /^\s*\|?\s*:?-+:?\s*(?:\|\s*:?-+:?\s*)*\|?\s*$/;
 
+/** Leading indent in columns; a tab advances to the next multiple of 4 (CommonMark tab stops). */
+function indentCols(line: string): number {
+  let col = 0;
+  for (const ch of /^[ \t]*/.exec(line)![0]) col = ch === '\t' ? col + 4 - (col % 4) : col + 1;
+  return col;
+}
+
 /** Block structure of already-escaped lines. */
 function blocks(lines: string[]): string {
   const out: string[] = [];
@@ -92,9 +99,10 @@ function blocks(lines: string[]): string {
       // Under a list item the closer may sit anywhere up to the item's content column + 3, and an unclosed
       // fence ends where the item does: at a non-blank line indented less than the item's text.
       const nested = pad > 3;
-      const close = new RegExp(`^\\s{0,${nested ? item!.content + 3 : 3}}${mark[0] === '`' ? '`' : '~'}{${mark.length},}\\s*$`);
-      while (j < lines.length && !close.test(lines[j]!)) {
-        if (nested && lines[j]!.trim() && /^\s*/.exec(lines[j]!)![0].length < item!.content) break;
+      const fenceRun = new RegExp(`^[ \\t]*${mark[0] === '`' ? '`' : '~'}{${mark.length},}\\s*$`);
+      const closes = (l: string) => fenceRun.test(l) && indentCols(l) <= (nested ? item!.content + 3 : 3);
+      while (j < lines.length && !closes(lines[j]!)) {
+        if (nested && lines[j]!.trim() && indentCols(lines[j]!) < item!.content) break;
         body.push(lines[j++]!);
       }
       // Strip the fence's own indent from the code (a fence nested in a list item).
@@ -107,7 +115,7 @@ function blocks(lines: string[]): string {
         out.push(code);
       }
       // A closed fence skips its closer; an unclosed nested one hands the dedented line back.
-      i = j < lines.length && close.test(lines[j]!) ? j : j - 1;
+      i = j < lines.length && closes(lines[j]!) ? j : j - 1;
       continue;
     }
     if (line.includes('|') && i + 1 < lines.length && TABLE_SEP.test(lines[i + 1]!) && lines[i + 1]!.includes('-')) {
