@@ -130,6 +130,48 @@ test('B-034 agent.run keys expire after a while', async (t) => {
   assert.deepEqual(await hub.handlers['agent.run'](client, { prompt: 'Start', idempotencyKey: key }), { runId: 'run-2' });
 });
 
+test('B-034 at capacity a retry of the oldest unexpired key still gets its run, and the key map stays bounded', async (t) => {
+  const hub = testHub(t);
+  const run = t.mock.method(hub.agent, 'run', () => `run-${run.mock.callCount() + 1}`);
+  const keys = (hub as unknown as { runKeys: Map<string, unknown> }).runKeys;
+  const key = (i: number) => `k-cap-${String(i).padStart(6, '0')}`;
+  for (let i = 1; i <= 500; i++) await hub.handlers['agent.run'](client, { prompt: 'Start', idempotencyKey: key(i) });
+  assert.equal(run.mock.callCount(), 500);
+  assert.equal(keys.size, 500);
+  assert.deepEqual(await hub.handlers['agent.run'](client, { prompt: 'Start', idempotencyKey: key(1) }), { runId: 'run-1' }, 'the oldest key answers its own run');
+  assert.equal(run.mock.callCount(), 500, 'no second aside exec');
+  assert.deepEqual(await hub.handlers['agent.run'](client, { prompt: 'Start', idempotencyKey: key(501) }), { runId: 'run-501' });
+  assert.ok(keys.size <= 500, `bounded (${keys.size})`);
+});
+
+test('B-033 an agent.run with a key failing with an odd error (non-string or throwing message) rejects without an unhandled rejection', async (t) => {
+  const hub = testHub(t);
+  const rejections: unknown[] = [];
+  const onRejection = (e: unknown) => rejections.push(e);
+  process.on('unhandledRejection', onRejection);
+  t.after(() => process.off('unhandledRejection', onRejection));
+  const odd = [
+    { message: { toString: 1 } },
+    Object.defineProperty({}, 'message', {
+      get() {
+        throw new Error('getter boom');
+      },
+    }),
+  ];
+  let i = 0;
+  // Thrown before the upload wrapper, so the keyed-run cleanup sees the value as thrown.
+  t.mock.method(hub.agent, 'isRunning', () => {
+    throw odd[i++];
+  });
+  for (const n of [0, 1]) {
+    const res = hub.handlers['agent.run'](client, { sessionId, prompt: 'Start', idempotencyKey: `k-odd-error-${n}-0123` });
+    await assert.rejects(res);
+  }
+  await new Promise((r) => setImmediate(r));
+  await new Promise((r) => setImmediate(r));
+  assert.deepEqual(rejections, [], 'no unhandled rejection (it would end the bridge)');
+});
+
 test('nav.suggest asks the suggester for the streamed profile, 8 rows by default', async (t) => {
   const hub = testHub(t);
   (hub as unknown as { browserProfileId: string }).browserProfileId = 'work-id';

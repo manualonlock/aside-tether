@@ -73,9 +73,10 @@ const SERVER_VERSION = '0.1.0';
 
 /** The message of anything thrown, also of values that cannot be turned into a string (B-033). */
 function errorText(e: unknown): string {
-  const m = (e as Error | null)?.message;
-  if (typeof m === 'string') return m;
   try {
+    // Reading `message` is inside the try too: it can be a getter that throws.
+    const m = (e as Error | null)?.message;
+    if (typeof m === 'string') return m;
     return String(m ?? e);
   } catch {
     return 'unexpected error';
@@ -156,9 +157,13 @@ export class ClientSession {
       // Last line of defence (B-033): a message must never become an unhandled rejection, which ends
       // the bridge for every phone and run. Requests already answer their own errors (see onText).
       this.onText(text).catch((e) => {
-        console.error(`[tether] message handling failed: ${errorText(e)}`);
-        const id = requestId(text);
-        if (id !== undefined) this.send({ t: 'result', id, ok: false, error: { code: 'internal', message: 'unexpected error' } });
+        try {
+          console.error(`[tether] message handling failed: ${errorText(e)}`);
+          const id = requestId(text);
+          if (id !== undefined) this.send({ t: 'result', id, ok: false, error: { code: 'internal', message: 'unexpected error' } });
+        } catch {
+          // Best effort: this handler must not reject itself.
+        }
       });
     });
     ws.on('close', () => {

@@ -72,6 +72,15 @@ const RUN_KEY_TTL_MS = 10 * 60_000;
 const RUN_KEY_MAX = 500;
 /** A cached running set younger than this may go into a snapshot; older ones wait for a fresh read. */
 const AGENT_STATE_FRESH_MS = 2 * AGENT_STATE_POLL_MS;
+/** A run that timed out may have started (see `sendWithUploads`); any value can be thrown, so never throws. */
+function timedOut(e: unknown): boolean {
+  try {
+    const m = (e as Error | null)?.message;
+    return typeof m === 'string' && / timed out$/.test(m);
+  } catch {
+    return false;
+  }
+}
 const NOT_RUNNING_MSG = 'Session is not running — send it as a follow-up';
 const STATS_EVERY_MS = 5_000;
 
@@ -919,17 +928,21 @@ export class Hub {
       return Promise.reject(new RequestError('bad_request', 'idempotencyKey must be 8-128 letters, digits, - or _'));
     }
     const now = Date.now();
+    const id = `${s.user ?? ''}\n${key}`;
+    // Look the key up first: making room before would let a retry of the oldest key evict itself.
+    const seen = this.runKeys.get(id);
+    if (seen && now - seen.at < RUN_KEY_TTL_MS) return seen.result;
+    if (seen) this.runKeys.delete(id);
+    // A new key: drop expired keys, then the oldest ones over the cap.
     for (const [k, e] of this.runKeys) {
       if (now - e.at < RUN_KEY_TTL_MS && this.runKeys.size < RUN_KEY_MAX) break;
       this.runKeys.delete(k);
     }
-    const id = `${s.user ?? ''}\n${key}`;
-    const seen = this.runKeys.get(id);
-    if (seen) return seen.result;
     const result = start();
     this.runKeys.set(id, { at: now, result });
+    // Observed, and cannot throw itself: an unobserved rejection here would end the bridge (B-033).
     result.catch((e) => {
-      if (!/ timed out$/.test((e as Error)?.message ?? '') && this.runKeys.get(id)?.result === result) this.runKeys.delete(id);
+      if (!timedOut(e) && this.runKeys.get(id)?.result === result) this.runKeys.delete(id);
     });
     return result;
   }

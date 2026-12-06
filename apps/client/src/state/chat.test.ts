@@ -613,3 +613,44 @@ test('B-034 a draft edited after a lost reply is a new message with a new key', 
   assert.equal(p.requests[0]?.kind, 'resume');
   assert.ok(p.keys[0] && p.keys[1] && p.keys[1] !== p.keys[0]);
 });
+
+test('B-034 a resume whose reply was lost is replayed as the same agent.run even when the session now shows running (no steer, no second prompt)', async () => {
+  const p = phone({ kind: 'session', id: 'S' });
+  p.events.push(ev('a', 'started', 'S'), ev('a', 'done', 'S')); // S is idle
+  p.type('follow up');
+  p.reply = async () => {
+    throw new Error('connection lost'); // the bridge took it, the reply was lost with the socket
+  };
+  assert.equal((await p.submit()).status, 'failed');
+  p.events.push(ev('r1', 'started', 'S')); // the reconnect snapshot replays the run it started
+  assert.equal(p.view.running, true);
+  p.reply = async () => ({ runId: 'r1' });
+  assert.equal((await p.submit()).status, 'sent'); // Send passes 'steer' for a running chat
+  assert.deepEqual(
+    p.requests.map((r) => r.kind),
+    ['resume', 'resume'],
+    'the retry is the original agent.run, not agent.steer',
+  );
+  assert.equal(p.requests[1]?.kind === 'resume' && p.requests[1].sessionId, 'S');
+  assert.ok(p.keys[0]);
+  assert.equal(p.keys[1], p.keys[0], 'with the original key, so the bridge answers with the first run');
+
+  p.type('now steer it');
+  await p.submit();
+  assert.equal(p.requests[2]?.kind, 'steer', 'a new message to the running session steers as before');
+  assert.equal(p.keys[2], undefined);
+});
+
+test('B-034 files changed while the lost send was in flight make the retry a new operation with a new key', async () => {
+  const p = phone({ kind: 'new' });
+  const file = (key: string): AttachedFile => ({ key, name: `${key}.txt`, size: 1, mime: 'text/plain', status: 'ready', uploadId: `u-${key}` });
+  p.c = compose(p.c, p.runs, { draft: 'task', files: [file('a')] });
+  p.reply = async () => {
+    p.c = compose(p.c, p.runs, { files: [file('a'), file('b')] }); // the user adds a file mid-send
+    throw new Error('connection lost');
+  };
+  assert.equal((await p.submit()).status, 'failed');
+  p.reply = async () => ({ runId: 'r1' });
+  await p.submit();
+  assert.ok(p.keys[0] && p.keys[1] && p.keys[1] !== p.keys[0], 'edited input is not the first send replayed');
+});

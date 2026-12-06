@@ -260,3 +260,34 @@ test('B-033 a failure outside the request catch (here building the hello snapsho
   assert.deepEqual(rejections, [], 'no unhandled rejection (it would end the bridge)');
   assert.match(String(errors.mock.calls[0]?.arguments[0]), /message handling failed: Cannot convert/);
 });
+
+test('B-033 a thrown value whose message getter throws ends in an error reply or a log line, never an unhandled rejection', async (t) => {
+  const rejections = watchRejections(t);
+  const errors = t.mock.method(console, 'error', () => {});
+  t.mock.timers.enable({ apis: ['setInterval'] });
+  const nasty = () =>
+    Object.defineProperty({}, 'message', {
+      get() {
+        throw new Error('getter boom');
+      },
+    });
+  const hub = {
+    ...fakeHub([]),
+    handlers: {
+      'tabs.list': () => {
+        throw nasty();
+      },
+    },
+    snapshot: () => {
+      throw nasty();
+    },
+  } as unknown as Hub;
+  const ws = new FakeWebSocket();
+  new ClientSession(ws as unknown as WebSocket, hub, null);
+  t.after(() => ws.close());
+  ws.say({ t: 'hello', protocol: PROTOCOL_VERSION, token: 'test-token', clientVersion: 'test' });
+  await settle();
+  await settle();
+  assert.match(String(errors.mock.calls[0]?.arguments[0]), /message handling failed/, 'the snapshot failure is logged');
+  assert.deepEqual(rejections, [], 'no unhandled rejection from the fallback (it would end the bridge)');
+});
