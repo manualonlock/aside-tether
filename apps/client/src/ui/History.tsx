@@ -180,31 +180,7 @@ export function Markdown({
   const ref = useRef<HTMLDivElement>(null);
   const [reader, setReader] = useState<ReaderDoc | null>(null);
   const [copied, setCopied] = useState(false);
-  useEffect(() => {
-    const el = ref.current!;
-    for (const btn of el.querySelectorAll<HTMLElement>('[data-media]')) {
-      const path = btn.dataset.media!;
-      conn.fetchMedia(path).then((src) => {
-        const img = document.createElement('img');
-        img.src = src;
-        img.alt = btn.getAttribute('aria-label') ?? '';
-        btn.replaceChildren(img);
-      }, () => {});
-    }
-    const onClick = (e: Event) => {
-      const target = e.target as HTMLElement;
-      const act = target.closest<HTMLElement>('[data-act]');
-      if (act && el.contains(act)) {
-        e.preventDefault();
-        void blockAction(act, setReader);
-        return;
-      }
-      const btn = target.closest<HTMLElement>('[data-media]');
-      if (btn) onImage({ path: btn.dataset.media!, name: btn.dataset.media!.split('/').pop()! });
-    };
-    el.addEventListener('click', onClick);
-    return () => el.removeEventListener('click', onClick);
-  }, [conn, text]);
+  useEffect(() => wireMarkdown(ref.current!, conn, onImage, (act) => void blockAction(act, setReader, conn, onImage)), [conn, text]);
   const copyAnswer = async () => {
     if (await copyText(plainAnswer(text))) {
       setCopied(true);
@@ -235,16 +211,52 @@ export function Markdown({
   );
 }
 
+/**
+ * Rendered Markdown's behaviour: inline session images (`data-media`) are fetched with the token and
+ * open the viewer on tap; `onAct` gets tapped code/table buttons. Returns the cleanup.
+ */
+function wireMarkdown(el: HTMLElement, conn: BridgeConnection, onImage: (img: HistoryImage) => void, onAct?: (btn: HTMLElement) => void): () => void {
+  for (const btn of el.querySelectorAll<HTMLElement>('[data-media]')) {
+    const path = btn.dataset.media!;
+    conn.fetchMedia(path).then((src) => {
+      const img = document.createElement('img');
+      img.src = src;
+      img.alt = btn.getAttribute('aria-label') ?? '';
+      btn.replaceChildren(img);
+    }, () => {});
+  }
+  const onClick = (e: Event) => {
+    const target = e.target as HTMLElement;
+    const act = target.closest<HTMLElement>('[data-act]');
+    if (act && el.contains(act)) {
+      e.preventDefault();
+      onAct?.(act);
+      return;
+    }
+    const btn = target.closest<HTMLElement>('[data-media]');
+    if (btn) onImage({ path: btn.dataset.media!, name: btn.dataset.media!.split('/').pop()! });
+  };
+  el.addEventListener('click', onClick);
+  return () => el.removeEventListener('click', onClick);
+}
+
+/** A table copied into the Table reader, wired like the bubble: its session images load and open the viewer. */
+function ReaderTable({ conn, html, onImage }: { conn: BridgeConnection; html: string; onImage: (img: HistoryImage) => void }) {
+  const ref = useRef<HTMLDivElement>(null);
+  useEffect(() => wireMarkdown(ref.current!, conn, onImage), [conn, html]);
+  return <div ref={ref} dangerouslySetInnerHTML={{ __html: html }} />;
+}
+
 /** The answer as Markdown text, without Aside's citation tags (code keeps its own). */
 const plainAnswer = stripCitations;
 
 /** A tapped copy / reader button of a code block or table. */
-async function blockAction(btn: HTMLElement, open: (doc: ReaderDoc) => void): Promise<void> {
+async function blockAction(btn: HTMLElement, open: (doc: ReaderDoc) => void, conn: BridgeConnection, onImage: (img: HistoryImage) => void): Promise<void> {
   const code = btn.closest<HTMLElement>('.code-block');
   const table = btn.closest<HTMLElement>('.md-table')?.querySelector('table');
   if (btn.dataset.act === 'open') {
     if (code) open({ kind: 'code', lang: code.dataset.lang ?? '', code: code.querySelector('pre')?.textContent ?? '' });
-    else if (table) open({ kind: 'table', html: table.outerHTML, copy: tableText(table) });
+    else if (table) open({ kind: 'table', body: <ReaderTable conn={conn} html={table.outerHTML} onImage={onImage} />, copy: tableText(table) });
     return;
   }
   const value = code ? (code.querySelector('pre')?.textContent ?? '') : table ? tableText(table) : '';

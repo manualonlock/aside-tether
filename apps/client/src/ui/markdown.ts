@@ -16,30 +16,31 @@ export function renderMarkdown(src: string): string {
  * and `code` spans keep the tags literally: they are the code's own text.
  */
 export function stripCitations(src: string): string {
-  const out: string[] = [];
-  let prose: string[] = [];
-  let close: RegExp | null = null;
-  const flush = () => {
-    if (prose.length) out.push(prose.join('\n').replace(/`[^`\n]+`|<citation\b[^>]*>([\s\S]*?)<\/citation>/g, (all, text?: string) => text ?? all));
-    prose = [];
-  };
-  for (const line of src.split('\n')) {
-    if (close) {
-      out.push(line);
-      if (close.test(line)) close = null;
-      continue;
-    }
-    const fence = /^\s*(`{3,}|~{3,})/.exec(line);
-    if (fence) {
-      flush();
-      out.push(line);
-      close = new RegExp(`^\\s*${fence[1]![0] === '`' ? '`' : '~'}{${fence[1]!.length},}\\s*$`);
-      continue;
-    }
-    prose.push(line);
-  }
-  flush();
-  return out.join('\n');
+  if (!src.includes('<citation')) return src;
+  const citation = new RegExp(`${CODE_SPAN.source}|<citation\\b[^>]*>([\\s\\S]*?)<\\/citation>`, 'g');
+  return chunks(src)
+    .map((c) => (c.code ? c.text : c.text.replace(citation, (all, _ticks?: string, text?: string) => text ?? all)))
+    .join('\n');
+}
+
+/** An inline `code` span: a backtick run, text, and a closing run of the same length (```a``` too). */
+const CODE_SPAN = /(?<!`)(`+)(?!`)[^\n]+?(?<!`)\1(?!`)/;
+
+/** `src` as runs of prose lines and fenced-code lines, the fences found by the renderer's own scanner. */
+function chunks(src: string): { code: boolean; text: string }[] {
+  const lines = src.split('\n');
+  const code = lines.map(() => false);
+  blocks(
+    lines.map((l) => escapeHtml(l.replace(/\u0000/g, ''))),
+    (from, to) => code.fill(true, from, to + 1),
+  );
+  const out: { code: boolean; text: string }[] = [];
+  lines.forEach((line, i) => {
+    const last = out[out.length - 1];
+    if (last && last.code === code[i]) last.text += `\n${line}`;
+    else out.push({ code: code[i]!, text: line });
+  });
+  return out;
 }
 
 interface ListItem {
@@ -53,8 +54,9 @@ interface ListItem {
   html?: string;
 }
 
-const FENCE = /^\s{0,3}(`{3,}|~{3,})\s*([^\s`]*)/;
-const LIST_FENCE = /^\s{4,}(`{3,}|~{3,})\s*([^\s`]*)/;
+// A backtick fence's info string cannot hold a backtick: ```code``` at a line start is inline code.
+const FENCE = /^\s{0,3}(`{3,}(?=[^`]*$)|~{3,})\s*([^\s`]*)/;
+const LIST_FENCE = /^\s{4,}(`{3,}(?=[^`]*$)|~{3,})\s*([^\s`]*)/;
 const HEADING = /^\s{0,3}(#{1,6})\s+(.*?)(?:\s+#+)?\s*$/;
 const RULE = /^\s{0,3}([-*_])(?:\s*\1){2,}\s*$/;
 const QUOTE = /^\s{0,3}&gt;\s?(.*)$/;
@@ -64,13 +66,33 @@ const TABLE_SEP = /^\s*\|?\s*:?-+:?\s*(?:\|\s*:?-+:?\s*)*\|?\s*$/;
 
 /** Leading indent in columns; a tab advances to the next multiple of 4 (CommonMark tab stops). */
 function indentCols(line: string): number {
+  return cols(/^[ \t]*/.exec(line)![0]);
+}
+
+/** Width of `s` in columns from column 0 (tab stops every 4). */
+function cols(s: string): number {
   let col = 0;
-  for (const ch of /^[ \t]*/.exec(line)![0]) col = ch === '\t' ? col + 4 - (col % 4) : col + 1;
+  for (const ch of s) col = ch === '\t' ? col + 4 - (col % 4) : col + 1;
   return col;
 }
 
-/** Block structure of already-escaped lines. */
-function blocks(lines: string[]): string {
+/** `line` without up to `n` columns of leading indent; a tab that crosses column `n` leaves its rest as spaces. */
+function stripCols(line: string, n: number): string {
+  let col = 0;
+  let k = 0;
+  for (; k < line.length && col < n; k++) {
+    if (line[k] === ' ') col++;
+    else if (line[k] === '\t') {
+      const next = col + 4 - (col % 4);
+      if (next > n) return ' '.repeat(next - n) + line.slice(k + 1);
+      col = next;
+    } else break;
+  }
+  return line.slice(k);
+}
+
+/** Block structure of already-escaped lines. `codeAt` gets each fenced block's line range (opener to closer). */
+function blocks(lines: string[], codeAt?: (from: number, to: number) => void, base = 0): string {
   const out: string[] = [];
   let list: ListItem[] = [];
   let para: string[] = [];
@@ -108,8 +130,8 @@ function blocks(lines: string[]): string {
         if (nested && lines[j]!.trim() && indentCols(lines[j]!) < item!.content) break;
         body.push(lines[j++]!);
       }
-      // Strip the fence's own indent from the code (a fence nested in a list item).
-      const code = codeBlock(fence[2]!, body.map((l) => l.replace(new RegExp(`^ {0,${pad}}`), '')).join('\n'));
+      // Strip the fence's own indent from the code (a fence nested in a list item), in columns.
+      const code = codeBlock(fence[2]!, body.map((l) => stripCols(l, pad)).join('\n'));
       if (nested) {
         flushPara();
         item!.html = (item!.html ?? '') + code;
@@ -118,7 +140,9 @@ function blocks(lines: string[]): string {
         out.push(code);
       }
       // A closed fence skips its closer; an unclosed nested one hands the dedented line back.
-      i = j < lines.length && closes(lines[j]!) ? j : j - 1;
+      const end = j < lines.length && closes(lines[j]!) ? j : j - 1;
+      codeAt?.(base + i, base + end);
+      i = end;
       continue;
     }
     if (line.includes('|') && i + 1 < lines.length && TABLE_SEP.test(lines[i + 1]!) && lines[i + 1]!.includes('-')) {
@@ -149,9 +173,10 @@ function blocks(lines: string[]): string {
     if (QUOTE.test(line)) {
       flush();
       const inner: string[] = [];
+      const from = i;
       while (i < lines.length && QUOTE.test(lines[i]!)) inner.push(QUOTE.exec(lines[i++]!)![1]!);
       i--;
-      out.push(`<blockquote>${blocks(inner)}</blockquote>`);
+      out.push(`<blockquote>${blocks(inner, codeAt, base + from)}</blockquote>`);
       continue;
     }
     const bullet = BULLET.exec(line);
@@ -160,8 +185,8 @@ function blocks(lines: string[]): string {
       flushPara();
       list.push(
         bullet
-          ? { tag: 'ul', indent: indentOf(bullet[1]!), start: 1, content: line.length - bullet[2]!.length, text: bullet[2]! }
-          : { tag: 'ol', indent: indentOf(numbered![1]!), start: Number(numbered![2]), content: line.length - numbered![3]!.length, text: numbered![3]! },
+          ? { tag: 'ul', indent: indentOf(bullet[1]!), start: 1, content: cols(line.slice(0, line.length - bullet[2]!.length)), text: bullet[2]! }
+          : { tag: 'ol', indent: indentOf(numbered![1]!), start: Number(numbered![2]), content: cols(line.slice(0, line.length - numbered![3]!.length)), text: numbered![3]! },
       );
     } else if (!line.trim()) {
       // A blank line ends a paragraph, not a list: items of a loose list stay in one list.
@@ -254,12 +279,17 @@ export function mediaPathOf(src: string): string | null {
   return m ? `${m[1]}/${m[2]}/${m[3]}` : null;
 }
 
-/** Image files an answer already shows inline (so thumbnails can skip them). */
+/** Image files an answer already shows inline (so thumbnails can skip them); a path quoted in code is not shown. */
 export function inlineImageNames(src: string): Set<string> {
   const out = new Set<string>();
-  for (const m of src.matchAll(/!\[[^\]]*\]\(([^)\s]+)\)/g)) {
-    const p = mediaPathOf(m[1]!);
-    if (p) out.add(p.split('/').pop()!);
+  if (!src.includes('](')) return out;
+  const spans = new RegExp(CODE_SPAN.source, 'g');
+  for (const c of chunks(src)) {
+    if (c.code) continue;
+    for (const m of c.text.replace(spans, '').matchAll(/!\[[^\]]*\]\(([^)\s]+)\)/g)) {
+      const p = mediaPathOf(m[1]!);
+      if (p) out.add(p.split('/').pop()!);
+    }
   }
   return out;
 }
@@ -271,7 +301,7 @@ function inline(s: string): string {
   const codeSources: string[] = [];
   const park = (html: string) => `\u0000${parked.push(html) - 1}\u0000`;
   return s
-    .replace(/`([^`]+)`/g, (source, c: string) => {
+    .replace(/(?<!`)(`+)(?!`)(.+?)(?<!`)\1(?!`)/g, (source, _ticks: string, c: string) => {
       codeSources.push(source);
       return park(`<code>${c}</code>`);
     })
@@ -289,12 +319,22 @@ function inline(s: string): string {
       return park(link(href, label));
     })
     // Bare URLs become short links (host + path) and stop at parked fragments.
-    .replace(/https?:\/\/(?:(?!&(?:quot|#39|lt|gt);)[^\s<\u0000])+/g, (url: string) => {
-      // Trailing punctuation is not part of the URL; a `)` is, while it closes a `(` of the URL.
+    .replace(/https?:\/\/(?:(?!&(?:quot|#39|lt|gt);)[^\s<\u0000])+/g, (url: string, at: number, all: string) => {
+      // Trailing punctuation is not part of the URL; a `)` is, while it closes a `(` of the URL. Nor are
+      // closing emphasis markers (`**https://x**`, `_https://x_`) when the same marker opens right before it.
       let href = url;
-      for (let m = /[.,;:!?)\]]$/.exec(href); m; m = /[.,;:!?)\]]$/.exec(href)) {
-        if (m[0] === ')' && href.split('(').length >= href.split(')').length) break;
-        href = href.slice(0, -1);
+      for (;;) {
+        const m = /[.,;:!?)\]]$/.exec(href);
+        if (m && !(m[0] === ')' && href.split('(').length >= href.split(')').length)) {
+          href = href.slice(0, -1);
+          continue;
+        }
+        const em = /([*_~])\1*$/.exec(href);
+        if (em && all[at - 1] === em[1]) {
+          href = href.slice(0, -em[0].length);
+          continue;
+        }
+        break;
       }
       const trail = url.slice(href.length);
       return park(link(href, shortUrl(href))) + trail;

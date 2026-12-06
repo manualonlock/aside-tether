@@ -415,3 +415,27 @@ test('B-003 a failing session lookup (bayside_sessions unreadable) fails the his
   t.after(() => h2.close());
   assert.deepEqual(h2.page(id, {}), { turns: [], hasMore: false });
 });
+
+test('B-056 a failed bayside_turns read is not cached: once the table is back the same instance shows the tab cards', (t) => {
+  const home = mkdtempSync(join(tmpdir(), 'tether-bayside-'));
+  t.after(() => rmSync(home, { recursive: true, force: true }));
+  const id = 'baysideMeta02';
+  mkdirSync(join(home, 'sessions', `2026-12-06_${id}`), { recursive: true });
+  seedBayside(home, id, twoTurns.slice(0, 4), {
+    t1: { turns: [{ id: 't1', input: [{ role: 'user-message-metadata', attachments: [{ type: 'tab', name: 'Shop', url: 'https://shop' }] }] }] },
+  });
+  const path = join(home, 'bayside.sqlite');
+  const alter = (sql: string) => {
+    const db = new DatabaseSync(path);
+    db.exec(sql);
+    db.close();
+  };
+  alter('ALTER TABLE bayside_turns RENAME TO bayside_turns_moved');
+  const h = new SessionHistory(home);
+  t.after(() => h.close());
+  const tabs = () => h.page(id, {}).turns.map((x) => `${x.user} -> ${x.answer} tabs:${x.attachments.length}`);
+  assert.deepEqual(tabs(), ['q1 -> a1 tabs:0'], 'without the side table the turn still loads');
+  alter('ALTER TABLE bayside_turns_moved RENAME TO bayside_turns');
+  assert.deepEqual(tabs(), ['q1 -> a1 tabs:1'], 'the next read retries the side table');
+  assert.deepEqual(tabs(), ['q1 -> a1 tabs:1']);
+});

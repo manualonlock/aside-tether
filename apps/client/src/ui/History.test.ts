@@ -110,3 +110,46 @@ test('B-002 the image viewer opened inside the Answer reader is the top layer; c
   assert.equal(document.querySelectorAll('.viewer').length, 0, 'the viewer closes');
   assert.equal(document.querySelectorAll('.reader').length, 1, 'the reader is still open under it');
 });
+
+const TABLE_ANSWER = ['| shot | note |', '|---|---|', `| ![shot](${IMG}) | hello |`].join('\n');
+
+test('B-054 an inline image in a table loads in the Table reader (also when it was opened first) and opens the viewer on tap', async (t) => {
+  const { document, root, click } = mount(t);
+  let release!: () => void;
+  const held = new Promise<void>((r) => (release = r));
+  const fetched: string[] = [];
+  const conn = { fetchMedia: (path: string) => (fetched.push(path), held.then(() => `blob:${path}`)) } as never;
+  const viewed: string[] = [];
+  await act(async () => render(h(Markdown, { conn, text: TABLE_ANSWER, class: 'bubble agent md', onImage: (img: HistoryImage) => viewed.push(img.path), actions: true }), root));
+  await click(root.querySelector('.md-table [data-act="open"]'));
+  const reader = document.querySelector('.reader.reader-table')!;
+  assert.ok(reader, 'the table reader opens before the image has loaded');
+  await act(async () => {
+    release();
+    await held;
+    await Promise.resolve();
+  });
+  assert.equal(root.querySelector('.bubble [data-media] img')?.getAttribute('src'), 'blob:sessNote01/artifacts/shot.png', 'the bubble image loads');
+  assert.equal(reader.querySelector('[data-media] img')?.getAttribute('src'), 'blob:sessNote01/artifacts/shot.png', 'the reader image loads too');
+  await click(reader.querySelector('[data-media]'));
+  assert.deepEqual(viewed, ['sessNote01/artifacts/shot.png'], 'tapping the image in the reader opens the viewer');
+});
+
+test('B-055 the Answer reader and a nested Code reader each keep their own font size', async (t) => {
+  const { document, root, conn, click } = mount(t);
+  const store = new Map<string, string>();
+  Object.assign(globalThis, { localStorage: { getItem: (k: string) => store.get(k) ?? null, setItem: (k: string, v: string) => void store.set(k, v), removeItem: (k: string) => void store.delete(k) } });
+  await act(async () => render(h(Markdown, { conn, text: 'Answer\n\n```sh\necho hi\n```', class: 'bubble agent md', onImage: () => {}, actions: true }), root));
+  await click(root.querySelector('[aria-label="Open answer in reader"]'));
+  const answer = document.querySelector('.reader.reader-md')!;
+  await click(answer.querySelector('.code-block [data-act="open"]'));
+  const code = document.querySelector('.reader.reader-code')!;
+  await click(code.querySelector('[aria-label="Bigger text"]'));
+  await click(code.querySelector('[aria-label="Bigger text"]'));
+  assert.deepEqual(JSON.parse(store.get('tether.readerFont')!), { md: 17, code: 15 });
+  await click(code.querySelector('[aria-label="Close reader"]'));
+  await click(answer.querySelector('[aria-label="Bigger text"]'));
+  assert.deepEqual(JSON.parse(store.get('tether.readerFont')!), { md: 18, code: 15 }, 'the Answer reader keeps the code size');
+  await click(answer.querySelector('.code-block [data-act="open"]'));
+  assert.equal((document.querySelector('.reader.reader-code .reader-body') as HTMLElement).style.fontSize, '15px');
+});

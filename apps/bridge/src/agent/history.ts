@@ -94,9 +94,11 @@ export class SessionHistory {
     // A read error (schema drift, a locked db) fails the request, so the phone offers Retry instead of
     // showing an empty session; a failing side table only loses tab cards (see BaysideLog.rows).
     // The version lookup above throws the same way.
-    const turns = groupTurns(this.bayside.rows(sessionId));
+    const { rows, complete } = this.bayside.rows(sessionId);
+    const turns = groupTurns(rows);
     if (dir) attachImages(turns, this.listImages(sessionId, dir));
-    this.remember(sessionId, key, turns);
+    // A read that lost a side table is not remembered: a finished session keeps its key, so the next read retries.
+    if (complete) this.remember(sessionId, key, turns);
     return turns;
   }
 
@@ -210,8 +212,11 @@ class BaysideLog {
     }
   }
 
-  /** The session's transcript rows; throws when its events cannot be read. */
-  rows(sessionId: string): Row[] {
+  /**
+   * The session's transcript rows; throws when its events cannot be read. `complete` is false when a
+   * side table (tab-card metadata) could not be read, so the result should not be cached.
+   */
+  rows(sessionId: string): { rows: Row[]; complete: boolean } {
     let events: BaysideEvent[];
     try {
       events = this.open().prepare('SELECT seq, at, kind, body FROM bayside_events WHERE session = ? ORDER BY seq').all(sessionId) as unknown as BaysideEvent[];
@@ -223,11 +228,13 @@ class BaysideLog {
     }
     const meta = new Map<string, Row[]>();
     let views: { turn_id: string; view: string | null }[] = [];
+    let complete = true;
     try {
       views = this.open().prepare('SELECT turn_id, view FROM bayside_turns WHERE session = ?').all(sessionId) as unknown as typeof views;
     } catch (e) {
       // Metadata only: without it the transcript loses its tab cards, not its turns.
       this.logOnce(`history: bayside.sqlite bayside_turns: ${(e as Error).message}`);
+      complete = false;
     }
     for (const t of views) {
       try {
@@ -240,7 +247,7 @@ class BaysideLog {
         /* a bad view only loses its tab cards */
       }
     }
-    return eventsToRows(events, meta);
+    return { rows: eventsToRows(events, meta), complete };
   }
 
   close(forGood = true): void {

@@ -8,7 +8,7 @@ import { ICON_COPY } from './markdown.ts';
 export type ReaderDoc =
   | { kind: 'md'; title: string; body: ComponentChildren; copy: string }
   | { kind: 'code'; lang: string; code: string }
-  | { kind: 'table'; html: string; copy: string };
+  | { kind: 'table'; body: ComponentChildren; copy: string };
 
 const FONT_KEY = 'tether.readerFont';
 const FONT = { md: { min: 13, max: 24, def: 17 }, code: { min: 10, max: 20, def: 13 } } as const;
@@ -62,13 +62,14 @@ export function Reader({ doc, onClose }: { doc: ReaderDoc; onClose: () => void }
     };
   }, []);
 
+  // Each reader writes only its own size over what is stored now: a nested reader may have changed the other.
   const size = (d: number) =>
     setFont((f) => {
-      const next = { ...f, [kind]: Math.min(FONT[kind].max, Math.max(FONT[kind].min, f[kind] + d)) };
+      const value = Math.min(FONT[kind].max, Math.max(FONT[kind].min, f[kind] + d));
       try {
-        localStorage.setItem(FONT_KEY, JSON.stringify(next));
+        localStorage.setItem(FONT_KEY, JSON.stringify({ ...loadFont(), [kind]: value }));
       } catch {}
-      return next;
+      return { ...f, [kind]: value };
     });
   const copy = async () => {
     if (await copyText(doc.kind === 'code' ? doc.code : doc.copy)) {
@@ -103,8 +104,7 @@ export function Reader({ doc, onClose }: { doc: ReaderDoc; onClose: () => void }
           </button>
         </div>
         <div class="reader-body" style={{ fontSize: `${font[kind]}px` }}>
-          {doc.kind === 'md' && <div class="reader-md md">{doc.body}</div>}
-          {doc.kind === 'table' && <div class="reader-md md" dangerouslySetInnerHTML={{ __html: doc.html }} />}
+          {doc.kind !== 'code' && <div class="reader-md md">{doc.body}</div>}
           {doc.kind === 'code' && <CodeLines code={doc.code} wrap={wrap} />}
         </div>
       </div>

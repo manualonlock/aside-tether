@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { renderMarkdown } from './markdown.ts';
+import { inlineImageNames, renderMarkdown, stripCitations } from './markdown.ts';
 
 const imagePath = '/sessions/2026-11-26_session123/artifacts/shot.png';
 
@@ -175,7 +175,8 @@ test('B-007 an unclosed nested fence ends at the next dedented list item', () =>
 
 test('B-007 a tab-indented line inside a nested fence stays in the code block (tab = next 4-column stop)', () => {
   const html = renderMarkdown('1. step\n    ```sh\n\techo hi\n    ```\n2. next');
-  assert.match(html, /<pre><code>\techo hi<\/code><\/pre>/);
+  // The fence's 4-column indent is stripped by columns (B-051), so the tab that fills it goes too.
+  assert.match(html, /<pre><code>echo hi<\/code><\/pre>/);
   assert.doesNotMatch(html, /```/);
   assert.match(html, /<\/div><\/li><li>next<\/li><\/ol>$/);
   // A tab-indented closer also closes the block.
@@ -187,9 +188,57 @@ test('B-027 a tab-indented top-level fence closes on its tab-indented closer; te
   assert.match(html, /<pre><code>x<\/code><\/pre><\/div><p>after<\/p>$/);
   assert.doesNotMatch(html, /```/);
   // A tab-indented fence under a list item is nested in the item, like a 4-space one (tab = 4 columns).
-  assert.match(renderMarkdown('1. step\n\t```\n\tx\n\t```\n2. next'), /<li>step<div class="code-block"[^]*<pre><code>\tx<\/code><\/pre><\/div><\/li><li>next<\/li><\/ol>$/);
+  // Its code loses the fence's own tab (B-051), as a 4-space fence's code loses 4 spaces.
+  assert.match(renderMarkdown('1. step\n\t```\n\tx\n\t```\n2. next'), /<li>step<div class="code-block"[^]*<pre><code>x<\/code><\/pre><\/div><\/li><li>next<\/li><\/ol>$/);
 });
 
 test('B-007 outside a list a 4-space fence line is not a code block', () => {
   assert.doesNotMatch(renderMarkdown('text\n    ```sh\n    echo hi\n    ```'), /code-block/);
+});
+
+test('B-049 after an unclosed fence nested in a list item, citations in the dedented prose are stripped (same fence ends as the renderer)', () => {
+  const src = ['- item', '    ```js', '    const t = "<citation refs="1">lit</citation>";', '', 'After the list <citation refs="2">cited words</citation> end.'].join('\n');
+  const plain = stripCitations(src);
+  assert.match(plain, /\nAfter the list cited words end\.$/);
+  assert.match(plain, /const t = "<citation refs="1">lit<\/citation>";/, 'the code keeps its literal tag');
+  const html = renderMarkdown(src);
+  assert.match(html, /<p>After the list cited words end\.<\/p>$/);
+  assert.match(html, /<pre><code>const t = &quot;&lt;citation refs=&quot;1&quot;&gt;lit&lt;\/citation&gt;&quot;;/);
+  // A fence inside a block quote is code for both passes: its literal tag stays.
+  assert.match(renderMarkdown('> ```\n> <citation refs="1">x</citation>\n> ```'), /<pre><code>&lt;citation refs=&quot;1&quot;&gt;x&lt;\/citation&gt;<\/code><\/pre>/);
+});
+
+test('B-050 a line starting with an inline ```code``` span is a paragraph with inline code, not a fence that swallows the answer', () => {
+  const html = renderMarkdown('```const x = 1``` is inline code.\n\nProse with <citation refs="1">cited</citation> here.');
+  assert.equal(html, '<p><code>const x = 1</code> is inline code.</p><p>Prose with cited here.</p>');
+  assert.equal(stripCitations('```a``` b <citation refs="1">c</citation>'), '```a``` b c');
+});
+
+test('B-051 a tab-indented fence under a list item strips its indent by columns: no extra leading tab in the code', () => {
+  const tabs = renderMarkdown('1. step one\n\t```py\n\tif x:\n\t\ty()\n\t```\n2. step two');
+  const spaces = renderMarkdown('1. step one\n    ```py\n    if x:\n        y()\n    ```\n2. step two');
+  assert.match(tabs, /<pre><code>if x:\n\ty\(\)<\/code><\/pre>/);
+  assert.match(spaces, /<pre><code>if x:\n    y\(\)<\/code><\/pre>/);
+  assert.match(tabs, /^<ol><li>step one<div class="code-block" data-lang="py">[^]*<\/div><\/li><li>step two<\/li><\/ol>$/);
+  // The item's content column counts a tab as columns: a 7-space fence under a tab-indented bullet is code.
+  const nested = renderMarkdown('\t- item\n       ```js\n       code7\n       ```\nafter');
+  assert.match(nested, /<li>item<div class="code-block" data-lang="js">[^]*<pre><code>code7<\/code><\/pre><\/div><\/li><\/ul><p>after<\/p>$/);
+});
+
+test('B-052 a bare URL wrapped in emphasis links to the URL without the markers, and the emphasis renders', () => {
+  const a = (href: string) => `<a href="${href}" target="_blank" rel="noopener noreferrer">${href.replace('https://', '')}</a>`;
+  assert.equal(
+    renderMarkdown('Links: **https://example.com/docs** and *https://example.com/a*'),
+    `<p>Links: <strong>${a('https://example.com/docs')}</strong> and <em>${a('https://example.com/a')}</em></p>`,
+  );
+  assert.equal(renderMarkdown('_https://example.com/u_ ~~https://example.com/s~~.'), `<p><em>${a('https://example.com/u')}</em> <del>${a('https://example.com/s')}</del>.</p>`);
+  // A URL that really ends in an underscore keeps it.
+  assert.match(renderMarkdown('see https://example.com/Foo_'), /href="https:\/\/example\.com\/Foo_"/);
+});
+
+test('B-053 an image path quoted only inside code is not counted as shown inline', () => {
+  const img = `![shot](${imagePath})`;
+  assert.deepEqual([...inlineImageNames(`Code:\n\n\`\`\`md\n${img}\n\`\`\``)], []);
+  assert.deepEqual([...inlineImageNames(`Use \`${img}\` to embed`)], []);
+  assert.deepEqual([...inlineImageNames(`Here: ${img}`)], ['shot.png']);
 });
