@@ -28,15 +28,18 @@ export class SessionHistory {
   private root: string;
   private cache = new Map<string, { key: string; turns: HistoryTurn[] }>();
   private bayside: BaysideLog;
+  private stateTurns: StateTurns;
 
-  /** `log` gets each distinct bayside.sqlite read error once. */
+  /** `log` gets each distinct bayside.sqlite (or state.db) read error once. */
   constructor(asideHome: string, log: (m: string) => void = () => {}) {
     this.root = join(asideHome, 'sessions');
     this.bayside = new BaysideLog(asideHome, log);
+    this.stateTurns = new StateTurns(asideHome, log);
   }
 
   close(): void {
     this.bayside.close();
+    this.stateTurns.close();
   }
 
   /** Newest-last page of turns. `before` is a turn index from a previous page (exclusive). */
@@ -87,7 +90,8 @@ export class SessionHistory {
 
   private baysideTurns(sessionId: string, dir: string | null): HistoryTurn[] {
     const version = this.bayside.version(sessionId);
-    if (version === null) return [];
+    // Not in the event log either (Aside's own routine runs): only state.db's turn records are left (B-102).
+    if (version === null) return this.stateTurnsOf(sessionId, dir);
     const key = `db:${version}:${dir ? this.mediaKey(dir) : ''}`;
     const cached = this.cache.get(sessionId);
     if (cached && cached.key === key) return cached.turns;
@@ -99,6 +103,14 @@ export class SessionHistory {
     if (dir) attachImages(turns, this.listImages(sessionId, dir));
     // A read that lost a side table is not remembered: a finished session keeps its key, so the next read retries.
     if (complete) this.remember(sessionId, key, turns);
+    return turns;
+  }
+
+  private stateTurnsOf(sessionId: string, dir: string | null): HistoryTurn[] {
+    const rows = this.stateTurns.rows(sessionId);
+    if (!rows.length) return [];
+    const turns = groupTurns(rows);
+    if (dir) attachImages(turns, this.listImages(sessionId, dir));
     return turns;
   }
 
@@ -261,6 +273,75 @@ class BaysideLog {
   private open(): DatabaseSync {
     if (this.closed) throw new Error('closed');
     return (this.db ??= new DatabaseSync(this.path, { readOnly: true }));
+  }
+}
+
+/**
+ * Aside's per-turn records in `state.db` (`session_turns`): the turn's input messages and its final
+ * answer. Some sessions have nothing else: Aside's own routine runs write no messages.jsonl and no
+ * bayside.sqlite events (B-102). Read-only; a missing or unreadable db leaves the session empty, as before.
+ */
+class StateTurns {
+  private path: string;
+  private db: DatabaseSync | null = null;
+  private closed = false;
+  private logged = new Set<string>();
+  private log: (m: string) => void;
+
+  constructor(asideHome: string, log: (m: string) => void) {
+    this.path = join(asideHome, 'state.db');
+    this.log = log;
+  }
+
+  /** Transcript rows for `groupTurns`: per turn a lifecycle start, its input, then `final-started` and the answer. */
+  rows(sessionId: string): Row[] {
+    if (this.closed || !existsSync(this.path)) return [];
+    let records: { user_message: string; final_assistant_message: string | null; started_at: number }[];
+    try {
+      this.db ??= new DatabaseSync(this.path, { readOnly: true });
+      records = this.db
+        .prepare('SELECT user_message, final_assistant_message, started_at FROM session_turns WHERE session_id = ? ORDER BY started_at, id')
+        .all(sessionId) as unknown as typeof records;
+    } catch (e) {
+      const msg = `history: state.db session_turns: ${(e as Error).message}`;
+      if (!this.logged.has(msg)) {
+        this.logged.add(msg);
+        this.log(msg);
+      }
+      try {
+        this.db?.close();
+      } catch {}
+      this.db = null; // reopen next time (a lock or a replaced file)
+      return [];
+    }
+    const rows: Row[] = [];
+    for (const r of records) {
+      const started = Number(r.started_at);
+      rows.push({ role: 'turn-lifecycle', event: 'started', timestamp: started > 1e12 ? started : started * 1000 });
+      rows.push(...messages(r.user_message));
+      const final = messages(r.final_assistant_message);
+      if (final.length) rows.push({ role: 'turn-lifecycle', event: 'final-started' }, ...final);
+    }
+    return rows;
+  }
+
+  close(): void {
+    this.closed = true;
+    try {
+      this.db?.close();
+    } catch {}
+    this.db = null;
+  }
+}
+
+/** A stored JSON array of transcript messages; anything else is no messages. */
+function messages(json: string | null): Row[] {
+  if (!json) return [];
+  try {
+    const v = JSON.parse(json) as unknown;
+    return Array.isArray(v) ? v.filter((m): m is Row => !!m && typeof m === 'object' && typeof (m as Row).role === 'string') : [];
+  } catch {
+    return [];
   }
 }
 

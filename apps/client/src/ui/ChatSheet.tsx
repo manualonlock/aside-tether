@@ -13,7 +13,7 @@ import { HistoryTurns, ImageViewer, Markdown, Steps, UserMessage } from './Histo
 import { NewSessionIntro, Portal, RunControls, type Suggestion } from './RunOptions.tsx';
 import { SessionsList } from './SessionsList.tsx';
 import { RoutinesView } from './RoutinesView.tsx';
-import { loadSessionsMode, routineSeed, saveSessionsMode, type RoutineNav, type SessionsMode } from '../state/routines.ts';
+import { editorBack, loadSessionsMode, routineSeed, saveSessionsMode, type RoutineNav, type SessionsMode } from '../state/routines.ts';
 import { TabPicker } from './TabPicker.tsx';
 import { IconArrowUp, IconBack, IconChat, IconClock, IconHandBack, IconList, IconPaperclip, IconPlus, IconStop } from './icons.tsx';
 import { FileCards, TabCards } from './tabs.tsx';
@@ -499,12 +499,38 @@ export function ChatSheet({ conn, events, runState, online, opts, prefs, onPrefs
 
   /** "Repeat as routine…": the editor, prefilled from this chat's session (its task, profile and model). */
   const repeatSeed = !isNew && sessionId ? routineSeed(items.map((i) => (i.kind === 'turn' ? i.turn.user : i.run.prompt)), !hist?.hasMore, sessionMeta) : null;
+  /** What the Sessions sheet showed and where the chat was scrolled before "Repeat as routine…": Cancel puts it back (B-101). */
+  const repeatFrom = useRef<{ mode: SessionsMode; nav: RoutineNav; scrollTop: number } | null>(null);
+  const restoreScroll = useRef<number | null>(null);
   const repeatAsRoutine = (seed: NonNullable<typeof repeatSeed>) => {
-    setListMode('routines');
-    setRoutineNav({ kind: 'edit', seed });
+    repeatFrom.current = { mode: listMode, nav: routineNav, scrollTop: logRef.current?.scrollTop ?? 0 };
+    // Shown, not remembered: the user did not pick the Routines tab.
+    setListModeState('routines');
+    setRoutineNav({ kind: 'edit', seed, fromChat: true });
     setView('sessions');
     toFull();
   };
+  /** Cancel or Back in an editor opened from the chat: the same chat again, as it was. */
+  const leaveEditor = () => {
+    const from = repeatFrom.current;
+    repeatFrom.current = null;
+    setListModeState(from?.mode ?? loadSessionsMode());
+    setRoutineNav(from?.nav ?? { kind: 'list' });
+    restoreScroll.current = from?.scrollTop ?? null;
+    setView('chat');
+  };
+  const routineBack = () => {
+    if (routineNav.kind !== 'edit') return setRoutineNav({ kind: 'list' });
+    const back = editorBack(routineNav);
+    if (back) setRoutineNav(back);
+    else leaveEditor();
+  };
+  useLayoutEffect(() => {
+    const top = restoreScroll.current;
+    if (view !== 'chat' || top === null || !logRef.current) return;
+    restoreScroll.current = null;
+    logRef.current.scrollTop = top;
+  }, [view]);
 
   /** New session starters: they fill the prompt (and the tab to use); nothing is sent until Send. */
   const activeTab = tabs.find((t) => t.active);
@@ -533,9 +559,9 @@ export function ChatSheet({ conn, events, runState, online, opts, prefs, onPrefs
           {routinePushed && (
             <button
               class="head-back"
-              aria-label={routineNav.kind === 'edit' && routineNav.routine ? 'Back to the routine' : 'Back to routines'}
+              aria-label={routineNav.kind === 'edit' && routineNav.fromChat ? 'Back to the chat' : routineNav.kind === 'edit' && routineNav.routine ? 'Back to the routine' : 'Back to routines'}
               onPointerDown={stop}
-              onClick={() => setRoutineNav(routineNav.kind === 'edit' && routineNav.routine ? { kind: 'detail', id: routineNav.routine.id, source: 'tether', name: routineNav.routine.name } : { kind: 'list' })}
+              onClick={routineBack}
             >
               <IconBack size={20} />
             </button>
@@ -596,6 +622,7 @@ export function ChatSheet({ conn, events, runState, online, opts, prefs, onPrefs
           prefs={prefs}
           nav={routineNav}
           onNav={setRoutineNav}
+          onLeave={leaveEditor}
           stopping={(key) => isStopping(stops, key, true, Date.now())}
           onStop={({ sessionId: sid, runId }) => (sid ? stopSession(sid) : runId ? stopRun(runId) : undefined)}
           onOpen={openSession}

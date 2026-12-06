@@ -439,3 +439,68 @@ test('B-056 a failed bayside_turns read is not cached: once the table is back th
   assert.deepEqual(tabs(), ['q1 -> a1 tabs:1'], 'the next read retries the side table');
   assert.deepEqual(tabs(), ['q1 -> a1 tabs:1']);
 });
+
+/** Aside's state.db with the `session_turns` columns the history fallback reads (B-102). */
+function seedStateTurns(home: string, turns: { session: string; user: unknown[]; final: unknown[] | null; at: number; aborted?: boolean }[]): void {
+  const db = new DatabaseSync(join(home, 'state.db'));
+  db.exec(`CREATE TABLE session_turns (id INTEGER PRIMARY KEY AUTOINCREMENT, session_id TEXT NOT NULL, user_message TEXT NOT NULL,
+    final_assistant_message TEXT, token_usage TEXT NOT NULL DEFAULT '{}', started_at INTEGER NOT NULL, finished_at INTEGER, aborted_at INTEGER)`);
+  const ins = db.prepare('INSERT INTO session_turns (session_id, user_message, final_assistant_message, started_at, finished_at, aborted_at) VALUES (?, ?, ?, ?, ?, ?)');
+  for (const t of turns) ins.run(t.session, JSON.stringify(t.user), t.final ? JSON.stringify(t.final) : null, t.at, t.aborted ? null : t.at + 5, t.aborted ? t.at + 5 : null);
+  db.close();
+}
+
+test('B-102 a session whose transcript is only in state.db (an Aside routine run: no messages.jsonl, not in bayside.sqlite) shows its turns', (t) => {
+  const home = mkdtempSync(join(tmpdir(), 'tether-stateturns-'));
+  t.after(() => rmSync(home, { recursive: true, force: true }));
+  const id = 'routineRun0001';
+  const other = 'baysideSess02';
+  mkdirSync(join(home, 'sessions', `2026-12-04_${id}`, 'artifacts'), { recursive: true });
+  // Another session in bayside.sqlite: the routine run is not in it.
+  seedBayside(home, other, [['input', { mode: 'prompt', message: { role: 'user', content: 'other', timestamp: 1 } }]]);
+  seedStateTurns(home, [
+    {
+      session: id,
+      at: 1796365812,
+      user: [
+        { role: 'system-message', content: 'Relevant skill docs are available.', timestamp: 1796365812000 },
+        { role: 'user', content: 'Log in to the portal again', timestamp: 1796365812001 },
+      ],
+      final: [{ role: 'assistant', content: [{ type: 'text', text: 'Logged in.' }], timestamp: 1796366487000 }],
+    },
+    { session: id, at: 1796369000, user: [{ role: 'user', content: 'and once more' }], final: null, aborted: true },
+    { session: 'someoneElse01', at: 1796365000, user: [{ role: 'user', content: 'not this one' }], final: null },
+  ]);
+  const h = new SessionHistory(home);
+  t.after(() => h.close());
+  const page = h.page(id, {});
+  assert.deepEqual(
+    page.turns.map((x) => ({ index: x.index, user: x.user, answer: x.answer, notes: x.notes, at: x.startedAt })),
+    [
+      { index: 0, user: 'Log in to the portal again', answer: 'Logged in.', notes: [], at: 1796365812000 },
+      { index: 1, user: 'and once more', answer: null, notes: [], at: 1796369000000 },
+    ],
+    'each stored turn: its prompt and final answer; a turn without one shows the prompt only; system messages are not shown',
+  );
+  assert.equal(page.hasMore, false);
+  assert.deepEqual(h.page('unknownSess01', {}), { turns: [], hasMore: false }, 'a session with no transcript anywhere is still empty');
+});
+
+test('B-102 without bayside.sqlite (older Aside) a state.db-only session still loads; an unreadable state.db leaves it empty', (t) => {
+  const home = mkdtempSync(join(tmpdir(), 'tether-stateturns-'));
+  t.after(() => rmSync(home, { recursive: true, force: true }));
+  const id = 'routineRun0002';
+  seedStateTurns(home, [{ session: id, at: 100, user: [{ role: 'user', content: 'check the inbox' }], final: [{ role: 'assistant', content: [{ type: 'text', text: 'Inbox is empty.' }] }] }]);
+  const h = new SessionHistory(home);
+  t.after(() => h.close());
+  assert.deepEqual(h.page(id, {}).turns.map((x) => [x.user, x.answer]), [['check the inbox', 'Inbox is empty.']]);
+  const broken = mkdtempSync(join(tmpdir(), 'tether-stateturns-'));
+  t.after(() => rmSync(broken, { recursive: true, force: true }));
+  writeFileSync(join(broken, 'state.db'), 'not a database');
+  const logs: string[] = [];
+  const hb = new SessionHistory(broken, (m) => logs.push(m));
+  t.after(() => hb.close());
+  assert.deepEqual(hb.page(id, {}), { turns: [], hasMore: false });
+  hb.page(id, {});
+  assert.equal(logs.length, 1, 'the read error is logged once');
+});

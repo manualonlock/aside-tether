@@ -178,3 +178,12 @@ test('B-063 a routine save keeps its key while the same draft is resent, a chang
   assert.equal(saveKey(first, { ...draftA }).key, first.key, 'a resend after a lost reply reuses the key');
   assert.notEqual(saveKey(first, { ...draftA, name: 'B' }).key, first.key, 'an edited draft is a new save');
 });
+
+test('B-101 editorBack: Cancel or Back from an editor opened from a chat returns to that chat (null), else to the routine or the list', async () => {
+  const { editorBack } = await import('./routines.ts');
+  const routine = { id: 'r1', name: 'Inbox' } as RoutineSummary;
+  assert.equal(editorBack({ kind: 'edit', seed: { name: 'x', prompt: 'y' }, fromChat: true }), null);
+  assert.deepEqual(editorBack({ kind: 'edit', routine }), { kind: 'detail', id: 'r1', source: 'tether', name: 'Inbox' });
+  assert.deepEqual(editorBack({ kind: 'edit' }), { kind: 'list' });
+  assert.deepEqual(editorBack({ kind: 'edit', copyOf: { id: 'a' } as AsideRoutineSummary }), { kind: 'list' });
+});

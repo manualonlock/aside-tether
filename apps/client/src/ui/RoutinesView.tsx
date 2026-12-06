@@ -5,6 +5,7 @@ import { findModel, profileLabel, type RunPrefs } from '../state/options.ts';
 import {
   blankForm,
   duration,
+  editorBack,
   formDraft,
   formErrors,
   formFromRoutine,
@@ -42,6 +43,8 @@ interface Props {
   prefs: RunPrefs;
   nav: RoutineNav;
   onNav: (nav: RoutineNav) => void;
+  /** Back to the chat that opened the editor ("Repeat as routine…"). */
+  onLeave: () => void;
   /** A Stop for this session or run id is pending ("Stopping…"). */
   stopping: (key: string) => boolean;
   onStop: (target: { sessionId?: string | null; runId?: string | null }) => void;
@@ -53,7 +56,7 @@ interface Props {
 export function RoutinesView(p: Props) {
   if (p.nav.kind === 'detail') return <RoutineDetail key={`${p.nav.source}:${p.nav.id}`} {...p} id={p.nav.id} source={p.nav.source} />;
   // The key carries the saved version: a form reloaded after a stale save starts from the fresh routine.
-  if (p.nav.kind === 'edit') return <RoutineEditor key={p.nav.routine ? `${p.nav.routine.id}:${p.nav.routine.updatedAt}` : 'new'} {...p} routine={p.nav.routine} copyOf={p.nav.copyOf} seed={p.nav.seed} />;
+  if (p.nav.kind === 'edit') return <RoutineEditor key={p.nav.routine ? `${p.nav.routine.id}:${p.nav.routine.updatedAt}` : 'new'} {...p} edit={p.nav} routine={p.nav.routine} copyOf={p.nav.copyOf} seed={p.nav.seed} />;
   return <RoutineList {...p} />;
 }
 
@@ -345,7 +348,7 @@ function RoutineDetail({ conn, opts, id, source, onNav, stopping, onStop, onOpen
                   <span class="run-main">
                     <span class="run-top">
                       <span>{runStart(run.startedAt, now)}</span>
-                      <small>{duration(run)}</small>
+                      <small>{!session && !quiet && run.status !== 'running' ? 'No session' : duration(run)}</small>
                     </span>
                     <small class="ellipsis">{runNote(run)}</small>
                   </span>
@@ -381,7 +384,7 @@ const WEEK = [
   { d: 0, l: 'S', n: 'Sunday' },
 ];
 
-function RoutineEditor({ conn, opts, prefs: sessionPrefs, routine, copyOf, seed, onNav, onError }: Props & { routine?: RoutineSummary; copyOf?: AsideRoutineSummary; seed?: RoutineSeed }) {
+function RoutineEditor({ conn, opts, prefs: sessionPrefs, edit, routine, copyOf, seed, onNav, onLeave, onError }: Props & { edit: Extract<RoutineNav, { kind: 'edit' }>; routine?: RoutineSummary; copyOf?: AsideRoutineSummary; seed?: RoutineSeed }) {
   const now = useNow(15_000);
   // Routine times are the bridge's wall clock (it schedules them); an older bridge does not say its zone.
   const zone = conn.timeZone ?? undefined;
@@ -543,7 +546,15 @@ function RoutineEditor({ conn, opts, prefs: sessionPrefs, routine, copyOf, seed,
         </p>
       )}
       <div class="editor-actions">
-        <button type="button" class="pill ghost" onClick={() => onNav(routine ? { kind: 'detail', id: routine.id, source: 'tether', name: routine.name } : { kind: 'list' })}>
+        <button
+          type="button"
+          class="pill ghost"
+          onClick={() => {
+            const back = editorBack(edit);
+            if (back) onNav(back);
+            else onLeave();
+          }}
+        >
           Cancel
         </button>
         <button type="submit" class="pill" disabled={saving}>

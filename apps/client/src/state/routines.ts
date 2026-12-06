@@ -45,7 +45,16 @@ export function saveSessionsMode(mode: SessionsMode): void {
 export type RoutineNav =
   | { kind: 'list' }
   | { kind: 'detail'; id: string; source: 'tether' | 'aside'; name: string }
-  | { kind: 'edit'; routine?: RoutineSummary; copyOf?: AsideRoutineSummary; seed?: RoutineSeed };
+  | { kind: 'edit'; routine?: RoutineSummary; copyOf?: AsideRoutineSummary; seed?: RoutineSeed; fromChat?: boolean };
+
+/**
+ * Where Cancel (and the header's Back) in the editor goes: the routine being edited, else the list;
+ * null for an editor opened by "Repeat as routine…" in a chat, which goes back to that chat (B-101).
+ */
+export function editorBack(nav: Extract<RoutineNav, { kind: 'edit' }>): RoutineNav | null {
+  if (nav.fromChat) return null;
+  return nav.routine ? { kind: 'detail', id: nav.routine.id, source: 'tether', name: nav.routine.name } : { kind: 'list' };
+}
 
 /** What "Repeat as routine…" in a chat hands the editor: the session's prompt and run options. */
 export interface RoutineSeed {
