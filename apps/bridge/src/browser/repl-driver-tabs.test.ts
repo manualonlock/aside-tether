@@ -297,6 +297,13 @@ test('REPL with CDP frames: every tab closes over CDP, sleeping, with back histo
   pages.get('B')!.asleep = true;
   pages.get('B')!.foreign = true;
   assert.equal((await driver.listTabs()).find((x) => x.id === 'B')?.closeable, false, 'no CDP connection yet: a sleeping tab is not closeable');
+  const c0 = new FakePage('C0');
+  c0.foreign = true;
+  c0.historyLength = 3;
+  pages.set('C0', c0);
+  const pending = await driver.closeTab('C0').then(() => null, (e: unknown) => e);
+  assert.match(toRequestError(pending).message, /Click Allow in Aside on the laptop/, 'before Allow the phone is told how to close any tab');
+  assert.deepEqual(calls, [], 'no CDP call before the connection is up');
 
   await frames.warmUp();
   assert.equal((await driver.listTabs()).find((x) => x.id === 'B')?.closeable, undefined, 'with CDP a sleeping tab can be closed');
@@ -310,6 +317,10 @@ test('REPL with CDP frames: every tab closes over CDP, sleeping, with back histo
   await driver.closeTab('C');
   assert.equal(c.closed, true);
   assert.deepEqual(calls, ['Target.closeTarget B', 'Target.closeTarget C']);
+  c0.historyLength = 1;
+  await driver.closeTab('C0'); // closed over CDP after all
+  assert.equal(c0.closed, true);
+  calls.length = 0;
 
   // Chromium refuses: the REPL path still runs (here window.close() on a tab with one entry).
   refuse = true;

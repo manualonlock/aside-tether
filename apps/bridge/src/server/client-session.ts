@@ -54,6 +54,9 @@ export function toRequestError(e: unknown): RequestError {
   if (/NO_BROWSER_WINDOW|No active browser tab is available|No browser window/i.test(msg)) {
     return new RequestError('driver_unavailable', 'No Aside window is open in this profile. Open Aside on the laptop or switch profile.');
   }
+  if (/TAB_NOT_CLOSABLE_CDP_PENDING/.test(msg)) {
+    return new RequestError('unsupported', 'Chrome kept this tab open (it has back history or is asleep). Click Allow in Aside on the laptop: with CDP connected any tab closes from here.');
+  }
   if (/TAB_NOT_CLOSABLE/.test(msg)) return new RequestError('unsupported', 'Chrome kept this tab open (it has back history or is asleep). Close it on the laptop.');
   // A navigation that failed right away: the driver already put it in plain words (driver.ts navFailure).
   const nav = /NAV_FAILED: ([^\n]+)/.exec(msg);

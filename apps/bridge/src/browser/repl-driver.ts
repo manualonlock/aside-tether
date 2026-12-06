@@ -955,7 +955,8 @@ export class ReplDriver extends EventEmitter<DriverEvents> implements BrowserDri
       this.emit('streamLost', tabId);
     }
     // A tab another session opened (the laptop, an agent run) stays open: say so instead of "ok".
-    if (left) throw new Error(`TAB_NOT_CLOSABLE: ${tabId}`);
+    // With CDP frames asked for but not connected (Allow not clicked yet), the phone is told how to get there.
+    if (left) throw new Error(`TAB_NOT_CLOSABLE${this.frames && !this.frames.connected ? '_CDP_PENDING' : ''}: ${tabId}`);
   }
 
   async startStream(opts: StreamOptions): Promise<{ tabId: string }> {
