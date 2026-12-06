@@ -20,13 +20,15 @@ interface Props {
   stopping: (sessionId: string, live: boolean) => boolean;
   /** Stop a running session (same as the chat's Stop). */
   onStop: (sessionId: string) => void;
+  /** The session the chat shows: its card is highlighted. */
+  currentId?: string | null;
   onOpen: (s: AgentSessionSummary) => void;
   onNew: () => void;
   onError: (msg: string) => void;
 }
 
 /** Sessions sheet: New session, profile filter, cards with profile + model chips, paging. */
-export function SessionsList({ conn, opts, runState, runningIds, stopping, onStop, onOpen, onNew, onError }: Props) {
+export function SessionsList({ conn, opts, runState, runningIds, stopping, onStop, currentId, onOpen, onNew, onError }: Props) {
   const [filter, setFilter] = useState<string | null>(null);
   const [items, setItems] = useState<AgentSessionSummary[]>([]);
   const [hasMore, setHasMore] = useState(false);
@@ -84,7 +86,7 @@ export function SessionsList({ conn, opts, runState, runningIds, stopping, onSto
           const showStop = cardShowsStop(s, runState, runningIds);
           const pending = showStop && stopping(s.id, true);
           return (
-            <li key={s.id} class={showStop ? 'has-stop' : undefined}>
+            <li key={s.id} class={[showStop && 'has-stop', s.id === currentId && 'current'].filter(Boolean).join(' ') || undefined}>
               <button class="session-card" onClick={() => onOpen(s)}>
                 <span class="session-title">
                   {running && <span class="live" aria-label="running" />}

@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import type { Viewport } from '@aside-tether/protocol';
-import { FAST_DPR, SHARP_MAX_DPR, adoptStream, effectiveChoice, fpsOverlay, htmlBlockedFor, retryHtmlAt, toastBlockedOnce, isOwnChoice, leaveStream, parseDisplay, parseSharpness, parseShowFps, parseView, saveDisplay, saveSharpness, streamChoice, streamDpr, streamStats, tapChoice, videoSetting, viewMode, viewSetting, type ViewChoice } from './settings.ts';
+import { FAST_DPR, SHARP_MAX_DPR, adoptStream, effectiveChoice, fpsOverlay, htmlBlockedFor, retryHtmlAt, toastBlockedOnce, isOwnChoice, leaveStream, parseDisplay, parseSharpness, parseShowFps, parseTabsHold, parseView, saveDisplay, saveSharpness, streamChoice, streamDpr, streamStats, tapChoice, videoSetting, viewMode, viewSetting, type ViewChoice } from './settings.ts';
 
 const s = { fps: 15, latencyMs: 55, kbps: 714, codec: 'h264' as const };
 
@@ -375,4 +375,10 @@ test('F1 the protected-frame toast is shown once per tab; a retry on a new addre
   assert.equal(toastBlockedOnce(told, 'a'), true);
   assert.equal(toastBlockedOnce(told, 'a'), false);
   assert.equal(toastBlockedOnce(told, 'b'), true);
+});
+
+test('"Hold Tabs for bookmarks" is off unless stored as on', () => {
+  assert.equal(parseTabsHold('1'), true);
+  assert.equal(parseTabsHold(null), false);
+  assert.equal(parseTabsHold('0'), false);
 });

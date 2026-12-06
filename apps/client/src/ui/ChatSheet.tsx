@@ -9,7 +9,7 @@ import { beginStop, isStopping, nextStopExpiry, pruneStops, settleStop, trackUse
 import { findModel, profileLabel, sessionToRunMeta, type RunPrefs } from '../state/options.ts';
 import { addReceipt, liveReceipts, liveRunOf, receiptsFor, type Receipt } from '../state/receipts.ts';
 import { HistoryTurns, ImageViewer, Markdown, UserMessage } from './History.tsx';
-import { RunOptions, RunOptionsSummary } from './RunOptions.tsx';
+import { NewSessionIntro, Portal, RunControls, type Suggestion } from './RunOptions.tsx';
 import { SessionsList } from './SessionsList.tsx';
 import { RoutinesView } from './RoutinesView.tsx';
 import { loadSessionsMode, routineSeed, saveSessionsMode, type RoutineNav, type SessionsMode } from '../state/routines.ts';
@@ -169,7 +169,6 @@ export function ChatSheet({ conn, events, runState, online, opts, prefs, onPrefs
   const logRef = useRef<HTMLDivElement>(null);
   /** Scroll anchoring: keep the view still when older turns are prepended, else stick to the bottom. */
   const scrollFix = useRef<{ mode: 'bottom' } | { mode: 'keep'; fromBottom: number } | null>(null);
-  const [optsOpen, setOptsOpen] = useState(false);
   const [picking, setPicking] = useState(false);
   const drag = useRef<{ x: number; y: number; startH: SheetHeight; startPx: number; b: Bounds; moved: boolean } | null>(null);
 
@@ -422,7 +421,6 @@ export function ChatSheet({ conn, events, runState, online, opts, prefs, onPrefs
     if (res.status === 'sent') for (const f of sent.files ?? []) picked.current.delete(f.key);
     // A rejection keeps draft, refs and selection, and shows the bridge's error in the composer.
     setComposer((cur) => settleSend(cur, sent, res, runs));
-    if (res.status === 'sent') setOptsOpen(false);
     if (res.status === 'sent' && out.plan) setReceipts((l) => addReceipt(l, out.plan!, out.runId, Date.now()));
     if (height === null) expand();
   };
@@ -439,7 +437,6 @@ export function ChatSheet({ conn, events, runState, online, opts, prefs, onPrefs
     setSel({ kind: 'new' });
     setView('chat');
     setOpened(null);
-    setOptsOpen(true);
     toFull();
   };
 
@@ -503,6 +500,15 @@ export function ChatSheet({ conn, events, runState, online, opts, prefs, onPrefs
     setView('sessions');
     toFull();
   };
+
+  /** New session starters: they fill the prompt (and the tab to use); nothing is sent until Send. */
+  const activeTab = tabs.find((t) => t.active);
+  const suggestions: Suggestion[] = [
+    ...(activeTab
+      ? [{ label: 'Summarize this page', icon: 'page' as const, onPick: () => { setDraft('Summarize this page'); setRefs((r) => (r.includes(activeTab.id) ? r : [...r, activeTab.id])); } }]
+      : []),
+    ...(tabs.length > 1 ? [{ label: 'Compare tabs…', icon: 'tabs' as const, onPick: () => { setDraft('Compare these tabs: '); openPicker(); } }] : []),
+  ];
 
   const routinePushed = view === 'sessions' && listMode === 'routines' && routineNav.kind !== 'list';
   const routineTitle = routineNav.kind === 'detail' ? routineNav.name : routineNav.kind === 'edit' ? (routineNav.routine ? 'Edit routine' : 'New routine') : 'Routines';
@@ -598,6 +604,7 @@ export function ChatSheet({ conn, events, runState, online, opts, prefs, onPrefs
           runningIds={runningIds}
           stopping={(sid, live) => isStopping(stops, sid, live, Date.now())}
           onStop={stopSession}
+          currentId={isNew ? null : sessionId}
           onOpen={openSession}
           onNew={startNew}
           onError={onError}
@@ -638,7 +645,7 @@ export function ChatSheet({ conn, events, runState, online, opts, prefs, onPrefs
           })}
           {sessionId && <Receipts items={receiptsFor(shownReceipts, { sessionId })} />}
           {showStopped && <p class="bubble agent muted">Stopped.</p>}
-          {isNew && !optsOpen && <p class="muted small center">New session in {profileLabel(opts, prefs.profileId) || 'the default profile'}.</p>}
+          {isNew && <NewSessionIntro opts={opts} prefs={prefs} onChange={onPrefs} suggestions={draft.trim() ? [] : suggestions} />}
         </div>
       )}
 
@@ -650,7 +657,6 @@ export function ChatSheet({ conn, events, runState, online, opts, prefs, onPrefs
             void send(running ? 'steer' : 'run');
           }}
         >
-          {isNew && optsOpen && <RunOptions opts={opts} prefs={prefs} onChange={onPrefs} />}
           {showHandBack && (
             <input
               class="handback-note"
@@ -720,7 +726,7 @@ export function ChatSheet({ conn, events, runState, online, opts, prefs, onPrefs
                   <IconClock size={18} />
                 </button>
               )}
-              {isNew && !optsOpen && <RunOptionsSummary opts={opts} prefs={prefs} onClick={() => setOptsOpen(true)} />}
+              {isNew && <RunControls opts={opts} prefs={prefs} onChange={onPrefs} />}
               <span class="spacer" />
               {running && (
                 <button type="button" class="pill small ghost" disabled={!online || busy || starting || !canSend || filesPending} onClick={() => send('queue')}>
@@ -737,7 +743,9 @@ export function ChatSheet({ conn, events, runState, online, opts, prefs, onPrefs
 
       {viewing && <ImageViewer conn={conn} img={viewing} onClose={() => setViewing(null)} />}
       {picking && (
-        <TabPicker tabs={tabs} selected={refs} onToggle={(id) => setRefs((r) => (r.includes(id) ? r.filter((x) => x !== id) : [...r, id]))} onDone={() => setPicking(false)} />
+        <Portal>
+          <TabPicker tabs={tabs} selected={refs} onToggle={(id) => setRefs((r) => (r.includes(id) ? r.filter((x) => x !== id) : [...r, id]))} onDone={() => setPicking(false)} />
+        </Portal>
       )}
     </section>
   );

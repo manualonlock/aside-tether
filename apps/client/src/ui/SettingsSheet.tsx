@@ -2,8 +2,9 @@ import type { ScreenshotViewport, VideoCodec } from '@aside-tether/protocol';
 import { useEffect, useRef, useState } from 'preact/hooks';
 import { closesOnRelease, pullOffset, shadeLeft } from '../state/dismiss-sheet.ts';
 import type { Display, Sharpness, VideoSetting, ViewPref, ViewSetting } from '../state/settings.ts';
+import type { ThemePref } from '../state/theme.ts';
 import type { Transport } from '../state/video.ts';
-import { IconClose, IconDesktop, IconLock, IconPhone } from './icons.tsx';
+import { IconAuto, IconClose, IconDesktop, IconLock, IconMoon, IconPhone, IconSun } from './icons.tsx';
 
 interface Props {
   /** Whether the active tab can be screenshotted right now. */
@@ -13,6 +14,12 @@ interface Props {
   video: VideoSetting;
   /** Live numbers of the stream ("H.264 · 15 fps · 55 ms · 714 kbit/s"); null when nothing streams. */
   stats: string | null;
+  /** Appearance: follow the phone, or always light / dark. */
+  theme: ThemePref;
+  onTheme: (v: ThemePref) => void;
+  /** Hold the tab count to open the bookmarks (off by default). */
+  tabsHold: boolean;
+  onTabsHold: (on: boolean) => void;
   showFps: boolean;
   onVideoCodec: (c: VideoCodec) => void;
   onVideoTransport: (t: Transport) => void;
@@ -39,7 +46,7 @@ const CLOSE_MS = 220;
 const UNPAIR_CONFIRM_MS = 3000;
 const reducedMotion = () => typeof matchMedia === 'function' && matchMedia('(prefers-reduced-motion: reduce)').matches;
 
-export function SettingsSheet({ canScreenshot, onScreenshot, video, stats, showFps, onVideoCodec, onVideoTransport, onShowFps, sharpness, dpr, onSharpness, display, onDisplay, view, onView, onUnpair, onDismiss }: Props) {
+export function SettingsSheet({ canScreenshot, onScreenshot, video, stats, theme, onTheme, tabsHold, onTabsHold, showFps, onVideoCodec, onVideoTransport, onShowFps, sharpness, dpr, onSharpness, display, onDisplay, view, onView, onUnpair, onDismiss }: Props) {
   const sheetRef = useRef<HTMLElement>(null);
   const [closing, setClosing] = useState(false);
   /** Pulled down by this many px while the finger is on the handle; null = not dragging. */
@@ -130,6 +137,19 @@ export function SettingsSheet({ canScreenshot, onScreenshot, video, stats, showF
               <IconDesktop size={18} />
               <span>Desktop</span>
             </button>
+          </div>
+        </div>
+        <div class="setting">
+          <span class="setting-label" id="set-theme">
+            Appearance
+          </span>
+          <div class="segmented" role="radiogroup" aria-labelledby="set-theme">
+            {(['system', 'light', 'dark'] as const).map((v) => (
+              <button key={v} role="radio" aria-checked={theme === v} class={theme === v ? 'on' : ''} onClick={() => onTheme(v)}>
+                {v === 'system' ? <IconAuto size={15} /> : v === 'light' ? <IconSun size={15} /> : <IconMoon size={15} />}
+                {v === 'system' ? 'System' : v === 'light' ? 'Light' : 'Dark'}
+              </button>
+            ))}
           </div>
         </div>
         <div class="setting">
@@ -253,6 +273,13 @@ export function SettingsSheet({ canScreenshot, onScreenshot, video, stats, showF
           </div>
           <p class="muted setting-note">Sharp is the laptop's full resolution. Fast sends under half the pixels for a higher frame rate, a bit softer.</p>
         </div>
+        <button class="setting setting-row" role="switch" aria-checked={tabsHold} onClick={() => onTabsHold(!tabsHold)}>
+          <span class="setting-text">
+            <span>Hold Tabs for bookmarks</span>
+            <small>Tap the tab button for tabs; press and hold it to open your bookmarks.</small>
+          </span>
+          <span class={`switch ${tabsHold ? 'on' : ''}`} aria-hidden="true" />
+        </button>
         <button class="setting setting-row" role="switch" aria-checked={showFps} onClick={() => onShowFps(!showFps)}>
           <span class="setting-text">
             <span>Show FPS</span>

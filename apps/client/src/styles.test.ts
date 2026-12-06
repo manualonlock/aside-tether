@@ -19,7 +19,7 @@ test('B-099 landscape: the open side panel starts below the approval banner, so 
 });
 
 test('B-099 the collapsed landscape strip keeps its full height: the banner ends before it', () => {
-  assert.match(landscape, /\.approval-banner \{[^}]*right: calc\(var\(--peek\) \+ env\(safe-area-inset-right\) \+ 8px\)/);
+  assert.match(landscape, /\.approval-banner \{[^}]*right: calc\(var\(--peek\) \+ env\(safe-area-inset-right\) \+ 2 \* var\(--float\) \+ 8px\)/);
   assert.match(landscape, /\.approval-banner ~ \.chat \{[^}]*max-height: none/);
   assert.ok(!/\.approval-banner ~ \.chat(\.peek)? \{[^}]*top:/.test(landscape), 'only the open panel moves down');
 });
