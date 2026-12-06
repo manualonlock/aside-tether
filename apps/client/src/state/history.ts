@@ -14,6 +14,8 @@ export interface HistoryState {
   turns: HistoryTurn[];
   hasMore: boolean;
   loading: boolean;
+  /** The last load failed (offline, socket dropped, bridge error): the chat offers Retry. */
+  failed?: boolean;
   /** Session profile and model from the bridge (used to caption turn 0). */
   session?: SessionMeta;
   /** Seq of the latest request for this session; replies to earlier requests are dropped. */
@@ -42,7 +44,7 @@ export function beginLoad(h: HistoryState | null, req: HistoryRequest, done: str
   const base: HistoryState = h?.sessionId === req.sessionId ? h : { sessionId: req.sessionId, turns: [], hasMore: false, loading: false, seq: 0, doneBy: {}, fetched: {} };
   const doneBy = { ...base.doneBy };
   for (const id of done) doneBy[id] ??= req.seq;
-  return { ...base, loading: true, seq: req.seq, doneBy };
+  return { ...base, loading: true, failed: false, seq: req.seq, doneBy };
 }
 
 /**
@@ -83,7 +85,7 @@ export function applyPage(h: HistoryState | null, req: HistoryRequest, reply: Pa
 
 /** A request failed: clear `loading` if it is still the latest one for that session. */
 export function failLoad(h: HistoryState | null, req: HistoryRequest): HistoryState | null {
-  return current(h, req) ? { ...h, loading: false } : h;
+  return current(h, req) ? { ...h, loading: false, failed: true } : h;
 }
 
 export type TranscriptItem = { kind: 'turn'; turn: HistoryTurn } | { kind: 'run'; run: Run };
