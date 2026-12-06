@@ -241,7 +241,8 @@ function h264Link(t: TestContext, opts: { targetFps?: number } = {}) {
     sends: () => sends,
     setBuffered: (n: number) => (buffered = n),
     /** Runs `ms` of stream; returns the most frames in flight and the largest window seen. */
-    run(ms: number, rttMs: number, fps = 60): { peakInFlight: number; peakWindow: number } {
+    /** `fallback`: JPEG frames sent while the encoder fails (each one a keyframe, fixed window). */
+    run(ms: number, rttMs: number, fps = 60, fallback = false): { peakInFlight: number; peakWindow: number } {
       rtt = rttMs;
       let peakInFlight = 0;
       let peakWindow = 0;
@@ -251,7 +252,8 @@ function h264Link(t: TestContext, opts: { targetFps?: number } = {}) {
           nextFrame += 1000 / fps;
           const b = new Uint8Array(4);
           new DataView(b.buffer).setUint32(0, ++seq);
-          p.offer(1, seq, b, p.needKey);
+          if (fallback) p.offer(1, seq, b, true, true);
+          else p.offer(1, seq, b, p.needKey);
         }
         peakInFlight = Math.max(peakInFlight, p.state.inFlight);
         peakWindow = Math.max(peakWindow, p.maxInFlight);
@@ -320,4 +322,27 @@ test('P-fps a grown window still sends nothing while the socket buffer is full',
   link.setBuffered(0);
   link.run(200, 100);
   assert.ok(link.sends() > before, 'drained: frames flow again');
+});
+
+test('P-fps JPEG fallback in keyed mode keeps the fixed window of 3 and its acks never train the H.264 window', (t) => {
+  const link = h264Link(t);
+  link.run(2000, 100);
+  assert.equal(link.p.maxInFlight, 7, 'grown H.264 window');
+  link.run(200, 20, 60, true); // the H.264 frames still in flight are acked
+  const jpeg = link.run(2000, 20, 60, true);
+  assert.equal(jpeg.peakWindow, 3, 'fallback JPEG frames get the old fixed window');
+  assert.ok(jpeg.peakInFlight <= 3);
+  const back = link.run(1000, 100);
+  assert.equal(link.p.maxInFlight, 7, 'back on H.264: the 20 ms JPEG acks did not lower the base round trip');
+  assert.equal(back.peakWindow, 7);
+});
+
+test('P-fps setTargetFps resizes the keyed window for the stream fps', (t) => {
+  const link = h264Link(t);
+  link.run(2000, 100);
+  assert.equal(link.p.maxInFlight, 7);
+  link.p.setTargetFps(15);
+  assert.equal(link.p.maxInFlight, 3, 'ceil(15 x 0.1) + 1 = 3');
+  link.p.setTargetFps(24);
+  assert.equal(link.p.maxInFlight, 4);
 });

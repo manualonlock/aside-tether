@@ -66,7 +66,7 @@ class FakeEncoder implements FrameEncoder<Meta> {
 
 type Phone = ClientSession & { sent: ServerMessage[]; frames: Uint8Array[] };
 
-function testHub(t: TestContext, opts: { h264?: 'fake' | 'ffmpeg' | 'none'; window?: number; ackTimeoutMs?: number } = {}) {
+function testHub(t: TestContext, opts: { h264?: 'fake' | 'ffmpeg' | 'none'; window?: number; ackTimeoutMs?: number; adaptive?: boolean } = {}) {
   const asideHome = mkdtempSync(join(tmpdir(), 'tether-test-hub-h264-'));
   let fake: FakeEncoder | null = null;
   const deps: HubDeps = {};
@@ -85,7 +85,10 @@ function testHub(t: TestContext, opts: { h264?: 'fake' | 'ffmpeg' | 'none'; wind
   const phone = (buffered: () => number = () => 0): Phone => {
     const sent: ServerMessage[] = [];
     const frames: Uint8Array[] = [];
-    const pump = new FramePump({ send: (bytes) => frames.push(bytes), bufferedAmount: buffered }, { maxInFlight: opts.window ?? 2, ackTimeoutMs: opts.ackTimeoutMs });
+    const pump = new FramePump({ send: (bytes) => frames.push(bytes), bufferedAmount: buffered }, opts.adaptive
+        ? // Like ClientSession: H.264 window 3..12 sized for the bridge cap of 60 fps until the hub says otherwise.
+          { maxInFlight: 2, keyedMaxInFlight: 3, keyedMaxInFlightCap: 12, keyedTargetFps: 60 }
+        : { maxInFlight: opts.window ?? 2, ackTimeoutMs: opts.ackTimeoutMs });
     const s = { authed: true, viewing: false, viewport: null, codec: 'jpeg', sent, frames, pump, send: (m: ServerMessage) => sent.push(m), close: () => {} };
     hub.add(s as unknown as ClientSession);
     return s as unknown as Phone;
@@ -702,4 +705,61 @@ test('while the encoder keeps failing to start, H.264 viewers get the JPEG frame
   enc.unit(last, true);
   const after = decoded(p).slice(1);
   assert.deepEqual(after.map((f) => f.header.codec), [Codec.H264], 'back on H.264, no JPEG once it works');
+});
+
+/** One H.264 frame sent straight through the phone's pump and acked `ms` later (Date is mocked). */
+function rttSample(t: TestContext, p: Phone, streamId: number, seq: number, ms: number): void {
+  p.pump.offer(streamId, seq, new Uint8Array([seq & 0xff]), true);
+  t.mock.timers.tick(ms);
+  p.pump.ack(streamId, seq);
+}
+
+test('P-fps the H.264 window targets the stream effective fps (asked fps, lowered by the driver cap), also for a phone that joins', async (t) => {
+  t.mock.timers.enable({ apis: ['Date'], now: 1_000_000 });
+  const { hub, driver, phone } = testHub(t, { adaptive: true });
+  // Bridge cap 24 (cfg), REPL screenshot capture cap 15 (driver), the phone's pump starts at 60.
+  const a = phone();
+  const r = await hub.handlers['view.start'](a, { tabId: '1', viewport: vpA, codec: 'h264' });
+  rttSample(t, a, r.streamId, 100, 300);
+  assert.equal(a.pump.maxInFlight, 6, 'ceil(15 fps x 0.3 s) + 1, not the 12 of 60 fps');
+  const b = phone();
+  const rb = await hub.handlers['view.start'](b, { tabId: '1', viewport: vpA, codec: 'h264', join: true });
+  assert.equal(rb.joined, true, 'joined the running stream');
+  rttSample(t, b, rb.streamId, 200, 300);
+  assert.equal(b.pump.maxInFlight, 6, 'a joining phone gets the same stream fps');
+  // A faster capture path (60 fps) and a phone that asks for 10 fps: 10 wins.
+  driver.capabilities.maxFps = 60;
+  const c = phone();
+  await hub.handlers['view.start'](a, { tabId: '2', viewport: vpA, codec: 'h264', maxFps: 10 });
+  const rc = await hub.handlers['view.start'](c, { tabId: '2', viewport: vpA, codec: 'h264', join: true });
+  rttSample(t, c, rc.streamId, 300, 300);
+  assert.equal(c.pump.maxInFlight, 4, 'ceil(10 fps x 0.3 s) + 1');
+});
+
+test('P-fps a grown H.264 window goes back to 3 for JPEG fallback frames, and their acks do not change it once H.264 is back', async (t) => {
+  t.mock.timers.enable({ apis: ['Date'], now: 1_000_000 });
+  const { hub, driver, phone, frame, encoder } = testHub(t, { adaptive: true });
+  driver.capabilities.maxFps = 60; // stream fps = cfg cap 24
+  const p = phone();
+  const r = await hub.handlers['view.start'](p, { tabId: '1', viewport: vpA, codec: 'h264' });
+  frame(Buffer.from([0xff, 0xd8, 1, 1]));
+  const enc = encoder()!;
+  enc.unit(enc.pushes.at(-1)!, true);
+  t.mock.timers.tick(300);
+  ack(hub, p, r.streamId, decoded(p).at(-1)!.header.seq);
+  assert.equal(p.pump.maxInFlight, 9, 'ceil(24 x 0.3) + 1');
+  enc.failing = true;
+  enc.stop();
+  const before = decoded(p).length;
+  for (let i = 0; i < 6; i++) frame(Buffer.from([0xff, 0xd8, 2, i]));
+  const jpegs = decoded(p).slice(before);
+  assert.ok(jpegs.every((f) => f.header.codec === Codec.Jpeg));
+  assert.equal(jpegs.length, 3, 'fallback JPEG frames keep the old window of 3');
+  t.mock.timers.tick(20);
+  for (const f of jpegs) ack(hub, p, r.streamId, f.header.seq);
+  enc.failing = false;
+  frame(Buffer.from([0xff, 0xd8, 3, 3]));
+  enc.unit(enc.pushes.at(-1)!, true);
+  assert.equal(decoded(p).at(-1)!.header.codec, Codec.H264);
+  assert.equal(p.pump.maxInFlight, 9, 'the 20 ms JPEG acks were not taken as H.264 round trips');
 });

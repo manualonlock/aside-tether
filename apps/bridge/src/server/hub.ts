@@ -167,6 +167,8 @@ export class Hub {
   private streamId = 0;
   private seq = 0;
   private streamTabId: string | null = null;
+  /** The running stream's effective fps cap (asked maxFps, lowered by the driver's): the H.264 window's target. 0 = none yet. */
+  private streamFps = 0;
   /** Latest encoded frame of this stream, for a join that may not trigger a repaint. */
   private lastFrame: Uint8Array | null = null;
   private viewport: Viewport | null = null;
@@ -487,6 +489,7 @@ export class Hub {
       this.starting.add(gate);
       try {
         let tabId: string;
+        let maxFps = this.cfg.maxFps;
         try {
           // Exactly the tab that was asked for. Only a start without tabId means "the active tab";
           // a tab that is gone (closed, other profile, bridge restarted) is never replaced by another.
@@ -494,11 +497,12 @@ export class Hub {
             tabId: p.tabId,
             viewport,
             quality: clampInt(p.quality ?? this.cfg.jpegQuality, 30, 90),
-            maxFps: clampInt(p.maxFps ?? this.cfg.maxFps, 1, this.cfg.maxFps),
+            maxFps: (maxFps = clampInt(p.maxFps ?? this.cfg.maxFps, 1, this.cfg.maxFps)),
           }));
         } catch (e) {
           throw p.tabId ? tabGone(e) : e;
         }
+        this.noteStreamFps(maxFps);
         // Only a start that succeeded decides the viewport and who is watching: starts can overlap,
         // and one that fails must leave what another one set (or is about to set) alone.
         this.viewport = viewport;
@@ -634,6 +638,7 @@ export class Hub {
       const { tabId } = await d
         .startStream({ tabId: p.tabId, viewport: resumeViewport ?? this.viewport, quality: this.cfg.jpegQuality, maxFps: this.cfg.maxFps })
         .catch((e) => Promise.reject(tabGone(e)));
+      this.noteStreamFps(this.cfg.maxFps);
       if (resumeViewport) this.viewport = resumeViewport;
       if (this.lostView.delete(s)) {
         s.viewing = true;
@@ -1383,6 +1388,12 @@ export class Hub {
   }
 
   /** `by`: the phone that moved the stream; the others are told when it is now another tab. */
+  /** A stream started at `asked` fps: the driver caps it further (REPL screenshots ~15 fps). */
+  private noteStreamFps(asked: number): void {
+    const cap = this.capabilities.maxFps;
+    this.streamFps = cap > 0 ? Math.min(asked, cap) : asked;
+  }
+
   private beginStream(tabId: string, by?: ClientSession): void {
     const byOther = by !== undefined && this.streamTabId !== null && tabId !== this.streamTabId;
     this.streamId = (this.streamId + 1) & 0xffff;
@@ -1406,6 +1417,7 @@ export class Hub {
     let domViewer = false;
     for (const s of this.sessions) {
       if (!s.viewing) continue;
+      if (this.streamFps) s.pump.setTargetFps(this.streamFps);
       s.pump.reset(this.streamId);
       if (s.mode === 'dom') {
         s.domPump.reset(this.streamId);
@@ -1495,7 +1507,8 @@ export class Hub {
       if (!frameViewer(s)) continue;
       if (s.codec === 'h264') {
         h264 = true;
-        if (jpegFallback && !s.rtc?.live) s.pump.offer(this.streamId, this.seq, bytes, true);
+        // Fixed window of 3 for these JPEG frames; their acks are not H.264 round trips.
+        if (jpegFallback && !s.rtc?.live) s.pump.offer(this.streamId, this.seq, bytes, true, true);
       } else s.pump.offer(this.streamId, this.seq, bytes);
     }
     if (h264 && f.codec === Codec.Jpeg && this.makeEncoder) {
@@ -1708,6 +1721,8 @@ export class Hub {
     if (codec !== 'h264') this.closeRtc(s, 'codec changed');
     s.codec = codec;
     s.pump.setKeyed(codec === 'h264');
+    // A phone joining a running stream sizes its H.264 window for that stream's fps.
+    if (this.streamFps) s.pump.setTargetFps(this.streamFps);
   }
 
   /** For view.start (`strict` false: `dom` without the capability falls back) and view.mode (`strict`: it fails). */
