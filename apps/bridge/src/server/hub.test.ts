@@ -1,7 +1,8 @@
 import assert from 'node:assert/strict';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { Readable } from 'node:stream';
 import { test, type TestContext } from 'node:test';
 import { inspect } from 'node:util';
 import type { Config } from '../config.ts';
@@ -107,4 +108,47 @@ test('bookmarks.list reads the streamed profile by default and any profile asked
   assert.deepEqual(await hub.handlers['bookmarks.list'](client, { profileId: 'home-id' }), { profileId: 'home-id', roots: [] });
   assert.deepEqual(asked, ['work-id', 'home-id']);
   assert.equal(switchProfile.mock.callCount(), 0);
+});
+
+test('a follow-up with uploads copies them into the session attachments folder and names them in the prompt', async (t) => {
+  const hub = testHub(t);
+  const asideHome = hub.cfg.asideHome;
+  const dir = join(asideHome, 'sessions', `2026-12-06_${sessionId}`);
+  mkdirSync(dir, { recursive: true });
+  const info = await hub.uploads.put('report.pdf', 'application/pdf', Readable.from([Buffer.from('%PDF-1.7')]));
+  t.mock.method(hub.agent, 'isSessionRunning', async () => true);
+  const steer = t.mock.method(hub.agent, 'steer', async () => '');
+  await hub.handlers['agent.steer'](client, { sessionId, prompt: 'Summarize this', uploads: [info.id] });
+  const abs = join(dir, 'attachments', 'report.pdf');
+  assert.equal(readFileSync(abs, 'utf8'), '%PDF-1.7');
+  const prompt = steer.mock.calls[0]!.arguments[1] as string;
+  assert.match(prompt, /attached these files/);
+  assert.ok(prompt.includes(`[1] ${abs} | application/pdf | 8 B`), prompt);
+  assert.ok(prompt.endsWith('Summarize this'));
+});
+
+test('a new session gets its uploads once Aside has named it and created its folder', async (t) => {
+  const hub = testHub(t);
+  const info = await hub.uploads.put('photo.jpg', 'image/jpeg', Readable.from([Buffer.from('jpeg')]));
+  const run = t.mock.method(hub.agent, 'run', () => 'run-1');
+  const res = await hub.handlers['agent.run'](client, { prompt: 'Upload this to the form', uploads: [info.id] });
+  assert.deepEqual(res, { runId: 'run-1' });
+  const opts = run.mock.calls[0]!.arguments[0] as { prompt: string; meta: { files?: unknown } };
+  assert.ok(opts.prompt.includes('[1] ./attachments/photo.jpg | image/jpeg | 4 B'), opts.prompt);
+  assert.deepEqual(opts.meta.files, [{ name: 'photo.jpg', size: 4, mime: 'image/jpeg' }]);
+  hub.agent.emit('event', { runId: 'run-1', sessionId: 'newSession001', seq: 2, ts: Date.now(), kind: 'session' });
+  // The folder appears a moment after the id.
+  const dir = join(hub.cfg.asideHome, 'sessions', '2026-12-06_newSession001');
+  await new Promise((r) => setTimeout(r, 120));
+  mkdirSync(dir, { recursive: true });
+  await new Promise((r) => setTimeout(r, 200));
+  assert.equal(readFileSync(join(dir, 'attachments', 'photo.jpg'), 'utf8'), 'jpeg');
+});
+
+test('agent.run refuses an upload id the bridge does not have', async (t) => {
+  const hub = testHub(t);
+  const run = t.mock.method(hub.agent, 'run', () => 'run-1');
+  await assert.rejects(hub.handlers['agent.run'](client, { prompt: 'x', uploads: ['00000000-0000-0000-0000-000000000000'] }), { code: 'not_found' });
+  await assert.rejects(hub.handlers['agent.run'](client, { prompt: 'x', uploads: 'nope' as never }), { code: 'bad_request' });
+  assert.equal(run.mock.callCount(), 0);
 });

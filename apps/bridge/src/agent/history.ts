@@ -106,7 +106,8 @@ export class SessionHistory {
     return parts.join(':');
   }
 
-  private sessionDir(sessionId: string): string | null {
+  /** The session's folder (Aside's working folder for it), or null when it does not exist (yet). */
+  sessionDir(sessionId: string): string | null {
     if (!SESSION_ID.test(sessionId) || !existsSync(this.root)) return null;
     const name = readdirSync(this.root).find((d) => d.endsWith(`_${sessionId}`));
     return name ? join(this.root, name) : null;
