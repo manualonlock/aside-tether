@@ -2,7 +2,7 @@ import { EventEmitter } from 'node:events';
 import { Codec, type Capabilities, type DialogInfo, type DomNode, type DomOp, type NavAction, type PageState, type TabInfo, type Viewport } from '@aside-tether/protocol';
 import type { CastFrame, CdpFrames } from './cdp-frames.ts';
 import { ChurnGuard } from './dom-churn.ts';
-import { tetherDomRelease, tetherDomScroll, tetherDomTake, tetherDomTap, tetherPageFetch, type DomTapPlace, type PageFetched } from './dom-helper.ts';
+import { tetherDomRelease, tetherDomScroll, tetherDomTake, tetherDomTap, tetherPageFetchJob, type DomTapPlace, type PageFetched } from './dom-helper.ts';
 import { FrameMerger, type FrameNode, type HelperTake } from './dom-frames.ts';
 import { MAX_SHOT_BYTES, PIC_TAKE_MS, ShotPacer, rawPics } from './dom-pics.ts';
 import { KEY_CODES, clipToCssRect, navFailure, normalizeUrl, pngDimensions, shotTruncation, type BrowserDriver, type BrowserResource, type CapturedScreenshot, type DomScroll, type DomTap, type DomTapResult, type DriverEvents, type DriverInput, type RawDom, type RawPic, type ScreenshotOptions, type StreamOptions } from './driver.ts';
@@ -124,11 +124,25 @@ const NAV_ACT_MS = 1000;
 const MAX_RESOURCE_BYTES = 8 * 1024 * 1024;
 /**
  * The browser's fetch for /res, headers and body together. The REPL runs one call at a time and
- * drops a fetch when the call that started it returns (checked live), so the fetch cannot run beside
- * taps and frames: it gets this long, and a URL that did not answer is not asked again for a while.
+ * drops a fetch when the call that started it returns (checked live again for P-html-repl: AbortError
+ * ~200 ms after the call ended), so the fetch cannot run beside taps and frames: the URLs waiting are
+ * asked together in one call (runResourceBatch), which gets this long, and a URL that did not answer
+ * is not asked again for a while. The page's own fetch (fetchInPage) has no such limit: see PAGE_FETCH_MS.
  */
 const RESOURCE_FETCH_MS = 3000;
+/**
+ * The page's own fetch for /res (fetchInPage) runs in the page, which keeps going after the REPL call
+ * that started it: it gets this long (headers and body, AbortController in the page) and holds no lane.
+ * Short REPL calls start it and collect what finished, every PAGE_JOB_POLL_MS while any is pending.
+ */
+const PAGE_FETCH_MS = 8000;
+const PAGE_JOB_CALL_MS = 1500;
+const PAGE_JOB_POLL_MS = 80;
+/** The bridge stops waiting this long after the page's own deadline (a page that went away, a lost REPL). */
+const PAGE_JOB_GRACE_MS = 2000;
 const RESOURCE_RETRY_MS = 60_000;
+/** Browser fetches asked together in one REPL call (resources.ts sends at most its own limit at once). */
+const RESOURCE_BATCH_MAX = 8;
 const RESOURCE_FAILS_MAX = 256;
 
 /** What `__tether.pageState()` reports; history flags are missing when unknown (Back/Forward stay enabled). */
@@ -657,10 +671,40 @@ __tether.domTakeFrames = async (pg, acks, snap, ms, pics, skip, refused, rest) =
   }));
 };
 // /res fallback (resources.ts): read a URL with the page's own fetch (service worker, tokens, blob: URLs).
-__tether.pageFetchFn = ${tetherPageFetch.toString()};
-__tether.pageFetch = async (pg, arg, ms) => {
+// Started in the page and collected later (tetherPageFetchJob), so a slow resource never holds the REPL.
+// pageJobs: job id -> the page it runs in (the stream may move to another tab meanwhile).
+__tether.pageJobFn = ${tetherPageFetchJob.toString()};
+__tether.pageJobs = new Map();
+__tether.pageFetchStart = async (pg, arg, ms) => {
   if (__tether.hasDialog(pg) || __tether.navBusy(pg, ${NAV_PENDING_MS})) return { err: 'page busy' };
-  return __tether.domBounded(pg, __tether.pageFetchFn, arg, ms, { err: 'timed out' });
+  const r = await __tether.domBounded(pg, __tether.pageJobFn, { op: 'start', ...arg }, ms, { err: 'timed out' });
+  if (r !== 'ok') return r && typeof r === 'object' && 'err' in r ? r : { err: 'page fetch not started' };
+  __tether.pageJobs.set(arg.id, pg);
+  return 'ok';
+};
+__tether.pageFetchCollect = async (ids, drop, ms) => {
+  const out = [];
+  const byPg = new Map();
+  const group = (id, key) => {
+    const pg = __tether.pageJobs.get(id);
+    if (!pg) { if (key === 'ids') out.push({ id, res: { err: 'page fetch lost' } }); return; }
+    let g = byPg.get(pg);
+    if (!g) byPg.set(pg, g = { ids: [], drop: [] });
+    g[key].push(id);
+  };
+  for (const id of ids) group(id, 'ids');
+  for (const id of drop) { group(id, 'drop'); __tether.pageJobs.delete(id); }
+  await Promise.all([...byPg].map(async ([pg, g]) => {
+    if (pg.isClosed?.()) {
+      for (const id of g.ids) { __tether.pageJobs.delete(id); out.push({ id, res: { err: 'page closed' } }); }
+      return;
+    }
+    // A dialog blocks evaluate: asked again next round (the bridge's deadline ends a job that never comes).
+    if (__tether.hasDialog(pg)) return;
+    const r = await __tether.domBounded(pg, __tether.pageJobFn, { op: 'collect', ...g }, ms, null);
+    if (Array.isArray(r)) for (const it of r) { __tether.pageJobs.delete(it.id); out.push(it); }
+  }));
+  return out;
 };
 __tether.domTap = async (pg, arg, ms, steps) => {
   if (__tether.hasDialog(pg) || __tether.navBusy(pg, ${NAV_PENDING_MS})) return { ok: false, why: 'busy' };
@@ -793,6 +837,14 @@ export class ReplDriver extends EventEmitter<DriverEvents> implements BrowserDri
 
   /** /res: URLs the browser's fetch got no answer from, and until when they are not asked again. */
   private resourceFails = new Map<string, number>();
+  /** /res through the page: fetches running in the page, by job id, and ids to forget at the next collect. */
+  private pageJobs = new Map<number, { resolve: (r: PageFetched) => void; reject: (e: Error) => void; deadline: number }>();
+  private pageJobSeq = 0;
+  private pageJobDrop: number[] = [];
+  private pageJobTimer: NodeJS.Timeout | null = null;
+  private pageJobCollecting = false;
+  /** /res through the browser's fetch: URLs waiting for the next batch call. */
+  private resBatch: { url: string; resolve: (r: BrowserResource | null) => void; reject: (e: unknown) => void }[] = [];
 
   /** Bridge log, for REPL calls slow enough to hold up input. */
   private log: ((m: string) => void) | null;
@@ -863,6 +915,7 @@ export class ReplDriver extends EventEmitter<DriverEvents> implements BrowserDri
     this.offFrames = null;
     void this.frames?.stop();
     this.stopTabPolling();
+    this.endPageJobs(err);
     mcp.close();
     this.clearAnnouncedDialogs();
     this.emit('down', err);
@@ -1237,11 +1290,26 @@ export class ReplDriver extends EventEmitter<DriverEvents> implements BrowserDri
       if (Date.now() < failedUntil) throw new Error('resource did not answer a moment ago');
       this.resourceFails.delete(url);
     }
-    // No AbortController in the REPL: a timer bounds the wait (headers and body) instead.
-    const code = `{
+    return new Promise<BrowserResource | null>((resolve, reject) => {
+      this.resBatch.push({ url, resolve, reject });
+      if (this.resBatch.length === 1) void this.queue.frame(() => this.runResourceBatch()).catch(() => {});
+    });
+  }
+
+  /**
+   * Every /res URL waiting for the browser's fetch, in one REPL call side by side: the REPL ends a fetch
+   * when the call that started it returns (checked live), so the call holds the lane, but for the
+   * slowest of them (RESOURCE_FETCH_MS at most) rather than for each one after another.
+   */
+  private async runResourceBatch(): Promise<void> {
+    const batch = this.resBatch.splice(0, RESOURCE_BATCH_MAX);
+    if (this.resBatch.length) void this.queue.frame(() => this.runResourceBatch()).catch(() => {});
+    if (!batch.length) return;
+    // No AbortController in the REPL: a timer bounds each wait (headers and body) instead.
+    const code = `await Promise.all(${JSON.stringify(batch.map((b) => b.url))}.map(async (url, i) => {
       let timer;
       try {
-        const got = (async () => { const r = await fetch(${JSON.stringify(url)}, { credentials: 'include' }); return { r, u8: new Uint8Array(await r.arrayBuffer()) }; })();
+        const got = (async () => { const r = await fetch(url, { credentials: 'include' }); return { r, u8: new Uint8Array(await r.arrayBuffer()) }; })();
         const { r, u8 } = await Promise.race([
           got,
           new Promise((_, reject) => { timer = setTimeout(() => reject(new Error('resource fetch timed out')), ${RESOURCE_FETCH_MS}); }),
@@ -1249,25 +1317,42 @@ export class ReplDriver extends EventEmitter<DriverEvents> implements BrowserDri
         if (u8.length > ${MAX_RESOURCE_BYTES}) throw new Error('resource too large');
         let b64;
         if (typeof Buffer !== 'undefined') b64 = Buffer.from(u8).toString('base64');
-        else { let s = ''; for (let i = 0; i < u8.length; i += 0x8000) s += String.fromCharCode.apply(null, u8.subarray(i, i + 0x8000)); b64 = btoa(s); }
-        console.log('${MARK}' + JSON.stringify({ status: r.status, type: r.headers.get('content-type') || '', url: r.url || ${JSON.stringify(url)} }));
-        console.log('${MARK}' + b64);
+        else { let s = ''; for (let j = 0; j < u8.length; j += 0x8000) s += String.fromCharCode.apply(null, u8.subarray(j, j + 0x8000)); b64 = btoa(s); }
+        console.log('${MARK}' + JSON.stringify({ i, status: r.status, type: r.headers.get('content-type') || '', url: r.url || url, b64 }));
+      } catch (e) {
+        console.log('${MARK}' + JSON.stringify({ i, err: String(e?.message ?? e).slice(0, 200) }));
       } finally { clearTimeout(timer); }
-    }`;
+    }))`;
+    const failed = (url: string) => {
+      if (this.resourceFails.size >= RESOURCE_FAILS_MAX) this.resourceFails.delete(this.resourceFails.keys().next().value!);
+      this.resourceFails.set(url, Date.now() + RESOURCE_RETRY_MS);
+    };
     let out: string;
     try {
-      out = await this.queue.frame(() => this.exec(code, 'Fetch page resource', RESOURCE_FETCH_MS + 7000));
+      out = await this.exec(code, 'Fetch page resource', RESOURCE_FETCH_MS + 7000);
     } catch (err) {
-      if (/timed out/i.test(String(err))) {
-        if (this.resourceFails.size >= RESOURCE_FAILS_MAX) this.resourceFails.delete(this.resourceFails.keys().next().value!);
-        this.resourceFails.set(url, Date.now() + RESOURCE_RETRY_MS);
+      for (const b of batch) {
+        if (/timed out/i.test(String(err))) failed(b.url);
+        b.reject(err);
       }
-      throw err;
+      return;
     }
-    const parts = marked(out);
-    const meta = JSON.parse(parts[0] ?? 'null') as { status: number; type: string; url: string } | null;
-    if (!meta) return null;
-    return { ...meta, body: Buffer.from(parts[1] ?? '', 'base64') };
+    const answers = new Map<number, { status: number; type: string; url: string; b64: string } | { err: string }>();
+    for (const line of marked(out)) {
+      try {
+        const a = JSON.parse(line) as { i: number } & ({ status: number; type: string; url: string; b64: string } | { err: string });
+        answers.set(a.i, a);
+      } catch { /* not ours */ }
+    }
+    batch.forEach((b, i) => {
+      const a = answers.get(i);
+      if (!a) return b.resolve(null);
+      if ('err' in a) {
+        if (/timed out/i.test(a.err)) failed(b.url);
+        return b.reject(new Error(a.err));
+      }
+      b.resolve({ status: a.status, type: a.type, url: a.url, body: Buffer.from(a.b64, 'base64') });
+    });
   }
 
   async fetchInPage(url: string): Promise<BrowserResource | null> {
@@ -1279,12 +1364,20 @@ export class ReplDriver extends EventEmitter<DriverEvents> implements BrowserDri
       if (Date.now() < failedUntil) throw new Error('the page did not answer a moment ago');
       this.resourceFails.delete(key);
     }
-    const arg = JSON.stringify({ url, max: MAX_RESOURCE_BYTES, ms: RESOURCE_FETCH_MS });
-    const got = await this.queue.frame(async () => {
+    const id = ++this.pageJobSeq;
+    const arg = JSON.stringify({ id, url, max: MAX_RESOURCE_BYTES, ms: PAGE_FETCH_MS });
+    // A short call starts it in the page; the lane is free again while the page downloads.
+    const started = await this.queue.frame(async () => {
       // Another tab since this was queued: its page cannot read this tab's blob: URLs or tokens.
       if (this.stream?.tabId !== tabId) return null;
-      return this.json<PageFetched>(`console.log('${MARK}' + JSON.stringify(await __tether.pageFetch(__tether.pg, ${arg}, ${RESOURCE_FETCH_MS + 1000})))`, 'Fetch in page', RESOURCE_FETCH_MS + 7000);
+      return this.json<'ok' | { err: string }>(`console.log('${MARK}' + JSON.stringify(await __tether.pageFetchStart(__tether.pg, ${arg}, ${PAGE_JOB_CALL_MS})))`, 'Start fetch in page', PAGE_JOB_CALL_MS + 5000);
     });
+    const got: PageFetched | null = started === 'ok'
+      ? await new Promise<PageFetched>((resolve, reject) => {
+        this.pageJobs.set(id, { resolve, reject, deadline: Date.now() + PAGE_FETCH_MS + PAGE_JOB_GRACE_MS });
+        this.schedulePageCollect();
+      })
+      : started;
     if (!got) return null;
     if ('err' in got) {
       if (/timed out/i.test(got.err)) {
@@ -1294,6 +1387,55 @@ export class ReplDriver extends EventEmitter<DriverEvents> implements BrowserDri
       throw new Error(got.err);
     }
     return { status: got.status, type: got.type, url: got.url, body: Buffer.from(got.b64, 'base64') };
+  }
+
+  /** Collect finished page fetches soon, if any is pending (one collect call at a time, low lane). */
+  private schedulePageCollect(): void {
+    if (this.pageJobTimer || this.pageJobCollecting || (!this.pageJobs.size && !this.pageJobDrop.length)) return;
+    this.pageJobTimer = setTimeout(() => {
+      this.pageJobTimer = null;
+      void this.collectPageJobs();
+    }, PAGE_JOB_POLL_MS);
+  }
+
+  private async collectPageJobs(): Promise<void> {
+    if (!this.mcp) return;
+    const now = Date.now();
+    // Past its deadline: given up here, and forgotten in the page at this collect.
+    for (const [id, job] of this.pageJobs) {
+      if (now <= job.deadline) continue;
+      this.pageJobs.delete(id);
+      this.pageJobDrop.push(id);
+      job.resolve({ err: 'timed out' });
+    }
+    if (!this.pageJobs.size && !this.pageJobDrop.length) return;
+    const ids = JSON.stringify([...this.pageJobs.keys()]);
+    const drop = JSON.stringify(this.pageJobDrop.splice(0));
+    this.pageJobCollecting = true;
+    try {
+      const done = await this.queue.frame(() => this.json<{ id: number; res: PageFetched }[]>(`console.log('${MARK}' + JSON.stringify(await __tether.pageFetchCollect(${ids}, ${drop}, ${PAGE_JOB_CALL_MS})))`, 'Collect fetches in page', PAGE_JOB_CALL_MS + 5000));
+      for (const { id, res } of done) {
+        const job = this.pageJobs.get(id);
+        if (!job) continue;
+        this.pageJobs.delete(id);
+        job.resolve(res);
+      }
+    } catch {
+      // Asked again next round; a job that never comes ends at its deadline (the page forgets it in a minute).
+    } finally {
+      this.pageJobCollecting = false;
+      this.schedulePageCollect();
+    }
+  }
+
+  /** The REPL is gone: every page fetch waiting on it fails now. */
+  private endPageJobs(err: Error): void {
+    if (this.pageJobTimer) clearTimeout(this.pageJobTimer);
+    this.pageJobTimer = null;
+    this.pageJobDrop = [];
+    const jobs = [...this.pageJobs.values()];
+    this.pageJobs.clear();
+    for (const job of jobs) job.reject(err);
   }
 
   async input(ev: DriverInput): Promise<void> {

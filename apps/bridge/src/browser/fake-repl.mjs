@@ -263,6 +263,40 @@ function newIsolate() {
       return { data: picture.toString('base64') };
     },
     async evaluate(fn, arg) {
+      // /res fallback, the page's own fetch: `?ms=N` answers after N ms, unless the deadline (arg.ms) comes first.
+      if (typeof fn === 'function' && fn.name === 'tetherPageFetch') {
+        if (tab.hang || tab.domHang) return new Promise(() => {});
+        trace('page fetch ' + arg.url);
+        const delay = Number(new URL(arg.url).searchParams.get('ms') ?? 0);
+        await new Promise((resolve) => setTimeout(resolve, Math.min(delay, arg.ms)));
+        return delay > arg.ms ? { err: 'timed out' } : { status: 200, type: 'image/png', url: arg.url, b64: Buffer.from('img').toString('base64') };
+      }
+      // The same in the background: `start` returns at once, `collect` hands over the finished ones.
+      if (typeof fn === 'function' && fn.name === 'tetherPageFetchJob') {
+        if (tab.hang || tab.domHang) return new Promise(() => {});
+        const jobs = (tab.fetchJobs ??= new Map());
+        if (arg.op === 'collect') {
+          for (const id of arg.drop) jobs.delete(id);
+          const out = [];
+          for (const id of arg.ids) {
+            const job = jobs.get(id);
+            if (job?.res) {
+              out.push({ id, res: job.res });
+              jobs.delete(id);
+            }
+          }
+          trace(`page jobs ${tab.targetId} ${jobs.size}`);
+          return out;
+        }
+        trace('page fetch ' + arg.url);
+        const delay = Number(new URL(arg.url).searchParams.get('ms') ?? 0);
+        const job = {};
+        jobs.set(arg.id, job);
+        const done = (res) => { if (jobs.get(arg.id) === job) job.res = res; };
+        if (delay > arg.ms) setTimeout(() => done({ err: 'timed out' }), arg.ms);
+        else setTimeout(() => done({ status: 200, type: 'image/png', url: arg.url, b64: Buffer.from('img').toString('base64') }), delay);
+        return 'ok';
+      }
       // Before a navigation commits, nothing that runs in the page answers (Stop included).
       if (tab.nav?.uncommitted) return new Promise(() => {});
       // Stop: a navigation still on its way ends with ERR_ABORTED.
@@ -426,6 +460,9 @@ function newIsolate() {
     fetch: (url) => {
       trace('fetch ' + url);
       if (String(url).includes('never')) return new Promise(() => {});
+      // `?ms=N`: answers after N ms.
+      const delay = Number(new URL(String(url)).searchParams.get('ms') ?? 0);
+      if (delay) return new Promise((resolve) => setTimeout(resolve, delay)).then(() => ({ status: 200, url, headers: { get: () => 'text/css' }, arrayBuffer: async () => new TextEncoder().encode('body{}').buffer }));
       return Promise.resolve({ status: 200, url, headers: { get: () => 'text/css' }, arrayBuffer: async () => new TextEncoder().encode('body{}').buffer });
     },
     listBrowserTabs: async () => tabs,

@@ -254,7 +254,7 @@ export class ResourceStore {
       timeoutMs: opts.timeoutMs ?? 15_000,
       allowAddress: opts.allowAddress ?? ((ip) => !isPrivateAddress(ip)),
       lookup: opts.lookup ?? dnsLookup,
-      browserConcurrency: opts.browserConcurrency ?? 2,
+      browserConcurrency: opts.browserConcurrency ?? 4,
       hostConcurrency: opts.hostConcurrency ?? 6,
       userAgent: opts.userAgent ?? DEFAULT_UA,
     };

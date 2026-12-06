@@ -1544,3 +1544,62 @@ export async function tetherPageFetch(arg: PageFetchArg): Promise<PageFetched> {
     clearTimeout(timer);
   }
 }
+
+export type PageFetchJobArg =
+  | { op: 'start'; id: number; url: string; max: number; ms: number }
+  | { op: 'collect'; ids: number[]; drop: number[] };
+/** `start` answers 'ok' at once; `collect` answers the finished jobs of `ids` (and forgets them). */
+export type PageFetchJobOut = 'ok' | { id: number; res: PageFetched }[];
+
+/**
+ * Runs in the page (injected with `toString()`), like `tetherPageFetch`, but without holding the REPL:
+ * `start` begins the page's own fetch and returns at once (page script keeps running after the REPL
+ * call ends, the REPL's own fetch does not), `collect` hands over the finished ones. Each job is
+ * aborted by its own deadline, and a job nobody collects is forgotten a minute later. Self-contained.
+ */
+export function tetherPageFetchJob(arg: PageFetchJobArg): PageFetchJobOut {
+  type Job = { at: number; res?: PageFetched };
+  const w = window as unknown as { __tetherFetchJobs?: Map<number, Job> };
+  const jobs = (w.__tetherFetchJobs ??= new Map<number, Job>());
+  const now = Date.now();
+  for (const [id, job] of jobs) if (now - job.at > 60_000) jobs.delete(id);
+  if (arg.op === 'collect') {
+    for (const id of arg.drop) jobs.delete(id);
+    const out: { id: number; res: PageFetched }[] = [];
+    for (const id of arg.ids) {
+      const job = jobs.get(id);
+      if (job?.res) {
+        out.push({ id, res: job.res });
+        jobs.delete(id);
+      }
+    }
+    return out;
+  }
+  const job: Job = { at: now };
+  jobs.set(arg.id, job);
+  const ctl = new AbortController();
+  const timer = setTimeout(() => ctl.abort(), arg.ms);
+  void (async (): Promise<PageFetched> => {
+    try {
+      const r = await fetch(arg.url, { signal: ctl.signal });
+      const b = await r.blob();
+      if (b.size > arg.max) return { err: 'resource too large' };
+      const b64 = await new Promise<string>((resolve, reject) => {
+        const fr = new FileReader();
+        fr.onload = () => resolve(String(fr.result).split(',')[1] ?? '');
+        fr.onerror = () => reject(fr.error);
+        fr.readAsDataURL(b);
+      });
+      return { status: r.status, type: r.headers.get('content-type') || b.type || '', url: r.url || arg.url, b64 };
+    } catch (e) {
+      if (ctl.signal.aborted) return { err: 'timed out' };
+      return { err: String((e as Error | undefined)?.message ?? e).slice(0, 120) };
+    } finally {
+      clearTimeout(timer);
+    }
+  })().then((res) => {
+    // Dropped (given up by the bridge) while it ran: nothing to keep.
+    if (jobs.get(arg.id) === job) job.res = res;
+  });
+  return 'ok';
+}
