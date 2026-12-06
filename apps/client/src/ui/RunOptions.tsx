@@ -91,7 +91,7 @@ function ModelSheet({ opts, prefs, onChange, onClose }: { opts: AgentOptions; pr
     <PickerSheet title="Model" onClose={onClose}>
       <ul class="pick-list">
         {def.name && (
-          <PickRow on={usesDefault} icon={<ProviderLogo provider={opts.defaultModel?.provider} model={opts.defaultModel?.modelId} size={18} />} label="Aside default" hint={def.name} onPick={() => pick(null)} />
+          <PickRow on={usesDefault} icon={<IconSparkle size={18} />} label="Aside default" hint={def.name} onPick={() => pick(null)} />
         )}
       </ul>
       {modelsByProvider(opts.models).map(([provider, list]) => (

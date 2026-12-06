@@ -53,8 +53,10 @@ interface CatalogModel {
 
 /**
  * Builds the model picker from `<asideHome>/models.json` (which providers are connected, and for
- * some the account's allowed model ids) and `<asideHome>/cache/models.json` (per-provider
- * catalogs + `aside-catalog v2` with display names and thinking levels). Re-read on mtime change.
+ * some the account's allowed model ids), the provider keys of `<asideHome>/credentials.json`
+ * (providers signed in without a models.json entry, e.g. openai-codex) and
+ * `<asideHome>/cache/models.json` (per-provider catalogs + `aside-catalog v2` with display names
+ * and thinking levels). Re-read on mtime change of any of the three.
  */
 export class ModelCatalog {
   private home: string;
@@ -67,11 +69,17 @@ export class ModelCatalog {
   list(): ModelInfo[] {
     const connectedPath = join(this.home, 'models.json');
     const catalogPath = join(this.home, 'cache', 'models.json');
-    if (!existsSync(connectedPath) || !existsSync(catalogPath)) return [];
-    const key = `${statSync(connectedPath).mtimeMs}:${statSync(catalogPath).mtimeMs}`;
+    const credentialsPath = join(this.home, 'credentials.json');
+    const hasConnected = existsSync(connectedPath);
+    const hasCredentials = existsSync(credentialsPath);
+    if ((!hasConnected && !hasCredentials) || !existsSync(catalogPath)) return [];
+    const mtime = (path: string, present: boolean) => (present ? statSync(path).mtimeMs : 'none');
+    const key = `${mtime(connectedPath, hasConnected)}:${statSync(catalogPath).mtimeMs}:${mtime(credentialsPath, hasCredentials)}`;
     if (this.cache?.key === key) return this.cache.models;
     try {
-      const models = buildModelList(JSON.parse(readFileSync(connectedPath, 'utf8')), JSON.parse(readFileSync(catalogPath, 'utf8')));
+      const connected = hasConnected ? JSON.parse(readFileSync(connectedPath, 'utf8')) : {};
+      const signedIn = hasCredentials ? readCredentialProviders(credentialsPath) : [];
+      const models = buildModelList(connected, JSON.parse(readFileSync(catalogPath, 'utf8')), signedIn);
       this.cache = { key, models };
       return models;
     } catch {
@@ -80,13 +88,33 @@ export class ModelCatalog {
   }
 }
 
-/** Pure, exported for tests. */
-export function buildModelList(connected: any, cache: any): ModelInfo[] {
+/** Credential states that clearly mean a provider is no longer signed in. */
+const SIGNED_OUT_STATES = new Set(['revoked', 'disconnected', 'logged_out', 'logged-out', 'signed_out', 'signed-out']);
+
+/**
+ * Provider ids signed in through `credentials.json`. Only the keys and each entry's `state` are
+ * read; token values never leave this function (not returned, logged or cached).
+ */
+function readCredentialProviders(path: string): string[] {
+  const raw = JSON.parse(readFileSync(path, 'utf8')) as unknown;
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return [];
+  return Object.entries(raw as Record<string, unknown>)
+    .filter(([, v]) => v && typeof v === 'object' && !SIGNED_OUT_STATES.has(String((v as { state?: unknown }).state ?? '').toLowerCase()))
+    .map(([k]) => k);
+}
+
+/**
+ * Pure, exported for tests. `signedIn` are providers connected via credentials.json; those missing
+ * from models.json have no account allowlist and list their catalog's visible models.
+ */
+export function buildModelList(connected: any, cache: any, signedIn: string[] = []): ModelInfo[] {
   const v2: { id: string; name?: string; availableThinkingLevels?: string[]; supportsFastMode?: boolean }[] =
     cache?.['["models","aside-catalog","v2"]']?.value?.models ?? [];
   const v2ById = new Map(v2.map((m) => [m.id, m]));
   const out: ModelInfo[] = [];
-  for (const [provider, info] of Object.entries<any>(connected?.providers ?? {})) {
+  const providers: [string, any][] = Object.entries<any>(connected?.providers ?? {});
+  for (const p of signedIn) if (!providers.some(([name]) => name === p)) providers.push([p, {}]);
+  for (const [provider, info] of providers) {
     const catalogKey = CATALOG_FOR_PROVIDER[provider] ?? provider;
     const catalog = cache?.[`["models","provider-catalog","${catalogKey}"]`]?.value;
     if (!catalog) continue;

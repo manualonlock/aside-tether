@@ -1,12 +1,12 @@
 import { ChildProcess } from 'node:child_process';
 import { on } from 'node:events';
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test, type TestContext } from 'node:test';
 import assert from 'node:assert/strict';
 import { AsideAgent, extractSessionId } from './aside-agent.ts';
-import { buildModelList, parseFrontMatter } from './catalog.ts';
+import { ModelCatalog, buildModelList, parseFrontMatter } from './catalog.ts';
 import { OptionError, buildPrompt, validateRunOptions } from './prompt.ts';
 import { toSummary } from './session-store.ts';
 
@@ -51,6 +51,45 @@ test('model list: connected providers only, account allowlist, v2 names and leve
 test('model list: missing catalogs degrade to empty', () => {
   assert.deepEqual(buildModelList({}, {}), []);
   assert.deepEqual(buildModelList({ providers: { unknown: {} } }, cache), []);
+});
+
+// B-045: Aside lists only some providers in models.json (claude-code with its account catalog);
+// a provider connected by sign-in (openai-codex) shows up only as a credentials.json key.
+test('model list: providers connected in credentials.json but absent from models.json are listed from their catalog', () => {
+  const claudeOnly = { providers: { 'claude-code': { accountModelCatalog: { credentialFingerprint: 'f', scopes: { s: { modelIds: ['claude-opus-5-5'] } } } } } };
+  const models = buildModelList(claudeOnly, cache, ['openai-codex', 'claude-code']);
+  assert.deepEqual(
+    models.map((m) => m.ref),
+    ['claude-code/claude-opus-5-5', 'openai-codex/gpt-6-sol', 'openai-codex/gpt-5.6-sol', 'openai-codex/hidden-for-account'],
+  );
+  assert.deepEqual(new Set(models.map((m) => m.provider)), new Set(['claude-code', 'openai-codex']));
+  assert.equal(models[1]!.name, 'GPT-6 Sol');
+  // Without credentials the old behaviour stands.
+  assert.deepEqual(buildModelList(claudeOnly, cache).map((m) => m.ref), ['claude-code/claude-opus-5-5']);
+});
+
+test('model catalog: reads credentials.json keys only, ignores signed-out ones, and re-reads when credentials change', (t: TestContext) => {
+  const home = mkdtempSync(join(tmpdir(), 'tether-models-'));
+  t.after(() => rmSync(home, { recursive: true, force: true }));
+  mkdirSync(join(home, 'cache'));
+  writeFileSync(join(home, 'models.json'), JSON.stringify({ providers: { 'claude-code': { accountModelCatalog: { credentialFingerprint: 'f', scopes: {} } } } }));
+  writeFileSync(join(home, 'cache', 'models.json'), JSON.stringify(cache));
+  const secret = 'SECRET-TOKEN-VALUE-1234';
+  const creds = (codexState: string) =>
+    JSON.stringify({
+      'openai-codex': { type: 'oauth', state: codexState, access: secret, refresh: `${secret}-r`, accountId: `${secret}-acct`, expires: 1 },
+      'claude-code': { type: 'oauth', state: 'active', access: secret, refresh: `${secret}-r`, expires: 1 },
+    });
+  const credPath = join(home, 'credentials.json');
+  writeFileSync(credPath, creds('revoked'));
+  const catalog = new ModelCatalog(home);
+  assert.deepEqual(catalog.list().map((m) => m.provider), ['claude-code']);
+
+  writeFileSync(credPath, creds('active'));
+  utimesSync(credPath, new Date(), new Date(Date.now() + 5_000));
+  const models = catalog.list();
+  assert.ok(models.some((m) => m.ref === 'openai-codex/gpt-6-sol'), JSON.stringify(models.map((m) => m.ref)));
+  assert.ok(!JSON.stringify(models).includes('SECRET'), 'no credential value in the model list');
 });
 
 test('front matter: quoted and bare values', () => {
