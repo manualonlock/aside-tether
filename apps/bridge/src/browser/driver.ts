@@ -293,6 +293,17 @@ const ONE_LABEL = /^(?=[0-9-]*[a-z])[a-z0-9][a-z0-9-]*\.?$/i;
 /** URL schemes that can be followed by digits only (`tel:12345`, `javascript:1`): not a host with a port. */
 const DIGIT_SCHEMES = /^(about|blob|callto|data|facetime|fax|file|ftp|geo|https?|javascript|mailto|sips?|sms|smsto|tel|urn|view-source|wss?)$/i;
 
+/**
+ * `user:pass@host` in the authority (the text before the first `/`, `?` or `#`), whatever the path and
+ * even with spaces: a colon, later an @ with no space on either side. A real scheme's `mailto:a@b` is not.
+ */
+function credentialShaped(s: string): boolean {
+  const authority = /^[^/?#]*/.exec(s)![0];
+  const prefix = /^([a-z][a-z0-9+.-]*):/i.exec(authority);
+  if (prefix && (DIGIT_SCHEMES.test(prefix[1]!) || /^chrome$/i.test(prefix[1]!))) return false;
+  return /:.*\S@\S/.test(authority);
+}
+
 /** Turn what the user typed in the URL bar into a navigable URL. */
 export function normalizeUrl(input: string): string {
   const s = input.trim();
@@ -321,6 +332,10 @@ export function normalizeUrl(input: string): string {
       }
     }
   }
+  // A space in the user name, the password or a pasted path is no address above, but the text may still
+  // hold a password: the authority (up to the first `/`, `?` or `#`) is checked on its own, and a colon
+  // before an @ that has text on both sides is left as typed, never searched (B-064).
+  if (credentialShaped(s)) return s;
   // `host:port` is an address, not a URL scheme: a dotted host name, an IPv6 literal, or a
   // single label (`macbook:8787`, a LAN or MagicDNS short name) that is not a scheme's name.
   const hostPort = HOST_PORT.exec(s);

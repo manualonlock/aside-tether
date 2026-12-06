@@ -323,6 +323,21 @@ test('normalizeUrl: a user name (and password) before a host is an address, neve
   // Real schemes with an @ stay as they are; a user name before a one-label host without a port is a search.
   for (const url of ['mailto:a@b.c', 'mailto:a@b', 'http://user:pass@host.com/', 'sms:+1@x']) assert.equal(normalizeUrl(url), url, url);
   for (const typed of ['user@host', 'meet me @ noon', 'hi @bob']) assert.equal(normalizeUrl(typed), search(typed), typed);
+  // A space in the user name, the password or a pasted path does not let a password through to a
+  // search either: it opens as an address or is left as typed (classification only, no navigation).
+  for (const typed of [
+    'my user:pass@host.com',
+    'user:my pass@host.com',
+    'user:pass@host.com/my file.html',
+    'user:pass@host.com/a b?q=c d',
+    'admin:s3cret@192.168.1.1/setup page',
+    'user:pass@host.com and more words',
+    'user:pa ss@host',
+    'user:pass@host.com:99999/a b',
+  ]) {
+    const url = normalizeUrl(typed);
+    assert.ok(!url.includes('google.com') && !url.includes('search?'), `${typed} -> ${url}`);
+  }
 });
 
 test('normalizeUrl: any bracketed IPv6 literal is an address, with a port or a zone id (B-068)', () => {

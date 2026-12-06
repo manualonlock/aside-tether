@@ -453,10 +453,48 @@ test('B-067 continueSession: a failed turn keeps the session; only a session tha
     end();
     assert.equal(s.get(r.id)!.lastSessionId, 'sess-A', 'kept after a failure that is not about the session');
   }
+  // Only the CLI's own failure headline for the resume (`Error: Session not found…`, its last stderr
+  // line) says the session is gone. An answer that mentions it, a tool call's error, an unrelated
+  // "not found" and a headline followed by more output all keep the session.
+  for (const end of [
+    () => {
+      s.onAgentEvent(ev(runId, 'answer', { text: 'The page said: Session not found. I could not finish.' }));
+      s.onAgentEvent(ev(runId, 'done', { exitCode: 1 }));
+    },
+    () => {
+      s.onAgentEvent(ev(runId, 'error', { text: 'session not found' }));
+      s.onAgentEvent(ev(runId, 'done', { exitCode: 1 }));
+    },
+    () => {
+      s.onAgentEvent(ev(runId, 'log', { text: '• Error Session not found: tab-7' }));
+      s.onAgentEvent(ev(runId, 'done', { exitCode: 1 }));
+    },
+    () => {
+      s.onAgentEvent(ev(runId, 'log', { text: 'Error: Session sess-A: file report.pdf not found' }));
+      s.onAgentEvent(ev(runId, 'done', { exitCode: 1 }));
+    },
+    () => {
+      s.onAgentEvent(ev(runId, 'log', { text: 'Error: REPL session not found' }));
+      s.onAgentEvent(ev(runId, 'done', { exitCode: 1 }));
+    },
+    () => {
+      s.onAgentEvent(ev(runId, 'log', { text: 'Error: Session not found' }));
+      s.onAgentEvent(ev(runId, 'log', { text: '• Tool call: browser.open' }));
+      s.onAgentEvent(ev(runId, 'done', { exitCode: 1 }));
+    },
+  ]) {
+    c.advance(5 * 60_000);
+    runId = s.summary(s.get(r.id)!).runningRunId!;
+    end();
+    assert.equal(s.get(r.id)!.lastSessionId, 'sess-A', 'kept: not the resume failing on a missing session');
+    // A good run in between, so repeated failures do not pause the routine.
+    c.advance(5 * 60_000);
+    s.onAgentEvent(ev(s.summary(s.get(r.id)!).runningRunId!, 'done', { exitCode: 0 }));
+  }
   // The session is gone: the next run starts a new one.
   c.advance(5 * 60_000);
   runId = s.summary(s.get(r.id)!).runningRunId!;
-  s.onAgentEvent(ev(runId, 'log', { text: 'Error: Session not found' }));
+  s.onAgentEvent(ev(runId, 'log', { text: 'Error: Session not found: sess-A' }));
   s.onAgentEvent(ev(runId, 'done', { exitCode: 1 }));
   assert.equal(s.get(r.id)!.lastSessionId, undefined);
 });

@@ -89,9 +89,20 @@ export function errorReason(line: string | undefined): string | undefined {
   return m ? excerpt(m[1]) : undefined;
 }
 
-/** A failure that says the resumed session is not there any more (not found, deleted, archived). */
-export function sessionGone(text: string): boolean {
-  return /\bsession\b[^\n]*\b(not found|does(?: not|n't) exist|no longer exists|unknown|deleted|archived|gone)\b|\b(no such|unknown) session\b/i.test(text);
+/**
+ * The CLI's own failure headline in a stderr line, or undefined: when a command fails, Aside prints
+ * `Error: <Message>` (NO_COLOR) as its last line and exits. A tool call's `• Error …` line is not one.
+ */
+export function cliError(line: string | undefined): string | undefined {
+  // eslint-disable-next-line no-control-regex
+  const t = line?.replace(/\u001b\[[0-9;]*m/g, '').trim();
+  const m = t && /^Error:\s*(\S.*)$/.exec(t);
+  return m ? m[1] : undefined;
+}
+
+/** The CLI's headline says the session to resume is missing (`Session not found` / `Session not found: <id>`). */
+export function sessionGone(headline: string | undefined): boolean {
+  return !!headline && /^session not found(?:\s*[:.].*)?$/i.test(headline.trim());
 }
 
 /** First 200 characters of an answer, whitespace collapsed. */
@@ -114,7 +125,7 @@ export class RoutineScheduler extends EventEmitter<{ changed: [] }> {
   private timer: unknown = null;
   private running = false;
   /** Live bridge runs → the routine and run row they belong to. */
-  private live = new Map<string, { routineId: string; rowId: string; resumed: boolean; manual: boolean; reason?: string }>();
+  private live = new Map<string, { routineId: string; rowId: string; resumed: boolean; manual: boolean; reason?: string; cliError?: string }>();
 
   constructor(store: RoutineStore, deps: SchedulerDeps) {
     super();
@@ -329,6 +340,8 @@ export class RoutineScheduler extends EventEmitter<{ changed: [] }> {
         // The CLI's own reason for a failure is on stderr, among the tool-call lines: keep the last one.
         const reason = errorReason(ev.text);
         if (reason) ref.reason = reason;
+        // Only while it is the last stderr line: the CLI exits right after its headline.
+        ref.cliError = cliError(ev.text);
         return;
       }
       case 'done':
@@ -338,9 +351,10 @@ export class RoutineScheduler extends EventEmitter<{ changed: [] }> {
         if (row.status === 'failed') row.summary = ref.reason ?? row.summary ?? `The run ended with exit code ${ev.exitCode ?? '?'}.`;
         this.outcome(r, row.status, ref.manual, row.summary);
         if (ev.sessionId && !row.sessionId) row.sessionId = ev.sessionId;
-        // The session could not be resumed (gone, archived): next time starts a new one instead of failing
-        // forever. Any other failure (a turn error, a time-out) keeps it for the next run (B-067).
-        if (row.status === 'failed' && ref.resumed && sessionGone(`${ref.reason ?? ''}\n${row.summary ?? ''}`)) delete r.lastSessionId;
+        // The resume itself failed on a missing session (the CLI's headline, not answer text): next time
+        // starts a new one instead of failing forever. Any other failure (a turn error, a time-out, an
+        // answer that mentions a missing session) keeps it for the next run (B-067).
+        if (row.status === 'failed' && ref.resumed && sessionGone(ref.cliError)) delete r.lastSessionId;
         delete row.runId;
         this.commit();
         return;
