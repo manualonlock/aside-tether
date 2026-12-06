@@ -83,6 +83,7 @@ export class UploadStore {
     const folder = join(this.root(), id);
     mkdirSync(folder, { mode: 0o700 });
     const path = join(folder, clean);
+    const out = createWriteStream(path, { mode: 0o600 });
     try {
       await pipeline(
         body,
@@ -94,10 +95,13 @@ export class UploadStore {
             yield chunk;
           }
         },
-        createWriteStream(path, { mode: 0o600 }),
+        out,
       );
     } catch (e) {
       release();
+      // The pipeline rejects before the destroyed file stream has closed: its pending open would
+      // recreate the file while the folder is being removed (ENOTEMPTY in place of the real error).
+      if (!out.closed) await new Promise<void>((r) => out.once('close', () => r()));
       rmSync(folder, { recursive: true, force: true });
       throw e;
     }

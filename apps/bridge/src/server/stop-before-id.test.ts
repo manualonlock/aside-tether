@@ -127,11 +127,13 @@ test('GA-cancel-before-id: a session id that still arrives after a runId Stop is
   const { hub, asideHome } = fixtureHub(t, (home) => `${COMMON(home)}
     if (args[0] === 'exec') {
       fs.appendFileSync(marker('exec.pids'), process.pid + '\\n');
-      console.error('Connecting to browser');
+      // The handler is in place before the line the test waits for: a Stop sent on that line must never
+      // find the default SIGTERM action (the child killed before it can announce the id; B-062).
       process.on('SIGTERM', () => {
         console.error('created new session: sessLate000001');
         setTimeout(() => process.exit(1), 100);
       });
+      console.error('Connecting to browser');
       setTimeout(() => process.exit(0), 20000);
     } else if (args[0] === 'session' && args[1] === 'list') {
       console.log(JSON.stringify({ sessions: [] }));

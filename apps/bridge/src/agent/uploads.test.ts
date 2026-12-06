@@ -116,12 +116,21 @@ test('the staging cap counts bytes of uploads still streaming: concurrent upload
     (info) => ({ ok: true as const, info }),
     (e: { status?: number }) => ({ ok: false as const, status: e.status }),
   ));
+  // A chunk counts against the cap once the store has read it off the stream; wait for exactly that
+  // (or for the stream to be torn down by a refusal) instead of a fixed sleep.
+  const consumed = async (g: PassThrough) => {
+    for (let i = 0; i < 1000 && !g.destroyed && (g.readableLength > 0 || g.writableLength > 0); i++) {
+      await new Promise((r) => setImmediate(r));
+    }
+    assert.ok(g.destroyed || (g.readableLength === 0 && g.writableLength === 0), 'the store read the chunk');
+    await new Promise((r) => setImmediate(r));
+  };
   // Every stream sends 200 bytes, then another 200: 1200 bytes in flight against a 1000-byte cap.
   for (const g of gates) g.write(Buffer.alloc(200, 1));
-  await new Promise((r) => setTimeout(r, 20));
+  for (const g of gates) await consumed(g);
   for (const g of gates) {
     g.write(Buffer.alloc(200, 2));
-    await new Promise((r) => setTimeout(r, 20));
+    await consumed(g);
   }
   for (const g of gates) g.end();
   const results = await Promise.all(puts);
