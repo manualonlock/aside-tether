@@ -30,21 +30,26 @@ export function createBridgeServer(hub: Hub, log: (m: string) => void): Server {
     maxPayload: MAX_CLIENT_MESSAGE_BYTES,
   });
 
+  const failed = (res: ServerResponse, e: unknown): void => {
+    if (res.headersSent) return void res.destroy();
+    if (e instanceof URIError || (e instanceof TypeError && 'code' in e && e.code === 'ERR_INVALID_URL')) {
+      return text(res, 400, 'bad request');
+    }
+    log(`http request failed: ${String(e)}`);
+    text(res, 500, 'internal server error');
+  };
+
   const server = createServer((req, res) => {
     try {
       if (req.url === '/healthz') return json(res, 200, { ok: true });
       if (req.url?.startsWith('/media/')) return serveMedia(hub, req, res);
       if (req.url?.startsWith('/screenshots/')) return serveScreenshot(hub, req, res);
-      if (req.url?.startsWith('/res/')) return void serveResource(hub, req, res, log);
-      if (req.url === '/upload' || req.url?.startsWith('/upload/')) return void handleUpload(hub, req, res, log);
+      // Async routes: a rejection after the first await never reaches the catch below.
+      if (req.url?.startsWith('/res/')) return void serveResource(hub, req, res, log).catch((e) => failed(res, e));
+      if (req.url === '/upload' || req.url?.startsWith('/upload/')) return void handleUpload(hub, req, res, log).catch((e) => failed(res, e));
       serveStatic(hub.cfg.clientDist, req, res);
     } catch (e) {
-      if (res.headersSent) return void res.destroy();
-      if (e instanceof URIError || (e instanceof TypeError && 'code' in e && e.code === 'ERR_INVALID_URL')) {
-        return text(res, 400, 'bad request');
-      }
-      log(`http request failed: ${String(e)}`);
-      text(res, 500, 'internal server error');
+      failed(res, e);
     }
   });
 

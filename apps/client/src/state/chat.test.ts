@@ -522,8 +522,57 @@ test('files: progress reaches a file put aside with its chat; a sent message cle
   const sent = c;
   const added = compose(c, runs, { files: [...c.files!, { ...f, key: 'k2' }] });
   const after = settleSend(added, sent, { status: 'sent', kind: 'resume', runId: 'r' }, runs);
-  assert.deepEqual(after.files?.map((x) => x.key), ['k', 'k2'], 'a file added while sending stays');
+  assert.deepEqual(after.files?.map((x) => x.key), ['k2'], 'the sent file goes, a file added while sending stays');
   const clean = settleSend(c, sent, { status: 'sent', kind: 'resume', runId: 'r' }, runs);
   assert.equal(clean.files, undefined);
   assert.equal(clean.draft, '');
+});
+
+test('files: a send acked after another file was added removes only the sent card, on screen and put aside (B-010)', () => {
+  const runs: never[] = [];
+  const ctx = { online: true, busy: false };
+  const a: AttachedFile = { key: 'ka', name: 'a.pdf', size: 1, mime: 'application/pdf', status: 'ready', uploadId: 'u-a' };
+  const b: AttachedFile = { key: 'kb', name: 'b.pdf', size: 1, mime: 'application/pdf', status: 'ready', uploadId: 'u-b' };
+  const sent: Composer = { sel: A, draft: 'first', refs: [], files: [a] };
+  const typed = compose(sent, runs, { draft: 'second', files: [a, b] });
+  const after = settleSend(typed, sent, { status: 'sent', kind: 'resume', runId: 'r' }, runs);
+  assert.deepEqual(after.files?.map((x) => x.key), ['kb'], 'only B stays');
+  assert.deepEqual(planSend(after, runs, ctx, 'run'), { kind: 'resume', sessionId: 'A', prompt: 'second', tabRefs: undefined, uploads: ['u-b'] });
+
+  // The chat was left before the ack: its stashed draft loses the sent card, B's draft is untouched.
+  const left = openChat(typed, B, runs);
+  const withB = compose(left, runs, { draft: 'other', files: [{ ...b, key: 'kother', uploadId: 'u-other' }] });
+  const settled = settleSend(withB, sent, { status: 'sent', kind: 'resume', runId: 'r' }, runs);
+  assert.deepEqual(settled.files?.map((x) => x.key), ['kother'], "the open chat's files are its own");
+  const back = openChat(settled, A, runs);
+  assert.deepEqual(back.files?.map((x) => x.key), ['kb']);
+  assert.equal(back.draft, 'second');
+});
+
+test('files: a rejected send keeps its Ready cards and the retry sends the same ids; a gone upload fails only its card (B-009)', () => {
+  const runs: never[] = [];
+  const ctx = { online: true, busy: false };
+  const a: AttachedFile = { key: 'ka', name: 'a.pdf', size: 1, mime: 'application/pdf', status: 'ready', uploadId: 'u-a' };
+  const b: AttachedFile = { key: 'kb', name: 'b.pdf', size: 1, mime: 'application/pdf', status: 'ready', uploadId: 'u-b' };
+  const sent: Composer = { sel: A, draft: 'look', refs: [], files: [a, b] };
+  const plan = planSend(sent, runs, ctx, 'run');
+  const rejected = settleSend(sent, sent, { status: 'failed', error: new Error('session is not running') }, runs);
+  assert.deepEqual(rejected.files, [a, b], 'cards stay Ready');
+  assert.equal(rejected.error, 'session is not running');
+  assert.deepEqual(planSend(rejected, runs, ctx, 'run'), plan, 'the retry plans the same ids');
+
+  const gone = Object.assign(new Error('an attached file is gone'), { uploadIds: ['u-b'] });
+  const after = settleSend(sent, sent, { status: 'failed', error: gone }, runs);
+  assert.deepEqual(after.files?.[0], a, 'A stays Ready');
+  assert.equal(after.files?.[1]?.status, 'failed');
+  assert.equal(after.files?.[1]?.uploadId, undefined, 'its spent id is not sent again');
+  assert.deepEqual(planSend(after, runs, ctx, 'run'), { kind: 'blocked', reason: 'files' });
+});
+
+test('a run-scoped warning event is kept on the run without changing its outcome (B-012)', () => {
+  const warn: AgentEvent = { ...ev('rw', 'log'), kind: 'warning', text: 'files not attached' };
+  const [r] = groupRuns([ev('rw', 'started'), { ...ev('rw', 'answer'), text: 'Done.' }, { ...ev('rw', 'done'), exitCode: 0 }, warn]);
+  assert.deepEqual(r!.warnings, ['files not attached']);
+  assert.equal(r!.failed, false);
+  assert.equal(r!.answer, 'Done.');
 });

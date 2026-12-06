@@ -225,7 +225,7 @@ export class Hub {
     this.asideRoutines = new AsideRoutines(cfg.asideHome);
     this.agent.on('event', (event) => {
       if (event.kind === 'session' && event.sessionId) this.deliverLateUploads(event.runId, event.sessionId);
-      if (event.kind === 'done') this.dropLateUploads(event.runId);
+      if (event.kind === 'done') this.finishLateUploads(event.runId, event.sessionId);
       this.broadcast({ t: 'agent.event', event });
       this.routines.onAgentEvent(event);
       if (event.kind === 'session' || event.kind === 'done') this.triggerAgentStateRefresh();
@@ -686,27 +686,29 @@ export class Hub {
       const tabs = this.resolveTabRefs(p.tabRefs);
       const staged = this.resolveUploads(p.uploads);
       // A follow-up's files go into its folder now; a new session's once Aside has named it.
-      const files = staged.length ? (isNew ? this.uploads.plan(staged) : this.deliverUploads(p.sessionId!, staged)) : [];
+      const files = staged.length ? (isNew ? this.uploads.plan(staged) : this.copyUploads(p.sessionId!, staged)) : [];
       const defModel = isNew && !p.model ? readDefaultModel(this.cfg.asideHome) : null;
       const metaProfile = isNew ? (p.profileId ?? this.cfg.asideProfile ?? undefined) : undefined;
       const metaModel = isNew ? (p.model ?? (defModel ? `${defModel.provider}/${defModel.modelId}` : undefined)) : undefined;
       const metaEffort = isNew ? (p.effort ?? defModel?.thinkingLevel) : undefined;
       const metaSpeed = isNew ? (p.speed ?? (defModel?.fastMode ? 'fast' : undefined)) : undefined;
-      const runId = this.agent.run({
-        ...opts,
-        sessionId: p.sessionId,
-        prompt: buildPrompt(p.prompt, { skills: p.skills, tabs, files }),
-        display: p.prompt,
-        meta: {
-          ...(metaProfile ? { profileId: metaProfile } : {}),
-          ...(metaModel ? { model: metaModel } : {}),
-          ...(metaEffort ? { effort: metaEffort } : {}),
-          ...(metaSpeed ? { speed: metaSpeed } : {}),
-          skills: p.skills,
-          tabRefs: tabs.length ? tabs.map(({ id, title, url }) => ({ id, title, url })) : undefined,
-          files: files.length ? files.map(({ name, size, mime }) => ({ name, size, mime })) : undefined,
-        },
-      });
+      const runId = await this.sendWithUploads(isNew ? [] : staged, isNew ? [] : files, () =>
+        this.agent.run({
+          ...opts,
+          sessionId: p.sessionId,
+          prompt: buildPrompt(p.prompt, { skills: p.skills, tabs, files }),
+          display: p.prompt,
+          meta: {
+            ...(metaProfile ? { profileId: metaProfile } : {}),
+            ...(metaModel ? { model: metaModel } : {}),
+            ...(metaEffort ? { effort: metaEffort } : {}),
+            ...(metaSpeed ? { speed: metaSpeed } : {}),
+            skills: p.skills,
+            tabRefs: tabs.length ? tabs.map(({ id, title, url }) => ({ id, title, url })) : undefined,
+            files: files.length ? files.map(({ name, size, mime }) => ({ name, size, mime })) : undefined,
+          },
+        }),
+      );
       if (isNew && staged.length) this.lateUploads.set(runId, { files: staged, planned: files });
       this.triggerAgentStateRefresh();
       // Tabs follow the profile the agent works in, so the user can watch and take over.
@@ -724,8 +726,8 @@ export class Hub {
       }
       const tabs = this.resolveTabRefs(p.tabRefs);
       const staged = this.resolveUploads(p.uploads);
-      const files = staged.length ? this.deliverUploads(p.sessionId, staged) : [];
-      await this.agent.steer(p.sessionId, buildPrompt(p.prompt, { tabs, files }));
+      const files = staged.length ? this.copyUploads(p.sessionId, staged) : [];
+      await this.sendWithUploads(staged, files, () => this.agent.steer(p.sessionId, buildPrompt(p.prompt, { tabs, files })));
       this.triggerAgentStateRefresh();
       return {};
     },
@@ -738,8 +740,8 @@ export class Hub {
       }
       const tabs = this.resolveTabRefs(p.tabRefs);
       const staged = this.resolveUploads(p.uploads);
-      const files = staged.length ? this.deliverUploads(p.sessionId, staged) : [];
-      await this.agent.queue(p.sessionId, buildPrompt(p.prompt, { tabs, files }));
+      const files = staged.length ? this.copyUploads(p.sessionId, staged) : [];
+      await this.sendWithUploads(staged, files, () => this.agent.queue(p.sessionId, buildPrompt(p.prompt, { tabs, files })));
       this.triggerAgentStateRefresh();
       return {};
     },
@@ -879,27 +881,65 @@ export class Hub {
     try {
       return this.uploads.resolve(ids);
     } catch (e) {
-      if (e instanceof UploadError) throw new RequestError(e.status === 410 ? 'not_found' : 'bad_request', e.message);
+      if (e instanceof UploadError) throw new RequestError(e.status === 410 ? 'not_found' : 'bad_request', e.message, e.ids);
       throw e;
     }
   }
 
-  /** Copies staged files into an existing session's `attachments/` folder. */
-  private deliverUploads(sessionId: string, staged: Staged[]): Delivered[] {
+  /** Copies staged files into an existing session's `attachments/` folder; they stay staged until the send is taken. */
+  private copyUploads(sessionId: string, staged: Staged[]): Delivered[] {
     const dir = this.history.sessionDir(sessionId);
     if (!dir) throw new RequestError('not_found', "this session's folder was not found, so files cannot be attached to it");
     try {
-      return this.uploads.deliver(staged, this.uploads.plan(staged, takenIn(dir)), dir);
+      return this.uploads.copy(staged, this.uploads.plan(staged, takenIn(dir)), dir);
     } catch (e) {
       throw new RequestError('internal', `could not attach files: ${(e as Error).message}`);
     }
   }
 
-  private dropLateUploads(runId: string): void {
+  /**
+   * Runs the Aside call a message's files were copied for (Aside may read them at once). Taken: the
+   * staged files are spent. Refused: this attempt's copies are removed and the same ids can be sent
+   * again. A timeout leaves it unknown whether Aside took the message: the copies stay, so do the ids.
+   */
+  private async sendWithUploads<T>(staged: Staged[], copies: Delivered[], call: () => T | Promise<T>): Promise<T> {
+    let out: T;
+    try {
+      out = await call();
+    } catch (e) {
+      if (!/ timed out$/.test((e as Error)?.message ?? '')) this.uploads.rollback(copies);
+      throw e;
+    }
+    this.uploads.consume(staged);
+    return out;
+  }
+
+  /**
+   * The files of a new session could not be attached (no folder in time, the run ended first, or the
+   * copy failed): the run gets one warning in its replayable events, after the event being handled.
+   * The staged files are left to normal expiry.
+   */
+  private lateUploadsFailed(runId: string, late: { planned: Delivered[] }, why: string): void {
+    this.lateUploads.delete(runId);
+    this.log(`uploads: run ${runId}: ${late.planned.length} file(s) not attached (${why})`);
+    const names = late.planned.map((p) => p.name).join(', ');
+    queueMicrotask(() => {
+      if (!this.closing) this.agent.warn(runId, `Files not attached: ${names}. The agent could not get them (${why}); attach them again in your next message.`);
+    });
+  }
+
+  /** The run ended: one last try if its session is known, else its files are reported not attached. */
+  private finishLateUploads(runId: string, sessionId: string | undefined): void {
     const late = this.lateUploads.get(runId);
     if (!late) return;
+    const dir = sessionId ? this.history.sessionDir(sessionId) : null;
+    if (!dir) return this.lateUploadsFailed(runId, late, sessionId ? 'the session folder did not appear' : 'Aside did not start a session');
     this.lateUploads.delete(runId);
-    for (const f of late.files) this.uploads.drop(f.id);
+    try {
+      this.uploads.deliver(late.files, late.planned, dir);
+    } catch (e) {
+      this.lateUploadsFailed(runId, late, `copy failed: ${(e as Error).message}`);
+    }
   }
 
   /**
@@ -915,14 +955,13 @@ export class Hub {
       const dir = this.history.sessionDir(sessionId);
       if (!dir) {
         if (Date.now() < deadline) return void setTimeout(attempt, 50).unref();
-        this.dropLateUploads(runId);
-        return this.log(`uploads: session ${sessionId} has no folder; ${late.files.length} file(s) not attached`);
+        return this.lateUploadsFailed(runId, late, 'the session folder did not appear');
       }
       this.lateUploads.delete(runId);
       try {
         this.uploads.deliver(late.files, late.planned, dir);
       } catch (e) {
-        this.log(`uploads: could not attach files to ${sessionId}: ${(e as Error).message}`);
+        this.lateUploadsFailed(runId, late, `copy failed: ${(e as Error).message}`);
       }
     };
     attempt();

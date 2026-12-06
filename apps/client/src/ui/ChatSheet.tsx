@@ -655,6 +655,11 @@ export function ChatSheet({ conn, events, runState, online, opts, prefs, onPrefs
                 {r.answer && <Markdown conn={conn} text={r.answer} class="bubble agent md" onImage={setViewing} actions={r.done} />}
                 {runOutcome(r, userStopped) === 'stopped' && !r.answer && <p class="bubble agent muted">Stopped.</p>}
                 {runOutcome(r, userStopped) === 'failed' && <p class="bubble agent err">Run failed. Check the steps above.</p>}
+                {r.warnings?.map((w, i) => (
+                  <p key={`warn-${i}`} class="bubble agent err">
+                    {w}
+                  </p>
+                ))}
                 <Receipts items={receiptsFor(shownReceipts, { runId: r.runId }, 'queued')} />
               </article>
             );

@@ -22,9 +22,12 @@ export interface RtcSlot {
 
 export class RequestError extends Error {
   code: ErrorCode;
-  constructor(code: ErrorCode, message: string) {
+  /** See `ErrorBody.uploadIds`. */
+  uploadIds?: string[];
+  constructor(code: ErrorCode, message: string, uploadIds?: string[]) {
     super(message);
     this.code = code;
+    if (uploadIds?.length) this.uploadIds = uploadIds;
   }
 }
 
@@ -164,7 +167,7 @@ export class ClientSession {
         this.send({ t: 'result', id: req.id, ok: true, data: data ?? null });
       } catch (e) {
         const err = e instanceof RequestError ? e : toRequestError(e);
-        this.send({ t: 'result', id: req.id, ok: false, error: { code: err.code, message: err.message } });
+        this.send({ t: 'result', id: req.id, ok: false, error: { code: err.code, message: err.message, ...(err.uploadIds ? { uploadIds: err.uploadIds } : {}) } });
       }
       return;
     }

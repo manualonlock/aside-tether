@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { mkdirSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { Readable } from 'node:stream';
@@ -151,4 +151,131 @@ test('agent.run refuses an upload id the bridge does not have', async (t) => {
   await assert.rejects(hub.handlers['agent.run'](client, { prompt: 'x', uploads: ['00000000-0000-0000-0000-000000000000'] }), { code: 'not_found' });
   await assert.rejects(hub.handlers['agent.run'](client, { prompt: 'x', uploads: 'nope' as never }), { code: 'bad_request' });
   assert.equal(run.mock.callCount(), 0);
+});
+
+for (const mode of ['steer', 'queue'] as const) {
+  test(`a rejected ${mode} keeps its staged files for the retry and removes only its own copies (B-009)`, async (t) => {
+    const hub = testHub(t);
+    const dir = join(hub.cfg.asideHome, 'sessions', `2026-12-06_${sessionId}`);
+    mkdirSync(join(dir, 'attachments'), { recursive: true });
+    writeFileSync(join(dir, 'attachments', 'report.pdf'), 'older');
+    const info = await hub.uploads.put('report.pdf', 'application/pdf', Readable.from([Buffer.from('%PDF-1.7')]));
+    t.mock.method(hub.agent, 'isSessionRunning', async () => true);
+    const seen: string[][] = [];
+    let fail = true;
+    const call = t.mock.method(hub.agent, mode, async () => {
+      // Aside may read the files as soon as it has the prompt: they are in place before the call.
+      seen.push(readdirSync(join(dir, 'attachments')).sort());
+      if (fail) throw new Error(`aside session ${mode} failed: session is busy`);
+      return '';
+    });
+    await assert.rejects(hub.handlers[`agent.${mode}`](client, { sessionId, prompt: 'Read it', uploads: [info.id] }), /busy/);
+    assert.deepEqual(seen[0], ['report (2).pdf', 'report.pdf']);
+    assert.equal(hub.uploads.resolve([info.id]).length, 1, 'the staged id still resolves');
+    assert.deepEqual(readdirSync(join(dir, 'attachments')), ['report.pdf'], "only the attempt's copy is removed");
+    assert.equal(readFileSync(join(dir, 'attachments', 'report.pdf'), 'utf8'), 'older');
+
+    fail = false;
+    await hub.handlers[`agent.${mode}`](client, { sessionId, prompt: 'Read it', uploads: [info.id] });
+    assert.equal(call.mock.callCount(), 2);
+    assert.deepEqual(readdirSync(join(dir, 'attachments')).sort(), ['report (2).pdf', 'report.pdf']);
+    assert.equal(readFileSync(join(dir, 'attachments', 'report (2).pdf'), 'utf8'), '%PDF-1.7');
+    assert.throws(() => hub.uploads.resolve([info.id]), { status: 410 }, 'the id is spent once the call succeeded');
+  });
+}
+
+test('a resume Aside refuses at launch keeps its staged files and removes its copies (B-009)', async (t) => {
+  const hub = testHub(t);
+  const dir = join(hub.cfg.asideHome, 'sessions', `2026-12-06_${sessionId}`);
+  mkdirSync(dir, { recursive: true });
+  const info = await hub.uploads.put('a.txt', 'text/plain', Readable.from([Buffer.from('a')]));
+  t.mock.method(hub.agent, 'run', () => {
+    throw new Error('bridge is shutting down');
+  });
+  await assert.rejects(hub.handlers['agent.run'](client, { sessionId, prompt: 'x', uploads: [info.id] }));
+  assert.equal(hub.uploads.resolve([info.id]).length, 1);
+  assert.deepEqual(readdirSync(join(dir, 'attachments')), []);
+});
+
+test('a send naming a gone upload reports that id so only its card asks for a new upload (B-009)', async (t) => {
+  const hub = testHub(t);
+  const ok = await hub.uploads.put('a.txt', 'text/plain', Readable.from([Buffer.from('a')]));
+  const goneId = '00000000-0000-0000-0000-000000000000';
+  t.mock.method(hub.agent, 'isSessionRunning', async () => true);
+  t.mock.method(hub.agent, 'steer', async () => assert.fail('a send with a gone file must not reach Aside'));
+  await assert.rejects(hub.handlers['agent.steer'](client, { sessionId, prompt: 'x', uploads: [ok.id, goneId] }), { code: 'not_found', uploadIds: [goneId] });
+});
+
+/** Late delivery for a new session, with a fake clock; the run's `started` is in the agent's replay. */
+async function lateRun(t: TestContext) {
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: Date.parse('2026-12-06T12:00:00Z') });
+  const hub = testHub(t);
+  const info = await hub.uploads.put('photo.jpg', 'image/jpeg', Readable.from([Buffer.from('jpeg')]));
+  t.mock.method(hub.agent, 'run', () => 'run-1');
+  const push = (hub.agent as unknown as { push: (r: { id: string; sessionId?: string; seq: number }, k: string, x?: object) => void }).push.bind(hub.agent);
+  const run = { id: 'run-1', sessionId: undefined as string | undefined, seq: 0 };
+  // As AsideAgent.run does: live in `runs` until its `done`.
+  const runs = (hub.agent as unknown as { runs: Map<string, unknown> }).runs;
+  runs.set('run-1', run);
+  push(run, 'started', { text: 'Upload this' });
+  await hub.handlers['agent.run'](client, { prompt: 'Upload this', uploads: [info.id] });
+  const events = () => hub.agent.replay().filter((e) => e.runId === 'run-1');
+  const warnings = () => events().filter((e) => e.kind === 'warning');
+  const session = () => {
+    run.sessionId = 'newSession001';
+    push(run, 'session');
+  };
+  const done = () => {
+    runs.delete('run-1');
+    push(run, 'done', { exitCode: 0 });
+  };
+  const dir = join(hub.cfg.asideHome, 'sessions', '2026-12-06_newSession001');
+  return { hub, info, events, warnings, session, done, dir };
+}
+
+const flush = () => new Promise<void>((r) => queueMicrotask(r));
+
+test("a new session's folder that never appears gives the run one replayable warning; the files stay staged (B-012)", async (t) => {
+  const { hub, info, events, warnings, session, done } = await lateRun(t);
+  session();
+  t.mock.timers.tick(5_000);
+  assert.equal(warnings().length, 0, 'still waiting for the folder');
+  t.mock.timers.tick(6_000);
+  await flush();
+  assert.equal(warnings().length, 1);
+  assert.match(warnings()[0]!.text!, /not attached/);
+  assert.match(warnings()[0]!.text!, /photo\.jpg/);
+  done();
+  await flush();
+  t.mock.timers.tick(20_000);
+  assert.equal(warnings().length, 1, 'exactly one warning');
+  const seqs = events().map((e) => e.seq);
+  assert.deepEqual(seqs, [...new Set(seqs)].sort((a, b) => a - b), 'the warning takes the next seq of its run');
+  assert.equal(hub.uploads.resolve([info.id]).length, 1, 'left to normal expiry');
+});
+
+test("a run that ends before its new session's folder appears warns once instead of dropping the files silently (B-012)", async (t) => {
+  const { warnings, session, done } = await lateRun(t);
+  session();
+  done();
+  await flush();
+  assert.equal(warnings().length, 1);
+  t.mock.timers.tick(20_000);
+  await flush();
+  assert.equal(warnings().length, 1);
+});
+
+test("a new session's folder that appears in time gets the files and no warning (B-012)", async (t) => {
+  const { hub, info, warnings, session, done, dir } = await lateRun(t);
+  session();
+  t.mock.timers.tick(150);
+  mkdirSync(dir, { recursive: true });
+  t.mock.timers.tick(100);
+  assert.equal(readFileSync(join(dir, 'attachments', 'photo.jpg'), 'utf8'), 'jpeg');
+  done();
+  await flush();
+  t.mock.timers.tick(20_000);
+  assert.equal(warnings().length, 0);
+  assert.throws(() => hub.uploads.resolve([info.id]), { status: 410 });
+  assert.ok(existsSync(dir));
 });

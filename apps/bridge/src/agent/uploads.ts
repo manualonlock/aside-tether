@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import { copyFileSync, createWriteStream, existsSync, mkdirSync, mkdtempSync, rmSync } from 'node:fs';
+import { constants, copyFileSync, createWriteStream, existsSync, mkdirSync, mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { extname, join } from 'node:path';
 import type { Readable } from 'node:stream';
@@ -16,9 +16,12 @@ const UPLOAD_ID = /^[0-9a-f-]{36}$/;
 
 export class UploadError extends Error {
   readonly status: number;
-  constructor(status: number, message: string) {
+  /** On 410: the ids that are gone. */
+  readonly ids?: string[];
+  constructor(status: number, message: string, ids?: string[]) {
     super(message);
     this.status = status;
+    if (ids) this.ids = ids;
   }
 }
 
@@ -97,11 +100,13 @@ export class UploadStore {
     }
     this.prune();
     const out: Staged[] = [];
+    const gone: string[] = [];
     for (const id of new Set(ids as string[])) {
       const s = this.items.get(id);
-      if (!s || !existsSync(s.path)) throw new UploadError(410, 'an attached file is gone (uploads expire after an hour); attach it again');
-      out.push(s);
+      if (!s || !existsSync(s.path)) gone.push(id);
+      else out.push(s);
     }
+    if (gone.length) throw new UploadError(410, 'an attached file is gone (uploads expire after an hour); attach it again', gone);
     return out;
   }
 
@@ -115,16 +120,41 @@ export class UploadStore {
     });
   }
 
-  /** Copies the planned files into `<sessionDir>/attachments/` and forgets them here. */
-  deliver(files: Staged[], planned: Delivered[], sessionDir: string): Delivered[] {
+  /**
+   * Copies the planned files into `<sessionDir>/attachments/`; they stay staged here (see `consume`).
+   * A copy never replaces an existing file; on any failure the copies made so far are removed.
+   */
+  copy(files: Staged[], planned: Delivered[], sessionDir: string): Delivered[] {
     const dest = join(sessionDir, 'attachments');
     mkdirSync(dest, { recursive: true });
-    const out = planned.map((p, i) => {
-      const abs = join(dest, p.name);
-      copyFileSync(files[i]!.path, abs);
-      return { ...p, abs };
-    });
+    const out: Delivered[] = [];
+    try {
+      planned.forEach((p, i) => {
+        const abs = join(dest, p.name);
+        copyFileSync(files[i]!.path, abs, constants.COPYFILE_EXCL);
+        out.push({ ...p, abs });
+      });
+    } catch (e) {
+      this.rollback(out);
+      throw e;
+    }
+    return out;
+  }
+
+  /** Removes copies `copy` made (the message they were for was not taken). */
+  rollback(copies: Delivered[]): void {
+    for (const c of copies) if (c.abs) rmSync(c.abs, { force: true });
+  }
+
+  /** The message these files were for was taken: forget them here. */
+  consume(files: Staged[]): void {
     for (const f of files) this.drop(f.id);
+  }
+
+  /** Copies the planned files into `<sessionDir>/attachments/` and forgets them here. */
+  deliver(files: Staged[], planned: Delivered[], sessionDir: string): Delivered[] {
+    const out = this.copy(files, planned, sessionDir);
+    this.consume(files);
     return out;
   }
 

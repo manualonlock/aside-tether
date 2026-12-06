@@ -35,9 +35,11 @@ export function unauthorizedMessage(): string {
 
 export class RequestFailed extends Error {
   code: ErrorBody['code'];
+  uploadIds?: string[];
   constructor(err: ErrorBody) {
     super(err.message);
     this.code = err.code;
+    if (err.uploadIds?.length) this.uploadIds = err.uploadIds;
   }
 }
 

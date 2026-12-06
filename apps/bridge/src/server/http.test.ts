@@ -497,3 +497,28 @@ test('POST /upload stages a file for the next message with the token; DELETE dro
   const get = await fetch(`${base}/upload`, { headers: { Authorization: 'Bearer unit-test' } });
   assert.equal(get.status, 405);
 });
+
+test('a malformed upload id or resource path answers an error and the bridge keeps serving (B-008)', async (t) => {
+  const { UploadStore } = await import('../agent/uploads.ts');
+  const uploads = new UploadStore();
+  const resources = {
+    lookup: (key: string) => {
+      if (key === 'boom') throw new Error('lookup exploded');
+      return null;
+    },
+  };
+  const bridge = createBridgeServer({ cfg: { token: 'unit-test', allowedTailscaleUsers: [] }, uploads, resources } as unknown as Hub, () => {});
+  bridge.listen(0, '127.0.0.1');
+  await once(bridge, 'listening');
+  t.after(() => {
+    bridge.close();
+    uploads.clear();
+  });
+  const base = `http://127.0.0.1:${(bridge.address() as AddressInfo).port}`;
+  const del = await fetch(`${base}/upload/%ZZ`, { method: 'DELETE', headers: { Authorization: 'Bearer unit-test' } });
+  assert.equal(del.status, 400);
+  assert.equal((await fetch(`${base}/healthz`)).status, 200);
+  assert.equal((await fetch(`${base}/res/%ZZ/%E0%A4%A`)).status, 404);
+  assert.equal((await fetch(`${base}/res/boom/x`)).status, 500);
+  assert.equal((await fetch(`${base}/healthz`)).status, 200);
+});

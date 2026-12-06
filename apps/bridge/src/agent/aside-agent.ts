@@ -364,6 +364,21 @@ export class AsideAgent extends EventEmitter<{ event: [AgentEvent]; state: [] }>
     }
   }
 
+  /**
+   * A run-scoped `warning` in the run's replayable events, also after its `done`. False when the
+   * run is unknown here (its events rolled out of the replay).
+   */
+  warn(runId: string, text: string): boolean {
+    let run: Pick<Run, 'id' | 'sessionId' | 'seq'> | undefined = this.runs.get(runId);
+    if (!run) {
+      const last = this.history.findLast((e) => e.runId === runId);
+      if (!last) return false;
+      run = { id: runId, sessionId: last.sessionId, seq: last.seq };
+    }
+    this.push(run, 'warning', { text });
+    return true;
+  }
+
   /** Recent events, for a client that just (re)connected. */
   replay(): AgentEvent[] {
     return [...this.history];
@@ -429,7 +444,7 @@ export class AsideAgent extends EventEmitter<{ event: [AgentEvent]; state: [] }>
     }
   }
 
-  private push(run: Run, kind: AgentEvent['kind'], extra: Partial<AgentEvent> = {}): void {
+  private push(run: Pick<Run, 'id' | 'sessionId' | 'seq'>, kind: AgentEvent['kind'], extra: Partial<AgentEvent> = {}): void {
     const ev: AgentEvent = { runId: run.id, sessionId: run.sessionId, seq: ++run.seq, ts: Date.now(), kind, ...extra };
     this.history.push(ev);
     while (this.history.length > REPLAY_LIMIT) {

@@ -381,7 +381,9 @@ export type AgentEventKind =
   | 'answer'
   /** The run's process exited; see exitCode. */
   | 'done'
-  | 'error';
+  | 'error'
+  /** Something the user must know that did not fail the run (e.g. files that could not be attached). */
+  | 'warning';
 
 export interface AgentEvent {
   runId: string;
@@ -719,6 +721,8 @@ export type ClientMessage = RequestMessage | ClientEvent;
 export interface ErrorBody {
   code: ErrorCode;
   message: string;
+  /** A send named staged uploads the bridge no longer has (expired or removed): attach these again. */
+  uploadIds?: string[];
 }
 
 export type ErrorCode =

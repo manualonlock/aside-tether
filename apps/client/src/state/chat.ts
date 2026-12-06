@@ -21,6 +21,8 @@ export interface Run {
   detached: boolean;
   /** Its `started` event rolled out of the event buffer: `prompt` is empty, `startedAt` is a later event's. */
   headless?: true;
+  /** `warning` events: shown with the run, its outcome unchanged (e.g. files that were not attached). */
+  warnings?: string[];
 }
 
 /** `detached`: runs the bridge's `agent.state` shows have ended without a `done`, with when that was seen. */
@@ -46,6 +48,9 @@ export function groupRuns(events: AgentEvent[], detached?: ReadonlyMap<string, n
       case 'error':
         r.failed = true;
         r.logs.push(`error: ${ev.text ?? ''}`);
+        break;
+      case 'warning':
+        (r.warnings ??= []).push(ev.text ?? '');
         break;
       case 'done':
         r.done = true;
@@ -364,7 +369,8 @@ export function planSend(c: Composer, runs: RunLike[], ctx: { online: boolean; b
 export type SendResult =
   | { status: 'none' }
   | { status: 'blocked'; reason: BlockReason }
-  | { status: 'failed'; error: Error }
+  /** `error.uploadIds`: the bridge no longer has these staged uploads (see `settleSend`). */
+  | { status: 'failed'; error: Error & { uploadIds?: string[] } }
   | { status: 'sent'; kind: Sendable['kind']; runId: string | undefined };
 
 /** Single-flight sender: while one request is in flight every other submit is `blocked: busy`. */
@@ -401,24 +407,35 @@ export function createSender() {
  * when another chat is open, whose own draft is left alone.
  */
 export function settleSend(cur: Composer, sent: Composer, res: SendResult, runs: RunLike[]): Composer {
-  if (res.status === 'failed') return cur.sel === sent.sel ? { ...cur, error: res.error.message } : cur;
+  if (res.status === 'failed') {
+    // Cards stay Ready for the retry, except the ones whose upload the bridge no longer has.
+    let next = cur;
+    for (const f of sent.files ?? []) {
+      if (f.uploadId && res.error.uploadIds?.includes(f.uploadId)) next = patchFile(next, f.key, { status: 'failed', uploadId: undefined, error: res.error.message });
+    }
+    return cur.sel === sent.sel ? { ...next, error: res.error.message } : next;
+  }
   if (res.status !== 'sent') return cur;
   const key = draftKey(sent.sel, runs);
   const here = draftKey(cur.sel, runs) === key;
+  const files = (fs?: AttachedFile[]) => withoutSent(fs, sent.files);
   const stash = cur.stash
-    ?.map((e) => (draftKey(e.sel, runs) === key ? { sel: e.sel, draft: e.draft === sent.draft ? '' : e.draft, refs: e.refs === sent.refs ? [] : e.refs, files: sameFiles(e.files, sent.files) ? undefined : e.files } : e))
+    ?.map((e) => (draftKey(e.sel, runs) === key ? { sel: e.sel, draft: e.draft === sent.draft ? '' : e.draft, refs: e.refs === sent.refs ? [] : e.refs, files: files(e.files) } : e))
     .filter(hasInput);
+  const left = here ? files(cur.files) : cur.files;
   return {
     sel: res.kind === 'new' && res.runId ? afterRunStarted(cur.sel, sent.sel, res.runId) : cur.sel,
     draft: here && cur.draft === sent.draft ? '' : cur.draft,
     refs: here && cur.refs === sent.refs ? [] : cur.refs,
-    ...(!(here && sameFiles(cur.files, sent.files)) && cur.files?.length ? { files: cur.files } : {}),
+    ...(left?.length ? { files: left } : {}),
     stash,
   };
 }
 
-/** The same picked files (upload progress replaces the array, so compare what was sent). */
-function sameFiles(a: AttachedFile[] | undefined, b: AttachedFile[] | undefined): boolean {
-  if (!a?.length || !b?.length) return false;
-  return a.length === b.length && a.every((f, i) => f.key === b[i]!.key);
+/** The cards a send did not submit (by key: upload progress replaces the array, so compare what was sent). */
+function withoutSent(files: AttachedFile[] | undefined, sent: AttachedFile[] | undefined): AttachedFile[] | undefined {
+  if (!files?.length || !sent?.length) return files;
+  const keys = new Set(sent.map((f) => f.key));
+  const left = files.filter((f) => !keys.has(f.key));
+  return left.length ? left : undefined;
 }
