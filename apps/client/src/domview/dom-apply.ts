@@ -24,7 +24,9 @@ import { BOX_TAGS, allowElement, frameHostAttr, isFrameHostAttr, mirrorAttrName,
 /** Marks the mirror's own nodes (adopted styles, placeholders): never part of the page. */
 export const OWN = 'data-tether';
 /** Placeholder look for canvas, video, iframe…, images the bridge could not offer, and what the laptop does not display. */
-export const BASE_CSS = `
+export /** B-023: what a placeholder takes over to show or hide as its element does on the laptop. */
+const BOX_VISIBILITY = new Set(['hidden', 'data-tether-hidden']);
+const BASE_CSS = `
 [data-tether-box]{display:inline-flex;align-items:center;justify-content:center;box-sizing:border-box;max-width:100%;
   background:repeating-linear-gradient(135deg,#eef0f3 0 10px,#e3e6eb 10px 20px);color:#5b6472;font:12px/1.3 system-ui,sans-serif;
   border-radius:6px;overflow:hidden;vertical-align:middle;cursor:pointer}
@@ -103,6 +105,8 @@ export class DomMirror {
   private boxStyle = new WeakMap<Element, BoxLook>();
   /** The latest picture asked for per placeholder while its image loads (a newer one replaces it). */
   private picWanted = new WeakMap<Element, unknown>();
+  /** B-022: while a patch applies, every element it marks focused (prop ops and fields built focused). */
+  private focusSink: Element[] | null = null;
 
   /** Called for every shadow root the mirror attaches (scroll events do not leave one). */
   onShadow: ((root: ShadowRoot) => void) | null = null;
@@ -207,32 +211,36 @@ export class DomMirror {
     let ok = true;
     let scroll: ApplyResult['scroll'] = null;
     const scrolls: ApplyResult['scrolls'] = [];
-    const focused: Element[] = [];
+    const marked: Element[] = [];
+    this.focusSink = marked;
     const removed: Node[] = [];
-    for (const op of p.ops) {
-      if (op.o === 'scroll') {
-        if (op.i === 0) scroll = { x: op.x, y: op.y };
-        else scrolls.push({ i: op.i, x: op.x, y: op.y });
-        continue;
-      }
-      if (op.o === 'prop') {
-        if (this.dropped.has(op.i)) continue;
-        const el = this.byId.get(op.i);
-        if (!el) ok = false;
-        else if (el.nodeType === 1) {
-          this.setProps(el as Element, op.p);
-          if (op.p.focus) focused.push(el as Element);
+    try {
+      for (const op of p.ops) {
+        if (op.o === 'scroll') {
+          if (op.i === 0) scroll = { x: op.x, y: op.y };
+          else scrolls.push({ i: op.i, x: op.x, y: op.y });
+          continue;
         }
-        continue;
+        if (op.o === 'prop') {
+          if (this.dropped.has(op.i)) continue;
+          const el = this.byId.get(op.i);
+          if (!el) ok = false;
+          else if (el.nodeType === 1) this.setProps(el as Element, op.p);
+          continue;
+        }
+        if (op.o === 'styles') {
+          this.setAdopted(op.v);
+          continue;
+        }
+        if (!this.applyOp(op, removed)) ok = false;
       }
-      if (op.o === 'styles') {
-        this.setAdopted(op.v);
-        continue;
-      }
-      if (!this.applyOp(op, removed)) ok = false;
+      this.forget(removed);
+      this.syncFrames();
+    } finally {
+      this.focusSink = null;
     }
-    this.forget(removed);
-    this.syncFrames();
+    // Still shown and still focused at the end of the patch (a field focused, then removed or blurred, is not).
+    const focused = [...new Set(marked)].filter((el) => el.isConnected && el.hasAttribute(FOCUS_ATTR) && this.idOf(el) !== undefined);
     return { ok, scroll, scrolls, focused };
   }
 
@@ -414,15 +422,11 @@ export class DomMirror {
           if (op.v === null) delete next[op.k];
           else next[op.k] = op.v;
           this.boxAttrs.set(op.i, next);
+          this.boxAttr(el, op.k, op.v);
           return true;
         }
         if (el.hasAttribute(OWN + '-box')) {
-          // Placeholders keep only their size, and a video its poster (M3).
-          const look = this.boxStyle.get(el);
-          if (look && op.k === 'poster' && el.getAttribute(OWN + '-box') === 'video') {
-            look.poster = op.v === null ? null : safeResSrc(op.v);
-            this.paintBox(el, look);
-          }
+          this.boxAttr(el, op.k, op.v);
           return true;
         }
         const tag = this.tagName(el);
@@ -561,7 +565,6 @@ export class DomMirror {
       el.textContent = sanitizeCss(n.v ?? '');
       return el;
     }
-    this.formState(el, tag.local, n.p);
     for (const c of n.c ?? []) {
       if (c.n === '#shadow') {
         this.attachShadow(el, c);
@@ -570,6 +573,9 @@ export class DomMirror {
       const k = this.build(c, d);
       if (k) el.appendChild(k);
     }
+    // B-020/B-021: after the children, so a select's options and a textarea's default text are there
+    // (building them afterwards put the defaults back over the laptop's live state).
+    this.formState(el, tag.local, n.p);
     return el;
   }
 
@@ -607,6 +613,25 @@ export class DomMirror {
     return st;
   }
 
+  /**
+   * An attribute change on a placeholder's element: its size stays; its page style, class, id and
+   * visibility follow (B-023), and a video its poster (M3). Nothing else reaches it.
+   */
+  private boxAttr(el: Element, k: string, v: string | null): void {
+    const key = String(k).toLowerCase();
+    const look = this.boxStyle.get(el);
+    if (key === 'class' || key === 'id' || BOX_VISIBILITY.has(key)) {
+      if (v === null) el.removeAttribute(key);
+      else el.setAttribute(key, key === 'data-tether-hidden' ? '' : v);
+    } else if (key === 'style' && look) {
+      look.css = v ? sanitizeCss(v) + ';' : '';
+      this.paintBox(el, look);
+    } else if (look && key === 'poster' && el.getAttribute(OWN + '-box') === 'video') {
+      look.poster = v === null ? null : safeResSrc(v);
+      this.paintBox(el, look);
+    }
+  }
+
   /** A box the size the element had on the laptop; tapping it offers the picture. */
   private placeholder(n: DomNode, d: Document): Element {
     const el = d.createElement('div');
@@ -614,6 +639,8 @@ export class DomMirror {
     const label = (parseTag(n.n)?.local ?? n.n).replace(/^(svg|math):/, '');
     el.setAttribute(OWN + '-box', label);
     for (const k of ['class', 'id']) if (n.a?.[k]) el.setAttribute(k, n.a[k]!);
+    // B-023: hidden on the laptop, hidden here (the bridge's marker and the native attribute).
+    for (const k of BOX_VISIBILITY) if (n.a?.[k] !== undefined) el.setAttribute(k, k === 'hidden' ? n.a[k]! : '');
     const [w, h] = n.box ?? [0, 0];
     const style = n.a?.style ? sanitizeCss(n.a.style) + ';' : '';
     const look: BoxLook = { css: style, w: Math.max(0, Math.round(w)), h: Math.max(0, Math.round(h)), poster: label === 'video' ? safeResSrc(n.a?.poster) : null };
@@ -721,6 +748,8 @@ export class DomMirror {
     if (p.focus !== undefined) {
       if (p.focus) el.setAttribute(FOCUS_ATTR, '');
       else el.removeAttribute(FOCUS_ATTR);
+      // B-022: a field built in this patch (a kids op) is focused as much as one named by a prop op.
+      if (p.focus) this.focusSink?.push(el);
     }
     if (local !== 'input' && local !== 'textarea' && local !== 'select') return;
     const f = el as HTMLInputElement;
@@ -734,14 +763,24 @@ export class DomMirror {
       if (local === 'input') el.setAttribute('value', p.value);
     }
     if (p.selected && local === 'select') {
+      const s = el as HTMLSelectElement;
       const sel = new Set(p.selected);
-      const opts = (el as HTMLSelectElement).options ?? el.querySelectorAll('option');
+      const opts = s.options ?? el.querySelectorAll('option');
+      // All off first, then the selected ones on: no option's change can undo another's.
       for (let k = 0; k < opts.length; k++) {
         const o = opts[k] as HTMLOptionElement;
-        o.selected = sel.has(k);
-        if (sel.has(k)) o.setAttribute('selected', '');
-        else o.removeAttribute('selected');
+        if (sel.has(k)) continue;
+        o.selected = false;
+        o.removeAttribute('selected');
       }
+      for (const k of sel) {
+        const o = opts[k] as HTMLOptionElement | undefined;
+        if (!o) continue;
+        o.selected = true;
+        o.setAttribute('selected', '');
+      }
+      // B-020: a single select with no option selected would fall back to its first; -1 keeps it empty.
+      if (!s.multiple && 'selectedIndex' in s) s.selectedIndex = p.selected[0] ?? -1;
     }
   }
 

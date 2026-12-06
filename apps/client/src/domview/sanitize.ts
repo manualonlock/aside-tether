@@ -32,13 +32,19 @@ export interface Tag {
   name: string;
 }
 
-/** A DomNode.n that may be built: `div`, `svg:path`, `math:mi`, `my-element`; null for anything else. */
+/**
+ * A DomNode.n that may be built: `div`, `svg:path`, `math:mi`, `my-element`; null for anything else.
+ * Another prefix (`o:p`, `st1:city` in Word and Outlook mail) is an inert `<span>` (B-024): its text
+ * and children show, with the attributes a span may have.
+ */
 export function parseTag(n: string): Tag | null {
-  const m = /^(?:(svg|math):)?([A-Za-z][A-Za-z0-9._-]*)$/.exec(n);
+  const m = /^(?:([A-Za-z][A-Za-z0-9._-]*):)?([A-Za-z][A-Za-z0-9._-]*)$/.exec(n);
   if (!m) return null;
-  const ns = m[1] === 'svg' ? SVG_NS : m[1] === 'math' ? MATH_NS : null;
+  const prefix = m[1]?.toLowerCase();
+  const ns = prefix === 'svg' ? SVG_NS : prefix === 'math' ? MATH_NS : null;
+  if (DROP_TAGS.has(m[2]!.toLowerCase())) return null;
+  if (prefix && !ns) return { ns: null, local: 'span', name: 'span' };
   const local = ns ? m[2]! : m[2]!.toLowerCase();
-  if (DROP_TAGS.has(local.toLowerCase())) return null;
   return { ns, local, name: n };
 }
 

@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import type { DomNode, DomSnapshot } from '@aside-tether/protocol';
+import { domTextKey, type DomNode, type DomSnapshot } from '@aside-tether/protocol';
 import { parseHTML } from 'linkedom';
 import { DomMirror } from './dom-apply.ts';
 
@@ -551,4 +551,103 @@ test('Teams calendar flicker: a new still replaces the old one only once its ima
   // Back to the plain placeholder: at once.
   m.apply({ doc: 1, ops: [{ o: 'pic', i: 31, pic: null }] });
   assert.equal(el.hasAttribute('data-tether-pic'), false);
+});
+
+// ---------------------------------------------------------------- harden w1 HTML mode
+
+test('B-020 a select shows the live selection from a snapshot and from an added subtree (options built first)', () => {
+  const { m } = mirror();
+  const sel = (i: number, selected: number[], multiple = false): DomNode => ({
+    i,
+    n: 'select',
+    ...(multiple ? { a: { multiple: '' } } : {}),
+    p: { selected },
+    c: [
+      { i: i + 1, n: 'option', c: [{ i: i + 2, n: '#t', v: 'a' }] },
+      { i: i + 3, n: 'optgroup', c: [{ i: i + 4, n: 'option', c: [{ i: i + 5, n: '#t', v: 'b' }] }, { i: i + 6, n: 'option', c: [{ i: i + 7, n: '#t', v: 'c' }] }] },
+    ],
+  });
+  m.load(snapshot([sel(200, [1]), sel(210, [0, 2], true)]));
+  const marked = (ids: number[]) => ids.map((i) => (m.node(i) as Element).hasAttribute('selected'));
+  assert.deepEqual(marked([201, 204, 206]), [false, true, false], 'option 2 (in an optgroup) is the selected one');
+  assert.equal((m.node(204) as HTMLOptionElement).selected, true);
+  assert.deepEqual(marked([211, 214, 216]), [true, false, true], 'a multi-select keeps each selected option');
+  assert.ok(m.apply({ doc: 1, ops: [{ o: 'kids', i: 5, ids: [200, 210, 220], add: [sel(220, [2])] }] }).ok);
+  assert.deepEqual(marked([221, 224, 226]), [false, false, true], 'an inserted select too');
+});
+
+test('B-021 a cleared input or textarea shows empty, not its default value or text', () => {
+  const { m } = mirror();
+  m.load(snapshot([
+    { i: 230, n: 'input', a: { type: 'text', value: 'abc' }, p: { value: '' } },
+    { i: 231, n: 'textarea', p: { value: '' }, c: [{ i: 232, n: '#t', v: 'default text' }] },
+  ]));
+  const input = m.node(230) as HTMLInputElement;
+  assert.equal(input.getAttribute('value'), '');
+  assert.equal(input.value, '');
+  assert.equal((m.node(231) as HTMLTextAreaElement).value, '', 'the live value, set after the default text is in');
+});
+
+test('B-022 a focused field built by a kids op is reported focused; the old one loses its mark; a removed one is not reported', () => {
+  const { m } = mirror();
+  m.load(snapshot([{ i: 240, n: 'input', a: { type: 'text' }, p: { value: '', focus: true } }, { i: 241, n: 'div' }]));
+  const r = m.apply({
+    doc: 1,
+    ops: [
+      { o: 'kids', i: 241, ids: [242], add: [{ i: 242, n: 'p', c: [{ i: 243, n: 'textarea', p: { value: '', focus: true } }] }] },
+      { o: 'prop', i: 240, p: { focus: false } },
+    ],
+  });
+  assert.equal(r.ok, true);
+  assert.deepEqual(r.focused.map((el) => m.idOf(el)), [243], 'the new textarea is the newly focused element');
+  assert.equal((m.node(240) as Element).hasAttribute('data-tether-focus'), false);
+  assert.equal((m.node(243) as Element).hasAttribute('data-tether-focus'), true);
+  const gone = m.apply({
+    doc: 1,
+    ops: [
+      { o: 'kids', i: 241, ids: [244], add: [{ i: 244, n: 'input', a: { type: 'text' }, p: { focus: true } }] },
+      { o: 'kids', i: 241, ids: [] },
+    ],
+  });
+  assert.deepEqual(gone.focused.map((el) => m.idOf(el)), [], 'focused, then removed in the same patch: nothing to open the keyboard on');
+});
+
+test('B-023 canvas and frame placeholders follow the page hiding and showing the element', () => {
+  const { m } = mirror();
+  m.load(snapshot([
+    { i: 250, n: 'canvas', a: { class: 'chart', style: 'margin:4px' }, box: [200, 100] },
+    { i: 251, n: 'iframe', a: { class: 'xo' }, box: [300, 150] },
+    { i: 252, n: 'canvas', a: { style: 'display:none', 'data-tether-hidden': '' }, box: [0, 0] },
+  ]));
+  const canvas = m.node(250) as Element;
+  const frame = m.node(251) as Element;
+  const hiddenOne = m.node(252) as Element;
+  assert.equal(hiddenOne.hasAttribute('data-tether-hidden'), true, 'built hidden when the laptop hides it');
+  m.apply({ doc: 1, ops: [{ o: 'attr', i: 250, k: 'style', v: 'display:none' }, { o: 'attr', i: 250, k: 'data-tether-hidden', v: '' }, { o: 'attr', i: 251, k: 'data-tether-hidden', v: '' }, { o: 'attr', i: 251, k: 'class', v: 'xo off' }] });
+  assert.match(canvas.getAttribute('style')!, /display:\s*none/);
+  assert.match(canvas.getAttribute('style')!, /width:200px;height:100px/, 'its size stays');
+  assert.equal(canvas.hasAttribute('data-tether-hidden'), true);
+  assert.equal(frame.hasAttribute('data-tether-hidden'), true);
+  assert.equal(frame.getAttribute('class'), 'xo off');
+  m.apply({ doc: 1, ops: [{ o: 'attr', i: 250, k: 'style', v: null }, { o: 'attr', i: 250, k: 'data-tether-hidden', v: null }, { o: 'attr', i: 251, k: 'data-tether-hidden', v: null }, { o: 'attr', i: 252, k: 'style', v: null }, { o: 'attr', i: 252, k: 'data-tether-hidden', v: null }] });
+  assert.doesNotMatch(canvas.getAttribute('style')!, /display/);
+  assert.match(canvas.getAttribute('style')!, /width:200px;height:100px/);
+  assert.equal(canvas.hasAttribute('data-tether-hidden'), false);
+  assert.equal(frame.hasAttribute('data-tether-hidden'), false);
+  assert.equal(hiddenOne.hasAttribute('data-tether-hidden'), false);
+  assert.doesNotMatch(hiddenOne.getAttribute('style')!, /display/);
+});
+
+test('B-024 Word/Outlook prefixed elements keep their text and ids, so the text key matches the laptop', () => {
+  const { m } = mirror();
+  m.load(snapshot([
+    { i: 260, n: 'p', c: [{ i: 261, n: '#t', v: 'Hi' }, { i: 262, n: 'o:p', a: { onclick: 'alert(1)', class: 'w' } }, { i: 263, n: '#t', v: ' ' }, { i: 264, n: 'st1:city', c: [{ i: 265, n: '#t', v: 'Oslo' }] }] },
+  ]));
+  const p = m.node(260) as Element;
+  assert.equal(p.textContent, 'Hi Oslo');
+  assert.equal(domTextKey(p), 'Hi Oslo');
+  assert.equal((m.node(264) as Element).localName, 'span');
+  assert.equal((m.node(262) as Element).hasAttribute('onclick'), false);
+  assert.ok(m.apply({ doc: 1, ops: [{ o: 'text', i: 265, v: 'Bergen' }] }).ok, 'its text node takes patches');
+  assert.equal(domTextKey(p), 'Hi Bergen');
 });

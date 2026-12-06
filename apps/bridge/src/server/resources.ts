@@ -60,6 +60,8 @@ export class ResourceError extends Error {
   status: number;
   /** The host Node refused to connect to because it resolves to a private address. */
   privateHost?: string;
+  /** B-025: the browser fetch itself failed (REPL timeout, a dropped connection), not a refusal of the resource. */
+  transport?: boolean;
   constructor(status: number, message: string, privateHost?: string) {
     super(message);
     this.status = status;
@@ -351,7 +353,14 @@ export class ResourceStore {
     }
     if (needsCookies) {
       const ok = (r: Fetched | null): r is Fetched => !!r && r.status >= 200 && r.status <= 299 && this.acceptable(e, r);
-      got = await this.viaBrowser(e.url);
+      // B-025: a REPL fetch that throws falls through to the page like one that failed; the queue
+      // being full (503) and an oversized answer stay final.
+      let browserErr: unknown = null;
+      got = await this.viaBrowser(e.url).catch((err: unknown) => {
+        if (!(err instanceof ResourceError && err.transport && this.pageFetch)) throw err;
+        browserErr = err;
+        return null;
+      });
       // Cookies are not what this server wants (a service worker or a token in page script adds it),
       // or the answer is still not of the right type: ask the page itself.
       if (!ok(got) && this.pageFetch) {
@@ -363,6 +372,7 @@ export class ResourceStore {
       }
       // No tier had the asset after Node's wrong answer: that answer is refused below (415).
       if (wrong && !ok(got)) got = wrong;
+      if (!got && browserErr) throw browserErr;
       if (!got) throw new ResourceError(502, 'the server wants a login and the browser could not fetch it');
     }
     if (!got || got.status < 200 || got.status > 299) throw new ResourceError(502, `upstream answered ${got?.status ?? 'nothing'}`);
@@ -455,7 +465,9 @@ export class ResourceStore {
       return r;
     } catch (err) {
       if (err instanceof ResourceError) throw err;
-      throw new ResourceError(502, `browser fetch failed: ${(err as Error).message.split('\n')[0]}`);
+      const failed = new ResourceError(502, `browser fetch failed: ${(err as Error).message.split('\n')[0]}`);
+      failed.transport = true;
+      throw failed;
     } finally {
       this.browserBusy--;
       this.browserWaiting.shift()?.();

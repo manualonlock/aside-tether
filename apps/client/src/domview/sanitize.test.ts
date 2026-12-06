@@ -6,7 +6,7 @@ test('M16 tags: HTML lower-cased, SVG keeps its case, scripts and plugins are ne
   assert.deepEqual(parseTag('DIV'), { ns: null, local: 'div', name: 'DIV' });
   assert.deepEqual(parseTag('svg:linearGradient'), { ns: SVG_NS, local: 'linearGradient', name: 'svg:linearGradient' });
   assert.equal(parseTag('my-element')?.local, 'my-element');
-  for (const bad of ['script', 'SCRIPT', 'svg:script', 'noscript', 'template', 'base', 'meta', 'object', 'embed', 'iframe', 'frame', 'applet', 'bad name', '<img', 'img/', '', 'x:div']) {
+  for (const bad of ['script', 'SCRIPT', 'svg:script', 'noscript', 'template', 'base', 'meta', 'object', 'embed', 'iframe', 'frame', 'applet', 'bad name', '<img', 'img/', '', 'o:script', 'st1:iframe', ':p', 'o:']) {
     assert.equal(parseTag(bad), null, bad);
   }
 });
@@ -59,4 +59,12 @@ test('M16 CSS: foreign url() and @import never load', () => {
   assert.match(css, /url\("\/res\/k\/1"\)/);
   assert.doesNotMatch(css, /expression\(/i);
   assert.doesNotMatch(css, /-moz-binding/i);
+});
+
+test('B-024 a Word/Outlook prefixed element (o:p, st1:city) is an inert span; svg: and math: as before', () => {
+  assert.deepEqual(parseTag('o:p'), { ns: null, local: 'span', name: 'span' });
+  assert.deepEqual(parseTag('st1:City'), { ns: null, local: 'span', name: 'span' });
+  assert.deepEqual(parseTag('x:div'), { ns: null, local: 'span', name: 'span' });
+  assert.equal(parseTag('svg:path')?.ns, SVG_NS);
+  assert.equal(parseTag('math:mi')?.local, 'mi');
 });

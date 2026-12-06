@@ -302,6 +302,8 @@ export function tetherDomTake(arg: DomTakeArg): string {
   };
 
   const gen = ++S.gen;
+  /** B-022: the focused element serialised (p.focus) in this take, if any. */
+  let serFocus: any = null;
   const idOf = (n: any): number => {
     let i = S.ids.get(n);
     if (!i) S.ids.set(n, (i = S.next++));
@@ -589,11 +591,13 @@ export function tetherDomTake(arg: DomTakeArg): string {
     if (ln === 'input' || ln === 'textarea' || ln === 'select') {
       const fp = formProps(n);
       S.props.set(n, JSON.stringify(fp));
-      if (fp.checked !== undefined || fp.value || fp.selected?.length) out.p = fp;
+      // B-021: an empty value or selection goes too (else the mirror shows the default attribute or text).
+      if (Object.keys(fp).length) out.p = fp;
     }
     if (n === active) {
       out.p = { ...out.p, focus: true };
-      S.focus = n;
+      // B-022: the focus this take carries in a built node; S.focus (the last take's) moves below.
+      serFocus = n;
     }
     const c = kidsOf(n, shown && !hiddenHere);
     if (n.shadowRoot) c.unshift(serShadow(n.shadowRoot, shown && !hiddenHere));
@@ -925,6 +929,7 @@ export function tetherDomTake(arg: DomTakeArg): string {
     S.focus = null;
     S.marked = new Set();
     const root = ser(document.documentElement);
+    S.focus = serFocus;
     S.adopted = adoptedSig(document);
     const styles = adoptedOf(document);
     const out: any = { k: 'snap', doc: S.doc, rev: S.rev, url: location.href, base: document.baseURI, root, styles, scroll };
@@ -1122,7 +1127,8 @@ export function tetherDomTake(arg: DomTakeArg): string {
   const f = active && known(active) ? active : null;
   if (f !== S.focus) {
     if (S.focus && known(S.focus) && connected(S.focus)) ops.push({ o: 'prop', i: idOf(S.focus), p: { focus: false } });
-    if (f) ops.push({ o: 'prop', i: idOf(f), p: { focus: true } });
+    // Built in this take (a kids op) with its focus already: no second true.
+    if (f && f !== serFocus) ops.push({ o: 'prop', i: idOf(f), p: { focus: true } });
     S.focus = f;
   }
   const moved = !S.scroll || S.scroll.x !== scroll.x || S.scroll.y !== scroll.y;

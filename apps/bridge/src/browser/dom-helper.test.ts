@@ -220,7 +220,7 @@ test('M16b helper: typed values, checkboxes, selects and focus travel as prop op
     ]);
     const again = p.take({ ack: -1 });
     const t = all(again.root).find((n) => n.a?.id === 't')!;
-    assert.deepEqual(t.p, { focus: true }, 'a snapshot says which element has focus');
+    assert.deepEqual(t.p, { value: '', focus: true }, 'a snapshot says which element has focus (and its empty value)');
     assert.deepEqual(all(again.root).find((n) => n.a?.id === 'q')!.p, { value: 'hello' });
   } finally {
     delete (globalThis as any).document?.activeElement;
@@ -604,6 +604,58 @@ test('Teams churn: a slot nobody took for a minute (a bridge that went away) is 
     assert.ok((p.win['__tetherDom:live'] as { attrs: Map<unknown, unknown> }).attrs.size > 0, 'the live one does');
   } finally {
     Date.now = realNow;
+    p.restore();
+  }
+});
+
+test('B-021 helper: a cleared field and an empty select go as empty in a snapshot, not left to their defaults', () => {
+  const p = page(`<!doctype html><html><head></head><body>
+    <input id="a" type="text" value="abc"><textarea id="t">default text</textarea>
+    <select id="s"><option>a</option><option>b</option></select><input id="pw" type="password" value="hunter2">
+  </body></html>`);
+  try {
+    const d = p.doc as unknown as { getElementById(id: string): El };
+    Object.defineProperty(d.getElementById('a'), 'value', { value: '', configurable: true, writable: true });
+    Object.defineProperty(d.getElementById('t'), 'value', { value: '', configurable: true, writable: true });
+    Object.defineProperty(d.getElementById('s'), 'options', { value: [{ selected: false }, { selected: false }], configurable: true });
+    const s = p.take({ ack: -1 });
+    const byId = (id: string) => all(s.root).find((n) => n.a?.id === id)!;
+    assert.deepEqual(byId('a').p, { value: '' });
+    assert.deepEqual(byId('t').p, { value: '' });
+    assert.deepEqual(byId('s').p, { selected: [] });
+    assert.equal(byId('pw').p, undefined, 'a password still has no value');
+    assert.doesNotMatch(JSON.stringify(s), /hunter2/);
+    assert.deepEqual(p.take({ ack: s.rev }), { k: 'none', doc: s.doc, rev: s.rev });
+  } finally {
+    p.restore();
+  }
+});
+
+test('B-022 helper: focus on a field built in this take goes with it; the old field gets focus false', () => {
+  const p = page('<!doctype html><html><head></head><body><input id="q" type="text"><iframe id="f"></iframe></body></html>');
+  const doc = (globalThis as any).document;
+  try {
+    const f = withFrame(p, '<!doctype html><html><head></head><body><p>one</p></body></html>');
+    const q = (p.doc as any).getElementById('q');
+    Object.defineProperty(doc, 'activeElement', { value: q, configurable: true });
+    const s = p.take({ ack: -1 });
+    const qi = all(s.root).find((n) => n.a?.id === 'q')!.i;
+    assert.deepEqual(p.take({ ack: s.rev }).k, 'none');
+    // The page puts a new document with a focused field in the frame (a sign-in step).
+    const next = parseHTML('<!doctype html><html><head></head><body><input id="code" type="text"></body></html>').document as any;
+    Object.defineProperty(next, 'activeElement', { value: next.getElementById('code'), configurable: true });
+    f.set(next);
+    Object.defineProperty(doc, 'activeElement', { value: f.host, configurable: true });
+    const patch = p.take({ ack: s.rev });
+    assert.equal(patch.k, 'patch');
+    const kids = patch.ops.find((o: any) => o.o === 'kids');
+    const code = find(kids.add[0], (n) => n.a?.id === 'code')!;
+    assert.deepEqual(code.p, { value: '', focus: true }, 'the new field carries its focus');
+    const focusOps = patch.ops.filter((o: any) => o.o === 'prop' && o.p.focus !== undefined);
+    assert.deepEqual(focusOps, [{ o: 'prop', i: qi, p: { focus: false } }], 'the old field loses its mark; no second true');
+    assert.deepEqual(p.take({ ack: patch.rev }).k, 'none', 'and then nothing');
+  } finally {
+    delete doc?.activeElement;
     p.restore();
   }
 });
