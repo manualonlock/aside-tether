@@ -2,7 +2,7 @@ import type { AgentEvent, AgentOptions, AgentSessionSummary, HistoryImage, Sessi
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'preact/hooks';
 import type { BridgeConnection } from '../net/connection.ts';
 import type { RunState } from '../state/agent-events.ts';
-import { LATEST, LATEST_SETTLE_MS, compose, createSender, groupRuns, openChat, pinFor, recordUntrackedStop, resolveChat, runOutcome, settleSend, showUntrackedStopped, stopTarget, syncUntrackedStop, type ChatSel, type Composer, type SendMode, type Sendable, type UntrackedStop } from '../state/chat.ts';
+import { LATEST, LATEST_SETTLE_MS, compose, createSender, patchFile, type AttachedFile, groupRuns, openChat, pinFor, recordUntrackedStop, resolveChat, runOutcome, settleSend, showUntrackedStopped, stopTarget, syncUntrackedStop, type ChatSel, type Composer, type SendMode, type Sendable, type UntrackedStop } from '../state/chat.ts';
 import { applyPage, beginLoad, failLoad, reconcile, type HistoryState } from '../state/history.ts';
 import { HANDBACK_NOTE_MAX, handBackOffered, handBackParams, singleFlight } from '../state/handback.ts';
 import { beginStop, isStopping, nextStopExpiry, pruneStops, settleStop, trackUserStop, type PendingStops } from '../state/stopping.ts';
@@ -14,8 +14,8 @@ import { SessionsList } from './SessionsList.tsx';
 import { RoutinesView } from './RoutinesView.tsx';
 import { loadSessionsMode, routineSeed, saveSessionsMode, type RoutineNav, type SessionsMode } from '../state/routines.ts';
 import { TabPicker } from './TabPicker.tsx';
-import { IconArrowUp, IconBack, IconChat, IconClock, IconHandBack, IconList, IconPlus, IconStop } from './icons.tsx';
-import { TabCards } from './tabs.tsx';
+import { IconArrowUp, IconBack, IconChat, IconClock, IconHandBack, IconList, IconPaperclip, IconPlus, IconStop } from './icons.tsx';
+import { FileCards, TabCards } from './tabs.tsx';
 import { dragHeight, openHeight, releaseHeight, TAP_SLOP, type Bounds, type SheetHeight } from '../state/sheet.ts';
 import { dragDelta, sheetKey, type SheetAxis } from '../state/layout.ts';
 import { useLandscape } from './use-landscape.ts';
@@ -81,6 +81,61 @@ export function ChatSheet({ conn, events, runState, online, opts, prefs, onPrefs
   // Compose gestures commit the chat target with the input itself (see `compose`); `runs` is what is on screen.
   const setDraft = (draft: string) => setComposer((c) => compose(c, runs, { draft }));
   const setRefs = (f: (refs: string[]) => string[]) => setComposer((c) => compose(c, runs, { refs: f(c.refs) }));
+  const files = composer.files ?? [];
+  const fileInput = useRef<HTMLInputElement>(null);
+  /** Picked files by card key: the bytes (for Retry) and the upload in flight (for Remove). */
+  const picked = useRef(new Map<string, { file: File; abort?: AbortController }>());
+  const startUpload = (key: string) => {
+    const entry = picked.current.get(key);
+    if (!entry) return;
+    entry.abort?.abort();
+    const abort = new AbortController();
+    entry.abort = abort;
+    setComposer((c) => patchFile(c, key, { status: 'uploading', progress: 0, error: undefined, uploadId: undefined }));
+    let last = 0;
+    conn
+      .upload(entry.file, (p) => {
+        // A repaint per few percent is plenty on a phone.
+        if (p - last < 0.03 && p < 1) return;
+        last = p;
+        setComposer((c) => patchFile(c, key, { progress: p }));
+      }, abort.signal)
+      .then(
+        (info) => {
+          if (abort.signal.aborted) return conn.dropUpload(info.id);
+          entry.abort = undefined;
+          setComposer((c) => patchFile(c, key, { status: 'ready', uploadId: info.id, name: info.name, progress: undefined }));
+        },
+        (e: Error) => {
+          if (abort.signal.aborted) return;
+          entry.abort = undefined;
+          setComposer((c) => patchFile(c, key, { status: 'failed', error: e.message, progress: undefined }));
+        },
+      );
+  };
+  const addFiles = (list: FileList | null) => {
+    if (!list?.length) return;
+    const added: AttachedFile[] = [];
+    for (const file of Array.from(list).slice(0, Math.max(0, MAX_FILES - files.length))) {
+      const key = `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
+      picked.current.set(key, { file });
+      added.push({ key, name: file.name || 'file', size: file.size, mime: file.type || 'application/octet-stream', status: 'uploading', progress: 0 });
+    }
+    if (list.length + files.length > MAX_FILES) onError(`At most ${MAX_FILES} files per message.`);
+    setComposer((c) => compose(c, runs, { files: [...(c.files ?? []), ...added] }));
+    for (const f of added) startUpload(f.key);
+    if (height === null) expand();
+  };
+  const removeFile = (key: string) => {
+    const entry = picked.current.get(key);
+    entry?.abort?.abort();
+    picked.current.delete(key);
+    const f = files.find((x) => x.key === key);
+    if (f?.uploadId) conn.dropUpload(f.uploadId);
+    setComposer((c) => compose(c, runs, { files: (c.files ?? []).filter((x) => x.key !== key) }));
+  };
+  const filesPending = files.some((f) => f.status !== 'ready');
+  const canSend = !!draft.trim() || files.length > 0;
   const openPicker = () => {
     setComposer((c) => compose(c, runs));
     setPicking(true);
@@ -352,15 +407,19 @@ export function ChatSheet({ conn, events, runState, online, opts, prefs, onPrefs
           speed: prefs.fast && model?.fastMode ? 'fast' : undefined,
           skills: prefs.skills.length ? prefs.skills : undefined,
           tabRefs: plan.tabRefs,
+          uploads: plan.uploads,
         });
       }
-      if (plan.kind === 'resume') return conn.request('agent.run', { prompt: plan.prompt, sessionId: plan.sessionId, tabRefs: plan.tabRefs });
-      return conn.request(plan.kind === 'steer' ? 'agent.steer' : 'agent.queue', { sessionId: plan.sessionId, prompt: plan.prompt, tabRefs: plan.tabRefs });
+      if (plan.kind === 'resume') return conn.request('agent.run', { prompt: plan.prompt, sessionId: plan.sessionId, tabRefs: plan.tabRefs, uploads: plan.uploads });
+      return conn.request(plan.kind === 'steer' ? 'agent.steer' : 'agent.queue', { sessionId: plan.sessionId, prompt: plan.prompt, tabRefs: plan.tabRefs, uploads: plan.uploads });
     }, live);
     setBusy(sender.busy);
     const res = await pending;
     setBusy(sender.busy);
+    if (res.status === 'blocked' && res.reason === 'files') onError(files.some((f) => f.status === 'failed') ? 'A file failed to upload: retry or remove it.' : 'Wait for the files to finish uploading.');
     if (res.status === 'none' || res.status === 'blocked') return; // nothing was sent: the draft stays
+    // Sent files are the bridge's now: forget their bytes here.
+    if (res.status === 'sent') for (const f of sent.files ?? []) picked.current.delete(f.key);
     // A rejection keeps draft, refs and selection, and shows the bridge's error in the composer.
     setComposer((cur) => settleSend(cur, sent, res, runs));
     if (res.status === 'sent') setOptsOpen(false);
@@ -562,7 +621,7 @@ export function ChatSheet({ conn, events, runState, online, opts, prefs, onPrefs
             const r = item.run;
             return (
               <article key={`run-${r.runId}`}>
-                <UserMessage text={r.prompt} refs={r.meta?.tabRefs ?? []} open={tabs} captionMeta={r.meta} opts={opts} />
+                <UserMessage text={r.prompt} refs={r.meta?.tabRefs ?? []} files={r.meta?.files} open={tabs} captionMeta={r.meta} opts={opts} />
                 {r.logs.length > 0 && (
                   <details class="steps" open={!r.done}>
                     <summary>{r.done ? `${r.logs.length} step${r.logs.length === 1 ? '' : 's'}` : r.logs[r.logs.length - 1]}</summary>
@@ -617,6 +676,7 @@ export function ChatSheet({ conn, events, runState, online, opts, prefs, onPrefs
           )}
           <div class="composer-card">
             <TabCards tabs={refTabs} open={tabs} onRemove={(id) => setRefs((r) => r.filter((x) => x !== id))} />
+            <FileCards files={files} onRemove={removeFile} onRetry={startUpload} />
             <textarea
               rows={1}
               value={draft}
@@ -641,6 +701,20 @@ export function ChatSheet({ conn, events, runState, online, opts, prefs, onPrefs
               <button type="button" class="tool" aria-label="Reference a tab" title="Reference a tab (@)" onClick={openPicker}>
                 <IconPlus size={18} />
               </button>
+              <button type="button" class="tool" aria-label="Attach files" title="Attach files" disabled={files.length >= MAX_FILES} onClick={() => fileInput.current?.click()}>
+                <IconPaperclip size={18} />
+              </button>
+              <input
+                ref={fileInput}
+                type="file"
+                multiple
+                hidden
+                onChange={(e) => {
+                  const el = e.currentTarget as HTMLInputElement;
+                  addFiles(el.files);
+                  el.value = '';
+                }}
+              />
               {repeatSeed && (
                 <button type="button" class="tool hit" aria-label="Repeat as routine…" title="Repeat as routine…" onClick={() => repeatAsRoutine(repeatSeed)}>
                   <IconClock size={18} />
@@ -649,11 +723,11 @@ export function ChatSheet({ conn, events, runState, online, opts, prefs, onPrefs
               {isNew && !optsOpen && <RunOptionsSummary opts={opts} prefs={prefs} onClick={() => setOptsOpen(true)} />}
               <span class="spacer" />
               {running && (
-                <button type="button" class="pill small ghost" disabled={!online || busy || starting || !draft.trim()} onClick={() => send('queue')}>
+                <button type="button" class="pill small ghost" disabled={!online || busy || starting || !canSend || filesPending} onClick={() => send('queue')}>
                   Queue
                 </button>
               )}
-              <button type="submit" class="send" aria-label={running ? 'Steer' : 'Send'} title={starting ? 'Starting…' : running ? 'Steer' : 'Send'} disabled={!online || busy || starting || !draft.trim()}>
+              <button type="submit" class="send" aria-label={running ? 'Steer' : 'Send'} title={starting ? 'Starting…' : running ? 'Steer' : 'Send'} disabled={!online || busy || starting || !canSend || filesPending}>
                 <IconArrowUp size={18} />
               </button>
             </div>
@@ -668,6 +742,9 @@ export function ChatSheet({ conn, events, runState, online, opts, prefs, onPrefs
     </section>
   );
 }
+
+/** Files per message (the bridge's limit too). */
+const MAX_FILES = 10;
 
 /** Sent steers and queued messages: small user bubbles marked "steered" / "queued". */
 function Receipts({ items }: { items: Receipt[] }) {

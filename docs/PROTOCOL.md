@@ -75,8 +75,8 @@ Every request has a string `id` and gets exactly one `{t:'result', id, ok:true, 
 | `tabs.activate` | `{tabId}` | `{streamId \| null, tabId?}`. `null`: nobody is viewing, nothing was started. A socket whose stream was ended by the bridge (`view.stopped: tab_closed` / `driver_lost`) views again on the picked tab. A tab that is gone fails with `not_found`. |
 | `tabs.create` | `{url?}` | `TabInfo` |
 | `tabs.close` | `{tabId}` | `{}` |
-| `agent.run` | `{prompt, sessionId?, profileId?, model?, effort?, speed?, skills?, tabRefs?}` | `{runId}`. Output streams as `agent.event`. `profileId`, `model` (`provider/modelId`), `effort` and `speed` apply only to new sessions. `skills` and `tabRefs` are added to the prompt as a delimited context block. A new session in another profile also switches the browser stream to that profile. |
-| `agent.steer` / `agent.queue` | `{sessionId, prompt, tabRefs?}` | `{}` |
+| `agent.run` | `{prompt, sessionId?, profileId?, model?, effort?, speed?, skills?, tabRefs?, uploads?}` | `{runId}`. `uploads` are ids from `POST /upload` (section 6a). Output streams as `agent.event`. `profileId`, `model` (`provider/modelId`), `effort` and `speed` apply only to new sessions. `skills` and `tabRefs` are added to the prompt as a delimited context block. A new session in another profile also switches the browser stream to that profile. |
+| `agent.steer` / `agent.queue` | `{sessionId, prompt, tabRefs?, uploads?}` | `{}` |
 | `agent.stop` | `{sessionId}` or `{runId}` | `{}`. `runId` stops a run of this bridge, also before its session id is known (the "Starting…" state): the bridge kills that run's CLI process and stops a session id that still arrives; the run ends with `done.stopped: true`. A run that already has a session id is stopped as with `sessionId`; an unknown or finished run is a no-op. A session Stop that lands before Aside starts the turn is re-issued while the run is still alive (up to 10 s). |
 | `agent.handback` | `{sessionId, note?}` | `{runId \| null}` (`null` when a running session was steered) |
 | `agent.sessions` | `{profileId?, limit?, offset?}` | `{items: AgentSessionSummary[], hasMore}`. Each item includes `profileId`, `model`, `anchorTargetId`, `source` and, for a session a routine started, `routine: {id, name, source: 'tether'|'aside'}` (the "Routine · name" chip). Newest first, 30 per page by default. |
@@ -142,6 +142,10 @@ The REPL driver reports `capabilities.dialogs: false` because Aside handles page
 ## 6. Session images over HTTP
 
 `GET /media/<sessionId>/<tmp|artifacts>/<file>` with the header `Authorization: Bearer <token>`. The token goes in the header, never in the URL. The bridge serves only files inside that session's folders whose first bytes show they are PNG, JPEG, WebP or GIF, up to 15 MB. Anything else returns 401 or 404. The client turns the response into a `blob:` URL. Answers that embed `![alt](/…/sessions/<date>_<id>/tmp/x.png)` render those images inline through the same route.
+
+## 6a. File uploads for agent messages
+
+`POST /upload` with `Authorization: Bearer <token>`, the raw file as the body, `Content-Type` and `X-File-Name` (URI-encoded) returns `UploadInfo` `{id, name, size, mime}`; 50 MB per file, at most 10 per message. Name the ids in `uploads` of `agent.run`, `agent.steer` or `agent.queue`. The bridge copies the files into the session's own `attachments/` folder (where Aside's desktop app keeps attachments, so the agent reads them without a permission prompt) and lists them in the prompt's `[Context from Aside Tether]` block with path, type and size. A follow-up's files are copied before the CLI call; a new session's once Aside has named the session and created its folder (the prompt names `./attachments/<name>`). The run's `started` event carries them in `meta.files`. `DELETE /upload/<id>` drops a file the phone removed before sending; unsent uploads expire after an hour.
 
 ## 7. Mirror resources over HTTP (HTML mode)
 

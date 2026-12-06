@@ -214,10 +214,25 @@ function latestTarget(runs: RunLike[]): ChatSel {
   return last.sessionId ? { kind: 'session', id: last.sessionId } : { kind: 'run', runId: last.runId };
 }
 
+/** A file picked in the composer: uploading to the bridge, uploaded (`uploadId`), or failed. */
+export interface AttachedFile {
+  key: string;
+  name: string;
+  size: number;
+  mime: string;
+  status: 'uploading' | 'ready' | 'failed';
+  uploadId?: string;
+  /** 0..1 while uploading. */
+  progress?: number;
+  error?: string;
+}
+
 export interface Composer {
   sel: ChatSel;
   draft: string;
   refs: string[];
+  /** Files picked for this message (see `AttachedFile`). */
+  files?: AttachedFile[];
   /** The bridge rejected the last send (shown inline; the draft stays). */
   error?: string;
   /** Unsent drafts of the chats that were left (see `openChat`). In memory only. */
@@ -229,7 +244,10 @@ export interface Stashed {
   sel: ChatSel;
   draft: string;
   refs: string[];
+  files?: AttachedFile[];
 }
+
+const hasInput = (e: { draft: string; refs: string[]; files?: AttachedFile[] }) => !!(e.draft || e.refs.length || e.files?.length);
 
 /** Which chat a draft belongs to: its session, a run still waiting for its session id, or the new-session composer. */
 function draftKey(sel: ChatSel, runs: RunLike[]): string {
@@ -252,9 +270,15 @@ export function openChat(c: Composer, to: ChatSel, runs: RunLike[]): Composer {
   if (from === key) return { ...c, sel: to, error: undefined };
   // Keys are read now: a draft typed for a run is found under the session it has become since.
   const kept = (c.stash ?? []).filter((e) => draftKey(e.sel, runs) !== from);
-  if (c.draft || c.refs.length) kept.push({ sel: c.sel, draft: c.draft, refs: c.refs });
+  if (hasInput(c)) kept.push({ sel: c.sel, draft: c.draft, refs: c.refs, ...(c.files?.length ? { files: c.files } : {}) });
   const own = kept.findLast((e) => draftKey(e.sel, runs) === key);
-  return { sel: to, draft: own?.draft ?? '', refs: own?.refs ?? [], stash: kept.filter((e) => draftKey(e.sel, runs) !== key) };
+  return {
+    sel: to,
+    draft: own?.draft ?? '',
+    refs: own?.refs ?? [],
+    ...(own?.files?.length ? { files: own.files } : {}),
+    stash: kept.filter((e) => draftKey(e.sel, runs) !== key),
+  };
 }
 
 /**
@@ -280,8 +304,29 @@ export function pinFor(c: Composer, runs: RunLike[]): { to: ChatSel; settle: boo
  * shows, in the same update as the input: the newest run, or a new session when there is none. A run
  * that arrives afterwards, even inside the settle window, cannot take the draft.
  */
-export function compose(c: Composer, seen: RunLike[], patch: { draft?: string; refs?: string[] } = {}): Composer {
-  return { sel: c.sel.kind === 'latest' ? latestTarget(seen) : c.sel, draft: patch.draft ?? c.draft, refs: patch.refs ?? c.refs, error: c.error, stash: c.stash };
+export function compose(c: Composer, seen: RunLike[], patch: { draft?: string; refs?: string[]; files?: AttachedFile[] } = {}): Composer {
+  const files = patch.files ?? c.files;
+  return {
+    sel: c.sel.kind === 'latest' ? latestTarget(seen) : c.sel,
+    draft: patch.draft ?? c.draft,
+    refs: patch.refs ?? c.refs,
+    ...(files?.length ? { files } : {}),
+    error: c.error,
+    stash: c.stash,
+  };
+}
+
+/** An upload finished, failed or progressed: update that file wherever it is now (on screen or put aside). */
+export function patchFile(c: Composer, key: string, patch: Partial<AttachedFile>): Composer {
+  const map = (files?: AttachedFile[]) => (files?.some((f) => f.key === key) ? files.map((f) => (f.key === key ? { ...f, ...patch } : f)) : files);
+  const files = map(c.files);
+  const stash = c.stash?.some((e) => e.files?.some((f) => f.key === key)) ? c.stash.map((e) => ({ ...e, files: map(e.files) })) : c.stash;
+  return files === c.files && stash === c.stash ? c : { ...c, files, stash };
+}
+
+/** The text sent when the message is only files. */
+export function filesOnlyPrompt(n: number): string {
+  return n === 1 ? 'See the attached file.' : 'See the attached files.';
 }
 
 /** Bind to the run this chat started, unless the user moved to another conversation meanwhile. */
@@ -292,27 +337,33 @@ export function afterRunStarted(cur: ChatSel, atSend: ChatSel, runId: string): C
 export type SendMode = 'run' | 'steer' | 'queue';
 
 export type Sendable =
-  | { kind: 'new'; prompt: string; tabRefs: string[] | undefined }
-  | { kind: 'resume' | 'steer' | 'queue'; sessionId: string; prompt: string; tabRefs: string[] | undefined };
+  | { kind: 'new'; prompt: string; tabRefs: string[] | undefined; uploads?: string[] }
+  | { kind: 'resume' | 'steer' | 'queue'; sessionId: string; prompt: string; tabRefs: string[] | undefined; uploads?: string[] };
 
-export type SendPlan = { kind: 'none' } | { kind: 'blocked'; reason: 'offline' | 'busy' | 'starting' } | Sendable;
+/** `files`: a picked file is still uploading or failed (remove or retry it first). */
+export type BlockReason = 'offline' | 'busy' | 'starting' | 'files';
+
+export type SendPlan = { kind: 'none' } | { kind: 'blocked'; reason: BlockReason } | Sendable;
 
 /** What a submit would send. `none` and `blocked` send nothing and must leave the draft alone. */
 export function planSend(c: Composer, runs: RunLike[], ctx: { online: boolean; busy: boolean; live?: ReadonlySet<string> }, mode: SendMode): SendPlan {
-  const prompt = c.draft.trim();
+  const files = c.files ?? [];
+  const prompt = c.draft.trim() || (files.length ? filesOnlyPrompt(files.length) : '');
   if (!prompt) return { kind: 'none' };
   if (!ctx.online) return { kind: 'blocked', reason: 'offline' };
   if (ctx.busy) return { kind: 'blocked', reason: 'busy' };
   const v = resolveChat(c.sel, runs, ctx.live);
   if (v.starting) return { kind: 'blocked', reason: 'starting' };
+  if (files.some((f) => f.status !== 'ready' || !f.uploadId)) return { kind: 'blocked', reason: 'files' };
   const tabRefs = c.refs.length ? c.refs : undefined;
-  if (v.sessionId === null) return { kind: 'new', prompt, tabRefs };
-  return { kind: v.running ? (mode === 'queue' ? 'queue' : 'steer') : 'resume', sessionId: v.sessionId, prompt, tabRefs };
+  const up = files.length ? { uploads: files.map((f) => f.uploadId!) } : {};
+  if (v.sessionId === null) return { kind: 'new', prompt, tabRefs, ...up };
+  return { kind: v.running ? (mode === 'queue' ? 'queue' : 'steer') : 'resume', sessionId: v.sessionId, prompt, tabRefs, ...up };
 }
 
 export type SendResult =
   | { status: 'none' }
-  | { status: 'blocked'; reason: 'offline' | 'busy' | 'starting' }
+  | { status: 'blocked'; reason: BlockReason }
   | { status: 'failed'; error: Error }
   | { status: 'sent'; kind: Sendable['kind']; runId: string | undefined };
 
@@ -355,12 +406,19 @@ export function settleSend(cur: Composer, sent: Composer, res: SendResult, runs:
   const key = draftKey(sent.sel, runs);
   const here = draftKey(cur.sel, runs) === key;
   const stash = cur.stash
-    ?.map((e) => (draftKey(e.sel, runs) === key ? { sel: e.sel, draft: e.draft === sent.draft ? '' : e.draft, refs: e.refs === sent.refs ? [] : e.refs } : e))
-    .filter((e) => e.draft || e.refs.length);
+    ?.map((e) => (draftKey(e.sel, runs) === key ? { sel: e.sel, draft: e.draft === sent.draft ? '' : e.draft, refs: e.refs === sent.refs ? [] : e.refs, files: sameFiles(e.files, sent.files) ? undefined : e.files } : e))
+    .filter(hasInput);
   return {
     sel: res.kind === 'new' && res.runId ? afterRunStarted(cur.sel, sent.sel, res.runId) : cur.sel,
     draft: here && cur.draft === sent.draft ? '' : cur.draft,
     refs: here && cur.refs === sent.refs ? [] : cur.refs,
+    ...(!(here && sameFiles(cur.files, sent.files)) && cur.files?.length ? { files: cur.files } : {}),
     stash,
   };
+}
+
+/** The same picked files (upload progress replaces the array, so compare what was sent). */
+function sameFiles(a: AttachedFile[] | undefined, b: AttachedFile[] | undefined): boolean {
+  if (!a?.length || !b?.length) return false;
+  return a.length === b.length && a.every((f, i) => f.key === b[i]!.key);
 }

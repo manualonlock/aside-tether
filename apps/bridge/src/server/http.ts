@@ -7,6 +7,7 @@ import { checkUpgrade, tokenMatches } from './auth.ts';
 import { ClientSession } from './client-session.ts';
 import type { Hub } from './hub.ts';
 import { ResourceError } from './resources.ts';
+import { UploadError } from '../agent/uploads.ts';
 
 const MIME: Record<string, string> = {
   '.html': 'text/html; charset=utf-8',
@@ -35,6 +36,7 @@ export function createBridgeServer(hub: Hub, log: (m: string) => void): Server {
       if (req.url?.startsWith('/media/')) return serveMedia(hub, req, res);
       if (req.url?.startsWith('/screenshots/')) return serveScreenshot(hub, req, res);
       if (req.url?.startsWith('/res/')) return void serveResource(hub, req, res, log);
+      if (req.url === '/upload' || req.url?.startsWith('/upload/')) return void handleUpload(hub, req, res, log);
       serveStatic(hub.cfg.clientDist, req, res);
     } catch (e) {
       if (res.headersSent) return void res.destroy();
@@ -138,6 +140,50 @@ async function serveResource(hub: Hub, req: IncomingMessage, res: ServerResponse
   });
   if (req.method === 'HEAD') return void res.end();
   res.end(served.body);
+}
+
+/**
+ * Files for the next agent message. `POST /upload` with `Authorization: Bearer <token>`, the raw bytes
+ * as the body, `Content-Type` and `X-File-Name` (URI-encoded) answers `UploadInfo`; the id goes in
+ * `uploads` of `agent.run` / `agent.steer` / `agent.queue`. `DELETE /upload/<id>` drops a file the
+ * phone removed before sending.
+ */
+async function handleUpload(hub: Hub, req: IncomingMessage, res: ServerResponse, log: (m: string) => void): Promise<void> {
+  const auth = checkUpgrade(req, hub.cfg);
+  const bearer = /^Bearer (.+)$/.exec(req.headers.authorization ?? '')?.[1];
+  if (!auth.ok || !tokenMatches(bearer, hub.cfg.token)) {
+    req.resume();
+    return json(res, 401, { error: 'unauthorized' });
+  }
+  const parts = new URL(req.url ?? '/', 'http://x').pathname.split('/').slice(2);
+  if (req.method === 'DELETE' && parts.length === 1 && parts[0]) {
+    hub.uploads.drop(decodeURIComponent(parts[0]));
+    return json(res, 200, {});
+  }
+  if (req.method !== 'POST' || parts.length !== 0) {
+    req.resume();
+    return json(res, 405, { error: 'method not allowed' });
+  }
+  const rawName = req.headers['x-file-name'];
+  let name = 'file';
+  try {
+    if (typeof rawName === 'string' && rawName) name = decodeURIComponent(rawName);
+  } catch {
+    /* a bad escape keeps the fallback name */
+  }
+  const len = req.headers['content-length'] ? Number(req.headers['content-length']) : undefined;
+  try {
+    const info = await hub.uploads.put(name, req.headers['content-type'] ?? '', req, Number.isFinite(len) ? len : undefined);
+    json(res, 200, info);
+  } catch (e) {
+    const status = e instanceof UploadError ? e.status : 500;
+    if (status === 500) log(`upload failed: ${(e as Error).message}`);
+    if (res.headersSent) return void res.destroy();
+    // Tell the phone at once; the rest of an oversized body is not read.
+    res.setHeader('Connection', 'close');
+    json(res, status, { error: e instanceof UploadError ? e.message : 'upload failed' });
+    req.resume();
+  }
 }
 
 function serveStatic(root: string, req: IncomingMessage, res: ServerResponse): void {

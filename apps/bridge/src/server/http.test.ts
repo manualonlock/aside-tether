@@ -471,3 +471,29 @@ test('F2 a still must be a JPEG or PNG data URL whose bytes say so, within its s
   assert.equal(store.putStill('k', Buffer.from('GIF89a....'), 1024), null);
   assert.equal(store.putStill('k', Buffer.alloc(0), 1024), null);
 });
+
+test('POST /upload stages a file for the next message with the token; DELETE drops it', async (t) => {
+  const { UploadStore } = await import('../agent/uploads.ts');
+  const uploads = new UploadStore();
+  const bridge = createBridgeServer({ cfg: { token: 'unit-test', allowedTailscaleUsers: [] }, uploads } as unknown as Hub, () => {});
+  bridge.listen(0, '127.0.0.1');
+  await once(bridge, 'listening');
+  t.after(() => {
+    bridge.close();
+    uploads.clear();
+  });
+  const base = `http://127.0.0.1:${(bridge.address() as AddressInfo).port}`;
+  const headers = { 'X-File-Name': encodeURIComponent('Счёт №1.pdf'), 'Content-Type': 'application/pdf' };
+  const denied = await fetch(`${base}/upload`, { method: 'POST', headers, body: 'x' });
+  assert.equal(denied.status, 401);
+  const res = await fetch(`${base}/upload`, { method: 'POST', headers: { ...headers, Authorization: 'Bearer unit-test' }, body: '%PDF' });
+  assert.equal(res.status, 200);
+  const info = (await res.json()) as { id: string; name: string; size: number; mime: string };
+  assert.deepEqual({ name: info.name, size: info.size, mime: info.mime }, { name: 'Счёт №1.pdf', size: 4, mime: 'application/pdf' });
+  assert.equal(uploads.resolve([info.id]).length, 1);
+  const del = await fetch(`${base}/upload/${info.id}`, { method: 'DELETE', headers: { Authorization: 'Bearer unit-test' } });
+  assert.equal(del.status, 200);
+  assert.throws(() => uploads.resolve([info.id]), { status: 410 });
+  const get = await fetch(`${base}/upload`, { headers: { Authorization: 'Bearer unit-test' } });
+  assert.equal(get.status, 405);
+});

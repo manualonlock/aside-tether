@@ -3,7 +3,7 @@ import { useEffect, useRef, useState } from 'preact/hooks';
 import type { BridgeConnection } from '../net/connection.ts';
 import { formatRunCaption } from '../state/options.ts';
 import { inlineImageNames, renderMarkdown } from './markdown.ts';
-import { parseTetherContext, TabCards, type TabRef } from './tabs.tsx';
+import { FileCards, parseTetherContext, TabCards, type FileRef, type TabRef } from './tabs.tsx';
 
 /** Past turns of a session from Aside's transcript: prompt, steps, images, answer. */
 export function HistoryTurns({
@@ -61,12 +61,15 @@ export function UserMessage({
   open,
   captionMeta,
   opts,
+  files,
 }: {
   text: string;
   refs: TabRef[];
   open: TabInfo[];
   captionMeta?: RunMeta;
   opts?: AgentOptions | null;
+  /** Files sent with the message (a live run's meta); else parsed from the prompt's context block. */
+  files?: FileRef[];
 }) {
   const ctx = parseTetherContext(text);
   const seen = new Set<string>();
@@ -77,11 +80,13 @@ export function UserMessage({
     return true;
   });
   const body = ctx.text.trim();
+  const fileCards = (files?.length ? files : ctx.files).map((f, i) => ({ ...f, key: `${i}:${f.name}` }));
   const caption = formatRunCaption(captionMeta, opts ?? null, ctx.skills);
   return (
     <>
       <TabCards tabs={cards} open={open} align="end" />
-      {body ? <p class="bubble user">{body}</p> : !cards.length && <p class="muted small right">(message without text)</p>}
+      <FileCards files={fileCards} align="end" />
+      {body ? <p class="bubble user">{body}</p> : !cards.length && !fileCards.length && <p class="muted small right">(message without text)</p>}
       {caption && (
         <div class="caption">
           <small>{caption}</small>

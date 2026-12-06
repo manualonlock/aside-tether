@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import type { AgentEvent } from '@aside-tether/protocol';
-import { LATEST, compose, createSender, groupRuns, openChat, pinFor, resolveChat, settleSend, type ChatSel, type Composer, type SendMode, type Sendable } from './chat.ts';
+import { LATEST, compose, createSender, filesOnlyPrompt, groupRuns, openChat, patchFile, pinFor, planSend, resolveChat, settleSend, type AttachedFile, type ChatSel, type Composer, type SendMode, type Sendable } from './chat.ts';
 
 let clock = 0;
 const ev = (runId: string, kind: AgentEvent['kind'], sessionId?: string): AgentEvent => ({
@@ -492,4 +492,38 @@ test('P11 M1 B-054 review a1: the same text typed for B is not cleared by the ac
   assert.equal(p.c.draft, '');
   p.open({ kind: 'session', id: 'B' });
   assert.equal(p.c.draft, 'ok');
+});
+
+test('files: a message waits for its uploads, sends their ids, and may be files only', () => {
+  const file = (key: string, status: AttachedFile['status'], uploadId?: string): AttachedFile => ({ key, name: `${key}.pdf`, size: 1, mime: 'application/pdf', status, uploadId });
+  const ctx = { online: true, busy: false };
+  const base: Composer = { sel: { kind: 'new' }, draft: 'Summarize', refs: [] };
+  assert.deepEqual(planSend({ ...base, files: [file('a', 'uploading')] }, [], ctx, 'run'), { kind: 'blocked', reason: 'files' });
+  assert.deepEqual(planSend({ ...base, files: [file('a', 'failed')] }, [], ctx, 'run'), { kind: 'blocked', reason: 'files' });
+  assert.deepEqual(planSend({ ...base, files: [file('a', 'ready', 'u1')] }, [], ctx, 'run'), { kind: 'new', prompt: 'Summarize', tabRefs: undefined, uploads: ['u1'] });
+  assert.deepEqual(planSend({ ...base, draft: ' ', files: [file('a', 'ready', 'u1'), file('b', 'ready', 'u2')] }, [], ctx, 'run'), {
+    kind: 'new',
+    prompt: filesOnlyPrompt(2),
+    tabRefs: undefined,
+    uploads: ['u1', 'u2'],
+  });
+  assert.deepEqual(planSend(base, [], ctx, 'run'), { kind: 'new', prompt: 'Summarize', tabRefs: undefined }, 'no uploads key without files');
+});
+
+test('files: progress reaches a file put aside with its chat; a sent message clears its files only', () => {
+  const runs: never[] = [];
+  const f: AttachedFile = { key: 'k', name: 'a.png', size: 1, mime: 'image/png', status: 'uploading', progress: 0 };
+  let c: Composer = { sel: A, draft: 'look', refs: [], files: [f] };
+  c = openChat(c, B, runs);
+  assert.equal(c.files, undefined, 'B has its own empty composer');
+  c = patchFile(c, 'k', { status: 'ready', uploadId: 'u1' });
+  c = openChat(c, A, runs);
+  assert.deepEqual(c.files, [{ ...f, status: 'ready', uploadId: 'u1' }], 'the upload finished while A was put aside');
+  const sent = c;
+  const added = compose(c, runs, { files: [...c.files!, { ...f, key: 'k2' }] });
+  const after = settleSend(added, sent, { status: 'sent', kind: 'resume', runId: 'r' }, runs);
+  assert.deepEqual(after.files?.map((x) => x.key), ['k', 'k2'], 'a file added while sending stays');
+  const clean = settleSend(c, sent, { status: 'sent', kind: 'resume', runId: 'r' }, runs);
+  assert.equal(clean.files, undefined);
+  assert.equal(clean.draft, '');
 });

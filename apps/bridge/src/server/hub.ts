@@ -31,6 +31,7 @@ import { RoutineError, RoutineScheduler, RoutineSkipped, validateDraft } from '.
 import { RoutineStore, type Routine } from '../routines/store.ts';
 import { ModelCatalog, ProfileCatalog, SkillWatcher, readDefaultModel } from '../agent/catalog.ts';
 import { SessionHistory } from '../agent/history.ts';
+import { UploadError, UploadStore, takenIn, type Delivered, type Staged } from '../agent/uploads.ts';
 import { MAX_QUERY, UrlSuggester } from '../browser/suggest.ts';
 import { MAX_SHOT_BYTES } from '../browser/dom-pics.ts';
 import { OptionError, buildPrompt, validateRunOptions } from '../agent/prompt.ts';
@@ -123,6 +124,10 @@ export class Hub {
   readonly routines: RoutineScheduler;
   readonly asideRoutines: AsideRoutines;
   readonly screenshots = new ScreenshotStore();
+  /** Files the phone uploaded for its next message (`POST /upload`). */
+  readonly uploads = new UploadStore();
+  /** New sessions' attachments, copied into the session folder once Aside names the session (by run id). */
+  private lateUploads = new Map<string, { files: Staged[]; planned: Delivered[] }>();
   /** HTML mode: capability URLs (`/res/<runKey>/<id>`) for the mirror's images, fonts and CSS. */
   readonly resources: ResourceStore;
   private log: (m: string) => void;
@@ -219,6 +224,8 @@ export class Hub {
     this.routines.on('changed', () => this.broadcast({ t: 'routines.changed' }));
     this.asideRoutines = new AsideRoutines(cfg.asideHome);
     this.agent.on('event', (event) => {
+      if (event.kind === 'session' && event.sessionId) this.deliverLateUploads(event.runId, event.sessionId);
+      if (event.kind === 'done') this.dropLateUploads(event.runId);
       this.broadcast({ t: 'agent.event', event });
       this.routines.onAgentEvent(event);
       if (event.kind === 'session' || event.kind === 'done') this.triggerAgentStateRefresh();
@@ -304,6 +311,7 @@ export class Hub {
     this.routines.stop();
     this.asideRoutines.close();
     this.screenshots.clear();
+    this.uploads.clear();
     for (const s of this.sessions) {
       this.closeRtc(s, 'shutdown');
       s.close('shutdown');
@@ -675,6 +683,9 @@ export class Hub {
         throw new RequestError('agent_failed', 'session is already running');
       }
       const tabs = this.resolveTabRefs(p.tabRefs);
+      const staged = this.resolveUploads(p.uploads);
+      // A follow-up's files go into its folder now; a new session's once Aside has named it.
+      const files = staged.length ? (isNew ? this.uploads.plan(staged) : this.deliverUploads(p.sessionId!, staged)) : [];
       const defModel = isNew && !p.model ? readDefaultModel(this.cfg.asideHome) : null;
       const metaProfile = isNew ? (p.profileId ?? this.cfg.asideProfile ?? undefined) : undefined;
       const metaModel = isNew ? (p.model ?? (defModel ? `${defModel.provider}/${defModel.modelId}` : undefined)) : undefined;
@@ -683,7 +694,7 @@ export class Hub {
       const runId = this.agent.run({
         ...opts,
         sessionId: p.sessionId,
-        prompt: buildPrompt(p.prompt, { skills: p.skills, tabs }),
+        prompt: buildPrompt(p.prompt, { skills: p.skills, tabs, files }),
         display: p.prompt,
         meta: {
           ...(metaProfile ? { profileId: metaProfile } : {}),
@@ -692,8 +703,10 @@ export class Hub {
           ...(metaSpeed ? { speed: metaSpeed } : {}),
           skills: p.skills,
           tabRefs: tabs.length ? tabs.map(({ id, title, url }) => ({ id, title, url })) : undefined,
+          files: files.length ? files.map(({ name, size, mime }) => ({ name, size, mime })) : undefined,
         },
       });
+      if (isNew && staged.length) this.lateUploads.set(runId, { files: staged, planned: files });
       this.triggerAgentStateRefresh();
       // Tabs follow the profile the agent works in, so the user can watch and take over.
       if (profile && this.cfg.driver !== 'cdp' && this.driver?.kind !== 'cdp') {
@@ -708,7 +721,10 @@ export class Hub {
         this.emitAgentStateIfChanged();
         throw new RequestError('agent_failed', NOT_RUNNING_MSG);
       }
-      await this.agent.steer(p.sessionId, buildPrompt(p.prompt, { tabs: this.resolveTabRefs(p.tabRefs) }));
+      const tabs = this.resolveTabRefs(p.tabRefs);
+      const staged = this.resolveUploads(p.uploads);
+      const files = staged.length ? this.deliverUploads(p.sessionId, staged) : [];
+      await this.agent.steer(p.sessionId, buildPrompt(p.prompt, { tabs, files }));
       this.triggerAgentStateRefresh();
       return {};
     },
@@ -719,7 +735,10 @@ export class Hub {
         this.emitAgentStateIfChanged();
         throw new RequestError('agent_failed', NOT_RUNNING_MSG);
       }
-      await this.agent.queue(p.sessionId, buildPrompt(p.prompt, { tabs: this.resolveTabRefs(p.tabRefs) }));
+      const tabs = this.resolveTabRefs(p.tabRefs);
+      const staged = this.resolveUploads(p.uploads);
+      const files = staged.length ? this.deliverUploads(p.sessionId, staged) : [];
+      await this.agent.queue(p.sessionId, buildPrompt(p.prompt, { tabs, files }));
       this.triggerAgentStateRefresh();
       return {};
     },
@@ -855,6 +874,59 @@ export class Hub {
   }
 
   /** Resolve tab ids the phone referenced against the current tab list (unknown ids are dropped). */
+  private resolveUploads(ids: unknown): Staged[] {
+    try {
+      return this.uploads.resolve(ids);
+    } catch (e) {
+      if (e instanceof UploadError) throw new RequestError(e.status === 410 ? 'not_found' : 'bad_request', e.message);
+      throw e;
+    }
+  }
+
+  /** Copies staged files into an existing session's `attachments/` folder. */
+  private deliverUploads(sessionId: string, staged: Staged[]): Delivered[] {
+    const dir = this.history.sessionDir(sessionId);
+    if (!dir) throw new RequestError('not_found', "this session's folder was not found, so files cannot be attached to it");
+    try {
+      return this.uploads.deliver(staged, this.uploads.plan(staged, takenIn(dir)), dir);
+    } catch (e) {
+      throw new RequestError('internal', `could not attach files: ${(e as Error).message}`);
+    }
+  }
+
+  private dropLateUploads(runId: string): void {
+    const late = this.lateUploads.get(runId);
+    if (!late) return;
+    this.lateUploads.delete(runId);
+    for (const f of late.files) this.uploads.drop(f.id);
+  }
+
+  /**
+   * A new session's files: Aside creates the session folder when it names the session, before the
+   * model's first step. The folder is looked for a few seconds; the prompt already names the files.
+   */
+  private deliverLateUploads(runId: string, sessionId: string): void {
+    const late = this.lateUploads.get(runId);
+    if (!late) return;
+    const deadline = Date.now() + LATE_UPLOAD_WAIT_MS;
+    const attempt = () => {
+      if (this.lateUploads.get(runId) !== late || this.closing) return;
+      const dir = this.history.sessionDir(sessionId);
+      if (!dir) {
+        if (Date.now() < deadline) return void setTimeout(attempt, 50).unref();
+        this.dropLateUploads(runId);
+        return this.log(`uploads: session ${sessionId} has no folder; ${late.files.length} file(s) not attached`);
+      }
+      this.lateUploads.delete(runId);
+      try {
+        this.uploads.deliver(late.files, late.planned, dir);
+      } catch (e) {
+        this.log(`uploads: could not attach files to ${sessionId}: ${(e as Error).message}`);
+      }
+    };
+    attempt();
+  }
+
   private resolveTabRefs(ids: string[] | undefined): TabInfo[] {
     if (!Array.isArray(ids) || !ids.length) return [];
     return ids.slice(0, 10).flatMap((id) => this.tabs.filter((t) => t.id === id));
@@ -1884,6 +1956,8 @@ function routineCall<T>(fn: () => T): T {
     throw e;
   }
 }
+
+const LATE_UPLOAD_WAIT_MS = 10_000;
 
 function validatePrompt(value: unknown): void {
   if (typeof value !== 'string' || !value.trim()) throw new RequestError('bad_request', 'prompt must be a non-empty string');
