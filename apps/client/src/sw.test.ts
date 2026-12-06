@@ -24,7 +24,7 @@ function loadWorker(network: (url: string) => Response) {
   });
   const dispatch = async (path: string) => {
     let answer: Promise<Response> | undefined;
-    listeners.get('fetch')!({ request: new Request('https://tether.test' + path), respondWith: (p: Promise<Response>) => { answer = p; } });
+    listeners.get('fetch')!({ request: new Request('https://tether.test' + path), respondWith: (p: Promise<Response>) => { answer = p; }, waitUntil: () => {} });
     const res = await answer!;
     await new Promise((resolve) => setTimeout(resolve, 0));
     return res;
@@ -117,35 +117,41 @@ test('B-060 service worker: activation deletes older shell caches; offline, only
 });
 
 /** P-cache-static M3: a worker over one in-memory cache, with counted network calls and cache writes. */
-function loadCachingWorker(network: (url: string) => Response | Promise<Response>, seed: Record<string, string> = {}) {
+function loadCachingWorker(
+  network: (url: string) => Response | Promise<Response>,
+  seed: Record<string, string> = {},
+  faults: { open?: () => Promise<never>; match?: () => Promise<never>; put?: () => Promise<void> } = {},
+) {
   const listeners = new Map<string, (e: unknown) => void>();
   const store = new Map<string, Response>(Object.entries(seed).map(([k, v]) => [k, new Response(v, { headers: { 'Content-Type': k === '/' ? 'text/html' : 'text/javascript' } })]));
   const fetched: string[] = [];
   const puts: string[] = [];
   const key = (req: Request | string) => (typeof req === 'string' ? req : new URL(req.url).pathname);
   const cache = {
-    put: async (req: Request | string, res: Response) => { puts.push(key(req)); store.set(key(req), res); },
+    put: async (req: Request | string, res: Response) => { puts.push(key(req)); if (faults.put) await faults.put(); store.set(key(req), res); },
     addAll: async () => {},
-    match: async (req: Request | string) => store.get(key(req))?.clone(),
+    match: async (req: Request | string) => (faults.match ? faults.match() : store.get(key(req))?.clone()),
   };
   runInNewContext(readFileSync(new URL('../public/sw.js', import.meta.url), 'utf8'), {
     self: { addEventListener: (type: string, fn: (e: unknown) => void) => listeners.set(type, fn), skipWaiting: () => {}, clients: { claim: async () => {} } },
-    caches: { open: async () => cache, match: cache.match, keys: async () => [], delete: async () => true },
+    caches: { open: async () => (faults.open ? faults.open() : cache), match: cache.match, keys: async () => [], delete: async () => true },
     fetch: async (req: Request) => { fetched.push(new URL(req.url).pathname); return network(req.url); },
     location: { origin: 'https://tether.test' },
     URL,
     Response,
   });
+  /** The promises the worker extended each fetch event's lifetime with (event.waitUntil). */
+  const extended: Promise<unknown>[] = [];
   const dispatch = async (req: Request) => {
     let answer: Promise<Response> | undefined;
-    listeners.get('fetch')!({ request: req, respondWith: (p: Promise<Response>) => { answer = p; } });
+    listeners.get('fetch')!({ request: req, respondWith: (p: Promise<Response>) => { answer = p; }, waitUntil: (p: Promise<unknown>) => void extended.push(p) });
     try {
       return await answer!;
     } finally {
       await new Promise((resolve) => setTimeout(resolve, 0));
     }
   };
-  return { dispatch, fetched, puts };
+  return { dispatch, fetched, puts, extended };
 }
 
 test('P-cache-static M3 a cached hashed asset is served from Cache Storage without the network or a re-write; a miss is fetched and stored once', async () => {
@@ -168,5 +174,51 @@ test('P-cache-static M3 offline, only a navigation falls back to the shell; an u
   assert.equal(await (await dispatch(new Request('https://tether.test/manifest.webmanifest'))).text(), 'CACHED MANIFEST', 'a cached copy still answers offline');
   for (const path of ['/assets/app-9.js', '/assets/app-9.css', '/sw-missing.json', '/session/abc']) {
     await assert.rejects(dispatch(new Request('https://tether.test' + path)), TypeError, `${path} must not get the shell`);
+  }
+});
+
+const js = () => new Response('export {}', { headers: { 'Content-Type': 'text/javascript' } });
+
+test('P-cache-static M3 a Cache Storage lookup that fails is a miss: the asset still comes from the network, fetched once', async () => {
+  for (const fault of ['open', 'match'] as const) {
+    const { dispatch, fetched } = loadCachingWorker(js, {}, { [fault]: () => Promise.reject(new DOMException('cache unavailable', 'UnknownError')) });
+    const res = await dispatch(new Request('https://tether.test/assets/app-3.js'));
+    assert.equal(await res.text(), 'export {}', `a failed caches.${fault} must not break the online app`);
+    assert.deepEqual(fetched, ['/assets/app-3.js']);
+  }
+});
+
+test('P-cache-static M3 the asset cache write keeps the fetch event alive until it finishes', async () => {
+  let finishWrite!: () => void;
+  const { dispatch, puts, extended } = loadCachingWorker(js, {}, { put: () => new Promise<void>((resolve) => { finishWrite = resolve; }) });
+  const res = await dispatch(new Request('https://tether.test/assets/app-4.js'));
+  assert.equal(await res.text(), 'export {}', 'the response does not wait for the write');
+  assert.deepEqual(puts, ['/assets/app-4.js']);
+  assert.ok(extended.length > 0, 'the event lifetime is extended with event.waitUntil');
+  let settled = false;
+  void Promise.all(extended).then(() => { settled = true; });
+  await new Promise((resolve) => setTimeout(resolve, 5));
+  assert.equal(settled, false, 'the event stays alive while the write is pending');
+  finishWrite();
+  await Promise.all(extended);
+  assert.equal(settled, true);
+});
+
+test('P-cache-static M3 a failed asset cache write still returns the fetched response and leaves no unhandled rejection', async () => {
+  const unhandled: unknown[] = [];
+  const onUnhandled = (reason: unknown) => void unhandled.push(reason);
+  process.on('unhandledRejection', onUnhandled);
+  try {
+    const { dispatch, puts, extended } = loadCachingWorker(js, {}, { put: () => Promise.reject(new DOMException('quota', 'QuotaExceededError')) });
+    const res = await dispatch(new Request('https://tether.test/assets/app-5.js'));
+    assert.equal(res.status, 200);
+    assert.equal(await res.text(), 'export {}');
+    assert.deepEqual(puts, ['/assets/app-5.js']);
+    assert.ok(extended.length > 0, 'the write is tied to the event with event.waitUntil');
+    await Promise.all(extended); // resolves: the worker handled the failed write
+    await new Promise((resolve) => setTimeout(resolve, 5));
+    assert.deepEqual(unhandled, [], 'the failed write is handled');
+  } finally {
+    process.off('unhandledRejection', onUnhandled);
   }
 });

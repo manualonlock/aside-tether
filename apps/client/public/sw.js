@@ -11,19 +11,27 @@ self.addEventListener('fetch', (e) => {
   if (e.request.method !== 'GET' || url.origin !== location.origin || url.pathname === '/ws' || url.pathname.startsWith('/media/') || url.pathname.startsWith('/screenshots/') || url.pathname.startsWith('/res/')) return;
   // Hashed /assets/ files never change under their name: a Cache Storage hit answers without the network (and is not re-written).
   if (url.pathname.startsWith('/assets/')) {
-    e.respondWith(
-      caches.open(CACHE).then((c) =>
-        c.match(e.request).then(
-          (hit) =>
-            hit ??
-            fetch(e.request).then((res) => {
-              // Never cache an error or the HTML shell under an asset path (a missing asset is not the app).
-              if (res.ok && !(res.headers.get('Content-Type') ?? '').startsWith('text/html')) c.put(e.request, res.clone());
-              return res;
-            }),
-        ),
-      ),
-    );
+    let stored = Promise.resolve();
+    const answer = caches
+      .open(CACHE)
+      .then((c) => c.match(e.request))
+      // An unavailable Cache Storage is a miss: the online app still loads from the network.
+      .catch(() => undefined)
+      .then(
+        (hit) =>
+          hit ??
+          fetch(e.request).then((res) => {
+            // Never cache an error or the HTML shell under an asset path (a missing asset is not the app).
+            if (res.ok && !(res.headers.get('Content-Type') ?? '').startsWith('text/html')) {
+              const copy = res.clone();
+              stored = caches.open(CACHE).then((c) => c.put(e.request, copy));
+            }
+            return res;
+          }),
+      );
+    e.respondWith(answer);
+    // The write outlives the response: keep the event alive until it ends; a failed write only skips caching.
+    e.waitUntil(answer.then(() => stored, () => {}).catch(() => {}));
     return;
   }
   // Everything else: network first, cache fallback; the bridge is the source of truth.
