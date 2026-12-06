@@ -136,7 +136,7 @@ export function TopBar({ page, tabCount, status, keyboardOpen, onNav, onTabs, on
         class="url"
         onSubmit={(e) => {
           e.preventDefault();
-          const target = url.trim();
+          const target = inline.opens(url).trim();
           if (target) go(target);
           (e.currentTarget.elements.namedItem('u') as HTMLInputElement).blur();
         }}

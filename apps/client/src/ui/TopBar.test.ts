@@ -151,3 +151,30 @@ test('B-065 a completion keeps the suggestion\'s capitals, Enter opens exactly t
   await submit();
   assert.deepEqual(goto, ['youtube.com/watch?v=dQw4w9WgXcQ']);
 });
+
+test('B-075 Enter on a shown completion opens the suggestion\'s own address, not the field re-cased by what was typed', async (t) => {
+  const { input, type, submit, goto } = await mount(t, [{ url: 'https://docs.example.org/Guide/GettingStarted', title: 'Guide', source: 'history' } as UrlSuggestion]);
+  await type('docs.example.org/g');
+  assert.equal(input.value, 'docs.example.org/guide/GettingStarted', 'the field keeps what was typed');
+  await submit();
+  assert.deepEqual(goto, ['docs.example.org/Guide/GettingStarted']);
+});
+
+test('B-075 a capitalised host typed before the completion opens the address as suggested', async (t) => {
+  const { input, caret, type, submit, goto } = await mount(t, [{ url: 'https://github.com/microsoft/TypeScript', title: 'TS', source: 'history' } as UrlSuggestion]);
+  await type('GitHub.com/m');
+  assert.equal(input.value, 'GitHub.com/microsoft/TypeScript');
+  caret.focus(); // ArrowRight: the caret goes to the end, the completion stays
+  input.setSelectionRange(input.value.length, input.value.length);
+  await submit();
+  assert.deepEqual(goto, ['github.com/microsoft/TypeScript']);
+});
+
+test('B-075 an edited completion opens what the field holds', async (t) => {
+  const { input, type, backspace, submit, goto } = await mount(t, [{ url: 'https://docs.example.org/Guide/GettingStarted', title: 'Guide', source: 'history' } as UrlSuggestion]);
+  await type('docs.example.org/g');
+  await backspace();
+  assert.equal(input.value, 'docs.example.org/g');
+  await submit();
+  assert.deepEqual(goto, ['docs.example.org/g']);
+});

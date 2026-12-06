@@ -61,6 +61,8 @@ export interface H264EncoderOptions<M> {
   gop?: number;
   /** Shortest gap between throttled keyframe restarts (a viewer that keeps dropping frames). */
   minKeyGapMs?: number;
+  /** Frames in flight and nothing out of ffmpeg for this long: it hung, and counts as a failed one (B-079). */
+  stallMs?: number;
   log?: (msg: string) => void;
   /** `failing` changed (see `FrameEncoder.failing`). */
   onFailing?: (failing: boolean) => void;
@@ -102,7 +104,7 @@ export class H264Encoder<M> implements FrameEncoder<M> {
   dropped = 0;
 
   constructor(opts: H264EncoderOptions<M>) {
-    this.opts = { ffmpeg: 'ffmpeg', crf: 26, maxKbps: 3000, gop: 60, minKeyGapMs: 1000, ...opts };
+    this.opts = { ffmpeg: 'ffmpeg', crf: 26, maxKbps: 3000, gop: 60, minKeyGapMs: 1000, stallMs: 3000, ...opts };
   }
 
   get running(): boolean {
@@ -191,7 +193,7 @@ export class H264Encoder<M> implements FrameEncoder<M> {
     });
     e.onBroken = (why) => {
       if (this.epoch !== e) return;
-      // Dead: ffmpeg did not start or exited (not a lost RTP packet, which only needs a keyframe).
+      // Dead: ffmpeg did not start, exited or hung (not a lost RTP packet, which only needs a keyframe).
       if (e.dead) {
         this.failures++;
         const wait = retryDelayMs(this.failures);
@@ -240,6 +242,8 @@ class Epoch<M> {
   private assembling = false;
   private curMeta: M | undefined;
   private exited: Promise<void> | null = null;
+  /** Armed while frames are in flight; nothing out of ffmpeg until it fires means it hung (B-079). */
+  private stall: ReturnType<typeof setTimeout> | null = null;
   private emit: (unit: EncodedUnit<M>) => void;
   private opts: Required<Omit<H264EncoderOptions<M>, 'onUnit' | 'log' | 'onFailing'>> & Pick<H264EncoderOptions<M>, 'log'>;
 
@@ -274,6 +278,8 @@ class Epoch<M> {
   write(jpeg: Buffer, meta: M): void {
     if (this.dead) return;
     this.fifo.push(meta);
+    // Counted from the oldest frame still unanswered: more frames going in do not push the deadline back.
+    if (!this.stall) this.watch();
     const part = Buffer.concat([Buffer.from(`--ffmpeg\r\nContent-Type: image/jpeg\r\nContent-Length: ${jpeg.length}\r\n\r\n`), jpeg, Buffer.from('\r\n')]);
     if (this.proc) this.proc.stdin!.write(part);
     else this.beforeSpawn.push(part);
@@ -281,6 +287,7 @@ class Epoch<M> {
 
   stop(): Promise<void> {
     this.dead = true;
+    this.unwatch();
     this.fifo = [];
     this.beforeSpawn = [];
     try {
@@ -330,6 +337,27 @@ class Epoch<M> {
     this.beforeSpawn = [];
   }
 
+  /**
+   * A frame went in or something came out: ffmpeg must answer within `stallMs` while frames are in
+   * flight. One that takes frames and never answers without exiting is killed like a dead one, so the
+   * encoder restarts with the same backoff (and `failing`) instead of freezing the picture (B-079).
+   * Nothing in flight (a page that stopped changing) arms nothing.
+   */
+  private watch(): void {
+    this.unwatch();
+    if (this.dead || this.inside === 0) return;
+    this.stall = setTimeout(() => {
+      this.stall = null;
+      if (this.inside > 0) this.fail(`ffmpeg stopped answering (nothing out in ${this.opts.stallMs / 1000} s)`);
+    }, this.opts.stallMs);
+    this.stall.unref?.();
+  }
+
+  private unwatch(): void {
+    if (this.stall) clearTimeout(this.stall);
+    this.stall = null;
+  }
+
   private fail(why: string): void {
     if (this.dead) return;
     void this.stop();
@@ -347,6 +375,7 @@ class Epoch<M> {
       this.assembling = true;
     }
     if (pkt.marker) this.assembling = false;
+    this.watch();
     const r = this.depack.push(pkt);
     if (r === 'lost' && !this.corrupt) {
       // Every later frame refers to the one that is incomplete now: nothing more of this epoch

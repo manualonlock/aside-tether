@@ -187,7 +187,7 @@ export function TabSheet({
               class="url side-search"
               onSubmit={(e) => {
                 e.preventDefault();
-                const target = newTabTarget(draft);
+                const target = newTabTarget(inline.opens(draft));
                 if (!target || busy !== null) return;
                 onOpenUrl(target);
               }}

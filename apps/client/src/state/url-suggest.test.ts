@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { inlineCompletion, rowLabel, suggestRows } from './url-bar.ts';
+import { acceptedCompletion, inlineCompletion, rowLabel, suggestRows } from './url-bar.ts';
 
 test('inline completion finishes the host while no slash was typed, like Safari', () => {
   assert.equal(inlineCompletion('git', 'https://github.com/a/b'), 'hub.com');
@@ -72,4 +72,12 @@ test('B-065 inline completion keeps the suggestion\'s letter case, only the comp
   assert.equal(inlineCompletion('GITHUB.com/micro', 'https://github.com/Microsoft/TypeScript'), 'soft/TypeScript', 'a typed prefix in another case still matches');
   assert.equal(inlineCompletion('git', 'https://GitHub.com/'), 'Hub.com', 'the host keeps its case too');
   assert.equal(inlineCompletion('github.com/x', 'https://github.com/Y'), null);
+});
+
+test('B-075 accepting a completion opens the suggestion in its own letter case, a typed scheme or www. kept', () => {
+  assert.equal(acceptedCompletion('docs.example.org/g', 'https://docs.example.org/Guide/GettingStarted'), 'docs.example.org/Guide/GettingStarted');
+  assert.equal(acceptedCompletion('GitHub.com/m', 'https://github.com/microsoft/TypeScript'), 'github.com/microsoft/TypeScript');
+  assert.equal(acceptedCompletion('https://www.GitHub.com/m', 'https://github.com/microsoft/TypeScript'), 'https://www.github.com/microsoft/TypeScript');
+  assert.equal(acceptedCompletion('Git', 'https://github.com/a/b'), 'github.com', 'a host completion opens the host');
+  assert.equal(acceptedCompletion('github.com', 'https://github.com/'), null, 'nothing to complete');
 });

@@ -77,6 +77,20 @@ export function inlineCompletion(typed: string, url: string): string | null {
   return target.slice(t.length);
 }
 
+/**
+ * What accepting the completion of `typed` by `url` opens: the completed text with the part that was
+ * typed in the suggestion's own letter case (`docs.example.org/g` + `uide/GettingStarted` opens
+ * `docs.example.org/Guide/GettingStarted`, B-075). A typed scheme or `www.` is kept as typed. Null when
+ * there is no completion.
+ */
+export function acceptedCompletion(typed: string, url: string): string | null {
+  const rest = inlineCompletion(typed, url);
+  if (rest === null) return null;
+  const t = stripUrl(typed);
+  const done = t.length + rest.length;
+  return typed.slice(0, typed.length - t.length) + stripUrl(url).slice(0, done);
+}
+
 /** One row under the address bar: a page to open, or an open tab to switch to. */
 export type SuggestRow =
   | { kind: 'tab'; tabId: string; url: string; title: string }

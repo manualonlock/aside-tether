@@ -351,3 +351,14 @@ test('normalizeUrl: any bracketed IPv6 literal is an address, with a port or a z
   ] as const) assert.equal(normalizeUrl(typed), url, typed);
   for (const typed of ['[fe80::zz]', '[not an address]', '[1]']) assert.equal(normalizeUrl(typed), search(typed), typed);
 });
+
+test('normalizeUrl: a user name and password with no host yet is left as typed, never searched (B-076)', () => {
+  for (const typed of ['admin:pass@', 'user:pw@ ', 'admin:s3cret@/setup', 'my user:pa ss@']) {
+    const url = normalizeUrl(typed);
+    assert.ok(!url.includes('google.com') && !url.includes('search?'), `${typed} -> ${url}`);
+    assert.equal(url, typed.trim(), typed);
+  }
+  // The B-037 phrases and real schemes are unchanged.
+  for (const typed of ['Re: hello', 'site:reddit.com tether review', 'meet me @ noon', 'hi @bob']) assert.equal(normalizeUrl(typed), search(typed), typed);
+  for (const url of ['mailto:a@b', 'mailto:a@']) assert.equal(normalizeUrl(url), url, url);
+});

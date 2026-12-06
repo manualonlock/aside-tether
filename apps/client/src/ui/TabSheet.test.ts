@@ -101,5 +101,13 @@ test('B-065 the tab panel\'s completion keeps the suggestion\'s capitals and wha
   await type('GITHUB.com/Micro');
   assert.equal(input.value, 'GITHUB.com/Microsoft/TypeScript');
   await submit();
-  assert.deepEqual(opened, ['GITHUB.com/Microsoft/TypeScript']);
+  assert.deepEqual(opened, ['github.com/Microsoft/TypeScript'], 'Enter opens the suggestion as suggested (B-075)');
+});
+
+test('B-075 the tab panel opens the suggestion\'s own address when its completion is accepted', async (t) => {
+  const { input, type, submit, opened } = await mount(t, [{ url: 'https://docs.example.org/Guide/GettingStarted', title: 'Guide', source: 'history' } as UrlSuggestion]);
+  await type('docs.example.org/g');
+  assert.equal(input.value, 'docs.example.org/guide/GettingStarted');
+  await submit();
+  assert.deepEqual(opened, ['docs.example.org/Guide/GettingStarted']);
 });

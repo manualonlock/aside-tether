@@ -1,4 +1,7 @@
 import assert from 'node:assert/strict';
+import { chmodSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { test, type TestContext } from 'node:test';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { Depacketizer, H264Encoder, jpegSize, parseRtp, type EncodedUnit, type RtpPacket } from './h264-encoder.ts';
@@ -152,4 +155,59 @@ test('an encoder that cannot start is restarted with backoff, not on every frame
   assert.ok(epochs >= 2, 'it does try again');
   assert.equal(enc.failing, true, 'repeated start failures mark the encoder as failing');
   assert.deepEqual(failing, [true], 'one notice, not one per restart');
+});
+
+/** An "ffmpeg" that takes every frame and never answers, without exiting (a hung encoder). */
+function hungFfmpeg(t: TestContext): string {
+  const dir = mkdtempSync(join(tmpdir(), 'tether-hung-ffmpeg-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const bin = join(dir, 'ffmpeg');
+  writeFileSync(bin, '#!/bin/sh\nexec cat > /dev/null\n');
+  chmodSync(bin, 0o755);
+  return bin;
+}
+
+test('B-079 an encoder that takes frames but never answers is killed and restarted, and reports failing', async (t) => {
+  const logs: string[] = [];
+  const failing: boolean[] = [];
+  const enc = new H264Encoder<number>({
+    onUnit: () => {},
+    ffmpeg: hungFfmpeg(t),
+    stallMs: 300,
+    log: (m) => logs.push(m),
+    onFailing: (f) => failing.push(f),
+  });
+  t.after(() => enc.stop());
+  const jpeg = fakeJpeg(64, 96);
+  enc.push(jpeg, 0);
+  await until(t, () => enc.pid !== undefined, 'the stub starts');
+  const first = enc.pid;
+  // ~15 frames a second, as REPL frames come in: ffmpeg's two slots fill up and nothing comes out.
+  const end = Date.now() + 2500;
+  for (let i = 1; Date.now() < end; i++) {
+    enc.push(jpeg, i);
+    await sleep(66, undefined, { signal: t.signal });
+  }
+  assert.ok(logs.some((l) => /stopped answering/.test(l)), `the stall is noticed: ${logs.join(' | ')}`);
+  assert.equal(alive(first), false, 'the hung process is killed');
+  const epochs = logs.filter((l) => /encoder epoch/.test(l)).length;
+  assert.ok(epochs >= 2, `a new encoder is started (${epochs} epochs)`);
+  assert.equal(enc.failing, true, 'stalls in a row mark the encoder as failing, so viewers get JPEG');
+  assert.deepEqual(failing, [true]);
+});
+
+test('B-079 a working encoder on a page that stops changing is not restarted', needsFfmpeg, async (t) => {
+  const logs: string[] = [];
+  const units: EncodedUnit<number>[] = [];
+  const enc = new H264Encoder<number>({ onUnit: (u) => units.push(u), stallMs: 1500, log: (m) => logs.push(m) });
+  t.after(() => enc.stop());
+  for (const [i, f] of testJpegs(160, 120, 4).entries()) {
+    enc.push(f, i);
+    await until(t, () => units.length > i, `unit ${i}`);
+  }
+  await sleep(2000, undefined, { signal: t.signal }); // a static page: nothing pushed, nothing in flight
+  assert.equal(enc.inside, 0);
+  assert.equal(logs.filter((l) => /encoder epoch/.test(l)).length, 1, logs.join(' | '));
+  assert.ok(!logs.some((l) => /stopped answering/.test(l)));
+  assert.equal(enc.failing, false);
 });
