@@ -133,9 +133,17 @@ function Remote({ token, notice, trying, onWelcome, onUnauthorized, onUnpair }: 
   // tab. When it is gone the user picks another one: no other tab is ever shown in its place.
   const view = useRef<ViewIntent>(initialView(boot.tabId, boot.profile, boot.restored));
   const [needPick, setNeedPick] = useState(false);
+  /** Choice number of a failed start whose Retry stays on the stage until a start succeeds or the user chooses again. */
+  const [retryGen, setRetryGen] = useState<number | null>(null);
+  const retryGenRef = useRef<number | null>(null);
+  const offerRetry = (gen: number | null) => {
+    retryGenRef.current = gen;
+    setRetryGen(gen);
+  };
   const setView = (v: ViewIntent) => {
     view.current = v;
     setNeedPick(v.needsPick);
+    if (retryGenRef.current !== null && (v.gen !== retryGenRef.current || v.streaming !== null)) offerRetry(null);
     // The tab on screen is the one the app reopens on.
     if (v.want !== null && v.streaming === v.want) saveLastTab({ tabId: v.want, profile: v.profile });
   };
@@ -357,14 +365,10 @@ function Remote({ token, notice, trying, onWelcome, onUnauthorized, onUnpair }: 
       setView(f.view);
       setSwitching((w) => (w && w.tabId === tabId ? null : w));
       if (f.effect === 'toast') {
-        // Nothing streams after the failure: offer the start again (the automatic one, which can
-        // join a stream). A tap counts only while nothing was chosen or started since.
-        const g = f.view.gen;
-        const retry = () => {
-          if (view.current.gen !== g || view.current.streaming !== null || conn.state !== 'open' || !driverReady.current) return;
-          restartView();
-        };
-        notify((e as Error).message, f.view.streaming === null ? { label: 'Retry', run: retry } : undefined);
+        notify((e as Error).message);
+        // Nothing streams after the failure: the stage offers the start again until one succeeds or
+        // the user chooses something else (setView withdraws it).
+        if (f.view.streaming === null) offerRetry(f.view.gen);
       }
       if (f.effect === 'pick' || f.effect === 'wait') askPick(f.effect);
       if (f.effect === 'fallback') {
@@ -413,6 +417,14 @@ function Remote({ token, notice, trying, onWelcome, onUnauthorized, onUnpair }: 
     if (plan) void startView(plan.tabId, undefined, 'auto');
   };
 
+  /** The stage's Retry after a failed start (the automatic start, which can join a stream). A tap counts only while nothing was chosen or started since. */
+  const retryStart = () => {
+    const g = retryGenRef.current;
+    if (g === null || view.current.gen !== g || view.current.streaming !== null || conn.state !== 'open' || !driverReady.current) return;
+    offerRetry(null); // back if this start fails too
+    restartView();
+  };
+
   useEffect(() => {
     const offs = [
       conn.onState((s) => {
@@ -426,6 +438,7 @@ function Remote({ token, notice, trying, onWelcome, onUnauthorized, onUnpair }: 
           onWelcome();
         } else {
           setView(stopped(view.current));
+          offerRetry(null); // the reconnect starts the view again by itself
           showChoice(leaveStream(choice.current));
         }
         if (s === 'unauthorized') onUnauthorized(conn.closeReason);
@@ -747,6 +760,16 @@ function Remote({ token, notice, trying, onWelcome, onUnauthorized, onUnpair }: 
           </div>
         )}
         {needPick && !switching && conState === 'open' && driver.status === 'ready' && <div class="overlay">That tab was closed. Pick a tab.</div>}
+        {retryGen !== null && !needPick && !switching && conState === 'open' && driver.status === 'ready' && (
+          <div class="overlay">
+            <div class="overlay-action">
+              <span>The tab could not be shown.</span>
+              <button type="button" class="pill" onClick={retryStart}>
+                Retry
+              </button>
+            </div>
+          </div>
+        )}
         {conState !== 'open' && conState !== 'outdated' && <div class="overlay">{trying ? TRYING_LINK_NOTICE : connMessage(conState)}</div>}
         {conState === 'outdated' && (
           <div class="overlay">

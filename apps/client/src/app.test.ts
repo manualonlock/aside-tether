@@ -557,7 +557,10 @@ test('B-021 the retry after a closed tab waits while the page is hidden', (t) =>
   assert.deepEqual([app.starts()[1].tabId, app.starts()[1].join], ['example', true]);
 });
 
-test('B-031 a first start that fails is not shown as streaming, and its notice offers Retry, which starts again', async (t) => {
+const stageRetry = (root: { querySelectorAll(s: string): Iterable<unknown> }) =>
+  [...root.querySelectorAll('.overlay .overlay-action button')].find((b) => (b as { textContent: string | null }).textContent?.trim() === 'Retry') as { click(): void } | undefined;
+
+test('B-031 a first start that fails is not shown as streaming, and the stage offers Retry, which starts again', async (t) => {
   const app = mountApp(t, '#token=t');
   const ws = app.sockets[0]!;
   app.setVisibility('visible');
@@ -572,18 +575,56 @@ test('B-031 a first start that fails is not shown as streaming, and its notice o
   ws.receive({ t: 'result', id: app.starts()[0].id, ok: false, error: { code: 'timeout', message: 'The browser did not answer.' } });
   await flush();
   assert.equal(app.root.querySelector('.toast .toast-msg')?.textContent, 'The browser did not answer.');
-  const retry = app.root.querySelector<HTMLButtonElement>('.toast .toast-action');
-  assert.equal(retry?.textContent, 'Retry', 'the failed start can be tried again');
+  const retry = stageRetry(app.root);
+  assert.ok(retry, 'the failed start can be tried again from the stage');
   assert.deepEqual(screenshots(), [true, true], 'nothing streams yet: no screenshot of a tab that is not shown');
 
   act(() => retry!.click());
   assert.equal(app.starts().length, 2, 'Retry asks for the stream once more');
   assert.equal(app.starts()[1].tabId, 'example');
-  assert.equal(app.root.querySelector('.toast'), null, 'the notice is gone');
+  assert.equal(stageRetry(app.root), undefined, 'no second Retry while the retry is on its way');
   ws.receive({ t: 'view.started', streamId: 1, tabId: 'example', viewport: { width: 390, height: 700, dpr: 2 } });
   ws.receive({ t: 'result', id: app.starts()[1].id, ok: true, data: { streamId: 1, tabId: 'example' } });
   await flush();
   assert.deepEqual(screenshots(), [false, false], 'streaming now');
+  assert.equal(stageRetry(app.root), undefined, 'no Retry once streaming');
+});
+
+test('B-031 the stage Retry outlasts the notice, and is offered again when the retry fails too', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout', 'setInterval'] });
+  const app = mountApp(t, '#token=t');
+  const ws = app.sockets[0]!;
+  app.setVisibility('visible');
+  ws.accept();
+  const flush = () => act(async () => { await new Promise((r) => setImmediate(r)); });
+  const fail = async (i: number) => {
+    ws.receive({ t: 'result', id: app.starts()[i].id, ok: false, error: { code: 'timeout', message: 'The browser did not answer.' } });
+    await flush();
+  };
+  await fail(0);
+  act(() => t.mock.timers.tick(30_000));
+  assert.equal(app.root.querySelector('.toast'), null, 'the notice is gone');
+  const retry = stageRetry(app.root);
+  assert.ok(retry, 'Retry stays on the stage after the notice expired');
+  act(() => retry!.click());
+  assert.equal(app.starts().length, 2, 'the late Retry still starts again');
+  await fail(1);
+  act(() => t.mock.timers.tick(30_000));
+  act(() => stageRetry(app.root)!.click());
+  assert.equal(app.starts().length, 3, 'a failed retry offers Retry again');
+});
+
+test('B-031 the stage Retry goes away when another tab starts streaming', async (t) => {
+  const app = mountApp(t, '#token=t');
+  const ws = app.sockets[0]!;
+  app.setVisibility('visible');
+  ws.accept();
+  ws.receive({ t: 'result', id: app.starts()[0].id, ok: false, error: { code: 'timeout', message: 'The browser did not answer.' } });
+  await act(async () => { await new Promise((r) => setImmediate(r)); });
+  assert.ok(stageRetry(app.root));
+  ws.receive({ t: 'view.started', streamId: 1, tabId: 'other', viewport: { width: 390, height: 700, dpr: 2 } });
+  await act(async () => { await new Promise((r) => setImmediate(r)); });
+  assert.equal(stageRetry(app.root), undefined, 'a stream started elsewhere ends the offer');
 });
 
 test('B-031 a stale Retry does nothing once a stream runs', async (t) => {
@@ -593,8 +634,8 @@ test('B-031 a stale Retry does nothing once a stream runs', async (t) => {
   ws.accept();
   ws.receive({ t: 'result', id: app.starts()[0].id, ok: false, error: { code: 'timeout', message: 'The browser did not answer.' } });
   await act(async () => { await new Promise((r) => setImmediate(r)); });
-  const retry = app.root.querySelector<HTMLButtonElement>('.toast .toast-action');
-  assert.equal(retry?.textContent, 'Retry');
+  const retry = stageRetry(app.root);
+  assert.ok(retry);
   ws.receive({ t: 'view.started', streamId: 1, tabId: 'example', viewport: { width: 390, height: 700, dpr: 2 } });
   act(() => retry!.click());
   assert.equal(app.starts().length, 1, 'already streaming: nothing is started');
