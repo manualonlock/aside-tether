@@ -108,27 +108,61 @@ const unescapeCss = (s: string) => s.replace(/\\([0-9a-fA-F]{1,6}\s?|[^])/g, (_m
 const cssQuote = (s: string) => '"' + s.replace(/[\\"]/g, '\\$&').replace(/[\n\r\f]/g, (c) => '\\' + c.charCodeAt(0).toString(16) + ' ') + '"';
 
 /**
- * P-cache-res M4: offsets of the `@import` rules that are real (not text inside a comment or a string),
- * the only ones whose stylesheet is warmed.
+ * P-cache-res M4: offsets of the `@import` rules a browser loads, the only ones whose stylesheet is
+ * warmed: at the top of a stylesheet, before any other rule (only @charset and, before the first
+ * @import, @layer statements may come first), never text inside a comment, a string or a block.
  */
 function realImports(css: string): Set<number> {
   const at = new Set<number>();
-  for (let i = 0; i < css.length; i++) {
-    const ch = css[i];
-    if (ch === '/' && css[i + 1] === '*') {
-      const end = css.indexOf('*/', i + 2);
-      i = end < 0 ? css.length : end + 1;
-    } else if (ch === '"' || ch === "'") {
-      for (i++; i < css.length && css[i] !== ch && css[i] !== '\n'; i++) if (css[i] === '\\') i++;
-    } else if (ch === '@' && /^@import\b/i.test(css.slice(i, i + 8))) at.add(i);
+  const n = css.length;
+  let i = 0;
+  let imported = false;
+  for (;;) {
+    // Whitespace, comments and the CDO/CDC tokens between rules.
+    for (;;) {
+      while (i < n && /\s/.test(css[i]!)) i++;
+      if (css.startsWith('/*', i)) {
+        const end = css.indexOf('*/', i + 2);
+        i = end < 0 ? n : end + 2;
+      } else if (css.startsWith('<!--', i)) i += 4;
+      else if (css.startsWith('-->', i)) i += 3;
+      else break;
+    }
+    const rule = /^@(charset|layer|import)(?![\w-])/i.exec(css.slice(i, i + 9))?.[1]?.toLowerCase();
+    if (!rule || (rule === 'layer' && imported)) return at;
+    const start = i;
+    // The statement ends at a `;` outside strings, comments and parentheses; a block ends the prelude.
+    let depth = 0;
+    for (i += rule.length + 1; i < n; i++) {
+      const ch = css[i];
+      if (ch === '"' || ch === "'") {
+        for (i++; i < n && css[i] !== ch && css[i] !== '\n'; i++) if (css[i] === '\\') i++;
+      } else if (ch === '/' && css[i + 1] === '*') {
+        const end = css.indexOf('*/', i + 2);
+        i = end < 0 ? n : end + 1;
+      } else if (ch === '\\') i++;
+      else if (ch === '(') depth++;
+      else if (ch === ')') depth = Math.max(0, depth - 1);
+      else if (depth === 0 && (ch === ';' || ch === '{' || ch === '}')) break;
+    }
+    if (i >= n || css[i] !== ';') {
+      // A statement cut off at the end still counts (the browser closes it); a block does not.
+      if (i >= n && rule === 'import') at.add(start);
+      return at;
+    }
+    if (rule === 'import') {
+      at.add(start);
+      imported = true;
+    }
+    i++;
   }
-  return at;
 }
 
 /** CSS text with every `url()` and `@import` resolved against `base` and rewritten. */
-export function rewriteCss(css: string, base: string, ctx: Pick<RewriteCtx, 'register' | 'maxDataUrl'>): string {
+export function rewriteCss(css: string, base: string, ctx: Pick<RewriteCtx, 'register' | 'maxDataUrl'>, inline = false): string {
   const c = { ...ctx, base };
-  const imports = css.includes('@') ? realImports(css) : null;
+  // An inline style is a declaration list: no @import in it is ever loaded.
+  const imports = !inline && css.includes('@') ? realImports(css) : null;
   const urls = css.replace(CSS_URL, (_m, dq: string | undefined, sq: string | undefined, bare: string | undefined, offset: number, all: string) => {
     const raw = unescapeCss(dq ?? sq ?? bare ?? '');
     // `@import url(…)` loads CSS, every other url() an image or a font.
@@ -138,7 +172,7 @@ export function rewriteCss(css: string, base: string, ctx: Pick<RewriteCtx, 'reg
     return `url(${cssQuote(cssTarget(raw, c, kind, !!imp && !!imports?.has(offset - before.length + imp.index)))})`;
   });
   // After url(): the rewritten `@import url("/res/…")` must not be resolved a second time.
-  const imports2 = urls.includes('@') ? realImports(urls) : null;
+  const imports2 = !inline && urls.includes('@') ? realImports(urls) : null;
   return urls.replace(CSS_IMPORT, (_m, _q, url: string, offset: number) => `@import url(${cssQuote(cssTarget(unescapeCss(url), c, 'css', !!imports2?.has(offset)))})`);
 }
 
@@ -155,7 +189,7 @@ function rewriteAttr(tag: string, name: string, value: string, ctx: RewriteCtx, 
   const k = name.toLowerCase();
   if (DROP.has(k) || k.startsWith('on')) return null;
   if ((tag === 'iframe' || tag === 'frame') && FRAME_DROP.has(k)) return null;
-  if (k === 'style') return rewriteCss(value, ctx.base, ctx);
+  if (k === 'style') return rewriteCss(value, ctx.base, ctx, true);
   if (k === 'srcset' || k === 'imagesrcset') return rewriteSrcset(value, ctx);
   if (k === 'crossorigin') return null; // capability URLs are same-origin for the mirror
   const isLink = tag === 'a' || tag === 'area' || tag === 'svg:a';

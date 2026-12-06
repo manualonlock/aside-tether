@@ -142,8 +142,6 @@ async function serveResource(hub: Hub, req: IncomingMessage, res: ServerResponse
     return;
   }
   const font = served.mime.startsWith('font/') || served.mime.includes('font');
-  // P-cache-res M2: the phone keeps it as long as the bridge does (not at all when the bridge does not).
-  const maxAge = hub.resources.freshFor(served);
   // P-cache-res M3: text (CSS, SVG) is compressed for a phone that accepts it, never fonts or raster images.
   const text = /^(text\/css|image\/svg\+xml)\b/i.test(served.mime);
   const encoding = text ? pickEncoding(req.headers['accept-encoding']) : null;
@@ -153,15 +151,20 @@ async function serveResource(hub: Hub, req: IncomingMessage, res: ServerResponse
     'Content-Type': served.mime,
     'Content-Security-Policy': 'sandbox',
     'X-Content-Type-Options': 'nosniff',
-    'Cache-Control': maxAge > 0 ? `private, max-age=${maxAge}` : 'private, no-store',
     'Referrer-Policy': 'no-referrer',
     ETag: etag,
     ...(text ? { Vary: 'Accept-Encoding' } : {}),
     ...(font ? { 'Access-Control-Allow-Origin': '*' } : {}),
   };
+  // P-cache-res M2: the phone keeps it as long as the bridge still does (not at all when the bridge does not),
+  // reckoned when the answer is written (a3: after the compression wait, too).
+  const cacheControl = () => {
+    const maxAge = store.freshFor(served);
+    return { 'Cache-Control': maxAge > 0 ? `private, max-age=${maxAge}` : 'private, no-store' };
+  };
   if (!current()) return gone();
   if (noneMatch(req.headers['if-none-match'], etag)) {
-    res.writeHead(304, headers);
+    res.writeHead(304, { ...headers, ...cacheControl() });
     return void res.end();
   }
   let body = served.body;
@@ -175,7 +178,7 @@ async function serveResource(hub: Hub, req: IncomingMessage, res: ServerResponse
     }
     if (!current()) return gone();
   }
-  res.writeHead(200, { ...headers, 'Content-Length': String(body.length), ...(encoding ? { 'Content-Encoding': encoding } : {}) });
+  res.writeHead(200, { ...headers, ...cacheControl(), 'Content-Length': String(body.length), ...(encoding ? { 'Content-Encoding': encoding } : {}) });
   if (req.method === 'HEAD') return void res.end();
   res.end(body);
 }

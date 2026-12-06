@@ -236,8 +236,8 @@ export class ResourceStore {
   /** P-cache-res M1: bumped by resetProfile; a load of an older generation is neither kept nor served. */
   private generation = 0;
   private warms = 0;
-  /** P-cache-res M4: id -> a warm found only the browser can fetch it (and Node's wrong-type answer), for 30 s. */
-  private needsBrowser = new Map<string, { until: number; wrong: Fetched | null }>();
+  /** P-cache-res M4: id -> a warm found only the browser can fetch it (and the 415 for Node's wrong-type answer, never its body), for 30 s. */
+  private needsBrowser = new Map<string, { until: number; refused: ResourceError | null }>();
   /** P-cache-res M3: compressions in flight, one per (answer, encoding). */
   private compressing = new WeakMap<Served, Map<'br' | 'gzip', Promise<Buffer>>>();
   private now: () => number;
@@ -474,7 +474,7 @@ export class ResourceStore {
     return hit;
   }
 
-  private needsBrowserFor(id: string): { wrong: Fetched | null } | undefined {
+  private needsBrowserFor(id: string): { refused: ResourceError | null } | undefined {
     const n = this.needsBrowser.get(id);
     if (n && n.until <= this.now()) {
       this.needsBrowser.delete(id);
@@ -512,8 +512,8 @@ export class ResourceStore {
   private async load(e: Entry, warm = false, generation = this.generation): Promise<Served> {
     let got: Fetched | null = null;
     let needsCookies = false;
-    /** Node's answer of the wrong type, kept for the refusal when no tier does better. */
-    let wrong: Fetched | null = null;
+    /** The refusal of Node's answer of the wrong type (not its body), thrown when no tier does better. */
+    let refused: ResourceError | null = null;
     const blob = e.url.startsWith('blob:');
     const host = blob ? '' : new URL(e.url).host;
     // M1: every tier, also after a queue wait, is for the profile this load started in.
@@ -533,18 +533,21 @@ export class ResourceStore {
     const known = !got && !warm ? this.needsBrowserFor(e.id) : undefined;
     if (known) {
       needsCookies = true;
-      wrong = known.wrong;
+      refused = known.refused;
     } else if (!got) {
       try {
-        gone();
-        const r = await this.perHost(host, () => this.nodeFetch(e.url, e.referer, warm));
+        // a3: also once the host slot is free (a queued request of a profile that is gone never goes out).
+        const r = await this.perHost(host, () => {
+          gone();
+          return this.nodeFetch(e.url, e.referer, warm);
+        });
         // 429: this CDN does not like a burst from a stranger; the browser (its cache, its cookies) asks politely.
         if (r === 'login' || r.status === 401 || r.status === 403 || r.status === 429) needsCookies = true;
         // A page instead of the font, image or stylesheet (a consent or bot wall for a stranger,
         // Google's symbol font): the browser, which the server knows, may get the real thing.
         else if (r.status >= 200 && r.status <= 299 && !this.acceptable(e, r) && (this.browserFetch || this.pageFetch)) {
           needsCookies = true;
-          wrong = r;
+          refused = this.refusal(e, r);
         } else got = r;
       } catch (err) {
         // A site behind a VPN or on the LAN: Node never connects to a private address, but the page's
@@ -557,7 +560,7 @@ export class ResourceStore {
     }
     gone();
     if (needsCookies && warm) {
-      if (this.byId.get(e.id) === e) this.needsBrowser.set(e.id, { until: this.now() + NEGATIVE_MS, wrong });
+      if (this.byId.get(e.id) === e) this.needsBrowser.set(e.id, { until: this.now() + NEGATIVE_MS, refused });
       const stop = new ResourceError(502, 'only the browser can fetch it');
       stop.warmStop = true;
       throw stop;
@@ -582,8 +585,11 @@ export class ResourceStore {
           if (generation === this.generation) this.pageHosts.add(host);
         } else got ??= inPage;
       }
-      // No tier had the asset after Node's wrong answer: that answer is refused below (415).
-      if (wrong && !ok(got)) got = wrong;
+      // No tier had the asset after Node's wrong answer: that answer is refused (415).
+      if (refused && !ok(got)) {
+        gone();
+        throw refused;
+      }
       if (!got && browserErr) throw browserErr;
       if (!got) throw new ResourceError(502, 'the server wants a login and the browser could not fetch it');
     }
@@ -672,13 +678,19 @@ export class ResourceStore {
     const type = got.type.split(';')[0]!.trim().toLowerCase();
     if (e.kind === 'css') {
       const head = got.body.toString('utf8', 0, Math.min(got.body.length, 256)).replace(/^﻿/, '').trimStart();
-      if (type !== 'text/css' && !(GENERIC.has(type) && !head.startsWith('<'))) throw new ResourceError(415, `not a stylesheet (${type || 'no type'})`);
+      if (type !== 'text/css' && !(GENERIC.has(type) && !head.startsWith('<'))) throw this.refusal(e, got);
       const css = rewriteCss(got.body.toString('utf8').replace(/^﻿/, ''), got.url, { register: (u, k, w) => this.register(u, k, e.referer, w) });
       return { mime: 'text/css; charset=utf-8', body: Buffer.from(css) };
     }
     const mime = this.assetType(type, got.body);
-    if (!mime) throw new ResourceError(415, `not an image or font (${type || 'no type'})`);
+    if (!mime) throw this.refusal(e, got);
     return { mime, body: got.body };
+  }
+
+  /** The 415 for an answer `accept` does not take. */
+  private refusal(e: Entry, got: Fetched): ResourceError {
+    const type = got.type.split(';')[0]!.trim().toLowerCase() || 'no type';
+    return new ResourceError(415, e.kind === 'css' ? `not a stylesheet (${type})` : `not an image or font (${type})`);
   }
 
   private async perHost<T>(host: string, run: () => Promise<T>): Promise<T> {

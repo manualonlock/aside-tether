@@ -11,7 +11,7 @@ const PNG_B = Buffer.concat([Buffer.from('\x89PNG\r\n\x1a\n', 'latin1'), Buffer.
 type Reply = { status?: number; headers?: OutgoingHttpHeaders; body?: Buffer | string; hold?: Promise<void> };
 
 /** An upstream on 127.0.0.1 (as cdn.test) whose answers a test scripts per path; counts the requests per path. */
-async function rig(t: TestContext, opts: { browserFetch?: BrowserFetch; pageFetch?: BrowserFetch; maxCacheBytes?: number } = {}) {
+async function rig(t: TestContext, opts: { browserFetch?: BrowserFetch; pageFetch?: BrowserFetch; maxCacheBytes?: number; hostConcurrency?: number } = {}) {
   const replies = new Map<string, (n: number) => Reply>();
   const hits = new Map<string, number>();
   const referers = new Map<string, string | undefined>();
@@ -38,6 +38,7 @@ async function rig(t: TestContext, opts: { browserFetch?: BrowserFetch; pageFetc
     browserFetch: opts.browserFetch ?? null,
     pageFetch: opts.pageFetch ?? null,
     ...(opts.maxCacheBytes ? { maxCacheBytes: opts.maxCacheBytes } : {}),
+    ...(opts.hostConcurrency ? { hostConcurrency: opts.hostConcurrency } : {}),
   });
   const port = (upstream.address() as AddressInfo).port;
   const url = (path: string) => `http://cdn.test:${port}${path}`;
@@ -244,7 +245,8 @@ test('P-cache-res a2 item 1: a load of profile A that falls back to the browser 
   const r = await rig(t, {
     browserFetch: async (url) => {
       browserCalls++;
-      await browserGate.promise;
+      // a3: only B's call waits, so a browser call for A fails the test at once instead of hanging it.
+      if (url.endsWith('/b.png')) await browserGate.promise;
       return { status: 401, type: '', body: Buffer.alloc(0), url };
     },
     pageFetch: async (url) => (pageCalls++, { status: 200, type: 'image/png', body: PNG, url }),
@@ -351,4 +353,46 @@ test('P-cache-res a2 blob: a blob image read from the page is kept past 5 minute
   assert.deepEqual(s.body, PNG);
   assert.equal(pageCalls, 1, 'not read again');
   assert.equal(r.store.freshFor(s), 3600);
+});
+
+// ---------------------------------------------------------------- attempt 3 (review items)
+
+test('P-cache-res a3 item 1: a Node request of profile A queued for its host slot is dropped when the profile switched meanwhile', async (t) => {
+  const r = await rig(t, { hostConcurrency: 1 });
+  const gate = deferred();
+  r.reply('/hold.png', () => ({ hold: gate.promise }));
+  r.reply('/a.png', () => ({}));
+  const hold = r.serve(r.store.register(r.url('/hold.png'), 'asset')!);
+  hold.catch(() => {});
+  await until(() => r.hits('/hold.png') === 1);
+  const a = r.serve(r.store.register(r.url('/a.png'), 'asset')!);
+  a.catch(() => {});
+  await new Promise((res) => setTimeout(res, 20));
+  r.store.resetProfile();
+  gate.resolve();
+  await assert.rejects(a, (e: unknown) => e instanceof ResourceError && e.status === 404);
+  assert.equal(r.hits('/a.png'), 0, 'the queued request never reached the upstream');
+});
+
+/** Does a value hold a non-empty Buffer anywhere inside it? */
+function holdsBody(v: unknown, seen = new Set<unknown>()): boolean {
+  if (Buffer.isBuffer(v)) return v.length > 0;
+  if (!v || typeof v !== 'object' || seen.has(v)) return false;
+  seen.add(v);
+  return Object.values(v).some((x) => holdsBody(x, seen));
+}
+
+test('P-cache-res a3 item 3: a warm that got the wrong type keeps only the refusal, not the body; the joining GET still gets 415', async (t) => {
+  let browserCalls = 0;
+  const r = await rig(t, { browserFetch: async (url) => (browserCalls++, { status: 200, type: 'text/html', body: Buffer.from('<html>wall</html>'), url }) });
+  r.reply('/wall.css', () => ({ headers: { 'Content-Type': 'text/html' }, body: Buffer.alloc(256 * 1024, 0x3c) }));
+  r.reply('/denied.css', () => ({ status: 403 }));
+  const path = r.store.register(r.url('/wall.css'), 'css', null, true)!;
+  r.store.register(r.url('/denied.css'), 'css', null, true);
+  const marks = (r.store as unknown as { needsBrowser: Map<string, unknown> }).needsBrowser;
+  await until(() => marks.size === 2);
+  for (const [id, m] of marks) assert.equal(holdsBody(m), false, `the warm mark of ${id} keeps no body`);
+  await assert.rejects(r.serve(path), (e: unknown) => e instanceof ResourceError && e.status === 415 && /text\/html/.test(e.message));
+  assert.equal(r.hits('/wall.css'), 1, 'Node was not asked again');
+  assert.equal(browserCalls, 1);
 });

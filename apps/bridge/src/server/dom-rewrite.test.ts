@@ -162,11 +162,26 @@ test('P-cache-res a2 item 6: @import text inside a CSS comment or string is not 
   const warmed: [string, boolean][] = [];
   const register = (url: string, _kind: unknown, warm?: boolean) => (warmed.push([url, !!warm]), `/res/K/${warmed.length}`);
   const out = rewriteCss(
-    '/* @import "c1.css"; @import url(c2.css); */ .x::before{content:"@import \'s1.css\'"} .y{content:\'@import url(s2.css)\'} @import "real.css";',
+    '/* @import "c1.css"; @import url(c2.css); */ @import "real.css"; .x::before{content:"@import \'s1.css\'"} .y{content:\'@import url(s2.css)\'}',
     'https://site.test/',
     { register },
   );
   const warm = warmed.filter(([, w]) => w).map(([u]) => u);
   assert.deepEqual(warm, ['https://site.test/real.css']);
-  assert.match(out, /@import url\("\/res\/K\/\d+"\);$/);
+  assert.match(out, /\*\/ @import url\("\/res\/K\/\d+"\);/);
+});
+
+test('P-cache-res a3 item 4: only @import rules at the top of a stylesheet (after @charset and @layer statements) are warmed', () => {
+  const warmed: [string, boolean][] = [];
+  const register = (url: string, _kind: unknown, warm?: boolean) => (warmed.push([url, !!warm]), `/res/K/${warmed.length}`);
+  const ctx = { register };
+  rewriteCss('@charset "utf-8"; @layer base, theme; /* x */ @import "ok.css"; @import url("ok2.css") layer(base); p{color:red} @import "late.css";', 'https://site.test/', ctx);
+  rewriteCss('.x { --example: @import "custom.css"; }', 'https://site.test/', ctx);
+  rewriteCss('@media print { @import "nested.css"; } @layer a { @import "inlayer.css"; }', 'https://site.test/', ctx);
+  rewriteCss('@layer a { p{} } @import "afterblock.css";', 'https://site.test/', ctx);
+  const c: RewriteCtx = { base: 'https://site.test/', register: (url, _k, warm) => (warmed.push([url, !!warm]), `/res/K/${warmed.length}`), tagOf: () => undefined, noteTag: () => {} };
+  rewriteNode({ i: 1, n: 'div', a: { style: '@import "attr.css"; color: red' } }, c);
+  const warm = warmed.filter(([, w]) => w).map(([u]) => u);
+  assert.deepEqual(warm, ['https://site.test/ok2.css', 'https://site.test/ok.css']);
+  assert.ok(warmed.some(([u]) => u === 'https://site.test/late.css'), 'a late @import is still rewritten, just not warmed');
 });
