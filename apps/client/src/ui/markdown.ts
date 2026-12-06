@@ -88,19 +88,22 @@ function blocks(lines: string[]): string {
   };
   for (let i = 0; i < lines.length; i++) {
     const line = lines[i]!;
-    // A fence indented 4+ spaces is still a fence under a list item, up to the item's content column + 3.
+    // A fence indented 4+ columns is still a fence under a list item, up to the item's content column + 3.
+    // Indents are columns throughout (a tab = next 4-column stop): opener, closer and the item's dedent.
     const item = list[list.length - 1];
-    const fence = FENCE.exec(line) ?? (item ? LIST_FENCE.exec(line) : null);
-    const pad = fence ? /^\s*/.exec(line)![0].length : 0;
-    if (fence && (pad <= 3 || pad <= item!.content + 3)) {
+    const top = FENCE.exec(line);
+    const fence = top ?? (item ? LIST_FENCE.exec(line) : null);
+    const pad = fence ? indentCols(line) : 0;
+    const nested = !!item && pad > 3 && pad <= item.content + 3;
+    if (fence && (top || nested)) {
       const mark = fence[1]!;
       const body: string[] = [];
       let j = i + 1;
       // Under a list item the closer may sit anywhere up to the item's content column + 3, and an unclosed
-      // fence ends where the item does: at a non-blank line indented less than the item's text.
-      const nested = pad > 3;
+      // fence ends where the item does: at a non-blank line indented less than the item's text. A top-level
+      // closer may be indented up to 3 columns or as far as its opener (a tab-indented opener and closer).
       const fenceRun = new RegExp(`^[ \\t]*${mark[0] === '`' ? '`' : '~'}{${mark.length},}\\s*$`);
-      const closes = (l: string) => fenceRun.test(l) && indentCols(l) <= (nested ? item!.content + 3 : 3);
+      const closes = (l: string) => fenceRun.test(l) && indentCols(l) <= (nested ? item!.content + 3 : Math.max(3, pad));
       while (j < lines.length && !closes(lines[j]!)) {
         if (nested && lines[j]!.trim() && indentCols(lines[j]!) < item!.content) break;
         body.push(lines[j++]!);

@@ -182,6 +182,14 @@ test('B-007 a tab-indented line inside a nested fence stays in the code block (t
   assert.match(renderMarkdown('1. step\n    ```\n    x\n\t```\n2. next'), /<pre><code>x<\/code><\/pre><\/div><\/li><li>next<\/li><\/ol>$/);
 });
 
+test('B-027 a tab-indented top-level fence closes on its tab-indented closer; text after it is prose', () => {
+  const html = renderMarkdown('\t```\nx\n\t```\nafter');
+  assert.match(html, /<pre><code>x<\/code><\/pre><\/div><p>after<\/p>$/);
+  assert.doesNotMatch(html, /```/);
+  // A tab-indented fence under a list item is nested in the item, like a 4-space one (tab = 4 columns).
+  assert.match(renderMarkdown('1. step\n\t```\n\tx\n\t```\n2. next'), /<li>step<div class="code-block"[^]*<pre><code>\tx<\/code><\/pre><\/div><\/li><li>next<\/li><\/ol>$/);
+});
+
 test('B-007 outside a list a 4-space fence line is not a code block', () => {
   assert.doesNotMatch(renderMarkdown('text\n    ```sh\n    echo hi\n    ```'), /code-block/);
 });
