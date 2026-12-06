@@ -30,6 +30,9 @@ const invalidRequests = [
   ['agent.run', { prompt: 'Start', profileId: 5 }],
   ['agent.run', { prompt: 'Start', profileId: null }],
   ['agent.run', { prompt: 'Start', profileId: ['p1'] }],
+  ['agent.run', { prompt: 'Start', idempotencyKey: 5 }],
+  ['agent.run', { prompt: 'Start', idempotencyKey: 'short' }],
+  ['agent.run', { prompt: 'Start', idempotencyKey: 'not a key with spaces' }],
   ['browser.profile', {}],
   ['browser.profile', { profileId: '' }],
   ['browser.profile', { profileId: 5 }],
@@ -79,6 +82,52 @@ test('agent.run rejects a second resume for a session still tracked as running',
   await assert.rejects(duplicate, { code: 'agent_failed', message: /session is already running/i });
   assert.deepEqual(await first, { runId: 'first-run' });
   assert.equal(run.mock.callCount(), 1);
+});
+
+test('B-034 agent.run with a key already seen returns the first run instead of starting another', async (t) => {
+  const hub = testHub(t);
+  const run = t.mock.method(hub.agent, 'run', () => `run-${run.mock.callCount() + 1}`);
+  const key = 'k-0123456789abcdef';
+  const phoneA = { user: null } as ClientSession;
+  const phoneB = { user: null } as ClientSession;
+
+  const first = hub.handlers['agent.run'](phoneA, { prompt: 'Start', idempotencyKey: key });
+  const resent = hub.handlers['agent.run'](phoneB, { prompt: 'Start', idempotencyKey: key });
+  assert.deepEqual(await first, { runId: 'run-1' });
+  assert.deepEqual(await resent, { runId: 'run-1' }, 'a resend while the first is in flight waits for it');
+  assert.deepEqual(await hub.handlers['agent.run'](phoneA, { prompt: 'Start', idempotencyKey: key }), { runId: 'run-1' }, 'a resend after the reply was lost');
+  assert.equal(run.mock.callCount(), 1, 'one aside exec');
+
+  assert.deepEqual(await hub.handlers['agent.run'](phoneA, { prompt: 'Start', idempotencyKey: 'k-other-0123456789' }), { runId: 'run-2' }, 'another key is another run');
+  assert.deepEqual(await hub.handlers['agent.run'](phoneA, { prompt: 'Start' }), { runId: 'run-3' }, 'a phone without keys works as before');
+  assert.deepEqual(await hub.handlers['agent.run'](phoneA, { prompt: 'Start' }), { runId: 'run-4' });
+  assert.equal(run.mock.callCount(), 4);
+});
+
+test('B-034 an agent.run that failed to start can be retried with the same key', async (t) => {
+  const hub = testHub(t);
+  let fail = true;
+  const run = t.mock.method(hub.agent, 'run', () => {
+    if (fail) throw new Error('spawn aside ENOENT');
+    return 'run-ok';
+  });
+  const key = 'k-retry-0123456789';
+  await assert.rejects(hub.handlers['agent.run'](client, { prompt: 'Start', idempotencyKey: key }), /ENOENT/);
+  fail = false;
+  assert.deepEqual(await hub.handlers['agent.run'](client, { prompt: 'Start', idempotencyKey: key }), { runId: 'run-ok' });
+  assert.equal(run.mock.callCount(), 2);
+});
+
+test('B-034 agent.run keys expire after a while', async (t) => {
+  const hub = testHub(t);
+  t.mock.timers.enable({ apis: ['Date'], now: 1_000_000 });
+  const run = t.mock.method(hub.agent, 'run', () => `run-${run.mock.callCount() + 1}`);
+  const key = 'k-expire-0123456789';
+  assert.deepEqual(await hub.handlers['agent.run'](client, { prompt: 'Start', idempotencyKey: key }), { runId: 'run-1' });
+  t.mock.timers.tick(9 * 60_000);
+  assert.deepEqual(await hub.handlers['agent.run'](client, { prompt: 'Start', idempotencyKey: key }), { runId: 'run-1' });
+  t.mock.timers.tick(2 * 60_000);
+  assert.deepEqual(await hub.handlers['agent.run'](client, { prompt: 'Start', idempotencyKey: key }), { runId: 'run-2' });
 });
 
 test('nav.suggest asks the suggester for the streamed profile, 8 rows by default', async (t) => {

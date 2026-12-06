@@ -634,6 +634,11 @@ export interface RequestMap {
       tabRefs?: string[];
       /** Ids from `POST /upload`: copied into the session's `attachments/` folder and named in the prompt. */
       uploads?: string[];
+      /**
+       * Optional, 8-128 of `[A-Za-z0-9_-]`, new per message. A resend with the same key (after a lost
+       * reply) gets the first run's reply for ~10 min instead of starting a second run.
+       */
+      idempotencyKey?: string;
     },
     { runId: string },
   ];

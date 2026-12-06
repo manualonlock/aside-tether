@@ -22,6 +22,8 @@ function phone(sel: ChatSel = LATEST) {
     events: [] as AgentEvent[],
     online: true,
     requests: [] as Sendable[],
+    /** The idempotency key each request was sent with (agent.run only). */
+    keys: [] as (string | undefined)[],
     reply: (async () => ({ runId: 'own' })) as (plan: Sendable) => Promise<{ runId?: string }>,
     sender,
     get runs() {
@@ -53,8 +55,9 @@ function phone(sel: ChatSel = LATEST) {
     /** Enter and the Send button pass `running ? 'steer' : 'run'`; Queue passes 'queue'. */
     async submit(mode?: SendMode) {
       const sent = p.c;
-      const res = await sender.submit(sent, p.runs, p.online, mode ?? (p.view.running ? 'steer' : 'run'), (plan) => {
+      const res = await sender.submit(sent, p.runs, p.online, mode ?? (p.view.running ? 'steer' : 'run'), (plan, runKey) => {
         p.requests.push(plan);
+        p.keys.push(runKey);
         return p.reply(plan);
       });
       p.c = settleSend(p.c, sent, res, p.runs);
@@ -575,4 +578,38 @@ test('a run-scoped warning event is kept on the run without changing its outcome
   assert.deepEqual(r!.warnings, ['files not attached']);
   assert.equal(r!.failed, false);
   assert.equal(r!.answer, 'Done.');
+});
+
+test('B-034 a send whose reply was lost is retried with the same key, so the bridge cannot start it twice', async () => {
+  const p = phone({ kind: 'new' });
+  p.type('my task');
+  p.reply = async () => {
+    throw new Error('connection lost');
+  };
+  assert.equal((await p.submit()).status, 'failed');
+  assert.equal(p.c.draft, 'my task', 'the draft stays for the retry');
+  p.reply = async () => ({ runId: 'r1' });
+  assert.equal((await p.submit()).status, 'sent');
+  assert.equal(p.keys.length, 2);
+  assert.ok(p.keys[0], 'agent.run carries a key');
+  assert.equal(p.keys[1], p.keys[0], 'the retry carries the same key');
+
+  p.open({ kind: 'new' });
+  p.type('another task');
+  assert.equal((await p.submit('run')).status, 'sent');
+  assert.ok(p.keys[2] && p.keys[2] !== p.keys[0], 'a new message gets a new key');
+});
+
+test('B-034 a draft edited after a lost reply is a new message with a new key', async () => {
+  const p = phone({ kind: 'session', id: 'S' });
+  p.type('follow up');
+  p.reply = async () => {
+    throw new Error('connection lost');
+  };
+  await p.submit('run');
+  p.type('follow up, edited');
+  p.reply = async () => ({ runId: 'r1' });
+  await p.submit('run');
+  assert.equal(p.requests[0]?.kind, 'resume');
+  assert.ok(p.keys[0] && p.keys[1] && p.keys[1] !== p.keys[0]);
 });

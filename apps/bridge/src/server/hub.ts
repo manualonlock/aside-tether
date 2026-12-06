@@ -67,6 +67,9 @@ const RTC_CONNECT_MS = 6_000;
 const RTC_DISCONNECTED_MS = 2_000;
 
 const AGENT_STATE_POLL_MS = 2_000;
+/** How long an agent.run key answers resends (B-034), and how many keys are kept. */
+const RUN_KEY_TTL_MS = 10 * 60_000;
+const RUN_KEY_MAX = 500;
 /** A cached running set younger than this may go into a snapshot; older ones wait for a fresh read. */
 const AGENT_STATE_FRESH_MS = 2 * AGENT_STATE_POLL_MS;
 const NOT_RUNNING_MSG = 'Session is not running — send it as a follow-up';
@@ -163,6 +166,8 @@ export class Hub {
   private frameViewport = { width: 0, height: 0 };
   /** Sub-pixel scroll left over from earlier input.scroll messages (CSS px). */
   private scrollRest = { x: 0, y: 0 };
+  /** agent.run idempotency keys (see `runOnce`), oldest first. */
+  private runKeys = new Map<string, { at: number; result: Promise<{ runId: string }> }>();
   private freshStream = false;
   private inputTransitions = 0;
   /** Tab attaches in flight; a same-tab viewport change does not unbind the keyboard. */
@@ -669,54 +674,55 @@ export class Hub {
         ...(shot.truncated ? { truncated: true as const, capturedHeight: shot.truncated.capturedHeight, totalHeight: shot.truncated.totalHeight } : {}),
       };
     },
-    'agent.run': async (_s, p) => {
-      validatePrompt(p.prompt);
-      const isNew = p.sessionId === undefined;
-      if (!isNew) validateSessionId(p.sessionId);
-      const opts = isNew ? { profileId: p.profileId, model: p.model, effort: p.effort, speed: p.speed } : {};
-      try {
-        validateRunOptions({ ...opts, skills: p.skills });
-      } catch (e) {
-        throw new RequestError('bad_request', (e as OptionError).message);
-      }
-      const profile = isNew && p.profileId !== undefined ? await this.validateProfile(p.profileId) : undefined;
-      if (p.sessionId !== undefined && this.agent.isRunning(p.sessionId)) {
-        throw new RequestError('agent_failed', 'session is already running');
-      }
-      const tabs = this.resolveTabRefs(p.tabRefs);
-      const staged = this.resolveUploads(p.uploads);
-      // A follow-up's files go into its folder now; a new session's once Aside has named it.
-      const files = staged.length ? (isNew ? this.uploads.plan(staged) : this.copyUploads(p.sessionId!, staged)) : [];
-      const defModel = isNew && !p.model ? readDefaultModel(this.cfg.asideHome) : null;
-      const metaProfile = isNew ? (p.profileId ?? this.cfg.asideProfile ?? undefined) : undefined;
-      const metaModel = isNew ? (p.model ?? (defModel ? `${defModel.provider}/${defModel.modelId}` : undefined)) : undefined;
-      const metaEffort = isNew ? (p.effort ?? defModel?.thinkingLevel) : undefined;
-      const metaSpeed = isNew ? (p.speed ?? (defModel?.fastMode ? 'fast' : undefined)) : undefined;
-      const runId = await this.sendWithUploads(isNew ? [] : staged, isNew ? [] : files, () =>
-        this.agent.run({
-          ...opts,
-          sessionId: p.sessionId,
-          prompt: buildPrompt(p.prompt, { skills: p.skills, tabs, files }),
-          display: p.prompt,
-          meta: {
-            ...(metaProfile ? { profileId: metaProfile } : {}),
-            ...(metaModel ? { model: metaModel } : {}),
-            ...(metaEffort ? { effort: metaEffort } : {}),
-            ...(metaSpeed ? { speed: metaSpeed } : {}),
-            skills: p.skills,
-            tabRefs: tabs.length ? tabs.map(({ id, title, url }) => ({ id, title, url })) : undefined,
-            files: files.length ? files.map(({ name, size, mime }) => ({ name, size, mime })) : undefined,
-          },
-        }),
-      );
-      if (isNew && staged.length) this.lateUploads.set(runId, { files: staged, planned: files });
-      this.triggerAgentStateRefresh();
-      // Tabs follow the profile the agent works in, so the user can watch and take over.
-      if (profile && this.cfg.driver !== 'cdp' && this.driver?.kind !== 'cdp') {
-        void this.switchProfile(profile).catch((e) => this.log(`profile switch failed: ${(e as Error).message}`));
-      }
-      return { runId };
-    },
+    'agent.run': (s, p) =>
+      this.runOnce(s, p.idempotencyKey, async () => {
+        validatePrompt(p.prompt);
+        const isNew = p.sessionId === undefined;
+        if (!isNew) validateSessionId(p.sessionId);
+        const opts = isNew ? { profileId: p.profileId, model: p.model, effort: p.effort, speed: p.speed } : {};
+        try {
+          validateRunOptions({ ...opts, skills: p.skills });
+        } catch (e) {
+          throw new RequestError('bad_request', (e as OptionError).message);
+        }
+        const profile = isNew && p.profileId !== undefined ? await this.validateProfile(p.profileId) : undefined;
+        if (p.sessionId !== undefined && this.agent.isRunning(p.sessionId)) {
+          throw new RequestError('agent_failed', 'session is already running');
+        }
+        const tabs = this.resolveTabRefs(p.tabRefs);
+        const staged = this.resolveUploads(p.uploads);
+        // A follow-up's files go into its folder now; a new session's once Aside has named it.
+        const files = staged.length ? (isNew ? this.uploads.plan(staged) : this.copyUploads(p.sessionId!, staged)) : [];
+        const defModel = isNew && !p.model ? readDefaultModel(this.cfg.asideHome) : null;
+        const metaProfile = isNew ? (p.profileId ?? this.cfg.asideProfile ?? undefined) : undefined;
+        const metaModel = isNew ? (p.model ?? (defModel ? `${defModel.provider}/${defModel.modelId}` : undefined)) : undefined;
+        const metaEffort = isNew ? (p.effort ?? defModel?.thinkingLevel) : undefined;
+        const metaSpeed = isNew ? (p.speed ?? (defModel?.fastMode ? 'fast' : undefined)) : undefined;
+        const runId = await this.sendWithUploads(isNew ? [] : staged, isNew ? [] : files, () =>
+          this.agent.run({
+            ...opts,
+            sessionId: p.sessionId,
+            prompt: buildPrompt(p.prompt, { skills: p.skills, tabs, files }),
+            display: p.prompt,
+            meta: {
+              ...(metaProfile ? { profileId: metaProfile } : {}),
+              ...(metaModel ? { model: metaModel } : {}),
+              ...(metaEffort ? { effort: metaEffort } : {}),
+              ...(metaSpeed ? { speed: metaSpeed } : {}),
+              skills: p.skills,
+              tabRefs: tabs.length ? tabs.map(({ id, title, url }) => ({ id, title, url })) : undefined,
+              files: files.length ? files.map(({ name, size, mime }) => ({ name, size, mime })) : undefined,
+            },
+          }),
+        );
+        if (isNew && staged.length) this.lateUploads.set(runId, { files: staged, planned: files });
+        this.triggerAgentStateRefresh();
+        // Tabs follow the profile the agent works in, so the user can watch and take over.
+        if (profile && this.cfg.driver !== 'cdp' && this.driver?.kind !== 'cdp') {
+          void this.switchProfile(profile).catch((e) => this.log(`profile switch failed: ${(e as Error).message}`));
+        }
+        return { runId };
+      }),
     'agent.steer': async (_s, p) => {
       validateSessionId(p.sessionId);
       validatePrompt(p.prompt);
@@ -902,6 +908,32 @@ export class Hub {
    * staged files are spent. Refused: this attempt's copies are removed and the same ids can be sent
    * again. A timeout leaves it unknown whether Aside took the message: the copies stay, so do the ids.
    */
+  /**
+   * agent.run with an idempotency key (B-034): a resend after a lost reply (same key, same user) gets
+   * the first request's outcome, in flight or done, instead of a second `aside exec`. A request that
+   * failed is forgotten so a retry can start it, unless it timed out (the run may have started).
+   */
+  private runOnce(s: ClientSession, key: unknown, start: () => Promise<{ runId: string }>): Promise<{ runId: string }> {
+    if (key === undefined) return start();
+    if (typeof key !== 'string' || !/^[\w-]{8,128}$/.test(key)) {
+      return Promise.reject(new RequestError('bad_request', 'idempotencyKey must be 8-128 letters, digits, - or _'));
+    }
+    const now = Date.now();
+    for (const [k, e] of this.runKeys) {
+      if (now - e.at < RUN_KEY_TTL_MS && this.runKeys.size < RUN_KEY_MAX) break;
+      this.runKeys.delete(k);
+    }
+    const id = `${s.user ?? ''}\n${key}`;
+    const seen = this.runKeys.get(id);
+    if (seen) return seen.result;
+    const result = start();
+    this.runKeys.set(id, { at: now, result });
+    result.catch((e) => {
+      if (!/ timed out$/.test((e as Error)?.message ?? '') && this.runKeys.get(id)?.result === result) this.runKeys.delete(id);
+    });
+    return result;
+  }
+
   private async sendWithUploads<T>(staged: Staged[], copies: Delivered[], call: () => T | Promise<T>): Promise<T> {
     let out: T;
     try {
@@ -1147,12 +1179,15 @@ export class Hub {
         return;
       case 'input.scroll': {
         if (!d || !this.acceptsInput(s, msg.streamId)) return;
+        // A malformed delta would leave NaN in the shared remainder and stop every later scroll (B-035).
+        if (![msg.x, msg.y, msg.dx, msg.dy].every((v) => typeof v === 'number' && Number.isFinite(v))) return;
         const at = this.toCss(msg.x, msg.y);
         // A slow finger moves less than a pixel per message: carry the fraction instead of losing it.
         const fx = msg.dx * this.frameViewport.width + this.scrollRest.x;
         const fy = msg.dy * this.frameViewport.height + this.scrollRest.y;
         const dx = Math.round(fx);
         const dy = Math.round(fy);
+        if (!Number.isSafeInteger(dx) || !Number.isSafeInteger(dy)) return;
         this.scrollRest = { x: fx - dx, y: fy - dy };
         if (!dx && !dy) return;
         await d.input({ type: 'scroll', ...at, dx, dy });

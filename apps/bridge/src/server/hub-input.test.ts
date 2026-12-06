@@ -124,3 +124,26 @@ test('keeps touch paused until overlapping viewport changes finish', async () =>
   await send(inputsFor((next + 1) & 0xffff));
   assert.deepEqual(types(), ['text', 'key', 'touch', 'scroll']);
 });
+
+test('B-035 a malformed input.scroll is dropped and never stops later scrolls', async () => {
+  const { hub, delivered, streamId, send } = await setup();
+  const scrolls = () => delivered.filter((e) => e.type === 'scroll').map((e) => (e.type === 'scroll' ? [e.dx, e.dy] : []));
+  // 0.1 * 700 = 70 px; a fraction is carried between messages.
+  await send([{ t: 'input.scroll', streamId, x: 0.5, y: 0.5, dx: 0, dy: 0.1 }]);
+  const bad = [{ dy: undefined }, { dy: null }, { dy: 'x' }, { dy: 1e308 }, { dx: { toString: 1 } }, { dx: Number.NaN }, { x: 'left' }];
+  for (const patch of bad) {
+    await send([{ t: 'input.scroll', streamId, x: 0.5, y: 0.5, dx: 0, dy: 0.1, ...patch } as unknown as ClientEvent]);
+  }
+  assert.deepEqual(scrolls(), [[0, 70]], 'nothing malformed reaches the driver');
+  await send([
+    { t: 'input.scroll', streamId, x: 0.5, y: 0.5, dx: 0, dy: 0.1 },
+    { t: 'input.scroll', streamId, x: 0.5, y: 0.5, dx: 0.1, dy: 0 },
+  ]);
+  assert.deepEqual(scrolls(), [[0, 70], [0, 70], [39, 0]], 'later scrolls on both axes still arrive');
+
+  const other = { viewing: false, pump: new FramePump({ send: () => {}, bufferedAmount: () => 0 }), send: () => {} } as unknown as ClientSession;
+  hub.add(other);
+  other.viewing = true;
+  await hub.onEvent(other, { t: 'input.scroll', streamId, x: 0.5, y: 0.5, dx: 0, dy: -0.1 });
+  assert.deepEqual(scrolls().at(-1), [0, -70], "another phone's scroll arrives too");
+});

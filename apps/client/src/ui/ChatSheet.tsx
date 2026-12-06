@@ -402,7 +402,7 @@ export function ChatSheet({ conn, events, runState, online, opts, prefs, onPrefs
   const send = async (mode: SendMode) => {
     const sent = composer;
     const out: { plan: Sendable | null; runId: string | null } = { plan: null, runId: null };
-    const pending = sender.submit(sent, runs, online, mode, (plan) => {
+    const pending = sender.submit(sent, runs, online, mode, (plan, runKey) => {
       out.plan = plan;
       if (plan.kind === 'steer' || plan.kind === 'queue') out.runId = liveRunOf(runs, plan.sessionId);
       if (plan.kind === 'new') {
@@ -416,9 +416,10 @@ export function ChatSheet({ conn, events, runState, online, opts, prefs, onPrefs
           skills: prefs.skills.length ? prefs.skills : undefined,
           tabRefs: plan.tabRefs,
           uploads: plan.uploads,
+          idempotencyKey: runKey,
         });
       }
-      if (plan.kind === 'resume') return conn.request('agent.run', { prompt: plan.prompt, sessionId: plan.sessionId, tabRefs: plan.tabRefs, uploads: plan.uploads });
+      if (plan.kind === 'resume') return conn.request('agent.run', { prompt: plan.prompt, sessionId: plan.sessionId, tabRefs: plan.tabRefs, uploads: plan.uploads, idempotencyKey: runKey });
       return conn.request(plan.kind === 'steer' ? 'agent.steer' : 'agent.queue', { sessionId: plan.sessionId, prompt: plan.prompt, tabRefs: plan.tabRefs, uploads: plan.uploads });
     }, live);
     setBusy(sender.busy);

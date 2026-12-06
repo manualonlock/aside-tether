@@ -53,7 +53,7 @@ export function unauthorizedCloseReason(): string {
 
 /** Turn driver/CLI failures into messages a phone user can act on. */
 export function toRequestError(e: unknown): RequestError {
-  const msg = (e as Error)?.message ?? String(e);
+  const msg = errorText(e);
   if (/NO_BROWSER_WINDOW|No active browser tab is available|No browser window/i.test(msg)) {
     return new RequestError('driver_unavailable', 'No Aside window is open in this profile. Open Aside on the laptop or switch profile.');
   }
@@ -70,6 +70,37 @@ export function toRequestError(e: unknown): RequestError {
   return new RequestError('internal', msg.replace(/^(Error: )+/, '').split('\n')[0]!.slice(0, 300));
 }
 const SERVER_VERSION = '0.1.0';
+
+/** The message of anything thrown, also of values that cannot be turned into a string (B-033). */
+function errorText(e: unknown): string {
+  const m = (e as Error | null)?.message;
+  if (typeof m === 'string') return m;
+  try {
+    return String(m ?? e);
+  } catch {
+    return 'unexpected error';
+  }
+}
+
+/** The reply body for a failed request; never throws, whatever was thrown (B-033). */
+function errorBody(e: unknown): { code: ErrorCode; message: string; uploadIds?: string[] } {
+  try {
+    const err = e instanceof RequestError ? e : toRequestError(e);
+    return { code: err.code, message: err.message, ...(err.uploadIds ? { uploadIds: err.uploadIds } : {}) };
+  } catch {
+    return { code: 'internal', message: 'unexpected error' };
+  }
+}
+
+/** The string id of a request message, if the text is one (for the last-resort error reply). */
+function requestId(text: string): string | undefined {
+  try {
+    const msg = JSON.parse(text) as { t?: unknown; id?: unknown };
+    return typeof msg?.t === 'string' && isRequestType(msg.t) && typeof msg.id === 'string' ? msg.id : undefined;
+  } catch {
+    return undefined;
+  }
+}
 
 /** One phone WebSocket. Unauthenticated until a valid `hello` arrives. */
 export class ClientSession {
@@ -121,7 +152,14 @@ export class ClientSession {
     ws.on('message', (data, isBinary) => {
       this.heard = true;
       if (isBinary) return void ws.close(CloseCode.BadMessage, 'binary not accepted');
-      void this.onText(data.toString());
+      const text = data.toString();
+      // Last line of defence (B-033): a message must never become an unhandled rejection, which ends
+      // the bridge for every phone and run. Requests already answer their own errors (see onText).
+      this.onText(text).catch((e) => {
+        console.error(`[tether] message handling failed: ${errorText(e)}`);
+        const id = requestId(text);
+        if (id !== undefined) this.send({ t: 'result', id, ok: false, error: { code: 'internal', message: 'unexpected error' } });
+      });
     });
     ws.on('close', () => {
       clearTimeout(this.helloTimer);
@@ -154,7 +192,9 @@ export class ClientSession {
     }
 
     if (msg.t === 'ping') {
-      const ts = Number((msg as { ts?: unknown }).ts) || 0;
+      // Only a finite number is echoed: Number() on an object from the wire can throw (B-033).
+      const raw = (msg as { ts?: unknown }).ts;
+      const ts = typeof raw === 'number' && Number.isFinite(raw) ? raw : 0;
       return this.send({ t: 'pong', ts, serverTs: Date.now() });
     }
 
@@ -166,8 +206,7 @@ export class ClientSession {
         const data = await handler(this, req);
         this.send({ t: 'result', id: req.id, ok: true, data: data ?? null });
       } catch (e) {
-        const err = e instanceof RequestError ? e : toRequestError(e);
-        this.send({ t: 'result', id: req.id, ok: false, error: { code: err.code, message: err.message, ...(err.uploadIds ? { uploadIds: err.uploadIds } : {}) } });
+        this.send({ t: 'result', id: req.id, ok: false, error: errorBody(e) });
       }
       return;
     }
@@ -176,8 +215,8 @@ export class ClientSession {
       await this.hub.onEvent(this, msg as ClientEvent);
     } catch (e) {
       // Input errors are not fatal; surface them without tearing down the socket.
-      const err = e instanceof RequestError ? e : toRequestError(e);
-      this.send({ t: 'error', error: { code: err.code, message: err.message } });
+      const { code, message } = errorBody(e);
+      this.send({ t: 'error', error: { code, message } });
     }
   }
 

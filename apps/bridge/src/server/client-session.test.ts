@@ -165,3 +165,98 @@ test('B-039 real sockets: a client that never pongs is dropped, one that pongs s
   assert.ok(pings >= 3, `the live client keeps being pinged (${pings})`);
   assert.equal(alive.readyState, WebSocket.OPEN);
 });
+
+/** Collects unhandled rejections for the test (a listener also keeps Node from exiting on one). */
+function watchRejections(t: TestContext): unknown[] {
+  const seen: unknown[] = [];
+  const onRejection = (e: unknown) => seen.push(e);
+  process.on('unhandledRejection', onRejection);
+  t.after(() => process.off('unhandledRejection', onRejection));
+  return seen;
+}
+
+const settle = () => new Promise((r) => setImmediate(r));
+
+test('B-033 a ping whose ts cannot become a number gets pong ts 0 and kills nothing', async (t) => {
+  const rejections = watchRejections(t);
+  const { ws } = connect(t);
+  const other = new FakeWebSocket();
+  new ClientSession(other as unknown as WebSocket, fakeHub([]), null);
+  t.after(() => other.close());
+  other.say({ t: 'hello', protocol: PROTOCOL_VERSION, token: 'test-token', clientVersion: 'test' });
+  for (const ts of ['{"toString":1}', '{"valueOf":1,"toString":1}', 'null', '"bad"', '[]', '1e999', '{}']) {
+    ws.sent = [];
+    ws.emit('message', Buffer.from(`{"t":"ping","ts":${ts}}`), false);
+    await settle();
+    assert.deepEqual(ws.sent.map((m) => m.t === 'pong' && m.ts), [0], `ping ts ${ts}`);
+  }
+  ws.sent = [];
+  ws.say({ t: 'ping' });
+  await settle();
+  assert.deepEqual(ws.sent.map((m) => m.t === 'pong' && m.ts), [0], 'ping without ts');
+  ws.sent = [];
+  ws.say({ t: 'ping', ts: 42.5 });
+  ws.say({ t: 'ping', ts: 0 });
+  await settle();
+  assert.deepEqual(ws.sent.map((m) => m.t === 'pong' && m.ts), [42.5, 0], 'valid timestamps are echoed');
+  assert.equal(ws.readyState, 1, 'the socket stays open');
+  assert.equal(other.readyState, 1, 'another phone stays connected');
+  assert.deepEqual(rejections, [], 'no unhandled rejection (it would end the bridge)');
+});
+
+test('B-033 a request handler that throws or rejects anything, even values that cannot be printed, answers an error with its id', async (t) => {
+  const rejections = watchRejections(t);
+  t.mock.timers.enable({ apis: ['setInterval'] });
+  const unprintable = Object.create(null) as object;
+  const hub = {
+    ...fakeHub([]),
+    handlers: {
+      'tabs.list': () => {
+        throw new Error('sync boom');
+      },
+      'tabs.activate': async () => {
+        throw new Error('async boom');
+      },
+      'tabs.close': () => {
+        throw unprintable;
+      },
+      'tabs.create': async () => {
+        throw { message: { toString: 1 } };
+      },
+    },
+  } as unknown as Hub;
+  const ws = new FakeWebSocket();
+  new ClientSession(ws as unknown as WebSocket, hub, null);
+  t.after(() => ws.close());
+  ws.say({ t: 'hello', protocol: PROTOCOL_VERSION, token: 'test-token', clientVersion: 'test' });
+  ws.sent = [];
+  ws.say({ t: 'tabs.list', id: 'a' });
+  ws.say({ t: 'tabs.activate', id: 'b', tabId: 'x' });
+  ws.say({ t: 'tabs.close', id: 'c', tabId: 'x' });
+  ws.say({ t: 'tabs.create', id: 'd' });
+  await settle();
+  await settle();
+  const replies = Object.fromEntries(ws.sent.map((m) => (m.t === 'result' ? [m.id, m.ok ? 'ok' : m.error.code] : ['?', m.t])));
+  assert.deepEqual(replies, { a: 'internal', b: 'internal', c: 'internal', d: 'internal' });
+  assert.equal(ws.readyState, 1, 'the socket stays open');
+  assert.deepEqual(rejections, [], 'no unhandled rejection (it would end the bridge)');
+});
+
+test('B-033 a failure outside the request catch (here building the hello snapshot) is logged, not fatal', async (t) => {
+  const rejections = watchRejections(t);
+  const errors = t.mock.method(console, 'error', () => {});
+  t.mock.timers.enable({ apis: ['setInterval'] });
+  const hub = {
+    ...fakeHub([]),
+    snapshot: () => {
+      throw new TypeError('Cannot convert object to primitive value');
+    },
+  } as unknown as Hub;
+  const ws = new FakeWebSocket();
+  new ClientSession(ws as unknown as WebSocket, hub, null);
+  t.after(() => ws.close());
+  ws.say({ t: 'hello', protocol: PROTOCOL_VERSION, token: 'test-token', clientVersion: 'test' });
+  await settle();
+  assert.deepEqual(rejections, [], 'no unhandled rejection (it would end the bridge)');
+  assert.match(String(errors.mock.calls[0]?.arguments[0]), /message handling failed: Cannot convert/);
+});

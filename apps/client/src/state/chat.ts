@@ -240,6 +240,8 @@ export interface Composer {
   files?: AttachedFile[];
   /** The bridge rejected the last send (shown inline; the draft stays). */
   error?: string;
+  /** Idempotency key of the agent.run that failed with this draft (B-034): a retry of it resends the same key. */
+  runKey?: string;
   /** Unsent drafts of the chats that were left (see `openChat`). In memory only. */
   stash?: readonly Stashed[];
 }
@@ -311,12 +313,15 @@ export function pinFor(c: Composer, runs: RunLike[]): { to: ChatSel; settle: boo
  */
 export function compose(c: Composer, seen: RunLike[], patch: { draft?: string; refs?: string[]; files?: AttachedFile[] } = {}): Composer {
   const files = patch.files ?? c.files;
+  // An edited message is a new message: its send gets a new key (B-034).
+  const same = (patch.draft ?? c.draft) === c.draft && (patch.refs ?? c.refs) === c.refs && files === c.files;
   return {
     sel: c.sel.kind === 'latest' ? latestTarget(seen) : c.sel,
     draft: patch.draft ?? c.draft,
     refs: patch.refs ?? c.refs,
     ...(files?.length ? { files } : {}),
     error: c.error,
+    ...(same && c.runKey ? { runKey: c.runKey } : {}),
     stash: c.stash,
   };
 }
@@ -369,9 +374,15 @@ export function planSend(c: Composer, runs: RunLike[], ctx: { online: boolean; b
 export type SendResult =
   | { status: 'none' }
   | { status: 'blocked'; reason: BlockReason }
-  /** `error.uploadIds`: the bridge no longer has these staged uploads (see `settleSend`). */
-  | { status: 'failed'; error: Error & { uploadIds?: string[] } }
+  /** `error.uploadIds`: the bridge no longer has these staged uploads (see `settleSend`). `runKey`: the agent.run key sent. */
+  | { status: 'failed'; error: Error & { uploadIds?: string[] }; runKey?: string }
   | { status: 'sent'; kind: Sendable['kind']; runId: string | undefined };
+
+/** A fresh agent.run idempotency key (randomUUID needs a secure context; a LAN http page has none). */
+function newRunKey(): string {
+  const uuid = globalThis.crypto?.randomUUID?.();
+  return uuid ?? `${Date.now().toString(36)}-${Math.random().toString(36).slice(2)}-${Math.random().toString(36).slice(2)}`;
+}
 
 /** Single-flight sender: while one request is in flight every other submit is `blocked: busy`. */
 export function createSender() {
@@ -381,16 +392,18 @@ export function createSender() {
       return busy;
     },
     /** `live`: sessions running per agent.state (see `resolveChat`). */
-    async submit(c: Composer, runs: RunLike[], online: boolean, mode: SendMode, request: (plan: Sendable) => Promise<{ runId?: string }>, live?: ReadonlySet<string>): Promise<SendResult> {
+    /** `runKey`: the idempotency key for an agent.run (new or resume), kept from a failed send of the same draft (B-034). */
+    async submit(c: Composer, runs: RunLike[], online: boolean, mode: SendMode, request: (plan: Sendable, runKey: string | undefined) => Promise<{ runId?: string }>, live?: ReadonlySet<string>): Promise<SendResult> {
       const plan = planSend(c, runs, { online, busy, live }, mode);
       if (plan.kind === 'none') return { status: 'none' };
       if (plan.kind === 'blocked') return { status: 'blocked', reason: plan.reason };
       busy = true; // before the first await: a second submit in the same tick is refused
+      const runKey = plan.kind === 'new' || plan.kind === 'resume' ? (c.runKey ?? newRunKey()) : undefined;
       try {
-        const r = await request(plan);
+        const r = await request(plan, runKey);
         return { status: 'sent', kind: plan.kind, runId: r.runId };
       } catch (e) {
-        return { status: 'failed', error: e as Error };
+        return { status: 'failed', error: e as Error, ...(runKey ? { runKey } : {}) };
       } finally {
         busy = false;
       }
@@ -413,7 +426,9 @@ export function settleSend(cur: Composer, sent: Composer, res: SendResult, runs:
     for (const f of sent.files ?? []) {
       if (f.uploadId && res.error.uploadIds?.includes(f.uploadId)) next = patchFile(next, f.key, { status: 'failed', uploadId: undefined, error: res.error.message });
     }
-    return cur.sel === sent.sel ? { ...next, error: res.error.message } : next;
+    // The same draft sent again resends the same key: if the bridge got the first one, it answers with that run (B-034).
+    const keep = res.runKey && cur.draft === sent.draft && cur.refs === sent.refs ? { runKey: res.runKey } : {};
+    return cur.sel === sent.sel ? { ...next, error: res.error.message, ...keep } : next;
   }
   if (res.status !== 'sent') return cur;
   const key = draftKey(sent.sel, runs);
