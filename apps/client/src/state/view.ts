@@ -17,7 +17,7 @@ export interface ViewIntent {
   profile: string | null;
   /** `want` came from opening a session, not from the picker: if it is gone, do not pop the picker. */
   soft: boolean;
-  /** `want` came from a `?tab=` deep link or the remembered tab on page load: if it is gone, fall back to the active tab once. */
+  /** `want` came from a `?tab=` deep link or the remembered tab on page load (not streamed yet in this page). If it is gone the user picks, as for any other tab (B-109). */
   deepLink: boolean;
   /** With `deepLink`: `want` is the tab streamed before the app was closed, not a `?tab=` link. Means nothing once `deepLink` is false. */
   restored: boolean;
@@ -35,7 +35,8 @@ export interface ViewIntent {
 
 /**
  * The intent on page load. `want`: a `?tab=` deep link, or (`restored`) the tab this phone streamed
- * before the app was closed, with its `profile`. Either one falls back to the active tab when gone.
+ * before the app was closed, with its `profile`. When either one is gone the user picks a tab: a stale
+ * id never puts the laptop's active tab on this phone (B-109).
  */
 export const initialView = (want: string | null, profile: string | null = null, restored = false): ViewIntent => ({
   want,
@@ -120,13 +121,10 @@ export function retryAfterClose(v: ViewIntent, genAtStop: number, profile: strin
  * A change reported later was made by somebody on purpose while this phone was connected (tab
  * sheet, agent run, another phone): the old profile's tab is forgotten and the new profile starts
  * on its active tab. A profile this phone chose itself (`choose`) already matches. A tab restored
- * from the last time the app was open is dropped for the active tab instead of asking for a pick.
+ * from the last time the app was open asks for a pick too: it is not traded for the active tab (B-109).
  */
 export function profileSeen(v: ViewIntent, was: string | null, now: string | null, first: boolean): { view: ViewIntent; effect: 'pick' | 'wait' | 'none' } {
   if (v.want === null || sameProfile(v, now)) return { view: v, effect: 'none' };
-  // The tab remembered from the last time the app was open belongs to another profile: the app
-  // opens on the active tab of the profile the bridge is on, as it did before tabs were remembered.
-  if (first && v.deepLink && v.restored) return { view: { ...v, want: null, profile: now, deepLink: false, restored: false, pending: false }, effect: 'none' };
   if (first) return v.needsPick ? { view: v, effect: 'none' } : { view: { ...v, needsPick: true }, effect: v.soft ? 'wait' : 'pick' };
   if (was === now) return { view: v, effect: 'none' }; // a status report, not a switch
   return { view: { ...v, want: null, profile: now, soft: false, needsPick: false, pending: false }, effect: 'none' };
@@ -220,18 +218,14 @@ export function failed(
   code: string | undefined,
   tabId: string | undefined,
   profile: string | null,
-): { view: ViewIntent; effect: 'pick' | 'wait' | 'fallback' | 'toast' | 'ignore' } {
+): { view: ViewIntent; effect: 'pick' | 'wait' | 'toast' | 'ignore' } {
   if (gen !== v.gen) return { view: v, effect: 'ignore' };
   if (code !== 'not_found' || tabId === undefined) return { view: v.pending ? { ...v, pending: false } : v, effect: 'toast' };
   // The bridge left the running stream alone: keep watching it and keep it as the wanted tab.
   if (v.streaming !== null) return { view: { ...v, want: v.streaming, profile, soft: false, deepLink: false, pending: false }, effect: v.soft ? 'ignore' : 'toast' };
-  if (v.deepLink) {
-    return {
-      view: { ...v, want: null, profile, soft: false, deepLink: false, needsPick: false, pending: false, asked: false, gen: v.gen + 1 },
-      effect: 'fallback',
-    };
-  }
-  return { view: { ...v, want: tabId, profile, needsPick: true, pending: false }, effect: v.soft ? 'wait' : 'pick' };
+  // Gone, also when it came from a `?tab=` link or the tab remembered from the last launch: nothing
+  // is started until the user picks a tab. Another tab never takes its place (B-109).
+  return { view: { ...v, want: tabId, profile, deepLink: false, needsPick: true, pending: false }, effect: v.soft ? 'wait' : 'pick' };
 }
 
 /**

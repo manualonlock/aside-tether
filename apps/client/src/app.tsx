@@ -126,7 +126,7 @@ function Remote({ token, notice, trying, onWelcome, onUnauthorized, onUnpair }: 
   const [tabs, setTabs] = useState<TabInfo[]>([]);
   const [page, setPage] = useState<PageState | null>(null);
   // ?tab=<targetId> deep-links to a specific tab; without one the app reopens on the tab it streamed
-  // last. Either falls back to the active tab when it is gone.
+  // last. When either is gone the user picks a tab; the active tab is never shown in its place (B-109).
   const [boot] = useState(() => startTab(location.search, loadLastTab()));
   // The tab streamed on this phone: none until a start succeeds (the boot tab is only wanted, below).
   const [streamTab, setStreamTab] = useState<string | null>(null);
@@ -357,11 +357,12 @@ function Remote({ token, notice, trying, onWelcome, onUnauthorized, onUnpair }: 
     void conn.request('tabs.list', {}).then(setTabs, () => {});
   };
 
-  // A start or tab switch failed. A tab that is gone leaves an empty stage and the tab sheet to pick from;
-  // a missing `?tab=` deep link falls back to the active tab with a friendly notice.
+  // A start or tab switch failed. A tab that is gone leaves an empty stage and the tab sheet to pick from,
+  // also a missing `?tab=` deep link or remembered tab (with a notice saying which).
   const startFailed = useCallback(
     (e: unknown, gen: number, tabId: string | undefined) => {
-      const wasRestored = view.current.deepLink && view.current.restored;
+      const wasDeepLink = view.current.deepLink;
+      const wasRestored = wasDeepLink && view.current.restored;
       const f = failed(view.current, gen, (e as { code?: string }).code, tabId, profileRef.current);
       setView(f.view);
       setSwitching((w) => (w && w.tabId === tabId ? null : w));
@@ -371,17 +372,15 @@ function Remote({ token, notice, trying, onWelcome, onUnauthorized, onUnpair }: 
         // the user chooses something else (setView withdraws it).
         if (f.view.streaming === null) offerRetry(f.view.gen);
       }
-      if (f.effect === 'pick' || f.effect === 'wait') askPick(f.effect);
-      if (f.effect === 'fallback') {
+      if (f.effect === 'pick' && wasDeepLink) {
         safe(() => {
           const u = new URL(location.href);
           u.searchParams.delete('tab');
           history.replaceState(null, '', u.pathname + u.search + u.hash);
         });
-        setStreamTab(null);
-        notify(wasRestored ? 'The tab you had open is closed. Showing the active tab.' : 'That linked tab is no longer open. Showing the active tab.');
-        void startView(undefined, f.view.gen, 'auto');
+        notify(wasRestored ? 'The tab you had open is closed. Pick a tab.' : 'That linked tab is no longer open. Pick a tab.');
       }
+      if (f.effect === 'pick' || f.effect === 'wait') askPick(f.effect);
     },
     [conn],
   );

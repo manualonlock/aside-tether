@@ -566,15 +566,15 @@ test('M4a view.start names the codec when given one and returns what the bridge 
   assert.deepEqual(r, { tabId: 'A', showJoinedTabNotice: false, codec: 'jpeg' }, 'a bridge without H.264 answers jpeg');
 });
 
-test('M7: missing ?tab= deep link falls back to the active tab, while a once-opened deep link still asks to pick if closed later', () => {
+test('B-109: a missing ?tab= deep link asks to pick; it never falls back to the active tab', () => {
   const deep = initialView('gone-id');
   assert.deepEqual(autoStart(deep, P), { tabId: 'gone-id' });
   const r = failed(deep, deep.gen, 'not_found', 'gone-id', P);
-  assert.equal(r.effect, 'fallback');
-  assert.equal(r.view.want, null);
-  assert.equal(r.view.needsPick, false);
+  assert.equal(r.effect, 'pick');
+  assert.equal(r.view.needsPick, true);
   assert.equal(r.view.deepLink, false);
-  assert.deepEqual(autoStart(r.view, P), {}, 'fallback asks for the active tab');
+  assert.equal(autoStart(r.view, P), null, 'nothing is started until the user picks');
+  assert.equal(retryAfterClose(r.view, r.view.gen, P), null);
 
   // If the deep link did exist and streamed, closing it later obeys B-033 (pick, no silent switch).
   let live = started(applied(initialView('ok-id'), 0, 'ok-id', P), 'ok-id', P);
@@ -585,22 +585,24 @@ test('M7: missing ?tab= deep link falls back to the active tab, while a once-ope
   assert.equal(later.view.needsPick, true);
 });
 
-test('reopened app: the remembered tab is asked for, and a closed one falls back to the active tab', () => {
+test('B-109: reopened app whose remembered tab is gone asks to pick; it never falls back to the active tab', () => {
   const v = initialView('T1', P, true);
   assert.deepEqual(autoStart(v, P), { tabId: 'T1' });
   assert.equal(profileSeen(v, null, P, true).effect, 'none', 'same profile: nothing to pick');
 
   const r = failed(v, v.gen, 'not_found', 'T1', P);
-  assert.equal(r.effect, 'fallback', 'no picker on launch: the active tab is shown instead');
-  assert.deepEqual(autoStart(r.view, P), {});
+  assert.equal(r.effect, 'pick');
+  assert.equal(r.view.needsPick, true);
+  assert.equal(autoStart(r.view, P), null);
 });
 
-test('reopened app on another profile: the remembered tab is dropped for the active tab, no picker', () => {
+test('B-109: reopened app on another profile asks to pick; the remembered tab is not traded for the active tab', () => {
   const r = profileSeen(initialView('T1', 'A', true), null, 'B', true);
-  assert.equal(r.effect, 'none');
-  assert.equal(r.view.want, null);
-  assert.equal(r.view.profile, 'B');
-  assert.deepEqual(autoStart(r.view, 'B'), {});
-  // A tab that was streamed in this page still asks for a pick (B-033 rule unchanged).
+  assert.equal(r.effect, 'pick');
+  assert.equal(r.view.needsPick, true);
+  assert.equal(autoStart(r.view, 'B'), null);
+  // A tab that was streamed in this page asks for a pick too (B-033 rule unchanged).
   assert.equal(profileSeen(stopped(started(initialView(null), 'T1', 'A')), null, 'B', true).effect, 'pick');
+  // First run (nothing remembered, no ?tab=) still starts on the active tab.
+  assert.deepEqual(autoStart(initialView(null), P), {});
 });
