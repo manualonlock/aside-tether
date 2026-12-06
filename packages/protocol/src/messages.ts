@@ -329,6 +329,12 @@ export interface HistoryImage {
 }
 
 /** One user turn of a session transcript, as stored by Aside. */
+/** One entry of a turn's trail: a progress note or a tool call. */
+export interface TrailItem {
+  kind: 'note' | 'step';
+  text: string;
+}
+
 export interface HistoryTurn {
   /** Position in the session; pass as `before` to page further back. */
   index: number;
@@ -340,6 +346,8 @@ export interface HistoryTurn {
   notes: string[];
   /** Tool calls the agent made in this turn. */
   steps: number;
+  /** Notes and steps (each tool call's title, else its name) in the order they happened. Older bridges omit it. */
+  trail?: TrailItem[];
   answer: string | null;
   images: HistoryImage[];
 }
@@ -358,6 +366,8 @@ export interface RunMeta {
   speed?: 'default' | 'fast';
   skills?: string[];
   tabRefs?: { id: string; title: string; url: string }[];
+  /** Files sent with the message, as named in the session's `attachments/` folder. */
+  files?: { name: string; size: number; mime: string }[];
 }
 
 export type AgentEventKind =
@@ -478,6 +488,14 @@ export interface ScreenshotClip {
   y: number;
   width: number;
   height: number;
+}
+
+/** A file the phone uploaded with `POST /upload`, waiting to be sent with a message (`uploads`). */
+export interface UploadInfo {
+  id: string;
+  name: string;
+  size: number;
+  mime: string;
 }
 
 export interface ScreenshotResult {
@@ -612,11 +630,13 @@ export interface RequestMap {
       speed?: 'default' | 'fast';
       skills?: string[];
       tabRefs?: string[];
+      /** Ids from `POST /upload`: copied into the session's `attachments/` folder and named in the prompt. */
+      uploads?: string[];
     },
     { runId: string },
   ];
-  'agent.steer': [{ sessionId: string; prompt: string; tabRefs?: string[] }, {}];
-  'agent.queue': [{ sessionId: string; prompt: string; tabRefs?: string[] }, {}];
+  'agent.steer': [{ sessionId: string; prompt: string; tabRefs?: string[]; uploads?: string[] }, {}];
+  'agent.queue': [{ sessionId: string; prompt: string; tabRefs?: string[]; uploads?: string[] }, {}];
   /** `runId` instead of `sessionId`: stop a run of this bridge, also before its session id is known. */
   'agent.stop': [{ sessionId: string; runId?: undefined } | { runId: string; sessionId?: undefined }, {}];
   /** Human finished the manual step (2FA, CAPTCHA...): continue the session. */

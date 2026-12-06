@@ -1,9 +1,10 @@
 import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { SessionHistory, groupTurns } from './history.ts';
+import { SessionHistory, groupTurns, stepTitle } from './history.ts';
 
 test('transcript rows group into turns with notes, steps and final answer', () => {
   const turns = groupTurns([
@@ -27,6 +28,11 @@ test('transcript rows group into turns with notes, steps and final answer', () =
     attachments: [{ title: 'Cart', url: 'https://shop' }],
     notes: ['Checking the cart'],
     steps: 2,
+    trail: [
+      { kind: 'note', text: 'Checking the cart' },
+      { kind: 'step', text: 'Step' },
+      { kind: 'step', text: 'Step' },
+    ],
     answer: 'Done **now**',
     images: [],
   });
@@ -250,4 +256,80 @@ test('SessionHistory skips dangling symlinks in artifacts/ and tmp/ on cache inv
   } finally {
     rmSync(home, { recursive: true, force: true });
   }
+});
+
+/** A bayside.sqlite like Aside 2.26.1206 writes (transcripts as an event log). */
+function seedBayside(home: string, session: string, events: [string, object][], views: Record<string, object> = {}): void {
+  const db = new DatabaseSync(join(home, 'bayside.sqlite'));
+  db.exec(`CREATE TABLE bayside_sessions (session TEXT PRIMARY KEY, tree TEXT NOT NULL, last_seq INTEGER NOT NULL, open INTEGER NOT NULL) WITHOUT ROWID;
+    CREATE TABLE bayside_events (session TEXT NOT NULL, seq INTEGER NOT NULL, epoch INTEGER NOT NULL, at INTEGER NOT NULL, kind TEXT NOT NULL, body TEXT NOT NULL, PRIMARY KEY (session, seq)) WITHOUT ROWID;
+    CREATE TABLE bayside_turns (session TEXT NOT NULL, turn_id TEXT NOT NULL, start_seq INTEGER NOT NULL, from_seq INTEGER NOT NULL, end_seq INTEGER, status TEXT, view TEXT, view_seq INTEGER, PRIMARY KEY (session, turn_id)) WITHOUT ROWID;`);
+  const ins = db.prepare('INSERT INTO bayside_events VALUES (?, ?, 0, ?, ?, ?)');
+  events.forEach(([kind, body], i) => ins.run(session, i + 1, 1000 + i, kind, JSON.stringify({ kind, ...body })));
+  db.prepare('INSERT INTO bayside_sessions VALUES (?, ?, ?, 0)').run(session, '{}', events.length);
+  for (const [turnId, view] of Object.entries(views)) db.prepare('INSERT INTO bayside_turns VALUES (?, ?, 0, 0, 0, ?, ?, 0)').run(session, turnId, 'done', JSON.stringify(view));
+  db.close();
+}
+
+test('transcripts are read from bayside.sqlite when the session has no messages.jsonl (Aside 2.26.1206)', (t) => {
+  const home = mkdtempSync(join(tmpdir(), 'tether-bayside-'));
+  t.after(() => rmSync(home, { recursive: true, force: true }));
+  const id = 'baysideSess01';
+  mkdirSync(join(home, 'sessions', `2026-12-06_${id}`), { recursive: true });
+  seedBayside(
+    home,
+    id,
+    [
+      ['profile', { id: 'aside.v1' }],
+      ['input', { mode: 'prompt', message: { role: 'user', content: 'compare the jackets', timestamp: 900 } }],
+      ['turnStart', { turnId: 't1' }],
+      ['message', { turnId: 't1', message: { role: 'assistant', content: [{ type: 'text', text: 'Looking at both' }, { type: 'toolCall' }] } }],
+      ['input', { mode: 'steer', message: { role: 'user', content: 'the pink ones' } }],
+      ['message', { turnId: 't1', message: { role: 'toolResult', content: [] } }],
+      ['message', { turnId: 't1', message: { role: 'assistant', content: [{ type: 'text', text: 'The pink ones are warmer.' }] } }],
+      ['turnEnd', { turnId: 't1', status: 'done' }],
+      ['input', { mode: 'notice', message: { role: 'system-message', content: 'tabs are gone' } }],
+      ['input', { mode: 'prompt', message: { role: 'user', content: 'and the price?' } }],
+      ['turnStart', { turnId: 't2' }],
+      ['message', { turnId: 't2', message: { role: 'assistant', content: [{ type: 'text', text: 'Checking prices' }] } }],
+      ['turnEnd', { turnId: 't2', status: 'failed' }],
+    ],
+    { t1: { turns: [{ id: 't1', input: [{ role: 'user-message-metadata', attachments: [{ type: 'tab', name: 'Shop', url: 'https://shop' }] }, { role: 'user', content: 'compare the jackets' }] }] } },
+  );
+  const h = new SessionHistory(home);
+  t.after(() => h.close());
+  const { turns } = h.page(id, {});
+  assert.deepEqual(
+    turns.map((x) => ({ user: x.user, notes: x.notes, steps: x.steps, answer: x.answer, tabs: x.attachments.length, at: x.startedAt })),
+    [
+      { user: 'compare the jackets', notes: ['Looking at both'], steps: 1, answer: null, tabs: 1, at: 900 },
+      { user: 'the pink ones', notes: [], steps: 0, answer: 'The pink ones are warmer.', tabs: 0, at: 1004 },
+      { user: 'and the price?', notes: ['Checking prices'], steps: 0, answer: null, tabs: 0, at: 1009 },
+    ],
+    'a steer splits its turn, a failed turn keeps its note as a note, notices are not shown',
+  );
+  assert.deepEqual(new SessionHistory(home).page('unknownSess01', {}), { turns: [], hasMore: false });
+});
+
+test('trail: steps carry the tool call title (string or object arguments), else the tool name, in order with notes', () => {
+  const [t] = groupTurns([
+    { role: 'user', content: 'go' },
+    {
+      role: 'assistant',
+      content: [
+        { type: 'text', text: 'Looking' },
+        { type: 'toolCall', name: 'repl', arguments: JSON.stringify({ code: 'x', title: 'Verify sidebar checkmarks' }) },
+        { type: 'toolCall', name: 'write_todos', arguments: { merge: true } },
+      ],
+    },
+    { role: 'assistant', content: [{ type: 'text', text: 'All done' }] },
+  ]);
+  assert.equal(t!.answer, 'All done');
+  assert.deepEqual(t!.trail, [
+    { kind: 'note', text: 'Looking' },
+    { kind: 'step', text: 'Verify sidebar checkmarks' },
+    { kind: 'step', text: 'write_todos' },
+  ]);
+  assert.equal(stepTitle({ name: 'repl', arguments: '{not json' }), 'repl');
+  assert.equal(stepTitle({ arguments: { title: 'x'.repeat(400) } }).length, 160);
 });

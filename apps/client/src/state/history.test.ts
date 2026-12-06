@@ -337,3 +337,15 @@ test('M7: applyPage stores session profile/model metadata and keeps it across Lo
   c.reply(c.start(true), { turns: turns(0, 3), hasMore: false });
   assert.deepEqual(c.state!.session, session);
 });
+
+test('a failed load is marked failed for Retry; the next load clears it, and an empty reply is not a failure', () => {
+  const req1: HistoryRequest = { sessionId: 'A', seq: 1, older: false };
+  let h = failLoad(beginLoad(null, req1, []), req1);
+  assert.equal(h?.failed, true);
+  assert.equal(h?.loading, false);
+  const req2: HistoryRequest = { sessionId: 'A', seq: 2, older: false };
+  h = beginLoad(h, req2, []);
+  assert.equal(h.failed, false);
+  h = applyPage(h, req2, { turns: [], hasMore: false });
+  assert.deepEqual({ failed: h?.failed, loading: h?.loading, turns: h?.turns.length }, { failed: false, loading: false, turns: 0 });
+});

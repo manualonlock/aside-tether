@@ -74,3 +74,46 @@ test('B-067 a paragraph or another kind of list still ends a list after a blank 
   assert.equal(renderMarkdown('1. one\n\ntext\n\n- a'), '<ol><li>one</li></ol><p>text</p><ul><li>a</li></ul>');
   assert.equal(renderMarkdown('intro\n\n1. one\n\n- a'), '<p>intro</p><ol><li>one</li></ol><ul><li>a</li></ul>');
 });
+
+const noSvg = (html: string) => html.replace(/<div class="block-bar">.*?<\/div>/g, '').replace(/<button type="button" class="block-act"[^>]*>.*?<\/button>/g, '');
+
+test('a GitHub table renders as a table with alignment and inline formatting', () => {
+  const html = noSvg(renderMarkdown('| Time | Runs | Why |\n|---|:---:|---:|\n| 0–8 | **P1** | a `x\\|y` |\n| 8–9 |'));
+  assert.equal(
+    html,
+    '<div class="md-table"><div class="table-scroll"><table><thead><tr><th>Time</th><th style="text-align:center">Runs</th><th style="text-align:right">Why</th></tr></thead>' +
+      '<tbody><tr><td>0–8</td><td style="text-align:center"><strong>P1</strong></td><td style="text-align:right">a <code>x|y</code></td></tr>' +
+      '<tr><td>8–9</td><td style="text-align:center"></td><td style="text-align:right"></td></tr></tbody></table></div></div>',
+  );
+});
+
+test('a table right after a paragraph line still renders, and a lone pipe line stays text', () => {
+  assert.match(renderMarkdown('Here:\n| a | b |\n|---|---|\n| 1 | 2 |'), /^<p>Here:<\/p><div class="md-table">/);
+  assert.equal(renderMarkdown('a | b'), '<p>a | b</p>');
+});
+
+test('fenced code keeps its text escaped and literal, with a language label and buttons', () => {
+  const html = renderMarkdown('```ts\nconst x = a < b && **y**;\n  indented\n```\nafter');
+  assert.match(html, /^<div class="code-block" data-lang="ts"><div class="code-head"><span class="code-lang">ts<\/span>/);
+  assert.match(html, /<pre><code>const x = a &lt; b &amp;&amp; \*\*y\*\*;\n  indented<\/code><\/pre><\/div><p>after<\/p>$/);
+  assert.match(html, /data-act="copy"/);
+  assert.match(html, /data-act="open"/);
+});
+
+test('an unclosed fence runs to the end; the language cannot inject attributes', () => {
+  const html = renderMarkdown('```"><img src=x onerror=1>\ncode');
+  assert.doesNotMatch(html, /<img/);
+  assert.match(html, /<pre><code>code<\/code><\/pre>/);
+});
+
+test('headings, rules, quotes, italic and strike', () => {
+  assert.equal(renderMarkdown('# Title\n## Sub'), '<h3>Title</h3><h4>Sub</h4>');
+  assert.equal(renderMarkdown('a\n\n---\n\nb'), '<p>a</p><hr><p>b</p>');
+  assert.equal(renderMarkdown('> quoted **b**\n> more'), '<blockquote><p>quoted <strong>b</strong><br>more</p></blockquote>');
+  assert.equal(renderMarkdown('*it* _too_ ~~gone~~ snake_case 2*3*4'), '<p><em>it</em> <em>too</em> <del>gone</del> snake_case 2*3*4</p>');
+});
+
+test('nested lists and indented continuation lines', () => {
+  assert.equal(renderMarkdown('- a\n  - b\n    more\n- c'), '<ul><li>a<ul><li>b<br>more</li></ul></li><li>c</li></ul>');
+  assert.equal(renderMarkdown('3. three\n4. four'), '<ol start="3"><li>three</li><li>four</li></ol>');
+});

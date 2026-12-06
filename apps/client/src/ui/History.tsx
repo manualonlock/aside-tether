@@ -1,9 +1,11 @@
-import type { AgentOptions, HistoryImage, HistoryTurn, RunMeta, TabInfo } from '@aside-tether/protocol';
+import type { AgentOptions, HistoryImage, HistoryTurn, RunMeta, TabInfo, TrailItem } from '@aside-tether/protocol';
+import type { ComponentChildren } from 'preact';
 import { useEffect, useRef, useState } from 'preact/hooks';
 import type { BridgeConnection } from '../net/connection.ts';
 import { formatRunCaption } from '../state/options.ts';
-import { inlineImageNames, renderMarkdown } from './markdown.ts';
-import { parseTetherContext, TabCards, type TabRef } from './tabs.tsx';
+import { ICON_COPY, ICON_EXPAND, inlineImageNames, renderMarkdown } from './markdown.ts';
+import { copyText, Reader, tableText, type ReaderDoc } from './Reader.tsx';
+import { FileCards, parseTetherContext, TabCards, type FileRef, type TabRef } from './tabs.tsx';
 
 /** Past turns of a session from Aside's transcript: prompt, steps, images, answer. */
 export function HistoryTurns({
@@ -26,17 +28,19 @@ export function HistoryTurns({
       {turns.map((t) => (
         <article key={t.index} class="turn">
           <UserMessage text={t.user ?? ''} refs={t.attachments} open={tabs} captionMeta={t.index === 0 ? sessionMeta : undefined} opts={opts} />
-          {(t.steps > 0 || t.notes.length > 0) && (
-            <details class="steps">
-              <summary>
+          {(t.steps > 0 || t.notes.length > 0) &&
+            (t.trail?.length || t.notes.length ? (
+              <Steps
+                summary={`${t.steps} step${t.steps === 1 ? '' : 's'}${t.notes.length ? ` · ${t.notes.length} note${t.notes.length === 1 ? '' : 's'}` : ''}`}
+              >
+                {t.trail?.length ? <Trail items={t.trail} /> : t.notes.map((n, i) => <div key={i} class="note md" dangerouslySetInnerHTML={{ __html: renderMarkdown(n) }} />)}
+              </Steps>
+            ) : (
+              // An older bridge sends only the count: nothing to unfold.
+              <p class="steps-plain">
                 {t.steps} step{t.steps === 1 ? '' : 's'}
-                {t.notes.length ? ` · ${t.notes.length} note${t.notes.length === 1 ? '' : 's'}` : ''}
-              </summary>
-              {t.notes.map((n, i) => (
-                <div key={i} class="note md" dangerouslySetInnerHTML={{ __html: renderMarkdown(n) }} />
-              ))}
-            </details>
-          )}
+              </p>
+            ))}
           {t.images.some((i) => !inlineImageNames(t.answer ?? '').has(i.name)) && (
             <div class="thumbs">
               {t.images.filter((i) => !inlineImageNames(t.answer ?? '').has(i.name)).map((img) => (
@@ -44,9 +48,63 @@ export function HistoryTurns({
               ))}
             </div>
           )}
-          {t.answer && <Markdown conn={conn} text={t.answer} class="bubble agent md" onImage={onImage} />}
+          {t.answer && <Markdown conn={conn} text={t.answer} class="bubble agent md" onImage={onImage} actions />}
         </article>
       ))}
+    </>
+  );
+}
+
+/**
+ * The fold-out list of a turn's steps. Its open state is ours, not the browser's: the summary toggles
+ * it (some phones never closed a native `<details>` again), and the body only renders while open.
+ * `defaultOpen` follows the run (open while it works) until the user taps.
+ */
+export function Steps({ summary, defaultOpen = false, children }: { summary: ComponentChildren; defaultOpen?: boolean; children: ComponentChildren }) {
+  const [userOpen, setUserOpen] = useState<boolean | null>(null);
+  const open = userOpen ?? defaultOpen;
+  return (
+    <details class="steps" open={open}>
+      <summary
+        aria-expanded={open}
+        onClick={(e) => {
+          e.preventDefault();
+          setUserOpen(!open);
+        }}
+      >
+        <span class="steps-label">{summary}</span>
+      </summary>
+      {open && <div class="steps-body">{children}</div>}
+    </details>
+  );
+}
+
+/** Notes and tool steps in order: consecutive steps become one numbered list. */
+function Trail({ items }: { items: TrailItem[] }) {
+  const groups: { note?: string; steps?: { n: number; text: string }[] }[] = [];
+  let n = 0;
+  for (const it of items) {
+    if (it.kind === 'note') groups.push({ note: it.text });
+    else {
+      const last = groups[groups.length - 1];
+      const step = { n: ++n, text: it.text };
+      if (last?.steps) last.steps.push(step);
+      else groups.push({ steps: [step] });
+    }
+  }
+  return (
+    <>
+      {groups.map((g, i) =>
+        g.note !== undefined ? (
+          <div key={i} class="note md" dangerouslySetInnerHTML={{ __html: renderMarkdown(g.note) }} />
+        ) : (
+          <ol key={i} class="trail-steps" start={g.steps![0]!.n}>
+            {g.steps!.map((s) => (
+              <li key={s.n}>{s.text}</li>
+            ))}
+          </ol>
+        ),
+      )}
     </>
   );
 }
@@ -61,12 +119,15 @@ export function UserMessage({
   open,
   captionMeta,
   opts,
+  files,
 }: {
   text: string;
   refs: TabRef[];
   open: TabInfo[];
   captionMeta?: RunMeta;
   opts?: AgentOptions | null;
+  /** Files sent with the message (a live run's meta); else parsed from the prompt's context block. */
+  files?: FileRef[];
 }) {
   const ctx = parseTetherContext(text);
   const seen = new Set<string>();
@@ -77,11 +138,13 @@ export function UserMessage({
     return true;
   });
   const body = ctx.text.trim();
+  const fileCards = (files?.length ? files : ctx.files).map((f, i) => ({ ...f, key: `${i}:${f.name}` }));
   const caption = formatRunCaption(captionMeta, opts ?? null, ctx.skills);
   return (
     <>
       <TabCards tabs={cards} open={open} align="end" />
-      {body ? <p class="bubble user">{body}</p> : !cards.length && <p class="muted small right">(message without text)</p>}
+      <FileCards files={fileCards} align="end" />
+      {body ? <p class="bubble user">{body}</p> : !cards.length && !fileCards.length && <p class="muted small right">(message without text)</p>}
       {caption && (
         <div class="caption">
           <small>{caption}</small>
@@ -93,10 +156,25 @@ export function UserMessage({
 
 /**
  * Rendered Markdown whose inline session images (`data-media`) are fetched with the token and
- * open the viewer on tap.
+ * open the viewer on tap. Code blocks and tables have copy and reader buttons; with `actions`
+ * (an agent answer) a bar under it copies the whole answer or opens it in the reader.
  */
-export function Markdown({ conn, text, class: cls, onImage }: { conn: BridgeConnection; text: string; class: string; onImage: (img: HistoryImage) => void }) {
+export function Markdown({
+  conn,
+  text,
+  class: cls,
+  onImage,
+  actions = false,
+}: {
+  conn: BridgeConnection;
+  text: string;
+  class: string;
+  onImage: (img: HistoryImage) => void;
+  actions?: boolean;
+}) {
   const ref = useRef<HTMLDivElement>(null);
+  const [reader, setReader] = useState<ReaderDoc | null>(null);
+  const [copied, setCopied] = useState(false);
   useEffect(() => {
     const el = ref.current!;
     for (const btn of el.querySelectorAll<HTMLElement>('[data-media]')) {
@@ -109,13 +187,65 @@ export function Markdown({ conn, text, class: cls, onImage }: { conn: BridgeConn
       }, () => {});
     }
     const onClick = (e: Event) => {
-      const btn = (e.target as HTMLElement).closest<HTMLElement>('[data-media]');
+      const target = e.target as HTMLElement;
+      const act = target.closest<HTMLElement>('[data-act]');
+      if (act && el.contains(act)) {
+        e.preventDefault();
+        void blockAction(act, setReader);
+        return;
+      }
+      const btn = target.closest<HTMLElement>('[data-media]');
       if (btn) onImage({ path: btn.dataset.media!, name: btn.dataset.media!.split('/').pop()! });
     };
     el.addEventListener('click', onClick);
     return () => el.removeEventListener('click', onClick);
   }, [conn, text]);
-  return <div ref={ref} class={cls} dangerouslySetInnerHTML={{ __html: renderMarkdown(text) }} />;
+  const copyAnswer = async () => {
+    if (await copyText(plainAnswer(text))) {
+      setCopied(true);
+      setTimeout(() => setCopied(false), 1400);
+    }
+  };
+  return (
+    <>
+      <div ref={ref} class={cls} dangerouslySetInnerHTML={{ __html: renderMarkdown(text) }} />
+      {actions && (
+        <div class="answer-bar">
+          <button type="button" aria-label={copied ? 'Copied' : 'Copy answer'} onClick={copyAnswer}>
+            <span class="ico" dangerouslySetInnerHTML={{ __html: ICON_COPY }} />
+            {copied ? 'Copied' : 'Copy'}
+          </button>
+          <button
+            type="button"
+            aria-label="Open answer in reader"
+            onClick={() => setReader({ kind: 'md', title: 'Answer', copy: plainAnswer(text), body: <Markdown conn={conn} text={text} class="reader-answer" onImage={onImage} /> })}
+          >
+            <span class="ico" dangerouslySetInnerHTML={{ __html: ICON_EXPAND }} />
+            Reader
+          </button>
+        </div>
+      )}
+      {reader && <Reader doc={reader} onClose={() => setReader(null)} />}
+    </>
+  );
+}
+
+/** The answer as Markdown text, without Aside's citation tags. */
+const plainAnswer = (text: string) => text.replace(/<citation\b[^>]*>([\s\S]*?)<\/citation>/g, '$1');
+
+/** A tapped copy / reader button of a code block or table. */
+async function blockAction(btn: HTMLElement, open: (doc: ReaderDoc) => void): Promise<void> {
+  const code = btn.closest<HTMLElement>('.code-block');
+  const table = btn.closest<HTMLElement>('.md-table')?.querySelector('table');
+  if (btn.dataset.act === 'open') {
+    if (code) open({ kind: 'code', lang: code.dataset.lang ?? '', code: code.querySelector('pre')?.textContent ?? '' });
+    else if (table) open({ kind: 'table', html: table.outerHTML, copy: tableText(table) });
+    return;
+  }
+  const value = code ? (code.querySelector('pre')?.textContent ?? '') : table ? tableText(table) : '';
+  if (!(await copyText(value))) return;
+  btn.classList.add('copied');
+  setTimeout(() => btn.classList.remove('copied'), 1400);
 }
 
 export function MediaThumb({ conn, img, onOpen }: { conn: BridgeConnection; img: HistoryImage; onOpen: () => void }) {

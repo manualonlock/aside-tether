@@ -1,48 +1,186 @@
 /**
- * Tiny Markdown subset for agent answers: paragraphs, line breaks, bullet and numbered lists,
- * **bold**, `code`, and [links](https://...). Input is HTML-escaped first, so the output is safe
- * for dangerouslySetInnerHTML; only http(s) links are produced.
+ * Markdown for agent answers: paragraphs, line breaks, headings, (nested) bullet and numbered lists,
+ * block quotes, rules, GitHub tables, fenced code blocks, **bold**, *italic*, ~~strike~~, `code` and
+ * [links](https://...). Input is HTML-escaped first, so the output is safe for dangerouslySetInnerHTML;
+ * only http(s) links are produced. Code blocks and tables carry `data-act` buttons (copy, open in the
+ * reader) that the Markdown component handles.
  */
 export function renderMarkdown(src: string): string {
   // Reserve NUL delimiters for placeholders created by the renderer.
   src = src.replace(/\u0000/g, '');
   // Aside wraps cited text in <citation refs="…">…</citation>; keep the text, drop the tag.
   src = src.replace(/<citation\b[^>]*>([\s\S]*?)<\/citation>/g, '$1');
-  const esc = escapeHtml(src);
+  return blocks(escapeHtml(src).split('\n'));
+}
+
+interface ListItem {
+  tag: 'ul' | 'ol';
+  indent: number;
+  start: number;
+  text: string;
+}
+
+const FENCE = /^\s{0,3}(`{3,}|~{3,})\s*([^\s`]*)/;
+const HEADING = /^\s{0,3}(#{1,6})\s+(.*?)(?:\s+#+)?\s*$/;
+const RULE = /^\s{0,3}([-*_])(?:\s*\1){2,}\s*$/;
+const QUOTE = /^\s{0,3}&gt;\s?(.*)$/;
+const BULLET = /^(\s*)[-*+•]\s+(.*)$/;
+const NUMBERED = /^(\s*)(\d{1,9})[.)]\s+(.*)$/;
+const TABLE_SEP = /^\s*\|?\s*:?-+:?\s*(?:\|\s*:?-+:?\s*)*\|?\s*$/;
+
+/** Block structure of already-escaped lines. */
+function blocks(lines: string[]): string {
   const out: string[] = [];
-  let list = null as { tag: 'ul' | 'ol'; items: string[] } | null;
+  let list: ListItem[] = [];
   let para: string[] = [];
   const flushPara = () => {
     if (para.length) out.push(`<p>${para.map(inline).join('<br>')}</p>`);
     para = [];
   };
   const flushList = () => {
-    if (list) out.push(`<${list.tag}>${list.items.map((i) => `<li>${inline(i)}</li>`).join('')}</${list.tag}>`);
-    list = null;
+    if (list.length) out.push(renderList(list));
+    list = [];
   };
-  for (const line of esc.split('\n')) {
-    const bullet = /^\s*[-*•]\s+(.*)$/.exec(line);
-    const numbered = /^\s*\d+[.)]\s+(.*)$/.exec(line);
+  const flush = () => {
+    flushPara();
+    flushList();
+  };
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i]!;
+    const fence = FENCE.exec(line);
+    if (fence) {
+      flush();
+      const mark = fence[1]!;
+      const body: string[] = [];
+      let j = i + 1;
+      const close = new RegExp(`^\\s{0,3}${mark[0] === '`' ? '`' : '~'}{${mark.length},}\\s*$`);
+      while (j < lines.length && !close.test(lines[j]!)) body.push(lines[j++]!);
+      // Strip the fence's own indent from the code (a fence nested in a list item).
+      const pad = /^\s*/.exec(line)![0].length;
+      out.push(codeBlock(fence[2]!, body.map((l) => l.replace(new RegExp(`^ {0,${pad}}`), '')).join('\n')));
+      i = j;
+      continue;
+    }
+    if (line.includes('|') && i + 1 < lines.length && TABLE_SEP.test(lines[i + 1]!) && lines[i + 1]!.includes('-')) {
+      const head = cells(line);
+      const aligns = cells(lines[i + 1]!).map((c) => (/^:-+:$/.test(c) ? 'center' : /-:$/.test(c) ? 'right' : ''));
+      if (head.length > 1 || line.trim().startsWith('|')) {
+        flush();
+        const rows: string[][] = [];
+        let j = i + 2;
+        while (j < lines.length && lines[j]!.includes('|') && lines[j]!.trim()) rows.push(cells(lines[j++]!));
+        out.push(table(head, aligns, rows));
+        i = j - 1;
+        continue;
+      }
+    }
+    const heading = HEADING.exec(line);
+    if (heading) {
+      flush();
+      const level = Math.min(6, heading[1]!.length + 2);
+      out.push(`<h${level}>${inline(heading[2]!)}</h${level}>`);
+      continue;
+    }
+    if (RULE.test(line)) {
+      flush();
+      out.push('<hr>');
+      continue;
+    }
+    if (QUOTE.test(line)) {
+      flush();
+      const inner: string[] = [];
+      while (i < lines.length && QUOTE.test(lines[i]!)) inner.push(QUOTE.exec(lines[i++]!)![1]!);
+      i--;
+      out.push(`<blockquote>${blocks(inner)}</blockquote>`);
+      continue;
+    }
+    const bullet = BULLET.exec(line);
+    const numbered = NUMBERED.exec(line);
     if (bullet || numbered) {
       flushPara();
-      const tag = bullet ? 'ul' : 'ol';
-      if (list?.tag !== tag) {
-        flushList();
-        list = { tag, items: [] };
-      }
-      list!.items.push((bullet ?? numbered)![1]!);
+      list.push(
+        bullet
+          ? { tag: 'ul', indent: indentOf(bullet[1]!), start: 1, text: bullet[2]! }
+          : { tag: 'ol', indent: indentOf(numbered![1]!), start: Number(numbered![2]), text: numbered![3]! },
+      );
     } else if (!line.trim()) {
       // A blank line ends a paragraph, not a list: items of a loose list stay in one list.
       flushPara();
+    } else if (list.length && /^\s{2,}\S/.test(line)) {
+      // An indented line under a list item continues that item.
+      list[list.length - 1]!.text += `\n${line.trim()}`;
     } else {
       flushList();
       para.push(line);
     }
   }
-  flushPara();
-  flushList();
+  flush();
   return out.join('');
 }
+
+const indentOf = (ws: string) => ws.replace(/\t/g, '    ').length;
+
+/** Flat items with indents -> nested lists; a deeper item nests under the item above it. */
+function renderList(items: ListItem[]): string {
+  let i = 0;
+  const level = (): string => {
+    const { tag, indent, start } = items[i]!;
+    let html = `<${tag}${tag === 'ol' && start !== 1 ? ` start="${start}"` : ''}>`;
+    while (i < items.length && items[i]!.indent >= indent) {
+      const it = items[i]!;
+      if (it.indent > indent) {
+        html = `${html.slice(0, -'</li>'.length)}${level()}</li>`;
+        continue;
+      }
+      if (it.tag !== tag) break;
+      html += `<li>${it.text.split('\n').map(inline).join('<br>')}</li>`;
+      i++;
+    }
+    return `${html}</${tag}>`;
+  };
+  let out = '';
+  while (i < items.length) out += level();
+  return out;
+}
+
+/** `| a | b |` -> ['a', 'b']; `\|` stays a literal pipe. */
+function cells(row: string): string[] {
+  let s = row.trim();
+  if (s.startsWith('|')) s = s.slice(1);
+  if (s.endsWith('|') && !s.endsWith('\\|')) s = s.slice(0, -1);
+  return s.split(/(?<!\\)\|/).map((c) => c.trim().replace(/\\\|/g, '|'));
+}
+
+function table(head: string[], aligns: string[], rows: string[][]): string {
+  const cell = (tag: 'th' | 'td', text: string, col: number) => {
+    const align = aligns[col];
+    return `<${tag}${align ? ` style="text-align:${align}"` : ''}>${inline(text)}</${tag}>`;
+  };
+  const thead = `<tr>${head.map((c, col) => cell('th', c, col)).join('')}</tr>`;
+  const tbody = rows.map((r) => `<tr>${head.map((_, col) => cell('td', r[col] ?? '', col)).join('')}</tr>`).join('');
+  return (
+    `<div class="md-table"><div class="table-scroll"><table><thead>${thead}</thead><tbody>${tbody}</tbody></table></div>` +
+    `<div class="block-bar">${actButton('copy', 'Copy table', ICON_COPY)}${actButton('open', 'Open table in reader', ICON_EXPAND)}</div></div>`
+  );
+}
+
+/** A fenced block: language label, copy and reader buttons, then the (already escaped) code. */
+function codeBlock(lang: string, code: string): string {
+  const label = lang.replace(/[^\w#+.-]/g, '').slice(0, 24);
+  return (
+    `<div class="code-block"${label ? ` data-lang="${label}"` : ''}><div class="code-head"><span class="code-lang">${label || 'code'}</span>` +
+    `${actButton('copy', 'Copy code', ICON_COPY)}${actButton('open', 'Open code in reader', ICON_EXPAND)}</div>` +
+    `<pre><code>${code}</code></pre></div>`
+  );
+}
+
+const actButton = (act: 'copy' | 'open', label: string, icon: string) =>
+  `<button type="button" class="block-act" data-act="${act}" aria-label="${label}" title="${label}">${icon}</button>`;
+
+const svg = (d: string) =>
+  `<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${d}</svg>`;
+export const ICON_COPY = svg('<rect x="8.5" y="8.5" width="11" height="11" rx="2.5"/><path d="M15.5 8.5V6.5a2 2 0 0 0-2-2h-7a2 2 0 0 0-2 2v7a2 2 0 0 0 2 2h2"/>');
+export const ICON_EXPAND = svg('<path d="M14 4.5h5.5V10M10 19.5H4.5V14M19.5 4.5l-6 6M4.5 19.5l6-6"/>');
 
 function escapeHtml(text: string): string {
   return text.replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c]!);
@@ -94,6 +232,10 @@ function inline(s: string): string {
       return park(link(href, shortUrl(href))) + trail;
     })
     .replace(/\*\*([^*]+)\*\*/g, '<strong>$1</strong>')
+    .replace(/(^|[^\w])__(?!\s)([^_]+?)__(?![\w])/g, '$1<strong>$2</strong>')
+    .replace(/(^|[^\w*])\*(?![\s*])([^*]+?)\*(?![\w*])/g, (all, pre: string, t: string) => (/\s$/.test(t) ? all : `${pre}<em>${t}</em>`))
+    .replace(/(^|[^\w])_(?![\s_])([^_]+?)_(?![\w])/g, (all, pre: string, t: string) => (/\s$/.test(t) ? all : `${pre}<em>${t}</em>`))
+    .replace(/~~(?!\s)([^~]+?)~~/g, '<del>$1</del>')
     .replace(placeholder, (_, i: string) => parked[Number(i)]!);
 }
 

@@ -14,6 +14,7 @@ import {
   type ServerMessage,
   type ServerMessageOf,
   type ServerMessageType,
+  type UploadInfo,
 } from '@aside-tether/protocol';
 import { isPageInput } from '../state/handback.ts';
 import { KeyboardStream } from '../viewport/keyboard-stream.ts';
@@ -176,6 +177,40 @@ export class BridgeConnection {
     const r = await fetch(`/screenshots/${encodeURIComponent(id)}`, { headers: { Authorization: `Bearer ${this.token}` } });
     if (!r.ok) throw new Error(`screenshot ${r.status}`);
     return r.blob();
+  }
+
+  /**
+   * Upload a file for the next agent message (`POST /upload`, token in the header). Resolves with
+   * the bridge's `UploadInfo`; `onProgress` gets 0..1. Aborted through `signal` when the user removes it.
+   */
+  upload(file: Blob & { name?: string }, onProgress?: (fraction: number) => void, signal?: AbortSignal): Promise<UploadInfo> {
+    return new Promise((resolve, reject) => {
+      const xhr = new XMLHttpRequest();
+      xhr.open('POST', '/upload');
+      xhr.setRequestHeader('Authorization', `Bearer ${this.token}`);
+      xhr.setRequestHeader('X-File-Name', encodeURIComponent(file.name || 'file'));
+      if (file.type) xhr.setRequestHeader('Content-Type', file.type);
+      xhr.upload.onprogress = (e) => e.lengthComputable && onProgress?.(e.loaded / e.total);
+      xhr.onload = () => {
+        let body: { error?: string } & Partial<UploadInfo> = {};
+        try {
+          body = JSON.parse(xhr.responseText);
+        } catch {
+          /* not JSON: the status says enough */
+        }
+        if (xhr.status === 200 && body.id) resolve(body as UploadInfo);
+        else reject(new Error(body.error || (xhr.status === 413 ? 'file is too large' : `upload failed (${xhr.status || 'network'})`)));
+      };
+      xhr.onerror = () => reject(new Error('upload failed: connection lost'));
+      xhr.onabort = () => reject(new DOMException('upload cancelled', 'AbortError'));
+      signal?.addEventListener('abort', () => xhr.abort(), { once: true });
+      xhr.send(file);
+    });
+  }
+
+  /** Drop an uploaded file the user removed before sending (best effort). */
+  dropUpload(id: string): void {
+    void fetch(`/upload/${encodeURIComponent(id)}`, { method: 'DELETE', headers: { Authorization: `Bearer ${this.token}` } }).catch(() => {});
   }
 
   // ---------------------------------------------------------------------------

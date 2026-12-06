@@ -1,5 +1,6 @@
 import { closeSync, existsSync, openSync, readFileSync, readSync, readdirSync, statSync } from 'node:fs';
 import { join } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import type { HistoryImage, HistoryTurn } from '@aside-tether/protocol';
 
 const SESSION_ID = /^[A-Za-z0-9_-]{6,64}$/;
@@ -26,9 +27,15 @@ interface Row {
 export class SessionHistory {
   private root: string;
   private cache = new Map<string, { key: string; turns: HistoryTurn[] }>();
+  private bayside: BaysideLog;
 
   constructor(asideHome: string) {
     this.root = join(asideHome, 'sessions');
+    this.bayside = new BaysideLog(asideHome);
+  }
+
+  close(): void {
+    this.bayside.close();
   }
 
   /** Newest-last page of turns. `before` is a turn index from a previous page (exclusive). */
@@ -55,10 +62,10 @@ export class SessionHistory {
 
   private turns(sessionId: string): HistoryTurn[] {
     const dir = this.sessionDir(sessionId);
-    if (!dir) return [];
-    const file = join(dir, 'messages.jsonl');
-    if (!existsSync(file)) return [];
-    const key = this.cacheKey(file, dir);
+    const file = dir ? join(dir, 'messages.jsonl') : null;
+    // Aside 2.26.1206 moved transcripts from messages.jsonl into bayside.sqlite (an event log).
+    if (!file || !existsSync(file)) return this.baysideTurns(sessionId, dir);
+    const key = this.cacheKey(file, dir!);
     const cached = this.cache.get(sessionId);
     if (cached && cached.key === key) return cached.turns;
     const rows = readFileSync(file, 'utf8')
@@ -72,15 +79,40 @@ export class SessionHistory {
         }
       });
     const turns = groupTurns(rows);
-    attachImages(turns, this.listImages(sessionId, dir));
+    attachImages(turns, this.listImages(sessionId, dir!));
+    this.remember(sessionId, key, turns);
+    return turns;
+  }
+
+  private baysideTurns(sessionId: string, dir: string | null): HistoryTurn[] {
+    const version = this.bayside.version(sessionId);
+    if (version === null) return [];
+    const key = `db:${version}:${dir ? this.mediaKey(dir) : ''}`;
+    const cached = this.cache.get(sessionId);
+    if (cached && cached.key === key) return cached.turns;
+    let turns: HistoryTurn[];
+    try {
+      turns = groupTurns(this.bayside.rows(sessionId));
+    } catch {
+      return []; // schema drift or a locked db: an empty transcript, never a failed request
+    }
+    if (dir) attachImages(turns, this.listImages(sessionId, dir));
+    this.remember(sessionId, key, turns);
+    return turns;
+  }
+
+  private remember(sessionId: string, key: string, turns: HistoryTurn[]): void {
     this.cache.set(sessionId, { key, turns });
     if (this.cache.size > 20) this.cache.delete(this.cache.keys().next().value!);
-    return turns;
   }
 
   private cacheKey(file: string, dir: string): string {
     const st = statSync(file);
-    const parts: number[] = [st.mtimeMs, st.size];
+    return `${st.mtimeMs}:${st.size}:${this.mediaKey(dir)}`;
+  }
+
+  private mediaKey(dir: string): string {
+    const parts: number[] = [];
     for (const sub of MEDIA_DIRS) {
       const d = join(dir, sub);
       try {
@@ -106,7 +138,8 @@ export class SessionHistory {
     return parts.join(':');
   }
 
-  private sessionDir(sessionId: string): string | null {
+  /** The session's folder (Aside's working folder for it), or null when it does not exist (yet). */
+  sessionDir(sessionId: string): string | null {
     if (!SESSION_ID.test(sessionId) || !existsSync(this.root)) return null;
     const name = readdirSync(this.root).find((d) => d.endsWith(`_${sessionId}`));
     return name ? join(this.root, name) : null;
@@ -138,6 +171,118 @@ export class SessionHistory {
   }
 }
 
+/**
+ * Aside's transcript event log (`bayside.sqlite`, Aside 2.26.1206+), read-only. Per session:
+ * `bayside_events` (input, turnStart, message, turnEnd, …) and `bayside_turns.view`, which keeps the
+ * user message's metadata (attached tabs and files) that the input event lacks.
+ */
+class BaysideLog {
+  private path: string;
+  private db: DatabaseSync | null = null;
+  private closed = false;
+
+  constructor(asideHome: string) {
+    this.path = join(asideHome, 'bayside.sqlite');
+  }
+
+  /** Changes whenever the session's log grows; null when the session has no log. */
+  version(sessionId: string): string | null {
+    if (this.closed || !existsSync(this.path)) return null;
+    try {
+      const r = this.open().prepare('SELECT last_seq FROM bayside_sessions WHERE session = ?').get(sessionId) as { last_seq: number } | undefined;
+      return r ? String(r.last_seq) : null;
+    } catch {
+      this.close(false);
+      return null;
+    }
+  }
+
+  rows(sessionId: string): Row[] {
+    const db = this.open();
+    const events = db.prepare('SELECT seq, at, kind, body FROM bayside_events WHERE session = ? ORDER BY seq').all(sessionId) as unknown as BaysideEvent[];
+    const meta = new Map<string, Row[]>();
+    for (const t of db.prepare('SELECT turn_id, view FROM bayside_turns WHERE session = ?').all(sessionId) as unknown as { turn_id: string; view: string | null }[]) {
+      try {
+        const view = JSON.parse(t.view ?? 'null') as { turns?: { id?: string; input?: Row[] }[] } | null;
+        for (const v of view?.turns ?? []) {
+          const m = (v.input ?? []).filter((r) => r?.role === 'user-message-metadata');
+          if (v.id && m.length) meta.set(v.id, m);
+        }
+      } catch {
+        /* a bad view only loses its tab cards */
+      }
+    }
+    return eventsToRows(events, meta);
+  }
+
+  close(forGood = true): void {
+    if (forGood) this.closed = true;
+    try {
+      this.db?.close();
+    } catch {}
+    this.db = null;
+  }
+
+  private open(): DatabaseSync {
+    if (this.closed) throw new Error('closed');
+    return (this.db ??= new DatabaseSync(this.path, { readOnly: true }));
+  }
+}
+
+interface BaysideEvent {
+  seq: number;
+  at: number;
+  kind: string;
+  body: string;
+}
+
+/**
+ * Turns Aside's event log into the transcript rows `groupTurns` reads. A prompt is logged before its
+ * `turnStart`, so it is held until the turn opens (a steer, logged inside the turn, goes straight in).
+ * A `done` turn gets the `final-started` marker before its last assistant text, as messages.jsonl had.
+ * Exported for tests.
+ */
+export function eventsToRows(events: BaysideEvent[], meta: Map<string, Row[]> = new Map()): Row[] {
+  const rows: Row[] = [];
+  let held: Row[] = [];
+  let inTurn = false;
+  let lastText = -1;
+  for (const e of events) {
+    let b: { message?: Row; mode?: string; turnId?: string; status?: string };
+    try {
+      b = JSON.parse(e.body);
+    } catch {
+      continue;
+    }
+    if (e.kind === 'input') {
+      if (b.message?.role !== 'user') continue; // notices are system messages
+      const row = { ...b.message, timestamp: b.message.timestamp ?? e.at };
+      if (inTurn && b.mode === 'steer') rows.push(row);
+      else held.push(row);
+    } else if (e.kind === 'turnStart') {
+      rows.push({ role: 'turn-lifecycle', event: 'started', timestamp: held[0]?.timestamp ?? e.at });
+      if (b.turnId) rows.push(...(meta.get(b.turnId) ?? []));
+      rows.push(...held);
+      held = [];
+      inTurn = true;
+      lastText = -1;
+    } else if (e.kind === 'message') {
+      const m = b.message;
+      if (!m?.role) continue;
+      rows.push({ ...m, timestamp: m.timestamp ?? e.at });
+      if (m.role === 'assistant' && Array.isArray(m.content) && m.content.some((p) => p?.type === 'text' && typeof p.text === 'string' && p.text.trim())) {
+        lastText = rows.length - 1;
+      }
+    } else if (e.kind === 'turnEnd') {
+      if (b.status === 'done' && lastText >= 0) rows.splice(lastText, 0, { role: 'turn-lifecycle', event: 'final-started', timestamp: e.at });
+      inTurn = false;
+      lastText = -1;
+    }
+  }
+  rows.push(...held); // prompts whose turn never started
+  return rows;
+}
+
 /** Pure, exported for tests. */
 export function groupTurns(rows: Row[]): HistoryTurn[] {
   type Open = HistoryTurn & { final?: boolean; lifecycle?: boolean };
@@ -145,7 +290,7 @@ export function groupTurns(rows: Row[]): HistoryTurn[] {
   // `as` keeps TS from narrowing to null: `open()` reassigns it inside a closure.
   let cur = null as Open | null;
   const open = (ts: number) => {
-    cur = { index: turns.length, startedAt: ts, user: null, attachments: [], notes: [], steps: 0, answer: null, images: [] };
+    cur = { index: turns.length, startedAt: ts, user: null, attachments: [], notes: [], steps: 0, trail: [], answer: null, images: [] };
     turns.push(cur);
     return cur;
   };
@@ -177,10 +322,15 @@ export function groupTurns(rows: Row[]): HistoryTurn[] {
       case 'assistant': {
         const t = cur ?? open(ts);
         for (const p of Array.isArray(r.content) ? r.content : []) {
-          if (p?.type === 'toolCall') t.steps++;
-          else if (p?.type === 'text' && typeof p.text === 'string' && p.text.trim()) {
+          if (p?.type === 'toolCall') {
+            t.steps++;
+            if (t.trail!.length < MAX_TRAIL) t.trail!.push({ kind: 'step', text: stepTitle(p) });
+          } else if (p?.type === 'text' && typeof p.text === 'string' && p.text.trim()) {
             if (t.final) t.answer = t.answer ? `${t.answer}\n\n${p.text.trim()}` : p.text.trim();
-            else t.notes.push(p.text.trim());
+            else {
+              t.notes.push(p.text.trim());
+              if (t.trail!.length < MAX_TRAIL) t.trail!.push({ kind: 'note', text: p.text.trim() });
+            }
           }
         }
         break;
@@ -192,7 +342,12 @@ export function groupTurns(rows: Row[]): HistoryTurn[] {
   // `final-started` only for turns that succeeded, so a lifecycle turn without it (failed, stopped,
   // still running) keeps its notes as notes: a progress note is not shown as the agent's reply.
   for (const t of turns) {
-    if (t.answer === null && t.notes.length && !t.lifecycle) t.answer = t.notes.pop()!;
+    if (t.answer === null && t.notes.length && !t.lifecycle) {
+      t.answer = t.notes.pop()!;
+      // The promoted note is the answer now, not a trail entry.
+      const last = t.trail!.findLastIndex((x) => x.kind === 'note');
+      if (last >= 0 && t.trail![last]!.text === t.answer) t.trail!.splice(last, 1);
+    }
     delete t.final;
     delete t.lifecycle;
   }
@@ -208,6 +363,24 @@ function attachImages(turns: HistoryTurn[], images: (HistoryImage & { mtime: num
     for (const t of turns) if (t.startedAt <= img.mtime) target = t;
     target.images.push({ path: img.path, name: img.name });
   }
+}
+
+/** Trail entries kept per turn (a long run still shows its first steps). */
+const MAX_TRAIL = 300;
+
+/** A tool call as Aside titles it (`arguments.title`, e.g. "Verify sidebar checkmarks"), else its tool name. */
+export function stepTitle(call: { name?: unknown; arguments?: unknown }): string {
+  let args = call.arguments;
+  if (typeof args === 'string') {
+    try {
+      args = JSON.parse(args);
+    } catch {
+      args = null;
+    }
+  }
+  const title = args && typeof args === 'object' && typeof (args as { title?: unknown }).title === 'string' ? (args as { title: string }).title.trim() : '';
+  const text = title || (typeof call.name === 'string' && call.name.trim()) || 'Step';
+  return text.length > 160 ? `${text.slice(0, 159)}…` : text;
 }
 
 function textOf(content: unknown): string {
