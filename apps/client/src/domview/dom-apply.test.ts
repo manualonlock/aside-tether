@@ -576,6 +576,26 @@ test('B-020 a select shows the live selection from a snapshot and from an added 
   assert.deepEqual(marked([221, 224, 226]), [false, false, true], 'an inserted select too');
 });
 
+test('B-059 a select whose options were replaced shows the laptop selection the patch carries, like a fresh snapshot', () => {
+  const opt = (i: number, text: string, selected = false): DomNode => ({ i, n: 'option', ...(selected ? { a: { selected: '' } } : {}), c: [{ i: i + 1, n: '#t', v: text }] });
+  const shown = (m: DomMirror, id: number) => {
+    const s = m.node(id) as HTMLSelectElement;
+    const opts = [...s.querySelectorAll('option')];
+    return opts.find((o) => o.hasAttribute('selected'))?.textContent ?? null;
+  };
+  // a: A1..A3 at index 1, replaced by B1..B3, index 1 again → B2.
+  const a = mirror().m;
+  a.load(snapshot([{ i: 300, n: 'select', p: { selected: [1] }, c: [opt(301, 'A1'), opt(303, 'A2'), opt(305, 'A3')] }]));
+  assert.equal(shown(a, 300), 'A2');
+  assert.ok(a.apply({ doc: 1, ops: [{ o: 'kids', i: 300, ids: [311, 313, 315], add: [opt(311, 'B1'), opt(313, 'B2'), opt(315, 'B3')] }, { o: 'prop', i: 300, p: { selected: [1] } }] }).ok);
+  assert.equal(shown(a, 300), 'B2');
+  // b: options replaced by C and a pre-selected D, then index 0 → C.
+  const b = mirror().m;
+  b.load(snapshot([{ i: 320, n: 'select', p: { selected: [0] }, c: [opt(321, 'A1'), opt(323, 'A2')] }]));
+  assert.ok(b.apply({ doc: 1, ops: [{ o: 'kids', i: 320, ids: [331, 333], add: [opt(331, 'C'), opt(333, 'D', true)] }, { o: 'prop', i: 320, p: { selected: [0] } }] }).ok);
+  assert.equal(shown(b, 320), 'C');
+});
+
 test('B-021 a cleared input or textarea shows empty, not its default value or text', () => {
   const { m } = mirror();
   m.load(snapshot([

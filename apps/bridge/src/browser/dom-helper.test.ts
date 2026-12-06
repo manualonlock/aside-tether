@@ -631,6 +631,47 @@ test('B-021 helper: a cleared field and an empty select go as empty in a snapsho
   }
 });
 
+test('B-059 helper: a select whose options are replaced sends its selection again, even when the selected index is unchanged', () => {
+  for (const v of [
+    { name: 'a: same index, new options', before: 1, html: '<option>B1</option><option>B2</option><option>B3</option>', after: 1 },
+    { name: 'b: new options, one pre-selected by attribute', before: 0, html: '<option>C</option><option selected>D</option>', after: 0 },
+  ]) {
+    const p = page('<!doctype html><html><head></head><body><select id="s"><option>A1</option><option>A2</option><option>A3</option></select></body></html>');
+    // linkedom's observer reports childList on the wrong target: queue the record the browser would send.
+    const queued: unknown[] = [];
+    const g = globalThis as Record<string, unknown>;
+    g.MutationObserver = class {
+      observe() {}
+      disconnect() {}
+      takeRecords() {
+        return queued.splice(0);
+      }
+    };
+    try {
+      const sel = (p.doc as unknown as { getElementById(id: string): El }).getElementById('s');
+      let chosen = v.before;
+      Object.defineProperty(sel, 'options', { get: () => [...sel.querySelectorAll('option')].map((_: unknown, k: number) => ({ selected: k === chosen })), configurable: true });
+      const s = p.take({ ack: -1 });
+      const sid = all(s.root).find((n) => n.a?.id === 's')!.i;
+      assert.deepEqual(all(s.root).find((n) => n.i === sid)!.p, { selected: [v.before] }, v.name);
+      const old = [...sel.childNodes];
+      sel.innerHTML = v.html;
+      chosen = v.after;
+      queued.push({ type: 'childList', target: sel, addedNodes: [...sel.childNodes], removedNodes: old });
+      const patch = p.take({ ack: s.rev });
+      assert.equal(patch.k, 'patch', v.name);
+      const kids = patch.ops.findIndex((o: any) => o.o === 'kids' && o.i === sid);
+      const prop = patch.ops.findIndex((o: any) => o.o === 'prop' && o.i === sid);
+      assert.ok(kids >= 0, `${v.name}: the new options go as a kids op`);
+      assert.ok(prop > kids, `${v.name}: the select's selection follows its kids op`);
+      assert.deepEqual(patch.ops[prop].p, { selected: [v.after] }, v.name);
+      assert.deepEqual(p.take({ ack: patch.rev }), { k: 'none', doc: patch.doc, rev: patch.rev }, `${v.name}: then nothing`);
+    } finally {
+      p.restore();
+    }
+  }
+});
+
 test('B-021 R3 helper: a button-type input without a value attribute sends no value (its label is the browser\'s)', () => {
   const p = page('<!doctype html><html><head></head><body><input id="s" type="submit"><input id="r" type="reset"><input id="b" type="button"><input id="v" type="submit" value="Go"></body></html>');
   try {

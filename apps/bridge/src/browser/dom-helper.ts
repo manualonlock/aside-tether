@@ -971,6 +971,13 @@ export function tetherDomTake(arg: DomTakeArg): string {
       }
     }
     ops.push(add.length ? { o: 'kids', i: idOf(p), ids, add } : { o: 'kids', i: idOf(p), ids });
+    // B-059: new options arrive with their default (attribute) selection, and an unchanged index list
+    // would skip the select below: forget what was sent so its live selection follows this op.
+    if (p.nodeType === 1) {
+      const ln = String(p.localName).toLowerCase();
+      const sel = ln === 'select' ? p : ln === 'optgroup' && p.parentNode?.localName?.toLowerCase() === 'select' ? p.parentNode : null;
+      if (sel) S.props.delete(sel);
+    }
   };
   const cssOp = (st: any) => ops.push({ o: 'css', i: idOf(st), v: styleText(st) });
   /** A frame host's #doc again: another document loaded in it (or its document element was replaced). */

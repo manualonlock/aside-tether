@@ -119,6 +119,27 @@ test('history titles and addresses match case-insensitively beyond ASCII (Cyrill
   assert.ok(!s.suggest('work-id', 'скрытый', 8, NOW).length, 'hidden rows stay out');
 });
 
+test('B-058: titles and queries match whichever Unicode normalization form (NFC/NFD) each uses', (t) => {
+  const dir = fakeUserData(t);
+  const db = new DatabaseSync(join(dir, 'Profile 2', 'History'));
+  const ins = db.prepare('INSERT INTO urls (url, title, visit_count, typed_count, last_visit_time, hidden) VALUES (?, ?, ?, ?, ?, ?)');
+  ins.run('https://docs.example/d/1', 'Résumé 2026'.normalize('NFD'), 3, 0, toChromium(NOW - DAY), 0);
+  ins.run('https://docs.example/d/2', 'Café menu'.normalize('NFC'), 2, 0, toChromium(NOW - DAY), 0);
+  ins.run('https://docs.example/d/3', 'Йога утром'.normalize('NFD'), 1, 0, toChromium(NOW - DAY), 0);
+  db.close();
+  const s = new UrlSuggester(dir);
+  const urls = (q: string) => s.suggest('work-id', q, 8, NOW).map((i) => i.url);
+  assert.deepEqual(urls('résumé'.normalize('NFC')), ['https://docs.example/d/1'], 'NFC query, NFD title');
+  assert.deepEqual(urls('résumé'.normalize('NFD')), ['https://docs.example/d/1'], 'NFD query, NFD title (control)');
+  assert.deepEqual(urls('café'.normalize('NFD')), ['https://docs.example/d/2'], 'NFD query, NFC title');
+  assert.deepEqual(urls('café'.normalize('NFC')), ['https://docs.example/d/2'], 'NFC query, NFC title (control)');
+  assert.deepEqual(urls('йога'.normalize('NFC')), ['https://docs.example/d/3'], 'NFC query, NFD Cyrillic title');
+  assert.deepEqual(urls('РЕЗЮМЕ'), [], 'unrelated words still match nothing');
+  assert.deepEqual(urls('2026'), ['https://docs.example/d/1'], 'ASCII control');
+  assert.equal(matchScore('résumé'.normalize('NFC'), { url: 'https://a.example/', title: 'Résumé'.normalize('NFD') }), 40);
+  assert.equal(matchScore('RÉSUMÉ'.normalize('NFD').toLowerCase(), { url: 'https://a.example/', title: 'résumé'.normalize('NFC') }), 40);
+});
+
 test('a word after a non-ASCII letter is not at a word start; after a space it is', () => {
   assert.equal(matchScore('маркет', { url: 'https://a.example/', title: 'Яндекс Маркет' }), 40);
   assert.equal(matchScore('ркет', { url: 'https://a.example/', title: 'Яндекс Маркет' }), 15);

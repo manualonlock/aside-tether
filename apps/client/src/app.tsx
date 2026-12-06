@@ -15,6 +15,7 @@ import { afterActivate, applied, asking, autoStart, bump, choose, failed, initia
 import { ChatSheet } from './ui/ChatSheet.tsx';
 import { DialogModal } from './ui/DialogModal.tsx';
 import { PairScreen } from './ui/PairScreen.tsx';
+import { Portal } from './ui/RunOptions.tsx';
 import { ScreenshotOverlay } from './ui/ScreenshotOverlay.tsx';
 import { SettingsSheet } from './ui/SettingsSheet.tsx';
 import { TabSheet } from './ui/TabSheet.tsx';
@@ -876,15 +877,18 @@ function Remote({ token, notice, trying, onWelcome, onUnauthorized, onUnpair }: 
         />
       )}
       {dialogs[0] && (
-        <DialogModal
-          key={dialogs[0].id}
-          dialog={dialogs[0]}
-          onRespond={(accept, promptText) => {
-            const id = dialogs[0]!.id;
-            conn.send({ t: 'dialog.respond', dialogId: id, accept, promptText });
-            setDialogs((d) => d.filter((x) => x.id !== id));
-          }}
-        />
+        // B-061: on <body>, outside #app, which a run-option picker makes inert while it is open.
+        <Portal>
+          <DialogModal
+            key={dialogs[0].id}
+            dialog={dialogs[0]}
+            onRespond={(accept, promptText) => {
+              const id = dialogs[0]!.id;
+              conn.send({ t: 'dialog.respond', dialogId: id, accept, promptText });
+              setDialogs((d) => d.filter((x) => x.id !== id));
+            }}
+          />
+        </Portal>
       )}
       {toast && (
         <div class="toast" role="status" onClick={() => setToast(null)}>

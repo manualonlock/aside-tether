@@ -51,6 +51,15 @@ test('B-029: pages fetched for an earlier query are not offered once the text no
   assert.equal(suggestRows('яндекс', ru, [], null).length, 1, 'titles compare case-insensitively beyond ASCII');
 });
 
+test('B-058: titles compare equal whichever Unicode normalization form (NFC/NFD) the title and the typed text use', () => {
+  const pages = [{ url: 'https://docs.example/d/1', title: 'Résumé 2026'.normalize('NFD'), source: 'history' as const }];
+  assert.equal(suggestRows('résumé'.normalize('NFC'), pages, [], null).length, 1, 'NFC typed, NFD page title');
+  assert.equal(suggestRows('RÉSUMÉ'.normalize('NFC'), pages, [], null).length, 1, 'case still folded (B-028)');
+  const tabs = [{ id: 't1', url: 'https://cafe.example/', title: 'Café menu'.normalize('NFC') }];
+  assert.deepEqual(suggestRows('café'.normalize('NFD'), [], tabs, null).map((r) => r.kind), ['tab'], 'NFD typed, NFC tab title');
+  assert.deepEqual(suggestRows('menu2', pages, tabs, null), [], 'control: unrelated text matches nothing');
+});
+
 test('row addresses drop scheme, www. and the trailing slash', () => {
   assert.equal(rowLabel('https://www.github.com/'), 'github.com');
   assert.equal(rowLabel('http://example.com/a/'), 'example.com/a');

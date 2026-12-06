@@ -46,9 +46,14 @@ function pageKey(url: string): string {
 
 const SUGGESTABLE = /^(https?|file):\/\//i;
 
-/** The query as people type it: trimmed, lowercased, without a typed scheme or `www.`. */
+/** Text compared case- and normalization-insensitively: "é" typed precomposed (NFC) equals one stored decomposed (NFD). */
+function fold(text: string): string {
+  return text.toLowerCase().normalize('NFC');
+}
+
+/** The query as people type it: trimmed, lowercased, NFC, without a typed scheme or `www.`. */
 export function normalizeQuery(q: string): string {
-  return bareUrl(q.slice(0, MAX_QUERY));
+  return fold(bareUrl(q.slice(0, MAX_QUERY)));
 }
 
 function tokensOf(q: string): string[] {
@@ -70,14 +75,15 @@ function atBoundary(text: string, token: string): boolean {
  * is typing (it can be completed inline), then a host label ("ycombinator" in news.ycombinator.com),
  * then every word at a word start in the title or address, then every word anywhere.
  */
-export function matchScore(q: string, c: Pick<Candidate, 'url' | 'title'>): number {
+export function matchScore(query: string, c: Pick<Candidate, 'url' | 'title'>): number {
+  const q = fold(query);
   if (!q) return 0;
-  const bare = bareUrl(c.url);
+  const bare = fold(bareUrl(c.url));
   if (bare.startsWith(q)) return 100;
   const host = hostOf(c.url);
   if (host && !q.includes(' ') && host.split('.').some((_, i, parts) => parts.slice(i).join('.').startsWith(q))) return 60;
   const tokens = tokensOf(q);
-  const title = c.title.toLowerCase();
+  const title = fold(c.title);
   if (tokens.every((t) => atBoundary(title, t) || atBoundary(bare, t))) return 40;
   if (tokens.every((t) => title.includes(t) || bare.includes(t))) return 15;
   return 0;
@@ -230,10 +236,10 @@ export class UrlSuggester {
     try {
       db = new DatabaseSync(`${pathToFileURL(file).href}?immutable=1`, { readOnly: true });
       // SQLite's LIKE folds ASCII case only ("яндекс" would miss "Яндекс"), so match in JS: every
-      // word occurs, literally and case-insensitively, in the address or the title.
+      // word occurs, literally, case- and normalization-insensitively, in the address or the title.
       db.function('tether_match', { deterministic: true }, (url, title) => {
-        const u = String(url ?? '').toLowerCase();
-        const ti = String(title ?? '').toLowerCase();
+        const u = fold(String(url ?? ''));
+        const ti = fold(String(title ?? ''));
         return tokens.every((t) => u.includes(t) || ti.includes(t)) ? 1 : 0;
       });
       const rows = db

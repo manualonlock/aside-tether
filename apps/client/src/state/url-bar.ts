@@ -91,18 +91,20 @@ export function suggestRows(
   limit = 8,
   maxTabs = 2,
 ): SuggestRow[] {
-  const words = typed.trim().toLowerCase().split(/\s+/).filter(Boolean);
+  // Case- and normalization-insensitive: "é" typed precomposed (NFC) equals one stored decomposed (NFD).
+  const fold = (text: string) => text.toLowerCase().normalize('NFC');
+  const words = fold(typed.trim()).split(/\s+/).filter(Boolean);
   if (!words.length) return [];
   const tabRows: SuggestRow[] = tabs
     .filter((t) => t.id !== currentTabId && /^https?:/i.test(t.url))
-    .filter((t) => words.every((w) => bareUrl(t.url).includes(w) || t.title.toLowerCase().includes(w)))
+    .filter((t) => words.every((w) => fold(bareUrl(t.url)).includes(w) || fold(t.title).includes(w)))
     .slice(0, maxTabs)
     .map((t) => ({ kind: 'tab', tabId: t.id, url: t.url, title: t.title }));
   // The bridge's words (typed scheme and `www.` dropped, at most 6): rows fetched for an earlier text that no
   // longer match are not offered while the reply for this text is on its way.
-  const pageWords = bareUrl(typed).split(/\s+/).filter(Boolean).slice(0, 6);
+  const pageWords = fold(bareUrl(typed)).split(/\s+/).filter(Boolean).slice(0, 6);
   const pageRows: SuggestRow[] = pages
-    .filter((p) => pageWords.every((w) => bareUrl(p.url).includes(w) || p.title.toLowerCase().includes(w)))
+    .filter((p) => pageWords.every((w) => fold(bareUrl(p.url)).includes(w) || fold(p.title).includes(w)))
     .filter((p) => !tabRows.some((t) => sameUrl(t.url, p.url)))
     .map((p) => ({ kind: 'page', url: p.url, title: p.title, source: p.source }));
   return [...tabRows, ...pageRows].slice(0, limit);

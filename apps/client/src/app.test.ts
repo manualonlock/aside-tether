@@ -20,6 +20,7 @@ const jsx = registerHooks({
   },
 });
 const { App } = await import('./app.tsx');
+const { RunControls } = await import('./ui/RunOptions.tsx');
 jsx.deregister();
 
 const capabilities = { driver: 'repl', touch: false, dialogs: true, mobileEmulation: false, maxFps: 15, agent: true };
@@ -979,4 +980,52 @@ test('B-068 the approval banner is rendered before the chat sheet, which leaves 
   assert.ok(Number(rule[1]) >= 58 + 60, `the sheet must start below a two-line banner (58 + 60 px), got ${rule[1]}`);
   // Landscape: the sheet is a side panel and the banner sits beside it, so its height is not capped.
   assert.match(css.slice(landscapeAt), /\.approval-banner ~ \.chat \{[^}]*max-height: none/);
+});
+
+test('B-061 a page dialog raised while a run-option picker is open is outside the inert app and above the picker', async (t) => {
+  const app = mountApp(t, '', 'tok');
+  app.sockets[0]!.accept();
+  // A Model picker open, as from the chat's chip: it portals to <body> and makes #app inert.
+  const doc = app.root.ownerDocument;
+  const holder = doc.createElement('div');
+  doc.body.appendChild(holder);
+  t.after(() => act(() => render(null, holder)));
+  const opts = {
+    profiles: [],
+    browserProfileId: null,
+    defaultProfileId: null,
+    skills: [],
+    defaultModel: { provider: 'claude-code', modelId: 'claude-opus-5-5' },
+    models: [{ ref: 'claude-code/claude-opus-5-5', provider: 'claude-code', id: 'claude-opus-5-5', name: 'Claude Opus 5.5', thinkingLevels: ['low'], fastMode: false }],
+  };
+  act(() => render(h(RunControls, { opts, prefs: { profileId: null, model: null, effort: null, fast: false, skills: [] }, onChange: () => {} }), holder));
+  await act(async () => {
+    (holder.querySelector('.run-chip.model') as unknown as { click(): void }).click();
+    await Promise.resolve();
+  });
+  const picker = doc.querySelector('.picker-scrim');
+  assert.ok(picker, 'the picker is open');
+  assert.equal(app.root.hasAttribute('inert'), true, 'the picker made the app inert');
+  app.sockets[0]!.receive({ t: 'dialog.open', dialog: { id: 'd1', type: 'confirm', message: 'Continue?', url: 'https://a.test/' } });
+  const dialog = doc.querySelector('.page-dialog');
+  assert.ok(dialog, 'the dialog is shown');
+  const ok = [...dialog.querySelectorAll('button')].find((b) => b.textContent === 'OK')!;
+  for (let el: Element | null = ok; el; el = el.parentElement) assert.ok(!el.hasAttribute('inert'), `OK must not be inside an inert subtree (<${el.localName} id="${el.id}">)`);
+  // Stacking: the dialog's scrim z-index is above the picker's.
+  const css = readFileSync(new URL('./styles.css', import.meta.url), 'utf8');
+  const zOf = (classes: Set<string>) => {
+    let best = { n: 0, z: -1 };
+    for (const m of css.matchAll(/^\s*((?:\.[a-z-]+)+) \{[^}]*z-index: (\d+)/gm)) {
+      const sel = m[1]!.split('.').filter(Boolean);
+      if (sel.every((c) => classes.has(c)) && sel.length >= best.n) best = { n: sel.length, z: Number(m[2]) };
+    }
+    return best.z;
+  };
+  const dz = zOf(new Set(dialog.className.split(/\s+/)));
+  const pz = zOf(new Set(picker.className.split(/\s+/)));
+  assert.ok(dz > pz, `dialog z-index ${dz} above the picker's ${pz}`);
+  // Answering it works and removes it.
+  act(() => (ok as unknown as { click(): void }).click());
+  assert.ok(app.sockets[0]!.sent.map((d) => JSON.parse(d)).some((m) => m.t === 'dialog.respond' && m.dialogId === 'd1' && m.accept === true));
+  assert.equal(doc.querySelector('.page-dialog'), null);
 });
