@@ -7,7 +7,7 @@ import { caughtUp, noSwitch, passingThrough, sessionProfilePlan, switchTo, type 
 import { BookmarkMemory, type TabSheetMode } from './state/bookmarks.ts';
 import { agentTab, openTab } from './state/tab-sheet.ts';
 import { TRYING_LINK_NOTICE, pairWithLink, rejected, storedPairing, tokenFromHash, unpaired, welcomed, type Pairing } from './state/token.ts';
-import { adoptStream, effectiveChoice, fpsOverlay, htmlBlockedFor, isOwnChoice, leaveStream, loadDisplay, loadSharpness, loadShowFps, loadView, saveDisplay, saveSharpness, saveShowFps, saveView, streamDpr, streamStats, tapChoice, videoSetting, viewMode, viewSetting, type Display, type Sharpness, type ViewChoice, type ViewPref } from './state/settings.ts';
+import { adoptStream, effectiveChoice, fpsOverlay, htmlBlockedFor, retryHtmlAt, toastBlockedOnce, isOwnChoice, leaveStream, loadDisplay, loadSharpness, loadShowFps, loadView, saveDisplay, saveSharpness, saveShowFps, saveView, streamDpr, streamStats, tapChoice, videoSetting, viewMode, viewSetting, type Display, type Sharpness, type ViewChoice, type ViewPref } from './state/settings.ts';
 import { chooseCodec, chooseTransport, deviceDecodesH264, deviceDoesRtc, effectiveCodec, h264Offered, loadVideoPref, noStats, rtcOffered, saveVideoPref, startCodec, statsLine, type Transport, type VideoPref, type VideoStats } from './state/video.ts';
 import { afterActivate, applied, asking, autoStart, bump, choose, failed, initialView, profileSeen, reduceDialogs, retryAfterClose, sessionAnchor, startFor, started, stopped, switchRefused, unasked, type StartKind, type ViewIntent } from './state/view.ts';
 import { ChatSheet } from './ui/ChatSheet.tsx';
@@ -196,8 +196,19 @@ function Remote({ token, notice, trying, onWelcome, onUnauthorized, onUnpair }: 
   // HTML mode (M16): Picture or HTML. A tab the bridge cannot mirror shows pictures; the choice stays.
   const [viewPref, setViewPref] = useState<ViewPref>(loadView);
   const [htmlBlocked, setHtmlBlocked] = useState<string | null>(null);
+  /** F1: the address Aside refused to read (a frame of another site); HTML is tried again at the next one. */
+  const blockedUrl = useRef<string | null>(null);
+  /** Tabs already told about a protected frame. */
+  const blockedToasted = useRef(new Set<string>());
+  const pageRef = useRef(page);
+  pageRef.current = page;
   const streamTabRef = useRef(streamTab);
   streamTabRef.current = streamTab;
+  useEffect(() => {
+    if (htmlBlocked === null || page?.tabId !== htmlBlocked || !retryHtmlAt(blockedUrl.current, page.url)) return;
+    blockedUrl.current = null;
+    setHtmlBlocked(null);
+  }, [page?.url, page?.tabId, htmlBlocked]);
   const mode = viewMode(viewPref, driver.dom, display, htmlBlockedFor(htmlBlocked, streamTab));
   const modeRef = useRef<ViewMode>(mode);
   modeRef.current = mode;
@@ -208,15 +219,18 @@ function Remote({ token, notice, trying, onWelcome, onUnauthorized, onUnpair }: 
   const [kbd, setKbd] = useState(false);
   /** Bumped to focus the keyboard proxy again although `kbd` did not change (HTML mode: a tap on another field). */
   const [kbdFocus, setKbdFocus] = useState(0);
-  const [toast, setToast] = useState<string | null>(null);
+  /** The notice on screen, with an action button when it offers one (Gap 2: "Try HTML again"). */
+  const [toast, setToast] = useState<{ msg: string; action?: { label: string; run: () => void } } | null>(null);
   const stageRef = useRef<HTMLDivElement>(null);
 
   /** The pending removal of the notice on screen: showing a notice again restarts its five seconds. */
   const toastTimer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
-  const notify = useCallback((msg: string) => {
-    setToast(msg);
+  const notify = useCallback((msg: string, action?: { label: string; run: () => void }) => {
+    const shown = { msg, ...(action ? { action } : {}) };
+    setToast(shown);
     clearTimeout(toastTimer.current);
-    toastTimer.current = setTimeout(() => setToast((t) => (t === msg ? null : t)), 5000);
+    // One with a button stays a little longer: it takes a moment to decide.
+    toastTimer.current = setTimeout(() => setToast((t) => (t === shown ? null : t)), action ? 8000 : 5000);
   }, []);
   useEffect(() => {
     if (notice) notify(notice);
@@ -261,6 +275,7 @@ function Remote({ token, notice, trying, onWelcome, onUnauthorized, onUnpair }: 
     saveView(v);
     setViewPref(v);
     setHtmlBlocked(null);
+    blockedUrl.current = null;
   };
 
   /** Tell the bridge when this socket's mode differs from the one wanted (setting, fallback, reconnect). */
@@ -434,7 +449,18 @@ function Remote({ token, notice, trying, onWelcome, onUnauthorized, onUnpair }: 
       conn.on('dom.state', (m) => {
         if (m.status !== 'unavailable') return;
         // This tab cannot be mirrored: pictures for it (the bridge already stopped its takes).
-        setHtmlBlocked(streamTabRef.current ?? '');
+        const tab = streamTabRef.current ?? '';
+        setHtmlBlocked(tab);
+        if (m.reason === 'blocked') {
+          // Aside will not let anything read this page: pictures until the tab shows another address.
+          // The bridge names the address it refused; the page state is the fallback for an older bridge.
+          const p = pageRef.current;
+          blockedUrl.current = m.url ?? (p && p.tabId === tab ? p.url : null);
+          // Once per tab: a new address that is blocked again (a SPA pushing URLs) stays silent.
+          if (toastBlockedOnce(blockedToasted.current, tab)) notify('This page embeds a protected frame — showing the picture.', { label: 'Try HTML again', run: () => chooseView('html') });
+          return;
+        }
+        blockedUrl.current = null;
         const why = m.reason === 'too_large' ? 'the page is too large' : m.reason === 'churn' ? 'the page changes too fast' : m.reason === 'error' ? 'the page could not be read' : 'the page does not answer';
         notify(`HTML mode can't show this tab (${why}). Showing pictures.`);
       }),
@@ -797,7 +823,21 @@ function Remote({ token, notice, trying, onWelcome, onUnauthorized, onUnpair }: 
       )}
       {toast && (
         <div class="toast" role="status" onClick={() => setToast(null)}>
-          {toast}
+          <span class="toast-msg">{toast.msg}</span>
+          {toast.action && (
+            <button
+              type="button"
+              class="pill small toast-action"
+              onClick={(e) => {
+                e.stopPropagation();
+                const run = toast.action!.run;
+                setToast(null);
+                run();
+              }}
+            >
+              {toast.action.label}
+            </button>
+          )}
         </div>
       )}
     </div>

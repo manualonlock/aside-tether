@@ -111,6 +111,27 @@ export function viewSetting(pref: ViewPref, bridgeDom: boolean | undefined, disp
   return { value, htmlEnabled, lockHint, blockedNote: null };
 }
 
+/**
+ * F1: a tab Aside refused to read (`dom.state unavailable blocked`: it held a frame of another site)
+ * is tried in HTML again once it shows another address (the fragment does not count). `blockedUrl`
+ * null: the block was for another reason, and stays.
+ */
+export function retryHtmlAt(blockedUrl: string | null, url: string | undefined): boolean {
+  if (blockedUrl === null || url === undefined) return false;
+  const bare = (u: string) => u.replace(/#.*$/, '');
+  return bare(url) !== bare(blockedUrl);
+}
+
+/**
+ * F1: the "protected frame" toast is shown at most once per tab; a retry on a new address that is
+ * blocked again says nothing. Marks the tab as told and returns whether to toast now.
+ */
+export function toastBlockedOnce(told: Set<string>, tabId: string): boolean {
+  if (told.has(tabId)) return false;
+  told.add(tabId);
+  return true;
+}
+
 /** Whether the HTML block (the tab it was set for; '' = before any tab streamed) is for the tab streamed now. */
 export function htmlBlockedFor(blockedTab: string | null, streamTab: string | null): boolean {
   return blockedTab !== null && blockedTab === (streamTab ?? '');

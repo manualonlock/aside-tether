@@ -40,18 +40,19 @@ test('M16 rewrite: resource attributes become /res paths, links and URL-only att
   assert.deepEqual(a(3), { rel: 'stylesheet', href: '/res/K/4' });
   assert.equal(a(4), undefined);
   assert.deepEqual(a(5), { href: '#icon', 'xlink:href': '/res/K/5#i' });
-  assert.deepEqual(a(6), { 'data-tether-placeholder': '' }, 'blob: only lives in the laptop page');
+  assert.deepEqual(a(6), { src: '/res/K/6' }, 'a blob: image is read inside the laptop page when /res serves it');
   assert.deepEqual(a(7), { 'data-tether-placeholder': '' }, 'data: over the cap');
   assert.deepEqual(a(8), { src: 'data:image/png;base64,AA' });
-  assert.deepEqual(a(9), { style: 'background:url("/res/K/6")' });
+  assert.deepEqual(a(9), { style: 'background:url("/res/K/7")' });
   assert.equal(a(10), undefined);
-  assert.equal(root.c!.find((n) => n.i === 11)!.v, 'p{background:url("/res/K/7")}');
+  assert.equal(root.c!.find((n) => n.i === 11)!.v, 'p{background:url("/res/K/8")}');
   assert.deepEqual(registered, [
     ['https://site.test/dir/a.png', 'asset'],
     ['https://site.test/dir/a.png', 'asset'],
     ['https://site.test/b.png', 'asset'],
     ['https://cdn.test/s.css', 'css'],
     ['https://site.test/dir/sprite.svg', 'asset'],
+    ['blob:https://site.test/123', 'asset'],
     ['https://site.test/dir/bg.png', 'asset'],
     ['https://site.test/p.png', 'asset'],
   ]);
@@ -92,4 +93,32 @@ test('M16 rewrite: CSS url(), @import and srcset edge cases', () => {
   assert.equal(registered[1]![1], 'css');
   assert.equal(rewriteSrcset('data:image/png;base64,AA== 1x, z.png 2x', c), 'data:image/png;base64,AA== 1x, /res/K/3 2x');
   assert.equal(rewriteSrcset('javascript:x 1x', c), null);
+});
+
+test('F1 rewrite: a #doc subtree resolves against the frame base, and so do later ops on its nodes; a host keeps no src', () => {
+  const { c, registered } = ctx('https://site.test/top/');
+  const bases = new Map<number, string>();
+  c.baseOf = (id) => bases.get(id);
+  c.noteBase = (id, b) => void bases.set(id, b);
+  const host: DomNode = {
+    i: 1,
+    n: 'iframe',
+    a: { src: 'https://cdn.test/frame.html', srcdoc: '<p>x</p>', sandbox: 'allow-scripts', name: 'n', class: 'f' },
+    c: [{ i: 2, n: '#doc', b: 'https://cmp.site.test/f/', v: 'a{background:url(bg.png)}', c: [{ i: 3, n: 'html', c: [{ i: 4, n: 'body', c: [{ i: 5, n: 'img', a: { src: 'logo.png' } }] }] }] }],
+  };
+  rewriteNode(host, c);
+  assert.deepEqual(host.a, { class: 'f' }, 'nothing that loads or names a frame');
+  const urls = registered.map(([u]) => u);
+  assert.deepEqual(urls, ['https://cmp.site.test/f/bg.png', 'https://cmp.site.test/f/logo.png']);
+  const ops: DomOp[] = [
+    { o: 'attr', i: 5, k: 'src', v: 'next.png' },
+    { o: 'kids', i: 4, ids: [5, 6], add: [{ i: 6, n: 'img', a: { src: 'more.png' } }] },
+    { o: 'css', i: 2, v: 'b{background:url(b2.png)}' },
+  ];
+  rewriteOps(ops, c);
+  assert.deepEqual(registered.slice(2).map(([u]) => u), ['https://cmp.site.test/f/next.png', 'https://cmp.site.test/f/more.png', 'https://cmp.site.test/f/b2.png']);
+  // about:srcdoc has its parent's base.
+  const srcdoc: DomNode = { i: 10, n: '#doc', b: 'about:srcdoc', c: [{ i: 11, n: 'img', a: { src: 'x.png' } }] };
+  rewriteNode(srcdoc, c);
+  assert.equal(registered.at(-1)![0], 'https://site.test/top/x.png');
 });

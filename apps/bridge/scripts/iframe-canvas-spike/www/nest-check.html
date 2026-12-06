@@ -1,0 +1,31 @@
+<!doctype html><meta charset=utf-8><body><div id=out></div><script>
+const CSP = "default-src 'none'; img-src 'self' data:; style-src 'self' 'unsafe-inline'; font-src 'self' data:; media-src 'none'; script-src 'none'; object-src 'none'; frame-src 'none'; child-src 'none'; worker-src 'none'; connect-src 'none'; form-action 'none'; base-uri 'none'";
+const SHELL = `<!doctype html><html><head><meta http-equiv="Content-Security-Policy" content="${CSP}"></head><body></body></html>`;
+const R = {}; window.R = R;
+const top1 = document.createElement('iframe'); top1.sandbox = 'allow-same-origin'; top1.srcdoc = SHELL; top1.style.cssText = 'width:400px;height:500px'; document.body.append(top1);
+top1.onload = () => {
+  const d = top1.contentDocument;
+  d.body.innerHTML = '';
+  const p = d.createElement('p'); p.textContent = 'outer'; d.body.append(p);
+  // nested frame: no src (sync about:blank)
+  const f = d.createElement('iframe'); f.setAttribute('sandbox', 'allow-same-origin'); f.style.cssText = 'width:300px;height:150px;border:2px solid blue';
+  d.body.append(f);
+  const nd = f.contentDocument; R.sync = !!nd; R.ndURL = nd && nd.URL; R.base = nd && nd.baseURI;
+  // build via DOM APIs
+  const st = nd.createElement('style'); st.textContent = 'html{background:#eef} .fx{position:fixed;right:0;bottom:0} @media (max-width:310px){.mq{color:rgb(255,0,0)}} :root{--k:1}'; nd.head.append(st);
+  const b = nd.createElement('button'); b.textContent = 'inner'; b.className = 'mq'; b.setAttribute('onclick', 'parent.parent.R.pwned=1'); nd.body.append(b);
+  const fx = nd.createElement('div'); fx.className = 'fx'; fx.textContent = 'fixed'; nd.body.append(fx);
+  const s = nd.createElement('script'); s.textContent = 'parent.parent.R.script=1'; nd.body.append(s);
+  const tall = nd.createElement('div'); tall.style.height = '600px'; nd.body.append(tall);
+  const img = nd.createElement('img'); img.src = '/pic.svg'; img.onload = () => R.imgSame = 'loaded'; img.onerror = () => R.imgSame = 'error'; nd.body.append(img);
+  const img2 = nd.createElement('img'); img2.src = 'http://localhost:18432/pic.svg'; img2.onload = () => R.imgCross = 'loaded'; img2.onerror = () => R.imgCross = 'blocked'; nd.body.append(img2);
+  const a = nd.createElement('a'); a.href = 'javascript:parent.parent.R.js=1'; a.textContent = 'js link'; a.id = 'jl'; nd.body.append(a);
+  R.mq = getComputedStyle(b).color; // computed in parent realm on nested element
+  R.mq2 = nd.defaultView.getComputedStyle(b).color;
+  const fr = fx.getBoundingClientRect(); R.fixedRect = [Math.round(fr.right), Math.round(fr.bottom)];
+  R.listener = 0; nd.addEventListener('click', (e) => { R.listener++; R.clickTarget = e.target.textContent; e.preventDefault(); }, true);
+  nd.addEventListener('scroll', () => { R.scrolled = nd.defaultView.scrollY; }, true);
+  setTimeout(() => { b.click(); nd.getElementById('jl').click(); nd.defaultView.scrollTo(0, 200); }, 100);
+  setTimeout(() => { R.done = true; document.getElementById('out').textContent = JSON.stringify(R); }, 800);
+};
+</script>

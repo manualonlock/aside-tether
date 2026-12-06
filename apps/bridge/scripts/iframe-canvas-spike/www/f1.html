@@ -1,0 +1,10 @@
+<!doctype html><html><head><meta charset=utf-8><meta name=viewport content="width=device-width">
+<title>F1 frames fixture</title>
+<style>body{font:14px system-ui;margin:8px} iframe{border:2px solid #36c;display:block;margin:6px 0;width:100%;box-sizing:border-box}</style></head>
+<body>
+<h3>F1 frames</h3><button id=pb onclick="this.textContent='parent clicked '+(++window.n||(window.n=1))">parent btn</button>
+<p>same-origin:</p><iframe id=same src="/child.html?same" height=170></iframe>
+<p>srcdoc:</p><iframe id=sd height=120 srcdoc="<style>body{font:13px system-ui;background:#efe}#l{height:50px;overflow:auto;border:1px solid #888}</style><button id=sb onclick=&quot;this.textContent='srcdoc clicked '+(++window.n||(window.n=1))&quot;>srcdoc btn</button><div id=l><p>s1</p><p>s2</p><p>s3</p><p>s4</p></div><div style=height:400px>tall</div>"></iframe>
+<p>cross-origin same-site (127.0.0.1:XPORT):</p><iframe id=xsame src="http://127.0.0.1:XPORT/child.html?xsame" height=170></iframe>
+<div style="height:900px;background:linear-gradient(#fff,#ccd)">tall page</div>
+</body></html>

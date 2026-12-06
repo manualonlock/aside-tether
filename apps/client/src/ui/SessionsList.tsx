@@ -69,11 +69,11 @@ export function SessionsList({ conn, opts, runState, runningIds, stopping, onSto
         </span>
       </button>
       <div class="chips filter" role="tablist" aria-label="Filter by profile">
-        <button class={`chip ${filter === null ? 'on' : ''}`} role="tab" aria-selected={filter === null} onClick={() => setFilter(null)}>
+        <button class={`chip hit ${filter === null ? 'on' : ''}`} role="tab" aria-selected={filter === null} onClick={() => setFilter(null)}>
           All
         </button>
         {opts?.profiles.map((p) => (
-          <button key={p.id} class={`chip ${filter === p.id ? 'on' : ''}`} role="tab" aria-selected={filter === p.id} onClick={() => setFilter(p.id)}>
+          <button key={p.id} class={`chip hit ${filter === p.id ? 'on' : ''}`} role="tab" aria-selected={filter === p.id} onClick={() => setFilter(p.id)}>
             {profileLabel(opts, p.id)}
           </button>
         ))}
@@ -97,6 +97,11 @@ export function SessionsList({ conn, opts, runState, runningIds, stopping, onSto
                       {s.model.modelId}
                       {s.model.thinkingLevel ? ` · ${s.model.thinkingLevel}` : ''}
                       {s.model.fastMode ? ' · fast' : ''}
+                    </span>
+                  )}
+                  {s.routine && (
+                    <span class="chip tiny routine" title={`Started by the routine "${s.routine.name}"`}>
+                      Routine · {s.routine.name}
                     </span>
                   )}
                   {chip && <span class="chip tiny warn">{chip}</span>}

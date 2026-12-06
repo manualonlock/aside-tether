@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { test, type TestContext } from 'node:test';
 import { setTimeout as sleep } from 'node:timers/promises';
-import type { DialogInfo } from '@aside-tether/protocol';
+import { FRAME_ID_BASE, type DialogInfo } from '@aside-tether/protocol';
 import type { RawDom } from './driver.ts';
 import { fakeRepl, viewport, waitFor } from './fake-repl-testkit.ts';
 import { ReplDriver } from './repl-driver.ts';
@@ -404,4 +404,49 @@ test('B-002/B-005 close releases the mirror before the REPL goes away; a tab tha
   await second.driver.close();
   assert.ok(performance.now() - t0 < 900, `close is bounded (${Math.round(performance.now() - t0)} ms)`);
   assert.equal(second.fake.count('dom-release a'), 0, 'the hanging tab could not be released');
+});
+
+test('F1 blocked: Aside refusing the tab ("values filled by Aside Vault") is one domFail blocked at the first take', { timeout: 5000 }, async (t) => {
+  const { fake, driver, doms } = setup(t);
+  const fails: string[] = [];
+  driver.on('domFail', (r) => fails.push(r));
+  await driver.connect();
+  await driver.startStream(stream);
+  fake.command('dom-vault');
+  driver.setDomDemand(true);
+  await waitFor(t, () => fails.length === 1, 'reported at once', 1000);
+  assert.deepEqual(fails, ['blocked']);
+  assert.equal(fake.count('call Frame'), 1, 'no three-take wait');
+  await sleep(400);
+  assert.deepEqual(fails, ['blocked'], 'reported once');
+  assert.equal(doms.length, 0);
+});
+
+test('F1 a frame of another origin: one REPL call per tick, its snapshot goes into the page snapshot, its changes are remapped ops; taps and scroll go through it', { timeout: 6000 }, async (t) => {
+  const { fake, driver, doms } = setup(t);
+  await driver.connect();
+  await driver.startStream(stream);
+  fake.command('dom-frame');
+  driver.setDomDemand(true);
+  await waitFor(t, () => doms.length === 1, 'first snapshot', 2000);
+  const snap = doms[0]!;
+  assert.equal(snap.kind, 'snap');
+  const K = FRAME_ID_BASE;
+  const host = snap.kind === 'snap' ? JSON.stringify(snap.root) : '';
+  assert.match(host, new RegExp(`"i":8,"n":"iframe","c":\\[\\{"i":${K + 9},"n":"#doc"`), 'the frame document is the host child, its ids remapped');
+  assert.doesNotMatch(host, /"i":8,"n":"iframe","box"/, 'no placeholder any more');
+  fake.command('dom-frame-mutate');
+  await waitFor(t, () => doms.length === 2, 'a frame change', 2000);
+  assert.deepEqual(doms[1]!.kind === 'patch' && doms[1]!.ops, [{ o: 'text', i: K + 3, v: 'accepted' }]);
+  driver.setDomDemand(false);
+  await sleep(150);
+  assert.equal(fake.count('call Frame'), fake.lines().filter((l) => l.startsWith('dom ')).length, 'the frame takes ride on the page take: one MCP call per tick');
+  // A tap on a node of the frame: the frame's helper, then the page's at the host, then the mouse.
+  const r = await driver.domTap({ tabId: 'a', doc: snap.doc, node: K + 2, fx: 0.5, fy: 0.5 });
+  assert.deepEqual(r, { ok: true });
+  assert.ok(fake.lines().includes('frame tap a node 2'));
+  assert.ok(fake.lines().includes('host tap a node 8 at 5,6'));
+  assert.ok(fake.lines().includes('click a 105,206'));
+  driver.domScroll({ tabId: 'a', doc: snap.doc, node: K + 9, x: 0, y: 40 });
+  await waitFor(t, () => fake.lines().includes('frame scroll a 0:0,40'), 'the frame window scrolls in its frame', 1000);
 });

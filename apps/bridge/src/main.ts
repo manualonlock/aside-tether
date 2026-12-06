@@ -1,5 +1,6 @@
 import { execFile } from 'node:child_process';
 import { realpathSync } from 'node:fs';
+import { homedir } from 'node:os';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 import { CliError, describeVideo, parseCli, USAGE, type Cli } from './cli.ts';
@@ -82,7 +83,7 @@ export function startBridge(cli: Cli, env: NodeJS.ProcessEnv = process.env, log:
     }
     log(`bridge listening on http://${urlHost(cfg.host)}:${cfg.port}`);
     for (const line of describeVideo(cfg, cli, env)) log(line);
-    if (cfg.tokenSource === 'generated') log('generated a new pairing token in ~/.aside-tether/token');
+    if (cfg.tokenSource === 'generated') log(`generated a new pairing token in ${cfg.tokenPath.replace(homedir(), '~')}`);
     if (useTailscale) {
       const ts = await ensureTailscaleServe(cfg.port);
       if (ts.started) log(`started tailscale serve for port ${cfg.port}`);

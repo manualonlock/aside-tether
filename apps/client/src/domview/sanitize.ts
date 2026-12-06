@@ -154,3 +154,44 @@ export function safeAttr(tag: string, name: string, value: string): SafeAttr | n
   if (k.includes(':')) return null;
   return { ns: null, name, value };
 }
+
+/** F1: what a mirrored frame host may carry besides the mirror's own `sandbox` (no src, srcdoc, allow, name…). */
+const FRAME_HOST_ATTRS = new Set(['class', 'id', 'style', 'width', 'height', 'title', 'frameborder', 'data-tether-hidden']);
+
+/** Whether a frame host may carry this attribute at all (so that removing or invalidating it takes it off). */
+export function isFrameHostAttr(name: string): boolean {
+  return FRAME_HOST_ATTRS.has(String(name).toLowerCase());
+}
+
+/** An attribute of a frame host as the mirror may set it, or null to leave it off (also when removing). */
+export function frameHostAttr(name: string, value: string): SafeAttr | null {
+  const k = String(name).toLowerCase();
+  if (!FRAME_HOST_ATTRS.has(k) || typeof value !== 'string') return null;
+  if (k === 'style') return { ns: null, name: k, value: sanitizeCss(value) };
+  if (k === 'width' || k === 'height' || k === 'frameborder') return /^\s*\d+(?:\.\d+)?%?\s*$/.test(value) ? { ns: null, name: k, value: value.trim() } : null;
+  return { ns: null, name: k, value };
+}
+
+/** F2: a still's URL: a bridge capability URL and nothing else (no fragment, no query, no data: URL). */
+const PIC_SRC = /^\/res\/[A-Za-z0-9_-]{1,64}\/[A-Za-z0-9]{1,32}$/;
+const finite = (v: unknown, lo: number, hi: number): number | null => (typeof v === 'number' && Number.isFinite(v) ? Math.min(hi, Math.max(lo, v)) : null);
+
+/** M3: a bridge capability URL (`/res/<runKey>/<id>`) and nothing else: what a video's poster may show. */
+export function safeResSrc(v: unknown): string | null {
+  return typeof v === 'string' && PIC_SRC.test(v) ? v : null;
+}
+
+/** A canvas or video picture as the mirror shows it, or null for anything else (`pic.src` only `/res/…`, `crop` only numbers). */
+export function safePic(p: unknown): { src: string; w: number; h: number; crop: [number, number, number, number] | null } | null {
+  if (!p || typeof p !== 'object') return null;
+  const o = p as Record<string, unknown>;
+  if (typeof o.src !== 'string' || !PIC_SRC.test(o.src)) return null;
+  const w = finite(o.w, 0, 100_000);
+  const h = finite(o.h, 0, 100_000);
+  if (w === null || h === null) return null;
+  if (o.crop === undefined) return { src: o.src, w, h, crop: null };
+  if (!Array.isArray(o.crop) || o.crop.length !== 4) return null;
+  const c = [finite(o.crop[0], -1e6, 1e6), finite(o.crop[1], -1e6, 1e6), finite(o.crop[2], 1, 100_000), finite(o.crop[3], 1, 100_000)];
+  if (c.some((v) => v === null)) return null;
+  return { src: o.src, w, h, crop: c as [number, number, number, number] };
+}

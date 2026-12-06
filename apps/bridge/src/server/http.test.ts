@@ -11,7 +11,7 @@ import WebSocket from 'ws';
 import type { ClientSession } from './client-session.ts';
 import { createBridgeServer } from './http.ts';
 import type { Hub } from './hub.ts';
-import { ResourceStore } from './resources.ts';
+import { ResourceStore, STILL_KEYS } from './resources.ts';
 
 function request(url: string): IncomingMessage {
   const req = new IncomingMessage(new Socket());
@@ -161,16 +161,19 @@ const PNG = Buffer.concat([Buffer.from('\x89PNG\r\n\x1a\n', 'latin1'), Buffer.al
 const WOFF2 = Buffer.concat([Buffer.from('wOF2'), Buffer.alloc(16)]);
 
 /** An upstream site on 127.0.0.1 that tests reach as allowed.test (public) or evil.test (private). */
-async function resourceRig(t: TestContext, opts: { maxEntries?: number; browser?: boolean; allowedTailscaleUsers?: string[] } = {}) {
+async function resourceRig(t: TestContext, opts: { maxEntries?: number; browser?: boolean | 'refused' | 'html'; page?: boolean | 'html'; allowedTailscaleUsers?: string[] } = {}) {
   const upstream = createServer((req, res) => {
     const url = req.url ?? '/';
     if (url === '/a.png') return void res.writeHead(200, { 'Content-Type': 'image/png' }).end(PNG);
-    if (url === '/page.html') return void res.writeHead(200, { 'Content-Type': 'text/html' }).end('<script>alert(1)</script>');
+    if (url === '/mislabelled-font') return void res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' }).end(WOFF2);
+    if (url === '/svg-page') return void res.writeHead(200, { 'Content-Type': 'text/html' }).end('<svg onload="alert(1)"></svg>');
+    if (url.split('?')[0] === '/page.html') return void res.writeHead(200, { 'Content-Type': 'text/html' }).end('<script>alert(1)</script>');
     if (url === '/font') return void res.writeHead(200, { 'Content-Type': 'application/octet-stream' }).end(WOFF2);
     if (url === '/s.css') return void res.writeHead(200, { 'Content-Type': 'text/css' }).end('.x{background:url(img/b.png)} @import "more.css";');
     if (url === '/to-private') return void res.writeHead(302, { Location: `http://evil.test:${port()}/a.png` }).end();
     if (url === '/to-ok') return void res.writeHead(301, { Location: '/a.png' }).end();
     if (url === '/secret') return void res.writeHead(403).end();
+    if (url.startsWith('/avatar')) return void res.writeHead(401).end();
     if (url === '/busy') return void res.writeHead(429).end();
     if (url === '/members') return void res.writeHead(302, { Location: '/login?next=/members' }).end();
     res.writeHead(404).end();
@@ -180,6 +183,7 @@ async function resourceRig(t: TestContext, opts: { maxEntries?: number; browser?
   t.after(() => upstream.close());
   const port = () => (upstream.address() as AddressInfo).port;
   const browserCalls: string[] = [];
+  const pageCalls: string[] = [];
   const store = new ResourceStore({
     maxEntries: opts.maxEntries,
     lookup: ((host: string, o: unknown, cb: (e: Error | null, a: { address: string; family: number }[]) => void) => cb(null, [{ address: '127.0.0.1', family: 4 }])) as never,
@@ -187,7 +191,16 @@ async function resourceRig(t: TestContext, opts: { maxEntries?: number; browser?
     browserFetch: opts.browser
       ? async (url) => {
           browserCalls.push(url);
-          return { status: 200, type: 'image/png', body: PNG, url };
+          // 'refused': the REPL's cookies are not what the server wants (a service worker adds a token).
+          if (opts.browser === 'html') return { status: 200, type: 'text/html', body: Buffer.from('<html>wall</html>'), url };
+          return opts.browser === 'refused' ? { status: 401, type: '', body: Buffer.alloc(0), url } : { status: 200, type: 'image/png', body: PNG, url };
+        }
+      : null,
+    pageFetch: opts.page
+      ? async (url) => {
+          pageCalls.push(url);
+          if (opts.page === 'html') return { status: 200, type: 'text/html', body: Buffer.from('<html>wall</html>'), url };
+          return url.includes('revoked') ? null : { status: 200, type: url.includes('font') ? 'font/woff2' : 'image/png', body: url.includes('font') ? WOFF2 : PNG, url };
         }
       : null,
   });
@@ -199,7 +212,7 @@ async function resourceRig(t: TestContext, opts: { maxEntries?: number; browser?
   const base = `http://127.0.0.1:${(bridge.address() as AddressInfo).port}`;
   const up = (path: string, host = 'allowed.test') => `http://${host}:${port()}${path}`;
   const get = (path: string | null, init?: RequestInit) => fetch(base + path, init);
-  return { store, get, up, browserCalls };
+  return { store, get, up, browserCalls, pageCalls };
 }
 
 test('M16 /res serves a registered image with sandbox CSP and nosniff; unknown ids and wrong keys are 404', async (t) => {
@@ -216,6 +229,40 @@ test('M16 /res serves a registered image with sandbox CSP and nosniff; unknown i
   assert.equal((await get(`/res/wrong-key/${path.split('/')[3]}`)).status, 404);
   assert.equal((await get('/res/' + store.runKey)).status, 404);
   assert.equal((await get(path, { method: 'POST' })).status, 405);
+});
+
+test('M16 /res asks the page itself when Node and the browser cookies get 401, then goes to the page first for that host', async (t) => {
+  const { store, get, up, browserCalls, pageCalls } = await resourceRig(t, { browser: 'refused', page: true });
+  const a = await get(store.register(up('/avatar?1'), 'asset'));
+  assert.equal(a.status, 200, 'the page read what Node (401) and the REPL fetch (401) could not');
+  assert.equal(a.headers.get('content-type'), 'image/png');
+  assert.deepEqual(browserCalls, [up('/avatar?1')]);
+  assert.deepEqual(pageCalls, [up('/avatar?1')]);
+  assert.equal((await get(store.register(up('/avatar?2'), 'asset'))).status, 200);
+  assert.deepEqual(browserCalls, [up('/avatar?1')], 'the same host no longer goes through Node and the REPL fetch');
+  assert.deepEqual(pageCalls, [up('/avatar?1'), up('/avatar?2')]);
+});
+
+test('M16 /res without a page to ask keeps answering 502 for a 401', async (t) => {
+  const { store, get, up } = await resourceRig(t, { browser: 'refused' });
+  assert.equal((await get(store.register(up('/avatar?1'), 'asset'))).status, 502);
+});
+
+test('M16 /res reads a blob: image inside the page, at once, and never over the network', async (t) => {
+  const { store, get, browserCalls, pageCalls } = await resourceRig(t, { browser: true, page: true });
+  const blob = 'blob:https://teams.test/3ddd9bb9-7160-4927-825e-4bb2456519e1';
+  const path = store.register(blob, 'asset')!;
+  assert.match(path, /^\/res\//);
+  assert.deepEqual(pageCalls, [blob], 'read when registered: a blob: URL can be revoked');
+  const r = await get(path);
+  assert.equal(r.status, 200);
+  assert.deepEqual(Buffer.from(await r.arrayBuffer()), PNG);
+  assert.deepEqual(pageCalls, [blob], 'served from the cache');
+  assert.deepEqual(browserCalls, []);
+  assert.equal(store.register(blob, 'css'), null, 'a blob: stylesheet is not served');
+  assert.equal(store.register('blob:null/1234', 'asset'), null, 'opaque origins are not');
+  const gone = store.register('blob:https://teams.test/revoked', 'asset')!;
+  assert.equal((await get(gone)).status, 502);
 });
 
 test('M16 /res forgets the oldest ids past its limit', async (t) => {
@@ -252,6 +299,34 @@ test('M16 /res serves only images, fonts and CSS; generic types are sniffed', as
   assert.equal(font.status, 200);
   assert.equal(font.headers.get('content-type'), 'font/woff2');
   assert.equal(font.headers.get('access-control-allow-origin'), '*');
+});
+
+test('H3 an HTML page instead of a font, image or stylesheet goes on to the REPL and the page fetch; refused (415) when no tier has the asset', async (t) => {
+  // The REPL's fetch gets the real font (Google's symbol font answers Node with an HTML page).
+  const viaRepl = await resourceRig(t, { browser: true });
+  const img = await viaRepl.get(viaRepl.store.register(viaRepl.up('/page.html'), 'asset'));
+  assert.equal(img.status, 200);
+  assert.equal(img.headers.get('content-type'), 'image/png');
+  assert.deepEqual(viaRepl.browserCalls, [viaRepl.up('/page.html')]);
+  // The REPL gets the wall too: the page's own fetch.
+  const viaPage = await resourceRig(t, { browser: 'html', page: true });
+  const font = await viaPage.get(viaPage.store.register(viaPage.up('/page.html?font'), 'asset'));
+  assert.equal(font.status, 200);
+  assert.equal(font.headers.get('content-type'), 'font/woff2');
+  assert.deepEqual(viaPage.pageCalls, [viaPage.up('/page.html?font')]);
+  // Every tier answers HTML: refused as before, for an asset and for a stylesheet.
+  const none = await resourceRig(t, { browser: 'html', page: 'html' });
+  assert.equal((await none.get(none.store.register(none.up('/page.html'), 'asset'))).status, 415);
+  assert.equal((await none.get(none.store.register(none.up('/page.html'), 'css'))).status, 415);
+  assert.equal(none.pageCalls.length, 2);
+  // A font whose bytes say so is served as a font whatever it was labelled (Google's symbol font is text/html); markup is not.
+  const font2 = await none.get(none.store.register(none.up('/mislabelled-font'), 'asset'));
+  assert.equal(font2.status, 200);
+  assert.equal(font2.headers.get('content-type'), 'font/woff2');
+  assert.equal((await none.get(none.store.register(none.up('/svg-page'), 'asset'))).status, 415);
+  // A private destination still never reaches a browser tier.
+  assert.equal((await viaRepl.get(viaRepl.store.register(viaRepl.up('/page.html', 'evil.test'), 'asset'))).status, 403);
+  assert.equal(viaRepl.browserCalls.length, 1);
 });
 
 test('M16 a stylesheet is rewritten against its own URL before it is served', async (t) => {
@@ -330,4 +405,69 @@ test('M16 at most hostConcurrency Node fetches run per host', async () => {
   } finally {
     upstream.close();
   }
+});
+
+// ---------------------------------------------------------------- F2 canvas/video stills
+
+const JPEG = Buffer.concat([Buffer.from([0xff, 0xd8, 0xff, 0xe0]), Buffer.alloc(32, 7)]);
+const jpegUrl = (b = JPEG) => 'data:image/jpeg;base64,' + b.toString('base64');
+
+test('F2 /res serves a still as image/jpeg with sandbox CSP and nosniff; each version gets a new id; older versions are kept within the budget', async (t) => {
+  const { store, get } = await resourceRig(t);
+  const v1 = store.putStill('7:3', jpegUrl(), 96 * 1024)!;
+  assert.match(v1, new RegExp(`^/res/${store.runKey}/S[0-9a-z]+$`));
+  const r = await get(v1);
+  assert.equal(r.status, 200);
+  assert.equal(r.headers.get('content-type'), 'image/jpeg');
+  assert.equal(r.headers.get('content-security-policy'), 'sandbox');
+  assert.equal(r.headers.get('x-content-type-options'), 'nosniff');
+  assert.deepEqual(Buffer.from(await r.arrayBuffer()), JPEG);
+  const v2 = store.putStill('7:3', JPEG, 96 * 1024)!; // a screenshot's bytes
+  assert.notEqual(v2, v1);
+  assert.equal((await get(v1)).status, 200, 'the previous version is kept (the phone may be loading it)');
+  const v3 = store.putStill('7:3', jpegUrl(), 96 * 1024)!;
+  assert.equal((await get(v1)).status, 200, 'older versions stay while the budget allows');
+  assert.equal((await get(v2)).status, 200);
+  assert.equal((await get(v3)).status, 200);
+  assert.equal((await get(`/res/wrong-key/${v3.split('/')[3]}`)).status, 404);
+  store.clearStills();
+  assert.equal((await get(v3)).status, 404);
+});
+
+test('F2 under budget pressure older versions go first: the latest version of every key stays servable', () => {
+  const store = new ResourceStore();
+  const latest: string[] = [];
+  const ok = (path: string) => !!store.lookup(store.runKey, path.split('/')[3]!);
+  const first: string[] = [];
+  for (let k = 0; k < STILL_KEYS; k++) first.push(store.putStill(`k${k}`, JPEG, 1024)!);
+  for (let k = 0; k < STILL_KEYS; k++) latest.push(store.putStill(`k${k}`, JPEG, 1024)!); // 2 versions each: the budget
+  assert.ok(first.every(ok) && latest.every(ok));
+  // A third version of k0: over the budget, the older version of the least recently updated key (k1) goes, not any latest.
+  const k0 = store.putStill('k0', JPEG, 1024)!;
+  assert.ok(!ok(first[1]!), 'an older version went');
+  assert.ok(ok(first[0]!) && ok(first[2]!), 'the others stay');
+  assert.ok(ok(k0) && ok(latest[0]!) && latest.every(ok), 'every latest is servable');
+  // More than STILL_KEYS keys: the least recently updated key is forgotten (the last resort).
+  const extra = store.putStill('extra', JPEG, 1024)!;
+  assert.ok(ok(extra));
+  assert.ok(!ok(latest[1]!), 'the least recently updated key (k1) went');
+});
+
+test('F2 a still must be a JPEG or PNG data URL whose bytes say so, within its size', () => {
+  const store = new ResourceStore();
+  const PNG1 = Buffer.concat([Buffer.from('\x89PNG\r\n\x1a\n', 'latin1'), Buffer.alloc(8)]);
+  assert.ok(store.putStill('k', 'data:image/png;base64,' + PNG1.toString('base64'), 1024));
+  for (const bad of [
+    'data:image/svg+xml;base64,' + Buffer.from('<svg onload="alert(1)"/>').toString('base64'),
+    'data:text/html;base64,' + Buffer.from('<script>alert(1)</script>').toString('base64'),
+    'data:image/jpeg;base64,' + Buffer.from('<script>alert(1)</script>').toString('base64'), // says JPEG, is not
+    'data:image/png;base64,' + JPEG.toString('base64'), // says PNG, is a JPEG
+    'data:image/jpeg,' + JPEG.toString('latin1'),
+    'javascript:alert(1)',
+    'https://evil.test/a.jpg',
+    jpegUrl() + '"),url(https://evil.test/x',
+    jpegUrl(Buffer.concat([JPEG, Buffer.alloc(2048)])), // over the cap
+  ]) assert.equal(store.putStill('k', bad, 1024), null, bad.slice(0, 40));
+  assert.equal(store.putStill('k', Buffer.from('GIF89a....'), 1024), null);
+  assert.equal(store.putStill('k', Buffer.alloc(0), 1024), null);
 });

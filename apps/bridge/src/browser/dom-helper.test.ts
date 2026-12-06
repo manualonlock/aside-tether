@@ -271,6 +271,40 @@ test('M16b tetherDomTap: point inside the box, hit test, text check, gone and st
   }
 });
 
+test('H1 tetherDomTap: a node the laptop does not lay out (a hover-only icon) is clicked through its nearest boxed ancestor, an interactive one first', () => {
+  const p = page('<!doctype html><html><head></head><body><div id="bar"><button id="back"><span id="icon"><svg id="reg"><path id="p1"></path></svg><svg id="filled"><path id="p2"></path></svg></span></button><div id="wrap"><i id="ghost"></i></div></div></body></html>');
+  try {
+    const d = p.doc as unknown as { getElementById(id: string): El };
+    const doc = (globalThis as any).document;
+    Object.assign(p.win, { innerWidth: 390, innerHeight: 700 });
+    const box = (id: string, r: { left: number; top: number; width: number; height: number }) => {
+      d.getElementById(id).getBoundingClientRect = () => ({ ...r, right: r.left + r.width, bottom: r.top + r.height });
+    };
+    const zero = { left: 0, top: 0, width: 0, height: 0 };
+    box('bar', { left: 0, top: 0, width: 390, height: 48 });
+    box('back', { left: 300, top: 60, width: 40, height: 40 });
+    box('icon', { left: 310, top: 70, width: 20, height: 20 });
+    box('reg', { left: 310, top: 70, width: 20, height: 20 });
+    box('p1', { left: 312, top: 72, width: 16, height: 16 });
+    box('filled', zero); // display:none on the laptop, shown on the phone by its sticky :hover
+    box('p2', zero);
+    box('wrap', { left: 0, top: 200, width: 100, height: 50 });
+    box('ghost', zero);
+    // A real elementFromPoint at (0, 0) finds a badge in the corner: what the old check clicked against.
+    doc.elementFromPoint = (x: number, y: number) =>
+      x >= 300 && x < 340 && y >= 60 && y < 100 ? d.getElementById('p1') : x < 100 && y >= 200 && y < 250 ? d.getElementById('wrap') : d.getElementById('bar');
+    const s = p.take({ ack: -1 });
+    const idOf = (id: string) => all(s.root).find((n) => n.a?.id === id)!.i;
+    assert.deepEqual(tetherDomTap({ doc: s.doc, node: idOf('p2'), fx: 0.9, fy: 0.1, text: '' }), { ok: true, x: 320, y: 80 }, 'the button, at its centre');
+    assert.deepEqual(tetherDomTap({ doc: s.doc, node: idOf('p1'), fx: 0.5, fy: 0.5, text: '' }), { ok: true, x: 320, y: 80 }, 'a laid-out node is clicked as before');
+    // No interactive ancestor: the nearest one with a box, at the phone's fractions.
+    assert.deepEqual(tetherDomTap({ doc: s.doc, node: idOf('ghost'), fx: 0.5, fy: 0.5, text: '' }), { ok: true, x: 50, y: 225 });
+  } finally {
+    delete (globalThis as any).document?.elementFromPoint;
+    p.restore();
+  }
+});
+
 test('M16b the in-page text key matches the protocol one the phone uses', () => {
   const p = page(`<!doctype html><html><head></head><body><div id="row">  Ticket <b>PYT-1</b>
      <style>.x{}</style><script>var a = 1</script><video>fallback</video>  — a very long summary that goes on and on beyond forty characters</div></body></html>`);
@@ -390,6 +424,186 @@ test('B-002 tetherDomRelease gives the page back: observer, scroll listeners, st
     assert.notEqual(again.doc, s.doc);
     assert.equal(d.adoptedStyleSheets.length, 2);
   } finally {
+    p.restore();
+  }
+});
+
+/** F1: an <iframe id="f"> whose document is `child` (same origin as far as the helper can tell). */
+function withFrame(p: ReturnType<typeof page>, html: string) {
+  const host = (p.doc as any).getElementById('f');
+  const child = parseHTML(html).document as any;
+  let cd = child;
+  Object.defineProperty(child, 'URL', { value: 'about:srcdoc', configurable: true });
+  Object.defineProperty(child, 'baseURI', { value: 'https://site.test/frames/', configurable: true });
+  Object.defineProperty(host, 'contentDocument', { get: () => cd, configurable: true });
+  // Its own window (linkedom's documents share one).
+  const win: Record<string, unknown> = { scrollX: 0, scrollY: 0, frameElement: host };
+  Object.defineProperty(child, 'defaultView', { value: win, configurable: true });
+  return { host, child, win, set: (d: unknown) => void (cd = d) };
+}
+
+test('F1 helper: a same-origin frame is its host plus one #doc child, in one id space; a frame that loads another document is a host kids op', () => {
+  const p = page('<!doctype html><html><head></head><body><p>top</p><iframe id="f" class="ad" src="https://site.test/inner" srcdoc="<b>x</b>" sandbox="allow-scripts"></iframe></body></html>');
+  try {
+    const f = withFrame(p, '<!doctype html><html><head><style>b{color:red}</style></head><body><button id="go">Go</button></body></html>');
+    const s = p.take({ ack: -1 });
+    assert.equal(s.k, 'snap');
+    const host = find(s.root, (n) => n.n === 'iframe')!;
+    assert.equal(host.box, undefined, 'a readable frame is not a placeholder');
+    assert.equal(host.c?.length, 1);
+    const doc = host.c![0]!;
+    assert.equal(doc.n, '#doc');
+    assert.equal(doc.u, 'about:srcdoc');
+    assert.equal(doc.b, 'https://site.test/frames/');
+    assert.equal(doc.c?.[0]?.n, 'html');
+    assert.ok(find(doc, (n) => n.a?.id === 'go'), 'the frame content goes along');
+    const ids = all(s.root).map((n) => n.i);
+    assert.equal(new Set(ids).size, ids.length, 'one id space across documents');
+    assert.deepEqual(p.take({ ack: s.rev }), { k: 'none', doc: s.doc, rev: s.rev });
+    // Another document in the frame (a navigation): its host's #doc, not a snapshot.
+    f.set(parseHTML('<!doctype html><html><head></head><body><i id="next">next</i></body></html>').document);
+    const nav = p.take({ ack: s.rev });
+    assert.equal(nav.k, 'patch');
+    const op = nav.ops.find((o: any) => o.o === 'kids' && o.i === host.i);
+    assert.ok(op, 'a kids op on the host');
+    assert.equal(op.add[0].n, '#doc');
+    assert.notEqual(op.add[0].i, doc.i, 'a new #doc id');
+    assert.deepEqual(op.ids, [op.add[0].i]);
+    assert.ok(find(op.add[0], (n) => n.a?.id === 'next'));
+    assert.deepEqual(p.take({ ack: nav.rev }).k, 'none', 'and then nothing');
+    // Another origin now: no document to read, the host is emptied (and named in fh once it has a window path).
+    f.set(null);
+    const gone = p.take({ ack: nav.rev });
+    assert.deepEqual(gone.ops.find((o: any) => o.o === 'kids' && o.i === host.i), { o: 'kids', i: host.i, ids: [] });
+  } finally {
+    p.restore();
+  }
+});
+
+test('F1 helper: a frame that cannot be read stays a placeholder; frame window scroll is a #doc scroll op, echo-free after tetherDomScroll', () => {
+  const p = page('<!doctype html><html><head></head><body><iframe id="f"></iframe><iframe id="x"></iframe></body></html>');
+  try {
+    const f = withFrame(p, '<!doctype html><html><head></head><body><p>long</p></body></html>');
+    const x = (p.doc as any).getElementById('x');
+    Object.defineProperty(x, 'contentDocument', { get: () => null, configurable: true });
+    const win = f.win as any;
+    let sy = 0;
+    Object.defineProperty(win, 'scrollY', { get: () => sy, configurable: true });
+    Object.defineProperty(win, 'scrollX', { get: () => 0, configurable: true });
+    const asked: unknown[] = [];
+    win.scrollTo = (o: { top: number }) => {
+      asked.push(o);
+      sy = o.top;
+    };
+    const s = p.take({ ack: -1 });
+    const xs = all(s.root).filter((n) => n.n === 'iframe');
+    assert.ok(xs[1]!.box, 'another origin: a placeholder');
+    const docId = xs[0]!.c![0]!.i;
+    sy = 120;
+    const pt = p.take({ ack: s.rev });
+    assert.deepEqual(pt.ops, [{ o: 'scroll', i: docId, x: 0, y: 120 }]);
+    assert.equal(tetherDomScroll({ doc: s.doc, items: [{ node: docId, x: 0, y: 300 }] }), 'ok');
+    assert.equal(asked.length, 1, 'the frame window was scrolled');
+    assert.equal(p.take({ ack: pt.rev }).k, 'none', 'no echo of what the phone asked for');
+  } finally {
+    p.restore();
+  }
+});
+
+test('F1 tetherDomTap: a node in a frame is clicked at its point plus the frame content box, checked at both levels; at:{x,y} names a point inside a host', () => {
+  const p = page('<!doctype html><html><head></head><body><iframe id="f"></iframe><div id="overlay"></div></body></html>');
+  try {
+    const g = globalThis as any;
+    const f = withFrame(p, '<!doctype html><html><head></head><body><button id="go">Go</button></body></html>');
+    Object.assign(p.win, { innerWidth: 390, innerHeight: 700, getComputedStyle: () => ({ display: 'block', borderLeftWidth: '2px', borderTopWidth: '2px', paddingLeft: '3px', paddingTop: '0px' }) });
+    const btn = f.child.getElementById('go');
+    btn.getBoundingClientRect = () => ({ left: 10, top: 10, width: 100, height: 20, right: 110, bottom: 30 });
+    btn.getClientRects = () => [];
+    f.host.getBoundingClientRect = () => ({ left: 50, top: 200, width: 300, height: 150, right: 350, bottom: 350 });
+    Object.defineProperty(f.child.documentElement, 'clientWidth', { value: 295 });
+    Object.defineProperty(f.child.documentElement, 'clientHeight', { value: 146 });
+    f.child.elementFromPoint = (x: number, y: number) => (x >= 10 && x < 110 && y >= 10 && y < 30 ? btn : f.child.body);
+    let covered = false;
+    g.document.elementFromPoint = () => (covered ? (p.doc as any).getElementById('overlay') : f.host);
+    const s = p.take({ ack: -1 });
+    const id = all(s.root).find((n) => n.a?.id === 'go')!.i;
+    const hostId = all(s.root).find((n) => n.n === 'iframe')!.i;
+    // 50 + 2 + 3 = 55 across, 200 + 2 down.
+    assert.deepEqual(tetherDomTap({ doc: s.doc, node: id, fx: 0.5, fy: 0.5, text: 'Go' }), { ok: true, x: 115, y: 222 });
+    assert.deepEqual(tetherDomTap({ doc: s.doc, node: hostId, fx: 0, fy: 0, at: { x: 7, y: 8 } }), { ok: true, x: 62, y: 210 }, 'a point inside a frame of another origin');
+    covered = true;
+    assert.deepEqual(tetherDomTap({ doc: s.doc, node: id, fx: 0.5, fy: 0.5 }), { ok: false, why: 'covered', by: 'div#overlay' }, 'an overlay over the frame');
+    covered = false;
+    // The frame shows another document now: the node is gone with its document.
+    f.set(parseHTML('<html><body></body></html>').document);
+    assert.deepEqual(tetherDomTap({ doc: s.doc, node: id, fx: 0.5, fy: 0.5 }), { ok: false, why: 'gone' });
+  } finally {
+    delete (globalThis as any).document?.elementFromPoint;
+    p.restore();
+  }
+});
+
+test('Teams churn: two bridges taking one page each keep their own state (patches, not a snapshot per take), see each other (rv) and release only their own', () => {
+  const p = page('<!doctype html><html><head></head><body><p id="x" class="a">hi</p></body></html>');
+  try {
+    const a = p.take({ ack: -1, owner: 'bridgeA' } as never);
+    const b = p.take({ ack: -1, owner: 'bridgeB' } as never);
+    assert.equal(a.k, 'snap');
+    assert.equal(b.k, 'snap');
+    assert.notEqual(a.doc, b.doc, 'each bridge has its own document id');
+    assert.equal(b.rv, 1, 'B sees that A took a moment ago');
+    // Interleaved takes: with one shared state each take made the other's ack stale (a snapshot every take).
+    let ra = a.rev;
+    let rb = b.rev;
+    for (let k = 0; k < 4; k++) {
+      const ta = p.take({ ack: ra, owner: 'bridgeA' } as never);
+      const tb = p.take({ ack: rb, owner: 'bridgeB' } as never);
+      assert.equal(ta.k, 'none', `A take ${k}`);
+      assert.equal(tb.k, 'none', `B take ${k}`);
+      assert.equal(ta.rv, 1);
+      ra = ta.rev;
+      rb = tb.rev;
+    }
+    p.doc.getElementById('x')!.setAttribute('class', 'b');
+    const pa = p.take({ ack: ra, owner: 'bridgeA' } as never);
+    const pb = p.take({ ack: rb, owner: 'bridgeB' } as never);
+    assert.equal(pa.k, 'patch');
+    assert.equal(pb.k, 'patch', 'both observers saw the change');
+    assert.ok(p.win['__tetherDom:bridgeA'] && p.win['__tetherDom:bridgeB'], 'one slot per bridge');
+    // A's taps and scrolls use A's ids; B's release leaves A's state and the scrollbar sheet alone.
+    const pid = find(a.root, (n) => n.n === 'p')!.i;
+    p.win.scrollTo = () => {};
+    assert.equal(tetherDomScroll({ doc: a.doc, owner: 'bridgeA', items: [{ node: 0, x: 0, y: 0 }] }), 'ok');
+    assert.equal(tetherDomScroll({ doc: a.doc, owner: 'bridgeB', items: [{ node: 0, x: 0, y: 0 }] }), 'stale');
+    assert.deepEqual(tetherDomTap({ doc: a.doc, node: pid, fx: 0.5, fy: 0.5, owner: 'bridgeB' }), { ok: false, why: 'stale' }, "B's slot does not know A's document");
+    assert.equal(tetherDomRelease({ owner: 'bridgeB' }), true);
+    assert.equal(p.win['__tetherDom:bridgeB'], undefined);
+    assert.ok(p.win['__tetherDom:bridgeA'], "A's state stays");
+    assert.equal(p.take({ ack: pa.rev, owner: 'bridgeA' } as never).k, 'none', 'A goes on with patches');
+  } finally {
+    p.restore();
+  }
+});
+
+test('Teams churn: a slot nobody took for a minute (a bridge that went away) is dropped, its observer disconnected', async () => {
+  const p = page('<!doctype html><html><head></head><body><p id="x">hi</p></body></html>');
+  const realNow = Date.now;
+  let now = 1_000_000;
+  Date.now = () => now;
+  try {
+    p.take({ ack: -1, owner: 'gone' } as never);
+    const old = p.win['__tetherDom:gone'] as { attrs: Map<unknown, unknown> };
+    now += 61_000;
+    const t = p.take({ ack: -1, owner: 'live' } as never);
+    assert.equal(t.rv, undefined, 'a bridge silent for a minute is no rival');
+    assert.equal(p.win['__tetherDom:gone'], undefined, 'its slot is dropped');
+    assert.deepEqual(Object.keys(p.win.__tetherDomOwners as object), ['__tetherDom:live']);
+    p.doc.getElementById('x')!.setAttribute('class', 'b');
+    await new Promise((r) => setTimeout(r, 5));
+    assert.equal(old.attrs.size, 0, 'its observer no longer collects mutations');
+    assert.ok((p.win['__tetherDom:live'] as { attrs: Map<unknown, unknown> }).attrs.size > 0, 'the live one does');
+  } finally {
+    Date.now = realNow;
     p.restore();
   }
 });

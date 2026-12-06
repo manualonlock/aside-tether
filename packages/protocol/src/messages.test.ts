@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import type { ClientEvent, RequestParams } from './messages.ts';
+import type { ClientEvent, RequestParams, RequestType } from './messages.ts';
 
 test('G-020 view.resize round-trips with `take` (a Display/Sharp tap), with `take: false` (layout) and without it (older client)', () => {
   const viewport = { width: 390, height: 700, dpr: 1.3, mobile: false, desktop: true };
@@ -22,4 +22,11 @@ test('B-095 view.start round-trips with `rejoin` (an automatic start of a page t
   ];
   for (const p of starts) assert.deepEqual(JSON.parse(JSON.stringify(p)), p);
   assert.equal('rejoin' in JSON.parse(JSON.stringify(starts[1])), false, 'the field is optional: an older client sends none');
+});
+
+test('no request has a parameter called `id`: the request envelope sets its own and would overwrite it (M17)', () => {
+  // Checked by `npm run typecheck`: a request type with an `id` parameter makes this `false`.
+  type Clash = { [T in RequestType]: 'id' extends keyof RequestParams<T> ? T : never }[RequestType];
+  const none: [Clash] extends [never] ? true : false = true;
+  assert.equal(none, true);
 });

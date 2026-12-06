@@ -47,6 +47,28 @@ export function tapTarget(path: readonly EventTarget[], ids: NodeIds, x: number,
   return null;
 }
 
+/** F2: the corner of a canvas still (its badge) that switches to Picture; elsewhere a tap clicks the canvas. */
+export const PIC_CORNER = 32;
+
+/** H4: the "Show picture" badge of a frame's crop (its top-right corner). */
+export const FRAME_BADGE = { w: 104, h: 30 };
+
+/**
+ * F2: what a tap on a placeholder (`[data-tether-box]`) does. A canvas that shows a still is clicked
+ * on the laptop like any element (maps and charts react to clicks), except in its top-right corner
+ * (the badge), which switches to Picture. H4: so is a frame that shows a crop of the viewport shot
+ * (the click lands inside the frame on the laptop), except on its "Show picture" badge. A video
+ * still, or any placeholder without a still, offers the picture as before.
+ */
+export function boxTapAction(box: Element, x: number, y: number): 'tap' | 'picture' {
+  const kind = box.getAttribute('data-tether-box');
+  const pic = box.getAttribute('data-tether-pic');
+  const r = box.getBoundingClientRect();
+  if ((kind === 'iframe' || kind === 'frame') && pic === 'shot') return x >= r.right - FRAME_BADGE.w && y < r.top + FRAME_BADGE.h ? 'picture' : 'tap';
+  if (kind !== 'canvas' || pic === null) return 'picture';
+  return x >= r.right - PIC_CORNER && y < r.top + PIC_CORNER ? 'picture' : 'tap';
+}
+
 const TEXT_TYPES = /^(?:|text|search|email|url|tel|password|number|date|datetime-local|month|time|week)$/;
 
 /** The phone keyboard has a use there: a text field, a textarea or an editable region of the page. */
@@ -133,6 +155,59 @@ export class ScrollSync {
     this.held.clear();
     this.touching = false;
     this.localAt = Number.NEGATIVE_INFINITY;
+  }
+}
+
+/** H2: a laptop position put on the mirror is put there again, frame by frame, at most this long. */
+export const PIN_MS = 8000;
+/** H2: ...and no longer once it has held this many frames in a row. */
+export const PIN_HOLD_FRAMES = 60;
+
+/**
+ * H2: a laptop scroll position that sticks. A position applied right after a snapshot is often
+ * lost: the scroller has no overflow yet (its stylesheets and images are still on their way, a
+ * virtual list has not grown), so the browser clamps it to 0 and nothing says so. Each pinned
+ * position is checked every frame and applied again while it does not hold, until it held
+ * PIN_HOLD_FRAMES frames in a row, PIN_MS passed, a newer laptop position replaced it, or the user
+ * touched the mirror (`clear`). Pure: the caller reads and writes the positions.
+ */
+export class ScrollPins {
+  private pins = new Map<number, { x: number; y: number; until: number; held: number }>();
+
+  /** Laptop positions that were just applied (node 0: the window). */
+  set(items: readonly ScrollPos[], now: number): void {
+    for (const it of items) this.pins.set(it.i, { x: it.x, y: it.y, until: now + PIN_MS, held: 0 });
+  }
+
+  /** The user scrolls (or the mirror starts over): their place wins. */
+  clear(): void {
+    this.pins.clear();
+  }
+
+  get size(): number {
+    return this.pins.size;
+  }
+
+  /**
+   * One frame: positions that do not hold are written again. `read` gives a node's position now
+   * (null: not in the mirror). Returns whether any pin is left (ask for another frame).
+   */
+  tick(now: number, read: (i: number) => { x: number; y: number } | null, write: (p: ScrollPos) => void): boolean {
+    for (const [i, p] of this.pins) {
+      if (now > p.until) {
+        this.pins.delete(i);
+        continue;
+      }
+      const at = read(i);
+      if (!at) continue;
+      if (Math.abs(at.x - p.x) <= 1 && Math.abs(at.y - p.y) <= 1) {
+        if (++p.held >= PIN_HOLD_FRAMES) this.pins.delete(i);
+        continue;
+      }
+      p.held = 0;
+      write({ i, x: p.x, y: p.y });
+    }
+    return this.pins.size > 0;
   }
 }
 

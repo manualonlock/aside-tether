@@ -21,6 +21,10 @@ class FakeDriver extends EventEmitter<DriverEvents> {
   frameDemand = false;
   domDemand = false;
   snapshots = 0;
+  refused: { ids: number[]; shot: boolean }[] = [];
+  refusePics(ids: number[], shot: boolean): void {
+    this.refused.push({ ids, shot });
+  }
   inputs: DriverInput[] = [];
   async startStream(opts: StreamOptions): Promise<{ tabId: string }> {
     return { tabId: opts.tabId ?? 'A' };
@@ -664,4 +668,103 @@ test('B-057 two HTML viewers that both stopped acking are resynced as a lone one
   for (let i = 0; i < 5; i++) asked.push(await round());
   assert.deepEqual([a!.domPump.stalled, b.domPump.stalled], [true, true]);
   assert.deepEqual(asked.slice(1), [1, 1, 1, 1], 'no viewer answers: one snapshot per second of drops, as for one');
+});
+
+test('F2 a take\'s stills go to the still store and out as pic ops with /res URLs; a snapshot keeps them on its placeholders', async (t) => {
+  const { hub, driver, phone, flush } = testHub(t);
+  const p = phone();
+  await hub.handlers['view.start'](p, { tabId: 'A', viewport, mode: 'dom' });
+  const root = { i: 1, n: 'html', c: [{ i: 4, n: 'body', c: [{ i: 8, n: 'canvas', box: [100, 50] as [number, number] }, { i: 9, n: 'canvas', box: [100, 50] as [number, number] }] }] };
+  driver.emit('dom', snap(7, { root: structuredClone(root) }));
+  const jpeg = Buffer.from([0xff, 0xd8, 0xff, 0xe0, 1, 2, 3]);
+  const url = 'data:image/jpeg;base64,' + jpeg.toString('base64');
+  // A take with no DOM change: only pictures (one read back, one cropped from the shot, one refused).
+  driver.emit('dom', {
+    kind: 'patch',
+    doc: 7,
+    ops: [],
+    viewport: { width: 390, height: 700 },
+    ts: 2000,
+    pics: [
+      { i: 8, data: url, w: 100, h: 50 },
+      { i: 9, shot: true, w: 100, h: 50, crop: [0, 300, 390, 700] },
+      { i: 8, data: 'data:image/svg+xml;base64,' + Buffer.from('<svg/>').toString('base64'), w: 1, h: 1 },
+    ],
+    shot: jpeg,
+  });
+  await flush();
+  assert.equal(p.doms.length, 2);
+  const ops = payload<{ ops: { o: string; i: number; pic: { src: string; crop?: number[] } }[] }>(p.doms[1]!).ops;
+  assert.deepEqual(ops.map((o) => [o.o, o.i]), [['pic', 8], ['pic', 9]]);
+  const key = hub.resources.runKey;
+  for (const o of ops) assert.match(o.pic.src, new RegExp(`^/res/${key}/S\\w+$`));
+  assert.deepEqual(ops[1]!.pic.crop, [0, 300, 390, 700]);
+  assert.equal((await hub.resources.serve(hub.resources.lookup(key, ops[0]!.pic.src.split('/')[3]!)!)).mime, 'image/jpeg');
+  // Nothing left (all refused): nothing sent.
+  driver.emit('dom', { kind: 'patch', doc: 7, ops: [], viewport: { width: 390, height: 700 }, ts: 3000, pics: [{ i: 8, data: 'javascript:alert(1)', w: 1, h: 1 }] });
+  await flush();
+  assert.equal(p.doms.length, 2);
+  // A snapshot of the same document: its placeholders carry what the phone showed.
+  driver.emit('dom', snap(7, { root: structuredClone(root) }));
+  await flush();
+  const s = payload<DomSnapshot>(p.doms[2]!);
+  const body = s.root.c![0]!;
+  assert.equal(body.c![0]!.pic?.src, ops[0]!.pic.src);
+  assert.deepEqual(body.c![1]!.pic?.crop, [0, 300, 390, 700]);
+  // Another document: no pictures carried over, and the old stills are gone.
+  driver.emit('dom', snap(8, { root: structuredClone(root) }));
+  await flush();
+  assert.equal(payload<DomSnapshot>(p.doms[3]!).root.c![0]!.c![0]!.pic, undefined);
+  assert.equal(hub.resources.lookup(key, ops[0]!.pic.src.split('/')[3]!), null);
+});
+
+test('F2 a still over the per-take budget is reported to the driver (it comes again), the viewport shot is outside the budget and a refused one is reported too', async (t) => {
+  const { hub, driver, phone, flush } = testHub(t);
+  const p = phone();
+  await hub.handlers['view.start'](p, { tabId: 'A', viewport, mode: 'dom' });
+  const ids = Array.from({ length: 12 }, (_, k) => 20 + k);
+  const box = (i: number) => ({ i, n: 'canvas', box: [100, 50] as [number, number] });
+  driver.emit('dom', snap(7, { root: { i: 1, n: 'html', c: [{ i: 4, n: 'body', c: [...ids.map(box), box(14)] }] } }));
+  // Twelve stills of ~95 KB: ten fit the 1 MB budget, two wait. A 300 KB shot beside them is not counted.
+  const still = (n: number) => 'data:image/jpeg;base64,' + Buffer.concat([Buffer.from([0xff, 0xd8, 0xff, 0xe0]), Buffer.alloc(95 * 1024, n)]).toString('base64');
+  const shot = Buffer.concat([Buffer.from([0xff, 0xd8, 0xff, 0xe0]), Buffer.alloc(300 * 1024, 1)]);
+  const crop: [number, number, number, number] = [0, 0, 390, 700];
+  driver.emit('dom', {
+    kind: 'patch',
+    doc: 7,
+    ops: [],
+    viewport: { width: 390, height: 700 },
+    ts: 2000,
+    pics: [{ i: 14, shot: true as const, w: 100, h: 50, crop }, ...ids.map((i) => ({ i, data: still(i), w: 100, h: 50 }))],
+    shot,
+  });
+  await flush();
+  const sent = payload<{ ops: { o: string; i: number }[] }>(p.doms[1]!).ops.map((o) => o.i);
+  assert.deepEqual(sent, [14, ...ids.slice(0, 10)]);
+  assert.deepEqual(driver.refused, [{ ids: ids.slice(10), shot: false }]);
+  // A shot the store refuses (not a JPEG) is reported as such.
+  driver.emit('dom', { kind: 'patch', doc: 7, ops: [], viewport: { width: 390, height: 700 }, ts: 3000, pics: [{ i: 14, shot: true as const, w: 100, h: 50, crop }], shot: Buffer.from('not a picture') });
+  await flush();
+  assert.deepEqual(driver.refused.at(-1), { ids: [], shot: true });
+});
+
+test('F2 a node a patch adds gets the still the bridge holds for it; stills go with the end of the HTML viewing (release) and the next snapshot does not point at them', async (t) => {
+  const { hub, driver, phone, flush } = testHub(t);
+  const p = phone();
+  await hub.handlers['view.start'](p, { tabId: 'A', viewport, mode: 'dom' });
+  driver.emit('dom', snap(7, { root: { i: 1, n: 'html', c: [{ i: 4, n: 'body', c: [{ i: 8, n: 'canvas', box: [100, 50] as [number, number] }] }] } }));
+  const jpeg = Buffer.from([0xff, 0xd8, 0xff, 0xe0, 1, 2, 3]);
+  driver.emit('dom', { kind: 'patch', doc: 7, ops: [], viewport: { width: 390, height: 700 }, ts: 2000, pics: [{ i: 8, data: 'data:image/jpeg;base64,' + jpeg.toString('base64'), w: 100, h: 50 }] });
+  await flush();
+  const src = payload<{ ops: { pic: { src: string } }[] }>(p.doms[1]!).ops[0]!.pic.src;
+  // A framework detaches and re-attaches the canvas: the kids op adds it again, the helper sends no still for it.
+  driver.emit('dom', { kind: 'patch', doc: 7, ops: [{ o: 'kids', i: 4, ids: [8], add: [{ i: 8, n: 'canvas', box: [100, 50] }] }], viewport: { width: 390, height: 700 }, ts: 3000 });
+  await flush();
+  const kids = payload<{ ops: { o: string; add?: { i: number; pic?: { src: string } }[] }[] }>(p.doms[2]!).ops[0]!;
+  assert.equal(kids.add![0]!.pic?.src, src);
+  // The last DOM viewer leaves: the store and the bridge's record of what the phones had are cleared.
+  const key = hub.resources.runKey;
+  assert.ok(hub.resources.lookup(key, src.split('/')[3]!));
+  await hub.onEvent(p, { t: 'view.stop' });
+  assert.equal(hub.resources.lookup(key, src.split('/')[3]!), null);
 });

@@ -3,9 +3,14 @@ import {
   Codec,
   FrameFlags,
   encodeFrame,
+  type AgentSessionSummary,
   type Capabilities,
   type ClientEvent,
   type DialogInfo,
+  type DomNode,
+  type DomOp,
+  type DomPic,
+  type DomUnavailable,
   type PageState,
   type RequestParams,
   type RequestResult,
@@ -18,14 +23,19 @@ import {
   type Viewport,
 } from '@aside-tether/protocol';
 import { promisify } from 'node:util';
+import { join } from 'node:path';
 import { gzip } from 'node:zlib';
 import { AsideAgent } from '../agent/aside-agent.ts';
+import { AsideRoutines } from '../agent/aside-routines.ts';
+import { RoutineError, RoutineScheduler, RoutineSkipped, validateDraft } from '../routines/scheduler.ts';
+import { RoutineStore, type Routine } from '../routines/store.ts';
 import { ModelCatalog, ProfileCatalog, SkillWatcher, readDefaultModel } from '../agent/catalog.ts';
 import { SessionHistory } from '../agent/history.ts';
 import { MAX_QUERY, UrlSuggester } from '../browser/suggest.ts';
+import { MAX_SHOT_BYTES } from '../browser/dom-pics.ts';
 import { OptionError, buildPrompt, validateRunOptions } from '../agent/prompt.ts';
 import type { Config } from '../config.ts';
-import type { BrowserDriver, DomTap, DomTapResult, RawDom, RawFrame } from '../browser/driver.ts';
+import type { BrowserDriver, DomTap, DomTapResult, RawDom, RawFrame, RawPic } from '../browser/driver.ts';
 import { connectDriver } from '../browser/select.ts';
 import { RequestError, type ClientSession, type RtcSlot } from './client-session.ts';
 import { rewriteCss, rewriteNode, rewriteOps, type RewriteCtx } from './dom-rewrite.ts';
@@ -80,6 +90,14 @@ const gzipAsync = promisify(gzip);
 /** HTML mode caps (gzip): a bigger snapshot means `dom.state unavailable too_large`; a bigger patch is replaced by a snapshot. */
 const MAX_DOM_SNAPSHOT = 512 * 1024;
 const MAX_DOM_PATCH = 128 * 1024;
+/** F2: bytes of one canvas/video still from the page (the viewport shot has its own cap, MAX_SHOT_BYTES in dom-pics.ts). */
+const MAX_STILL = 96 * 1024;
+/**
+ * F2: still bytes per take, the viewport shot not counted. The page's helper may send 256 KB and each
+ * frame's helper 256 KB more, so this is at least that of the page and three frames; what is over it
+ * is reported back to the driver (`refusePics`) and sent again at a later take.
+ */
+const MAX_STILLS_PER_TAKE = 1024 * 1024;
 /** Patches over the cap this often in CHURN_WINDOW_MS: the page changes too much to mirror. */
 const CHURN_LIMIT = 3;
 const CHURN_WINDOW_MS = 10_000;
@@ -101,6 +119,9 @@ export class Hub {
   readonly agent: AsideAgent;
   readonly history: SessionHistory;
   readonly suggester: UrlSuggester;
+  /** Tether's own routines (M17) and Aside's, read-only. */
+  readonly routines: RoutineScheduler;
+  readonly asideRoutines: AsideRoutines;
   readonly screenshots = new ScreenshotStore();
   /** HTML mode: capability URLs (`/res/<runKey>/<id>`) for the mirror's images, fonts and CSS. */
   readonly resources: ResourceStore;
@@ -167,7 +188,8 @@ export class Hub {
   private trackKeyAt = 0;
   /** HTML mode: seq of the last DOM batch of this stream, the document it belongs to, and the encode chain. */
   private domSeq = 0;
-  private domDoc: { doc: number; base: string; url: string; tags: Map<number, string> } | null = null;
+  /** `pics` (F2): each placeholder's current picture, put on its node again by a later snapshot of the same document. */
+  private domDoc: { doc: number; base: string; url: string; tags: Map<number, string>; bases: Map<number, string>; pics: Map<number, DomPic> } | null = null;
   private domChain: Promise<void> = Promise.resolve();
   private domOverCap: number[] = [];
   private domResyncAt = 0;
@@ -189,8 +211,16 @@ export class Hub {
     this.checkFfmpeg = deps.ffmpegHasH264 ?? ffmpegHasH264;
     if (cfg.rtc) this.rtcFactory = deps.rtc ?? null;
     this.agent = new AsideAgent({ asideBin: cfg.asideBin, profile: cfg.asideProfile, asideHome: cfg.asideHome });
+    this.routines = new RoutineScheduler(new RoutineStore(cfg.stateDir ? join(cfg.stateDir, 'routines.json') : null, log), {
+      start: (r) => this.startRoutineRun(r),
+      stop: (runId) => void this.agent.stopRun(runId).catch(() => {}),
+      log,
+    });
+    this.routines.on('changed', () => this.broadcast({ t: 'routines.changed' }));
+    this.asideRoutines = new AsideRoutines(cfg.asideHome);
     this.agent.on('event', (event) => {
       this.broadcast({ t: 'agent.event', event });
+      this.routines.onAgentEvent(event);
       if (event.kind === 'session' || event.kind === 'done') this.triggerAgentStateRefresh();
     });
     this.agent.on('state', () => this.triggerAgentStateRefresh());
@@ -200,7 +230,10 @@ export class Hub {
     this.skills = new SkillWatcher(cfg.asideHome);
     this.history = new SessionHistory(cfg.asideHome);
     this.suggester = new UrlSuggester(cfg.asideUserData);
-    this.resources = new ResourceStore({ browserFetch: (url) => this.driver?.fetchResource?.(url) ?? Promise.resolve(null) });
+    this.resources = new ResourceStore({
+      browserFetch: (url) => this.driver?.fetchResource?.(url) ?? Promise.resolve(null),
+      pageFetch: (url) => this.driver?.fetchInPage?.(url) ?? Promise.resolve(null),
+    });
     this.skills.on('change', (skills) => this.broadcast({ t: 'agent.skills', skills }));
   }
 
@@ -214,6 +247,7 @@ export class Hub {
     }
     if (this.cfg.rtc && !this.rtcFactory) void this.initRtc();
     this.skills.start();
+    this.routines.start();
     void this.connectLoop();
     // What each phone actually got: the numbers for comparing codecs and networks (M4a phase 3).
     this.statsTimer = setInterval(() => this.logVideoStats(STATS_EVERY_MS), STATS_EVERY_MS);
@@ -267,6 +301,8 @@ export class Hub {
     this.refreshDemand();
     this.syncAgentPoll();
     this.skills.stop();
+    this.routines.stop();
+    this.asideRoutines.close();
     this.screenshots.clear();
     for (const s of this.sessions) {
       this.closeRtc(s, 'shutdown');
@@ -709,7 +745,7 @@ export class Hub {
     'agent.sessions': async (_s, p) => {
       validatePageNumber('limit', p.limit);
       validatePageNumber('offset', p.offset);
-      return this.agent.sessions({ profileId: p.profileId, limit: p.limit, offset: p.offset });
+      return this.withRoutines(await this.agent.sessions({ profileId: p.profileId, limit: p.limit, offset: p.offset }));
     },
     'agent.inspect': async (_s, p) => {
       validateSessionId(p.sessionId);
@@ -738,7 +774,85 @@ export class Hub {
       await this.switchProfile(await this.validateProfile(p.profileId));
       return { profileId: p.profileId };
     },
+    'routines.list': async () => ({ tether: this.routines.summaries(), aside: this.asideRoutines.list() }),
+    'routines.get': async (_s, p) => {
+      validateRoutineId(p.routineId);
+      if (p.source === 'aside') {
+        const routine = this.asideRoutines.get(p.routineId);
+        if (!routine) throw new RequestError('not_found', 'no such routine');
+        return { routine, runs: this.asideRoutines.runs(p.routineId) };
+      }
+      if (p.source !== 'tether') throw new RequestError('bad_request', 'source must be tether or aside');
+      const r = this.routines.get(p.routineId);
+      if (!r) throw new RequestError('not_found', 'no such routine');
+      return { routine: this.routines.summary(r), runs: this.routines.runs(p.routineId) };
+    },
+    'routines.save': async (_s, p) => {
+      if (p?.routineId !== undefined) validateRoutineId(p.routineId);
+      if (p?.updatedAt !== undefined && typeof p.updatedAt !== 'string') throw new RequestError('bad_request', 'updatedAt must be a string');
+      const draft = routineCall(() => validateDraft(p, new Date(), p.routineId !== undefined ? this.routines.get(p.routineId)?.schedule : undefined));
+      // A profile that is gone now would fail every run: say so while the editor is open.
+      if (draft.profileId) await this.validateProfile(draft.profileId);
+      const r = routineCall(() => this.routines.save(draft, p.routineId, p.updatedAt));
+      return { routine: this.routines.summary(r) };
+    },
+    'routines.delete': async (_s, p) => {
+      validateRoutineId(p.routineId);
+      routineCall(() => this.routines.delete(p.routineId));
+      return {};
+    },
+    'routines.toggle': async (_s, p) => {
+      validateRoutineId(p.routineId);
+      if (typeof p.enabled !== 'boolean') throw new RequestError('bad_request', 'enabled must be a boolean');
+      const r = routineCall(() => this.routines.toggle(p.routineId, p.enabled));
+      return { routine: this.routines.summary(r) };
+    },
+    'routines.run': async (_s, p) => {
+      validateRoutineId(p.routineId);
+      return { runId: routineCall(() => this.routines.runNow(p.routineId)) };
+    },
   });
+
+  /** Tag the sessions that a routine (Tether's or Aside's) started, for the "Routine · name" chip on their cards. */
+  private withRoutines<T extends { items: AgentSessionSummary[] }>(page: T): T {
+    const own = this.routines.sessionRoutines();
+    const rest = page.items.filter((s) => !own.has(s.id)).map((s) => s.id);
+    const aside = rest.length ? this.asideRoutines.routinesOf(rest) : new Map<string, { id: string; name: string }>();
+    return {
+      ...page,
+      items: page.items.map((s) => {
+        const t = own.get(s.id);
+        const a = aside.get(s.id);
+        return t ? { ...s, routine: { ...t, source: 'tether' as const } } : a ? { ...s, routine: { ...a, source: 'aside' as const } } : s;
+      }),
+    };
+  }
+
+  /**
+   * A routine's run, the way `agent.run` starts one: same CLI path, same meta on the `started` event.
+   * `continueSession` resumes the routine's last session. The browser stream stays where it is: a
+   * scheduled run must not move what a phone is watching.
+   */
+  private startRoutineRun(r: Routine): string {
+    if (this.closing) throw new Error('bridge is shutting down');
+    const resume = r.continueSession && r.lastSessionId ? r.lastSessionId : undefined;
+    if (resume && this.agent.isRunning(resume)) throw new RoutineSkipped('its session is still running');
+    const opts = resume ? {} : { profileId: r.profileId, model: r.model, effort: r.effort, speed: r.speed };
+    const defModel = !resume && !r.model ? readDefaultModel(this.cfg.asideHome) : null;
+    const profile = resume ? undefined : (r.profileId ?? this.cfg.asideProfile ?? undefined);
+    const model = resume ? undefined : (r.model ?? (defModel ? `${defModel.provider}/${defModel.modelId}` : undefined));
+    const effort = resume ? undefined : (r.effort ?? defModel?.thinkingLevel);
+    const speed = resume ? undefined : (r.speed ?? (defModel?.fastMode ? 'fast' : undefined));
+    const runId = this.agent.run({
+      ...opts,
+      sessionId: resume,
+      prompt: buildPrompt(r.prompt, {}),
+      display: r.prompt,
+      meta: { ...(profile ? { profileId: profile } : {}), ...(model ? { model } : {}), ...(effort ? { effort } : {}), ...(speed ? { speed } : {}) },
+    });
+    this.triggerAgentStateRefresh();
+    return runId;
+  }
 
   /** Resolve tab ids the phone referenced against the current tab list (unknown ids are dropped). */
   private resolveTabRefs(ids: string[] | undefined): TabInfo[] {
@@ -1043,7 +1157,7 @@ export class Hub {
     d.on('frame', (f) => this.onFrame(f));
     d.on('dom', (dom) => this.onDom(dom));
     d.on('domFail', (reason, detail) => {
-      this.log(`html: takes keep failing (${reason}): ${detail.slice(0, 200)}`);
+      this.log(reason === "blocked" ? `html: Aside refuses to run anything in this tab: ${detail.slice(0, 200)}` : `html: takes keep failing (${reason}): ${detail.slice(0, 200)}`);
       this.domUnavailable(reason);
     });
     d.on('tabs', (tabs) => {
@@ -1104,6 +1218,7 @@ export class Hub {
     this.trackKeyAt = 0;
     // HTML mode: the mirror of the new stream starts at a snapshot (the driver forgets its takes too).
     this.domSeq = 0;
+    this.dropStills();
     this.domDoc = null;
     let domViewer = false;
     for (const s of this.sessions) {
@@ -1152,6 +1267,7 @@ export class Hub {
       s.send({ t: 'view.stopped', streamId: this.streamId, reason });
     }
     this.streamTabId = null;
+    this.dropStills();
     this.lastFrame = null;
     this.lastJpeg = null;
     this.h264Held = null;
@@ -1459,7 +1575,11 @@ export class Hub {
 
   private async sendDom(d: RawDom, streamId: number): Promise<void> {
     if (streamId !== this.streamId || ![...this.sessions].some((s) => domViewer(s))) return;
-    if (d.kind === 'snap') this.domDoc = { doc: d.doc, base: d.base || d.url, url: d.url, tags: new Map() };
+    if (d.kind === 'snap') {
+      const prev = this.domDoc;
+      if (prev?.doc !== d.doc) this.resources.clearStills();
+      this.domDoc = { doc: d.doc, base: d.base || d.url, url: d.url, tags: new Map(), bases: new Map(), pics: prev?.doc === d.doc ? prev.pics : new Map() };
+    }
     const doc = this.domDoc;
     if (!doc || doc.doc !== d.doc) return this.resyncDom(false); // a patch of a document the phones never got
     if (d.kind === 'patch') {
@@ -1472,14 +1592,27 @@ export class Hub {
       register: (url, kind) => this.resources.register(url, kind, doc.url),
       tagOf: (id) => doc.tags.get(id),
       noteTag: (id, tag) => void doc.tags.set(id, tag),
+      baseOf: (id) => doc.bases.get(id),
+      noteBase: (id, base) => void doc.bases.set(id, base),
     };
+    // F2: stills go to the store first; the batch carries only their capability URLs.
+    const picOps = d.pics?.length ? this.storePics(d.doc, d.pics, d.shot) : [];
+    for (const op of picOps) {
+      if (op.pic) doc.pics.set(op.i, op.pic);
+      else doc.pics.delete(op.i);
+    }
     let json: string;
     if (d.kind === 'snap') {
       rewriteNode(d.root, ctx);
+      if (doc.pics.size) attachPics(d.root, doc.pics);
       json = JSON.stringify({ doc: d.doc, url: d.url, root: d.root, styles: d.styles.map((css) => rewriteCss(css, doc.base, ctx)), scroll: d.scroll, ...(d.scrolls?.length ? { scrolls: d.scrolls } : {}) });
     } else {
       rewriteOps(d.ops, ctx);
-      json = JSON.stringify({ doc: d.doc, ops: d.ops });
+      // A node a patch adds (a canvas moved by a framework) gets its still too: the helper believes the phone has it.
+      if (doc.pics.size) for (const op of d.ops) if (op.o === 'kids' && op.add) for (const n of op.add) attachPics(n, doc.pics);
+      const ops = picOps.length ? [...d.ops, ...picOps] : d.ops;
+      if (!ops.length) return;
+      json = JSON.stringify({ doc: d.doc, ops });
     }
     const gz = await gzipAsync(json);
     if (streamId !== this.streamId || this.closing) return;
@@ -1531,6 +1664,53 @@ export class Hub {
     this.refreshDemand();
   }
 
+  /**
+   * F2: a take's pictures into the still store (resources.ts checks type, magic bytes and size), as
+   * `pic` ops. A still the store refuses is left out (the placeholder keeps what it shows); one over
+   * the take's budget is also reported to the driver, so the helper sends it again at a later take.
+   * The viewport shot is outside the budget and stored once for all of its crops.
+   */
+  private storePics(doc: number, pics: RawPic[], shot: Buffer | undefined): Extract<DomOp, { o: 'pic' }>[] {
+    const ops: Extract<DomOp, { o: 'pic' }>[] = [];
+    const later: number[] = [];
+    let shotSrc: string | null | undefined;
+    let shotRefused = false;
+    let bytes = 0;
+    for (const p of pics) {
+      if (!Number.isSafeInteger(p.i) || !(p.w >= 0) || !(p.h >= 0)) continue;
+      let src: string | null = null;
+      if (p.shot) {
+        if (shotSrc === undefined) {
+          shotSrc = shot ? this.resources.putStill('shot', shot, MAX_SHOT_BYTES) : null;
+          if (!shotSrc && shot) {
+            shotRefused = true;
+            this.log(`html: the viewport shot was refused (${shot.length >> 10} KB)`);
+          }
+        }
+        src = shotSrc;
+      } else if (typeof p.data === 'string') {
+        const size = Math.floor((p.data.length * 3) / 4);
+        if (bytes + size > MAX_STILLS_PER_TAKE) {
+          later.push(p.i);
+          continue;
+        }
+        src = this.resources.putStill(`${doc}:${p.i}`, p.data, MAX_STILL);
+        if (src) bytes += size;
+        else this.log(`html: a still of node ${p.i} was refused (not a JPEG/PNG, or over ${MAX_STILL >> 10} KB)`);
+      }
+      if (!src) continue;
+      ops.push({ o: 'pic', i: p.i, pic: { src, w: p.w, h: p.h, ...(p.crop ? { crop: p.crop } : {}) } });
+    }
+    if (later.length || shotRefused) this.driver?.refusePics?.(later, shotRefused);
+    return ops;
+  }
+
+  /** F2: no still of the old mirror stays (a new stream or tab, the end of the stream, the release): the phones' pictures are rebuilt from a snapshot. */
+  private dropStills(): void {
+    this.resources.clearStills();
+    this.domDoc?.pics.clear();
+  }
+
   /** The DOM chain is broken: every DOM viewer waits for the next snapshot, which is asked for now. */
   private resyncDom(throttled: boolean): void {
     const now = Date.now();
@@ -1541,16 +1721,18 @@ export class Hub {
   }
 
   /** This page cannot be mirrored: the DOM viewers are told (they switch to pictures) and get no more takes. */
-  private domUnavailable(reason: 'too_large' | 'churn' | 'timeout' | 'error'): void {
+  private domUnavailable(reason: DomUnavailable): void {
     let n = 0;
+    // A blocked page says which address it refused (the page state of the streamed tab, not another's).
+    const url = reason === 'blocked' && this.page && this.page.tabId === this.streamTabId ? this.page.url : undefined;
     for (const s of this.sessions) {
       if (!domViewer(s)) continue;
       n++;
       s.domBlocked = true;
       s.domPump.reset(this.streamId);
-      s.send({ t: 'dom.state', streamId: this.streamId, status: 'unavailable', reason });
+      s.send({ t: 'dom.state', streamId: this.streamId, status: 'unavailable', reason, ...(url ? { url } : {}) });
     }
-    if (n) this.log(`html: this page cannot be mirrored (${reason}); ${n} phone${n === 1 ? '' : 's'} told to show pictures`);
+    if (n) this.log(reason === 'blocked' ? `html: Aside refuses to read this page (a frame of another site); ${n} phone${n === 1 ? '' : 's'} told to show pictures` : `html: this page cannot be mirrored (${reason}); ${n} phone${n === 1 ? '' : 's'} told to show pictures`);
     this.domOverCap = [];
     this.refreshDemand();
   }
@@ -1577,7 +1759,10 @@ export class Hub {
     // The last DOM viewer left (mode switch, stop, disconnect, page not mirrorable): the laptop tab
     // gets its page back. Never tied to `domWanted`, which also drops on every full ack window.
     const held = domViewers.length > 0;
-    if (this.domHeld && !held) void d.releaseDom?.().catch(() => {});
+    if (this.domHeld && !held) {
+      this.dropStills();
+      void d.releaseDom?.().catch(() => {});
+    }
     this.domHeld = held;
     if (d.kind !== 'repl' || !this.streamTabId) return;
 
@@ -1686,6 +1871,20 @@ function validateRunId(value: unknown): void {
   if (typeof value !== 'string' || !/^[A-Za-z0-9][A-Za-z0-9-]{0,63}$/.test(value)) throw new RequestError('bad_request', 'invalid runId');
 }
 
+function validateRoutineId(value: unknown): void {
+  if (typeof value !== 'string' || !/^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/.test(value)) throw new RequestError('bad_request', 'invalid routine id');
+}
+
+/** Scheduler errors as request errors (same code and words). */
+function routineCall<T>(fn: () => T): T {
+  try {
+    return fn();
+  } catch (e) {
+    if (e instanceof RoutineError) throw new RequestError(e.code, e.message);
+    throw e;
+  }
+}
+
 function validatePrompt(value: unknown): void {
   if (typeof value !== 'string' || !value.trim()) throw new RequestError('bad_request', 'prompt must be a non-empty string');
 }
@@ -1729,4 +1928,16 @@ function sanitizeClip(c: ScreenshotClip | undefined): ScreenshotClip | undefined
   const height = Math.min(1 - y, Math.max(0, c.height));
   if (width <= 0 || height <= 0) throw new RequestError('bad_request', 'clip width and height must be positive');
   return { x, y, width, height };
+}
+
+/** F2: each placeholder in a snapshot gets the picture the phone had for it (the phone builds them all again). */
+function attachPics(root: DomNode, pics: Map<number, DomPic>): void {
+  const stack = [root];
+  while (stack.length) {
+    const n = stack.pop()!;
+    if (n.box) {
+      const pic = pics.get(n.i);
+      if (pic) n.pic = pic;
+    } else if (n.c) stack.push(...n.c);
+  }
 }

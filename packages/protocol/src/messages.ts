@@ -5,6 +5,8 @@
  * Full spec: docs/PROTOCOL.md.
  */
 
+import type { RoutineSchedule } from './schedule.ts';
+
 export const PROTOCOL_VERSION = 1;
 
 /**
@@ -111,18 +113,43 @@ export interface DomNode {
   i: number;
   /**
    * Lower-case tag (`svg:` prefix for SVG elements), `#t` for a text node, `#shadow` for an open
-   * shadow root (the first entry of its host's `c`; its `v` is the root's adopted CSS).
+   * shadow root (the first entry of its host's `c`; its `v` is the root's adopted CSS), `#doc` for
+   * a frame's document (the only child of its `iframe`/`frame` host; `v` is its adopted CSS, `c` is
+   * its `<html>`). A `scroll` op naming a `#doc` is that frame's window scroll.
    */
   n: string;
   /** Attributes; every URL in them is a bridge capability URL (`/res/…`), a `data:` URL or a `#fragment`. */
   a?: Record<string, string>;
-  /** Text of a `#t`, CSS text of a `style` element or a `#shadow`. */
+  /** Text of a `#t`, CSS text of a `style` element, a `#shadow` or a `#doc`. */
   v?: string;
   c?: DomNode[];
-  /** canvas, video, audio, iframe, object, embed: a placeholder of this CSS size; no children. */
+  /**
+   * canvas, video, audio, object, embed, and frames whose document is not mirrored: a placeholder of
+   * this CSS size; no children. A later `kids` op that adds a `#doc` to such a frame makes it a frame.
+   */
   box?: [number, number];
+  /** `#doc`: the frame document's URL (informational). */
+  u?: string;
+  /** `#doc`: its base URL; the bridge resolves the URLs of that subtree against it. */
+  b?: string;
   /** Form state and focus when serialised (never a password or hidden input's value). */
   p?: DomProps;
+  /** F2: a canvas or video placeholder's current picture (see DomPic). */
+  pic?: DomPic;
+}
+
+/**
+ * F2: a still of a canvas or a video, shown in its placeholder. `src` is always a bridge capability
+ * URL (`/res/<runKey>/<id>`, a new immutable id per version); `w`, `h` the element's CSS box. Without
+ * `crop` the still is the element's own pixels (stretched to the box; a video's are fitted). With
+ * `crop` it is a screenshot of the laptop's whole viewport (`vw` x `vh` CSS px) in which the
+ * element's box started at `x`, `y`: shown as the box's background at -x, -y, sized vw x vh.
+ */
+export interface DomPic {
+  src: string;
+  w: number;
+  h: number;
+  crop?: [x: number, y: number, vw: number, vh: number];
 }
 
 /**
@@ -157,6 +184,7 @@ export interface DomSnapshot {
  * subtrees of ids the phone does not have yet. `css`: new text of a `style` element (or `#shadow`).
  * `styles`: the document's adopted stylesheets. `scroll`: scroll position of the window (i = 0) or
  * of an element. `prop`: form state or focus changed (DomProps; only the keys that changed).
+ * `pic` (F2): a canvas or video placeholder's new picture (null: back to the plain placeholder).
  */
 export type DomOp =
   | { o: 'kids'; i: number; ids: number[]; add?: DomNode[] }
@@ -165,7 +193,8 @@ export type DomOp =
   | { o: 'css'; i: number; v: string }
   | { o: 'styles'; v: string[] }
   | { o: 'scroll'; i: number; x: number; y: number }
-  | { o: 'prop'; i: number; p: DomProps };
+  | { o: 'prop'; i: number; p: DomProps }
+  | { o: 'pic'; i: number; pic: DomPic | null };
 
 /**
  * Why the bridge did not click a `dom.tap`. `stale`: the tap was for another stream, tab or
@@ -254,6 +283,8 @@ export interface AgentSessionSummary {
   anchorTargetId?: string;
   /** Where the session was started: sidepanel, cli, tasks-page, ... */
   source?: string;
+  /** The routine that started it (Tether's own, or Aside's): the session card shows "Routine · name". */
+  routine?: { id: string; name: string; source: 'tether' | 'aside' };
 }
 
 export interface ProfileInfo {
@@ -356,6 +387,86 @@ export interface AgentEvent {
   /** On `started`: the options the run was launched with. */
   meta?: RunMeta;
 }
+
+// ---------------------------------------------------------------------------
+// Routines (M17)
+// ---------------------------------------------------------------------------
+
+/**
+ * `skipped`: the previous run was still going at fire time. `missed`: due while the bridge was off
+ * (recorded once on start; never caught up).
+ */
+export type RoutineRunStatus = 'running' | 'ok' | 'failed' | 'stopped' | 'skipped' | 'missed';
+
+export interface RoutineRun {
+  id: string;
+  /** ISO time. */
+  startedAt: string;
+  endedAt?: string;
+  status: RoutineRunStatus;
+  sessionId?: string;
+  /** The bridge run (`agent.event` runId) while it is live; Stop sends `agent.stop {runId}`. */
+  runId?: string;
+  /** First 200 characters of the answer, or why it failed. */
+  summary?: string;
+  /** A `skipped` row stands for this many consecutive skips (`startedAt` the first, `endedAt` the last). */
+  count?: number;
+}
+
+/** What the editor saves. `profileId`/`model`/`effort`/`speed` as `agent.run` takes them. */
+export interface RoutineDraft {
+  name: string;
+  prompt: string;
+  schedule: RoutineSchedule;
+  profileId?: string;
+  model?: string;
+  effort?: string;
+  speed?: 'default' | 'fast';
+  /** Each run resumes the routine's last session; off: a new session each run. */
+  continueSession?: boolean;
+}
+
+/** A routine the bridge schedules (Tether's own). */
+export interface RoutineSummary extends RoutineDraft {
+  source: 'tether';
+  id: string;
+  enabled: boolean;
+  /** describe(schedule) in the bridge's time zone. */
+  scheduleText: string;
+  /** ISO; null while switched off or when nothing is left to run. */
+  nextRunAt: string | null;
+  lastRun: RoutineRun | null;
+  /** Live run (the routine card shows Stop). */
+  runningRunId: string | null;
+  runningSessionId: string | null;
+  /** "Paused after 3 failed runs: <reason>": the bridge switched it off after repeated failures; switching it on clears this. */
+  pausedReason?: string;
+  createdAt: string;
+  /** Changes with every save: `routines.save` sends it back, and a stale one is refused (`conflict`). */
+  updatedAt: string;
+}
+
+/** A routine of Aside's own (read from its state.db; never changed by the bridge). */
+export interface AsideRoutineSummary {
+  source: 'aside';
+  id: string;
+  name: string;
+  prompt: string;
+  /** Aside's state: `active`, `paused`, `deleted`, `finished`, ... */
+  status: string;
+  /** Words for its schedule, or null when the rule is not one we read (the raw `rrule` is then shown). */
+  scheduleText: string | null;
+  rrule: string | null;
+  nextRunAt: string | null;
+  profileId?: string;
+  model?: ModelRef;
+  /** The session that created it ("Open the session that created it"). */
+  originSessionId?: string;
+  lastRun: RoutineRun | null;
+  runningSessionId: string | null;
+}
+
+export type AnyRoutine = RoutineSummary | AsideRoutineSummary;
 
 export type NavAction = 'back' | 'forward' | 'reload' | 'stop' | 'goto';
 
@@ -517,6 +628,20 @@ export interface RequestMap {
   /** Point the browser stream and tab list at another profile (REPL driver restarts). */
   'browser.profile': [{ profileId: string }, { profileId: string }];
   'agent.inspect': [{ sessionId: string }, { session: AgentSessionSummary; answer: string | null }];
+  /** Tether's routines (newest first) and Aside's own (read-only; all states, the phone hides finished ones). */
+  'routines.list': [{}, { tether: RoutineSummary[]; aside: AsideRoutineSummary[] }];
+  /** One routine and its runs, newest first (at most 50). (`routineId`, not `id`: `id` is the request's own.) */
+  'routines.get': [{ routineId: string; source: 'tether' | 'aside' }, { routine: AnyRoutine; runs: RoutineRun[] }];
+  /**
+   * Create (no `routineId`) or replace a Tether routine. A new routine starts switched on. `updatedAt`:
+   * the routine's `updatedAt` as the editor loaded it; when the routine has changed since, the save is
+   * refused with `conflict` instead of overwriting the other device's edit.
+   */
+  'routines.save': [RoutineDraft & { routineId?: string; updatedAt?: string }, { routine: RoutineSummary }];
+  'routines.delete': [{ routineId: string }, {}];
+  'routines.toggle': [{ routineId: string; enabled: boolean }, { routine: RoutineSummary }];
+  /** Run a Tether routine now (outside its schedule). Fails with `agent_failed` while it runs. */
+  'routines.run': [{ routineId: string }, { runId: string }];
 }
 
 export type RequestType = keyof RequestMap;
@@ -583,6 +708,7 @@ export type ErrorCode =
   | 'unsupported'
   | 'driver_unavailable'
   | 'agent_failed'
+  | 'conflict'
   | 'timeout'
   | 'internal';
 
@@ -617,6 +743,8 @@ export type ServerMessage =
     }
   /** Aside's skill folders changed. */
   | { t: 'agent.skills'; skills: SkillInfo[] }
+  /** A routine or one of its runs changed: refetch what is on screen (`routines.list` / `routines.get`). */
+  | { t: 'routines.changed' }
   /**
    * Trickled ICE candidate of the bridge's peer. There is no message the other way: the bridge
    * never dials the phone, it answers the phone's own checks (see rtc-peer.ts).
@@ -636,7 +764,11 @@ export type ServerMessage =
    * (`churn`), takes that do not answer (`timeout`) or fail (`error`)); the phone switches to
    * pictures (`view.mode`).
    */
-  | { t: 'dom.state'; streamId: number; status: 'live' | 'unavailable'; reason?: 'too_large' | 'churn' | 'timeout' | 'error' }
+  /**
+   * `blocked`: Aside refuses to run anything in this tab (a frame of another site; "values filled by Aside Vault");
+   * `url` is the address it refused (the phone tries HTML again at the next one).
+   */
+  | { t: 'dom.state'; streamId: number; status: 'live' | 'unavailable'; reason?: DomUnavailable; url?: string }
   /**
    * HTML mode: what became of this socket's `dom.tap` (`ok`: the laptop clicked it). `tap`: the id
    * that tap carried (answers do not come in tap order); missing when it had none (older bridges:
@@ -672,6 +804,12 @@ const REQUEST_TYPES: ReadonlySet<string> = new Set<RequestType>([
   'agent.options',
   'agent.history',
   'browser.profile',
+  'routines.list',
+  'routines.get',
+  'routines.save',
+  'routines.delete',
+  'routines.toggle',
+  'routines.run',
 ]);
 
 export function isRequestType(t: string): t is RequestType {
@@ -683,6 +821,15 @@ export function isRequestType(t: string): t is RequestType {
  * on the laptop (dom-helper.ts has its own copy, since it runs in the page) and in the mirror: light
  * DOM text only, nothing under script, style, noscript, template or a canvas/video/iframe box.
  */
+/** Why a tab cannot be mirrored (`dom.state unavailable`). */
+export type DomUnavailable = 'too_large' | 'churn' | 'timeout' | 'error' | 'blocked';
+
+/**
+ * Node ids of frames of another origin (same site) are their own helper's ids plus `key * FRAME_ID_BASE`
+ * (bridge-remapped, key >= 1): one id space for the phone, routed back by the bridge.
+ */
+export const FRAME_ID_BASE = 2 ** 32;
+
 export function domTextKey(el: object): string {
   const SKIP = /^(?:script|style|noscript|template|canvas|video|audio|iframe|frame|object|embed)$/i;
   let out = '';

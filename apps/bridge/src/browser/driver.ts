@@ -28,8 +28,24 @@ export type RawDom =
       scrolls?: { i: number; x: number; y: number }[];
       viewport: { width: number; height: number };
       ts: number;
+      pics?: RawPic[];
+      shot?: Buffer;
     }
-  | { kind: 'patch'; doc: number; base?: string; url?: string; ops: DomOp[]; viewport: { width: number; height: number }; ts: number };
+  | { kind: 'patch'; doc: number; base?: string; url?: string; ops: DomOp[]; viewport: { width: number; height: number }; ts: number; pics?: RawPic[]; shot?: Buffer };
+
+/**
+ * F2: a canvas or video picture of a take, before the hub stores it (dom-pics.ts). `data`: a data URL
+ * the page made (the hub accepts JPEG/PNG only); `shot`: a crop of the take's viewport screenshot
+ * (`RawDom.shot`, a JPEG), `crop` = [x, y, vw, vh] as in the protocol's DomPic.
+ */
+export interface RawPic {
+  i: number;
+  w: number;
+  h: number;
+  data?: string;
+  shot?: true;
+  crop?: [number, number, number, number];
+}
 
 /** HTML mode: a phone tap on mirrored node `node` of document `doc` in tab `tabId` (see `dom.tap`). */
 export interface DomTap {
@@ -152,9 +168,10 @@ export interface DriverEvents {
   dom: [RawDom];
   /**
    * HTML mode: takes of this tab keep failing: `timeout` (the page does not answer them) or `error`
-   * (the helper throws there); `detail` is the last error, for the log.
+   * (the helper throws there); `blocked` at the first take Aside refuses ("values filled by Aside
+   * Vault": the tab holds a frame of another site). `detail` is the last error, for the log.
    */
-  domFail: [reason: 'timeout' | 'error', detail: string];
+  domFail: [reason: 'timeout' | 'error' | 'blocked', detail: string];
 }
 
 /**
@@ -189,6 +206,8 @@ export interface BrowserDriver extends EventEmitter<DriverEvents> {
   setDomDemand?(wanted: boolean): void;
   /** HTML mode: the next take is a full snapshot (a viewer joined or had to drop a patch). */
   requestDomSnapshot?(): void;
+  /** F2: pictures the hub dropped (global node ids) and whether it refused the viewport shot: the helper sends them again. */
+  refusePics?(ids: number[], shot: boolean): void;
   /**
    * HTML mode: no DOM viewer is left (not merely "no capacity"), so the mirrored page gets back
    * what the helper put into it (observer, state, scrollbar sheet). A later take starts over.
@@ -196,6 +215,11 @@ export interface BrowserDriver extends EventEmitter<DriverEvents> {
   releaseDom?(): Promise<void>;
   /** HTML mode: fetch a page resource with the browser profile's cookies (low priority). */
   fetchResource?(url: string): Promise<BrowserResource | null>;
+  /**
+   * HTML mode: read a URL inside the streamed page itself (its service worker, its script's tokens,
+   * its `blob:` URLs), for what neither Node nor the REPL's cookies can get (low priority).
+   */
+  fetchInPage?(url: string): Promise<BrowserResource | null>;
   /**
    * HTML mode: click a mirrored node. One input job checks, right before the click, that the tab and
    * document are still the ones tapped, that the node is on the page as the phone showed it, and
