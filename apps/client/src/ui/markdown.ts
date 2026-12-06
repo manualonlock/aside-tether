@@ -320,18 +320,21 @@ function inline(s: string): string {
     })
     // Bare URLs become short links (host + path) and stop at parked fragments.
     .replace(/https?:\/\/(?:(?!&(?:quot|#39|lt|gt);)[^\s<\u0000])+/g, (url: string, at: number, all: string) => {
-      // Trailing punctuation is not part of the URL; a `)` is, while it closes a `(` of the URL. Nor are
-      // closing emphasis markers (`**https://x**`, `_https://x_`) when the same marker opens right before it.
+      // Trailing punctuation is not part of the URL; a `)` is, while it closes a `(` of the URL. Nor is a
+      // closing emphasis run (`**https://x**`, `_https://x_`, `~~https://x~~`) when the same run opened right
+      // before the URL; other marker characters stay in the link (`~https://x/~`, `_https://x/Foo__` -> `Foo_`).
+      const opener = /(\*{1,2}|_{1,2}|~~)$/.exec(all.slice(0, at))?.[0];
       let href = url;
+      let closed = false;
       for (;;) {
         const m = /[.,;:!?)\]]$/.exec(href);
         if (m && !(m[0] === ')' && href.split('(').length >= href.split(')').length)) {
           href = href.slice(0, -1);
           continue;
         }
-        const em = /([*_~])\1*$/.exec(href);
-        if (em && all[at - 1] === em[1]) {
-          href = href.slice(0, -em[0].length);
+        if (!closed && opener && href.length > opener.length && href.endsWith(opener) && all[at - opener.length - 1] !== opener[0]) {
+          href = href.slice(0, -opener.length);
+          closed = true;
           continue;
         }
         break;

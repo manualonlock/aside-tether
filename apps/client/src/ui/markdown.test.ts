@@ -234,6 +234,14 @@ test('B-052 a bare URL wrapped in emphasis links to the URL without the markers,
   assert.equal(renderMarkdown('_https://example.com/u_ ~~https://example.com/s~~.'), `<p><em>${a('https://example.com/u')}</em> <del>${a('https://example.com/s')}</del>.</p>`);
   // A URL that really ends in an underscore keeps it.
   assert.match(renderMarkdown('see https://example.com/Foo_'), /href="https:\/\/example\.com\/Foo_"/);
+  assert.equal(renderMarkdown('__https://example.com/b__'), `<p><strong>${a('https://example.com/b')}</strong></p>`);
+  // Only a marker run that opened right before the URL closes it; other URL characters stay in the link.
+  assert.match(renderMarkdown('~https://example.com/~'), /href="https:\/\/example\.com\/~"/);
+  assert.equal(
+    renderMarkdown('_https://example.com/Foo__'),
+    '<p><em><a href="https://example.com/Foo_" target="_blank" rel="noopener noreferrer">example.com/Foo_</a></em></p>',
+  );
+  assert.match(renderMarkdown('plain https://example.com/a_b_'), /href="https:\/\/example\.com\/a_b_"/);
 });
 
 test('B-053 an image path quoted only inside code is not counted as shown inline', () => {
