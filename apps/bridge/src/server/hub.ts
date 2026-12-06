@@ -1387,13 +1387,13 @@ export class Hub {
     };
   }
 
-  /** `by`: the phone that moved the stream; the others are told when it is now another tab. */
   /** A stream started at `asked` fps: the driver caps it further (REPL screenshots ~15 fps). */
   private noteStreamFps(asked: number): void {
     const cap = this.capabilities.maxFps;
     this.streamFps = cap > 0 ? Math.min(asked, cap) : asked;
   }
 
+  /** `by`: the phone that moved the stream; the others are told when it is now another tab. */
   private beginStream(tabId: string, by?: ClientSession): void {
     const byOther = by !== undefined && this.streamTabId !== null && tabId !== this.streamTabId;
     this.streamId = (this.streamId + 1) & 0xffff;
