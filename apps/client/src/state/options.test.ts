@@ -1,6 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import type { AgentOptions, ModelInfo } from '@aside-tether/protocol';
+import type { BridgeConnection, ConnState } from '../net/connection.ts';
 import { effortForModel, formatRunCaption, parseRunPrefs, sessionToRunMeta } from './options.ts';
 
 const model = (thinkingLevels: string[]): ModelInfo => ({ ref: 'p/m', provider: 'p', modelId: 'm', name: 'M', thinkingLevels, fastMode: false }) as unknown as ModelInfo;
@@ -54,18 +55,25 @@ test('M7: formatRunCaption renders profile, model, effort, fast and skills for l
   assert.equal(sessionToRunMeta(null), undefined);
 });
 
-/** Mount `useRunPrefs` over a saved profile entry; `saved` collects what it writes back. */
-async function runPrefsProbe(entry: Record<string, unknown>) {
+const skill = (name: string) => ({ name, description: '', source: 'user' as const });
+const optsWith = (skills: string[]) =>
+  ({ profiles: [{ id: 'p1', label: 'P', connected: true }], browserProfileId: 'p1', defaultProfileId: 'p1', models: [], defaultModel: null, skills: skills.map(skill) }) as unknown as AgentOptions;
+
+/** linkedom document + a localStorage holding one saved profile entry; `saved` collects what is written back. */
+async function domWithSaved(entry: Record<string, unknown>) {
   const { parseHTML } = await import('linkedom');
-  const { h, render } = await import('preact');
-  const { act } = await import('preact/test-utils');
-  const { useRunPrefs, newRunParams } = await import('./options.ts');
   const { document } = parseHTML('<html><body><div id="app"></div></body></html>');
   const saved: string[] = [JSON.stringify({ lastProfileId: 'p1', byProfile: { p1: entry } })];
   Object.assign(globalThis, { document, localStorage: { getItem: () => saved.at(-1)!, setItem: (_k: string, v: string) => void saved.push(v), removeItem() {} } });
-  const skill = (name: string) => ({ name, description: '', source: 'user' as const });
-  const opts = (skills: string[]) =>
-    ({ profiles: [{ id: 'p1', label: 'P', connected: true }], browserProfileId: 'p1', defaultProfileId: 'p1', models: [], defaultModel: null, skills: skills.map(skill) }) as unknown as AgentOptions;
+  return { root: document.getElementById('app')!, savedSkills: () => JSON.parse(saved.at(-1)!).byProfile.p1.skills };
+}
+
+/** Mount `useRunPrefs` over a saved profile entry and a given skills list (null = options not loaded). */
+async function runPrefsProbe(entry: Record<string, unknown>) {
+  const { h, render } = await import('preact');
+  const { act } = await import('preact/test-utils');
+  const { useRunPrefs, newRunParams } = await import('./options.ts');
+  const { root, savedSkills } = await domWithSaved(entry);
   let seen: string[] = [];
   let sent: string[] | undefined;
   let change: ((p: { skills: string[] }) => void) | null = null;
@@ -76,32 +84,87 @@ async function runPrefsProbe(entry: Record<string, unknown>) {
     change = update;
     return null;
   }
-  const root = document.getElementById('app')!;
   return {
-    show: (skills: string[] | null) => act(async () => render(h(Probe, { o: skills && opts(skills) }), root)),
+    show: (skills: string[] | null) => act(async () => render(h(Probe, { o: skills && optsWith(skills) }), root)),
     seen: () => seen,
     sent: () => sent,
     change: (skills: string[]) => act(async () => change!({ skills })),
-    savedSkills: () => JSON.parse(saved.at(-1)!).byProfile.p1.skills,
+    savedSkills,
     end: () => act(async () => render(null, root)),
   };
 }
 
-test('B-039 a chosen skill the Mac no longer lists is dropped from the selection and not sent', async () => {
-  const p = await runPrefsProbe({ model: null, effort: null, fast: false, skills: ['a', 'gone'] });
+test('B-039 a skills list that is briefly empty never erases the chosen skills', async () => {
+  const p = await runPrefsProbe({ model: null, effort: null, fast: false, skills: ['a', 'b'] });
   await p.show(null);
-  assert.deepEqual(p.seen(), [], 'before the Mac lists its skills, none is chosen');
+  assert.deepEqual(p.seen(), [], 'before the Mac lists its skills, none is counted');
   assert.equal(p.sent(), undefined, 'and a new run sends none');
   await p.show(['a', 'b']);
-  assert.deepEqual(p.seen(), ['a'], 'once the Mac lists its skills, only existing ones stay chosen');
-  assert.deepEqual(p.sent(), ['a'], 'and only those are sent');
-  assert.deepEqual(p.savedSkills(), ['a'], 'the gone one is removed from the saved choice');
-  await p.show(['a', 'b', 'gone']);
-  assert.deepEqual(p.seen(), ['a'], 'a skill of the same name added back later is not chosen again by itself');
-  assert.deepEqual(p.sent(), ['a']);
-  await p.change([...p.seen(), 'b']);
-  assert.deepEqual(p.savedSkills(), ['a', 'b'], 'choosing another skill saves without the gone one');
+  assert.deepEqual(p.seen(), ['a', 'b']);
+  await p.show([]);
+  assert.deepEqual(p.seen(), [], 'while the list is empty none is counted');
+  assert.equal(p.sent(), undefined, 'or sent');
+  assert.deepEqual(p.savedSkills(), ['a', 'b'], 'but the saved choice is kept');
+  await p.show(['a', 'b']);
+  assert.deepEqual(p.seen(), ['a', 'b'], 'and both are chosen again when the list comes back');
+  assert.deepEqual(p.sent(), ['a', 'b']);
   await p.end();
+});
+
+test('B-039 a partial skills list sends only listed skills and keeps the others saved', async () => {
+  const p = await runPrefsProbe({ model: null, effort: null, fast: false, skills: ['a', 'b'] });
+  await p.show(['a', 'b']);
+  await p.show(['b', 'c']);
+  assert.deepEqual(p.seen(), ['b'], 'only the listed one is counted');
+  assert.deepEqual(p.sent(), ['b'], 'and sent');
+  assert.deepEqual(p.savedSkills(), ['a', 'b']);
+  await p.change([...p.seen(), 'c']);
+  assert.deepEqual([...p.savedSkills()].sort(), ['a', 'b', 'c'], 'choosing another skill meanwhile keeps the unlisted one saved');
+  await p.show(['a', 'b', 'c']);
+  assert.deepEqual([...p.seen()].sort(), ['a', 'b', 'c'], 'and it is chosen again when listed');
+  assert.deepEqual([...p.sent()!].sort(), ['a', 'b', 'c']);
+  await p.end();
+});
+
+test('B-039 after a reconnect, skills are sent only once this connection has listed them', async () => {
+  const { h, render } = await import('preact');
+  const { act } = await import('preact/test-utils');
+  const { useAgentOptions, useRunPrefs, newRunParams } = await import('./options.ts');
+  const { root } = await domWithSaved({ model: null, effort: null, fast: false, skills: ['a', 'b'] });
+  const replies: ((o: AgentOptions) => void)[] = [];
+  const listeners = new Map<string, Set<(m: unknown) => void>>();
+  const conn = {
+    request: (t: string) => (t === 'agent.options' ? new Promise<AgentOptions>((r) => replies.push(r)) : Promise.reject(new Error(t))),
+    on: (t: string, fn: (m: unknown) => void) => {
+      const set = listeners.get(t) ?? new Set();
+      listeners.set(t, set.add(fn));
+      return () => void set.delete(fn);
+    },
+  } as unknown as BridgeConnection;
+  const push = (skills: string[]) => act(async () => listeners.get('agent.skills')?.forEach((fn) => fn({ skills: skills.map(skill) })));
+  let sent: string[] | undefined;
+  let seen: string[] = [];
+  function Probe({ state }: { state: ConnState }) {
+    const o = useAgentOptions(conn, state);
+    const [prefs] = useRunPrefs(o);
+    seen = prefs.skills;
+    sent = newRunParams(prefs, o).skills;
+    return null;
+  }
+  const show = (state: ConnState) => act(async () => render(h(Probe, { state }), root));
+  await show('open');
+  await act(async () => replies.shift()!(optsWith(['a', 'b'])));
+  assert.deepEqual(sent, ['a', 'b'], 'first connection: both listed and sent');
+  await show('reconnecting');
+  await show('open');
+  assert.equal(replies.length, 1, 'the new connection asked for options again');
+  assert.deepEqual(seen, [], 'before this connection lists skills, none is counted');
+  assert.equal(sent, undefined, 'and a new run sends none (the old list does not count)');
+  await push(['b']);
+  assert.deepEqual(sent, ['b'], 'a skills push on this connection counts');
+  await act(async () => replies.shift()!(optsWith(['a', 'b'])));
+  assert.deepEqual(sent, ['a', 'b'], 'and so does the options reply');
+  await act(async () => render(null, root));
 });
 
 test('B-039 a saved skills field that is not a list of names is read as none, without breaking the screen', async () => {

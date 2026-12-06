@@ -301,5 +301,5 @@ test('normalizeUrl: an unknown scheme with a dot after it, or a known one follow
     ['[::1]:3000', 'http://[::1]:3000'],
     ['example.com', 'https://example.com'],
     ['reddit.com/r/node', 'https://reddit.com/r/node'],
-  ]) assert.equal(normalizeUrl(typed), url, typed);
+  ] as const) assert.equal(normalizeUrl(typed), url, typed);
 });

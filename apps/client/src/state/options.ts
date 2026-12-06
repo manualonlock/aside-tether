@@ -16,6 +16,8 @@ export function useAgentOptions(conn: BridgeConnection, state: ConnState): Agent
       alive = false;
       offSkills();
       offDriver();
+      // This connection's skills list no longer counts: none is counted or sent until the next one lists them (B-039).
+      setOpts((o) => (o ? { ...o, skills: [] } : o));
     };
   }, [conn, state]);
   return opts;
@@ -89,36 +91,29 @@ export function useRunPrefs(opts: AgentOptions | null): [RunPrefs, (patch: Parti
   const per = (profileId && stored.byProfile[profileId]) || null;
   // A saved value that is not a list of names (an older or damaged save) counts as none.
   const savedSkills = Array.isArray(per?.skills) ? per.skills.filter((n): n is string => typeof n === 'string') : [];
-  // Chosen skills the Mac no longer lists, once it has listed them (B-039).
-  const gone = opts ? savedSkills.filter((name) => !opts.skills.some((k) => k.name === name)) : [];
-  const goneKey = gone.join('\n');
-  useEffect(() => {
-    if (!goneKey || !profileId) return;
-    // Removed from the saved choice, so a skill added back under the same name is not chosen again by itself.
-    const drop = new Set(goneKey.split('\n'));
-    setStored((s) => {
-      const entry = s.byProfile[profileId];
-      if (!entry) return s;
-      const kept = (Array.isArray(entry.skills) ? entry.skills : []).filter((n) => typeof n === 'string' && !drop.has(n));
-      const next: Stored = { ...s, byProfile: { ...s.byProfile, [profileId]: { ...entry, skills: kept } } };
-      save(next);
-      return next;
-    });
-  }, [goneKey, profileId]);
+  // Chosen skills this connection lists. The saved choice is never pruned by a list: the bridge can publish a
+  // brief empty or partial one while Aside updates its folders (B-039).
+  const listed = new Set(opts?.skills.map((k) => k.name) ?? []);
   const defaultRef = opts?.defaultModel ? `${opts.defaultModel.provider}/${opts.defaultModel.modelId}` : null;
   const prefs: RunPrefs = {
     profileId,
     model: per?.model ?? defaultRef,
     effort: per?.effort ?? opts?.defaultModel?.thinkingLevel ?? null,
     fast: per?.fast ?? opts?.defaultModel?.fastMode ?? false,
-    // Only skills the Mac lists: none until its list has loaded, a removed one never (count, runs; B-039).
-    skills: opts ? savedSkills.filter((name) => !gone.includes(name)) : [],
+    // Only skills the Mac lists on this connection: none until its list has arrived (count, runs; B-039).
+    skills: savedSkills.filter((name) => listed.has(name)),
   };
   const update = (patch: Partial<RunPrefs>) => {
     setStored((s) => {
       const pid = patch.profileId !== undefined ? patch.profileId : profileId;
       const base = (pid && s.byProfile[pid]) || { model: prefs.model, effort: prefs.effort, fast: prefs.fast, skills: [] };
       const { profileId: _ignored, ...rest } = patch;
+      if (rest.skills) {
+        // The picker shows only listed skills: keep saved ones the current list lacks (B-039).
+        const had = Array.isArray(base.skills) ? base.skills.filter((n): n is string => typeof n === 'string') : [];
+        const picked = rest.skills;
+        rest.skills = [...picked, ...had.filter((n) => !listed.has(n) && !picked.includes(n))];
+      }
       const next: Stored = {
         lastProfileId: pid,
         byProfile: pid && Object.keys(rest).length ? { ...s.byProfile, [pid]: { ...base, ...rest } } : s.byProfile,
