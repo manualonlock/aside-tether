@@ -62,7 +62,7 @@ export interface TabInfo {
   faviconUrl?: string;
   /** Unloaded by Chrome to save memory; streaming it reopens the URL in a fresh tab. */
   asleep?: boolean;
-  /** false: the bridge cannot close this tab (REPL: a sleeping tab it did not open). Missing = it can try. */
+  /** false: the bridge cannot close this tab (REPL without a CDP frames connection: a sleeping tab it did not open). Missing = it can try. */
   closeable?: boolean;
 }
 

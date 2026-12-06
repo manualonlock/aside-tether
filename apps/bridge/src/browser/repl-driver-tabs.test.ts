@@ -10,6 +10,7 @@ import type { ClientSession } from '../server/client-session.ts';
 import { FramePump } from '../server/frame-pump.ts';
 import { Hub } from '../server/hub.ts';
 import type { BrowserDriver } from './driver.ts';
+import { CdpFrames } from './cdp-frames.ts';
 import { McpStdioClient } from './mcp-stdio.ts';
 import { ReplDriver } from './repl-driver.ts';
 import { toRequestError } from '../server/client-session.ts';
@@ -85,7 +86,7 @@ class FakePage {
  * A ReplDriver whose `aside mcp` is an in-process REPL: the driver's real snippets run in one
  * persistent scope against a fake browser with the REPL globals Aside Tether uses.
  */
-async function replDriver(t: TestContext): Promise<{ driver: ReplDriver; pages: Map<string, FakePage> }> {
+async function replDriver(t: TestContext, frames?: CdpFrames): Promise<{ driver: ReplDriver; pages: Map<string, FakePage> }> {
   const pages = new Map<string, FakePage>(['A', 'B'].map((id) => [id, new FakePage(id)]));
   let out: string[] = [];
   let opened = 0;
@@ -128,7 +129,7 @@ async function replDriver(t: TestContext): Promise<{ driver: ReplDriver; pages: 
   };
   // connect() installs the real helpers; only the spawn of the CLI is replaced.
   t.mock.method(McpStdioClient, 'start', async () => mcp as unknown as McpStdioClient);
-  const driver = new ReplDriver({ asideBin: 'unused', profile: null, maxFps: 15 });
+  const driver = new ReplDriver({ asideBin: 'unused', profile: null, maxFps: 15, frames });
   await driver.connect();
   t.after(() => driver.close());
   return { driver, pages };
@@ -271,6 +272,61 @@ test('G-011 REPL: any awake tab can be closed; one Chrome keeps open (back histo
 
   await driver.closeTab(own.id); // own tabs still close quietly
   assert.equal(pages.get(own.id)!.closed, true);
+});
+
+test('REPL with CDP frames: every tab closes over CDP, sleeping, with back history or another session\'s', async (t) => {
+  let pages = new Map<string, FakePage>();
+  const calls: string[] = [];
+  let refuse = false;
+  const link = {
+    async send(method: string, params: { targetId?: string } = {}): Promise<any> {
+      calls.push(`${method} ${params.targetId ?? ''}`.trim());
+      if (method !== 'Target.closeTarget') return {};
+      if (refuse) throw new Error('No target with given id found');
+      pages.get(params.targetId!)!.closed = true;
+      return { success: true };
+    },
+    close() {},
+    on() {},
+  };
+  const frames = new CdpFrames({ connect: async () => link });
+  t.after(() => frames.close());
+  const before = await replDriver(t, frames);
+  pages = before.pages;
+  const { driver } = before;
+  pages.get('B')!.asleep = true;
+  pages.get('B')!.foreign = true;
+  assert.equal((await driver.listTabs()).find((x) => x.id === 'B')?.closeable, false, 'no CDP connection yet: a sleeping tab is not closeable');
+  const c0 = new FakePage('C0');
+  c0.foreign = true;
+  c0.historyLength = 3;
+  pages.set('C0', c0);
+  const pending = await driver.closeTab('C0').then(() => null, (e: unknown) => e);
+  assert.match(toRequestError(pending).message, /Click Allow in Aside on the laptop/, 'before Allow the phone is told how to close any tab');
+  assert.deepEqual(calls, [], 'no CDP call before the connection is up');
+
+  await frames.warmUp();
+  assert.equal((await driver.listTabs()).find((x) => x.id === 'B')?.closeable, undefined, 'with CDP a sleeping tab can be closed');
+  await driver.closeTab('B');
+  assert.equal(pages.get('B')!.closed, true);
+
+  const c = new FakePage('C');
+  c.foreign = true;
+  c.historyLength = 3; // window.close() would be ignored
+  pages.set('C', c);
+  await driver.closeTab('C');
+  assert.equal(c.closed, true);
+  assert.deepEqual(calls, ['Target.closeTarget B', 'Target.closeTarget C']);
+  c0.historyLength = 1;
+  await driver.closeTab('C0'); // closed over CDP after all
+  assert.equal(c0.closed, true);
+  calls.length = 0;
+
+  // Chromium refuses: the REPL path still runs (here window.close() on a tab with one entry).
+  refuse = true;
+  pages.get('A')!.foreign = true;
+  await driver.closeTab('A');
+  assert.equal(pages.get('A')!.closed, true);
 });
 
 test('M7 REPL: createTab does not stall when the new page title() hangs', { timeout: 3000 }, async (t) => {
