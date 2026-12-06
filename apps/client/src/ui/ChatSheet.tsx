@@ -7,7 +7,7 @@ import { LATEST, LATEST_SETTLE_MS, compose, createSender, patchFile, type Attach
 import { applyPage, beginLoad, failLoad, reconcile, type HistoryState } from '../state/history.ts';
 import { HANDBACK_NOTE_MAX, handBackOffered, handBackParams, singleFlight } from '../state/handback.ts';
 import { beginStop, isStopping, nextStopExpiry, pruneStops, settleStop, trackUserStop, type PendingStops } from '../state/stopping.ts';
-import { findModel, profileLabel, sessionToRunMeta, type RunPrefs } from '../state/options.ts';
+import { newRunParams, profileLabel, sessionToRunMeta, type RunPrefs } from '../state/options.ts';
 import { addReceipt, liveReceipts, liveRunOf, receiptsFor, type Receipt } from '../state/receipts.ts';
 import { HistoryTurns, ImageViewer, Markdown, Steps, UserMessage } from './History.tsx';
 import { NewSessionIntro, Portal, RunControls, type Suggestion } from './RunOptions.tsx';
@@ -406,14 +406,9 @@ export function ChatSheet({ conn, events, runState, online, opts, prefs, onPrefs
       out.plan = plan;
       if (plan.kind === 'steer' || plan.kind === 'queue') out.runId = liveRunOf(runs, plan.sessionId);
       if (plan.kind === 'new') {
-        const model = findModel(opts?.models ?? [], prefs.model);
         return conn.request('agent.run', {
           prompt: plan.prompt,
-          profileId: prefs.profileId ?? undefined,
-          model: prefs.model ?? undefined,
-          effort: prefs.effort ?? undefined,
-          speed: prefs.fast && model?.fastMode ? 'fast' : undefined,
-          skills: prefs.skills.length ? prefs.skills : undefined,
+          ...newRunParams(prefs, opts),
           tabRefs: plan.tabRefs,
           uploads: plan.uploads,
           idempotencyKey: runKey,

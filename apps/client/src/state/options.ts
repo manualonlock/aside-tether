@@ -87,14 +87,32 @@ export function useRunPrefs(opts: AgentOptions | null): [RunPrefs, (patch: Parti
     });
   }, [forget]);
   const per = (profileId && stored.byProfile[profileId]) || null;
+  // A saved value that is not a list of names (an older or damaged save) counts as none.
+  const savedSkills = Array.isArray(per?.skills) ? per.skills.filter((n): n is string => typeof n === 'string') : [];
+  // Chosen skills the Mac no longer lists, once it has listed them (B-039).
+  const gone = opts ? savedSkills.filter((name) => !opts.skills.some((k) => k.name === name)) : [];
+  const goneKey = gone.join('\n');
+  useEffect(() => {
+    if (!goneKey || !profileId) return;
+    // Removed from the saved choice, so a skill added back under the same name is not chosen again by itself.
+    const drop = new Set(goneKey.split('\n'));
+    setStored((s) => {
+      const entry = s.byProfile[profileId];
+      if (!entry) return s;
+      const kept = (Array.isArray(entry.skills) ? entry.skills : []).filter((n) => typeof n === 'string' && !drop.has(n));
+      const next: Stored = { ...s, byProfile: { ...s.byProfile, [profileId]: { ...entry, skills: kept } } };
+      save(next);
+      return next;
+    });
+  }, [goneKey, profileId]);
   const defaultRef = opts?.defaultModel ? `${opts.defaultModel.provider}/${opts.defaultModel.modelId}` : null;
   const prefs: RunPrefs = {
     profileId,
     model: per?.model ?? defaultRef,
     effort: per?.effort ?? opts?.defaultModel?.thinkingLevel ?? null,
     fast: per?.fast ?? opts?.defaultModel?.fastMode ?? false,
-    // A skill removed on the Mac is no longer chosen (count, runs); kept as is until the list loads (B-039).
-    skills: (per?.skills ?? []).filter((name) => !opts || opts.skills.some((k) => k.name === name)),
+    // Only skills the Mac lists: none until its list has loaded, a removed one never (count, runs; B-039).
+    skills: opts ? savedSkills.filter((name) => !gone.includes(name)) : [],
   };
   const update = (patch: Partial<RunPrefs>) => {
     setStored((s) => {
@@ -110,6 +128,18 @@ export function useRunPrefs(opts: AgentOptions | null): [RunPrefs, (patch: Parti
     });
   };
   return [prefs, update];
+}
+
+/** What a new session's `agent.run` carries from the run prefs (besides the prompt and attachments). */
+export function newRunParams(prefs: RunPrefs, opts: AgentOptions | null) {
+  const model = findModel(opts?.models ?? [], prefs.model);
+  return {
+    profileId: prefs.profileId ?? undefined,
+    model: prefs.model ?? undefined,
+    effort: prefs.effort ?? undefined,
+    speed: prefs.fast && model?.fastMode ? ('fast' as const) : undefined,
+    skills: prefs.skills.length ? prefs.skills : undefined,
+  };
 }
 
 /**

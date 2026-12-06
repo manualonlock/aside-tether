@@ -291,3 +291,15 @@ test('normalizeUrl: `word:` phrases are a search, only schemes the address bar l
   assert.equal(normalizeUrl('100.64.0.1:8080'), 'http://100.64.0.1:8080');
   assert.equal(normalizeUrl('example.com:8080'), 'https://example.com:8080');
 });
+
+test('normalizeUrl: an unknown scheme with a dot after it, or a known one followed by prose, is a search (B-037)', () => {
+  for (const typed of ['site:reddit.com', 'define:node.js', 'file: not found', 'about: something', 'http: error 404']) assert.equal(normalizeUrl(typed), search(typed), typed);
+  for (const url of ['about:blank', 'file:///tmp/a.html', 'chrome://version', 'mailto:a@b']) assert.equal(normalizeUrl(url), url, url);
+  for (const [typed, url] of [
+    ['localhost:3000', 'http://localhost:3000'],
+    ['127.0.0.1:8080', 'http://127.0.0.1:8080'],
+    ['[::1]:3000', 'http://[::1]:3000'],
+    ['example.com', 'https://example.com'],
+    ['reddit.com/r/node', 'https://reddit.com/r/node'],
+  ]) assert.equal(normalizeUrl(typed), url, typed);
+});

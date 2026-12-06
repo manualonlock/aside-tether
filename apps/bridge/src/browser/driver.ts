@@ -289,12 +289,14 @@ export function normalizeUrl(input: string): string {
   }
   // `word:` is a URL only for a scheme the address bar opens, with `//` after it, or a host whose
   // port is not a number (left as typed). `site:reddit.com tether review`, `Re: hello` and
-  // `define:word` are searches (B-037).
-  const scheme = /^([a-z][a-z0-9+.-]*):(\/\/)?/i.exec(s);
+  // `define:node.js` are searches, as is a known scheme followed by prose (`file: not found`), and
+  // never reach the bare-host check below, which would read `site:reddit.com` as a host (B-037).
+  const scheme = /^([a-z][a-z0-9+.-]*):(\/\/)?(\s)?/i.exec(s);
   if (scheme) {
     const name = scheme[1]!;
     const badPortHost = !/\s/.test(s) && (/^localhost$/i.test(name) || name.includes('.'));
-    if (DIGIT_SCHEMES.test(name) || /^chrome$/i.test(name) || scheme[2] || badPortHost) return s;
+    if (!scheme[3] && (DIGIT_SCHEMES.test(name) || /^chrome$/i.test(name) || scheme[2] || badPortHost)) return s;
+    return `https://www.google.com/search?q=${encodeURIComponent(s)}`;
   }
   // Without a port: localhost, a local IPv6 literal, or a single label with a closing slash
   // (`myhost/` is a host, as in Chrome's address bar; `and/or` stays a search).

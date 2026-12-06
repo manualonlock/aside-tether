@@ -6,6 +6,7 @@ import { h, render } from 'preact';
 import { act } from 'preact/test-utils';
 import ts from 'typescript';
 import type { PageState, UrlSuggestion } from '@aside-tether/protocol';
+import { withCaret } from './caret-dom.ts';
 
 // Node's test runner strips types from .ts, but needs a JSX transform for the .tsx components.
 const jsx = registerHooks({
@@ -22,45 +23,7 @@ const jsx = registerHooks({
 const { TopBar } = await import('./TopBar.tsx');
 jsx.deregister();
 
-/** linkedom has no focus, caret or selection: give the field the browser's behaviour for those. */
-function withCaret(document: Document, el: HTMLInputElement) {
-  let value = '';
-  let sel: [number, number] = [0, 0];
-  let focused = false;
-  Object.defineProperty(el, 'value', {
-    configurable: true,
-    get: () => value,
-    // Setting the value from script puts the caret at the end, as in a browser.
-    set: (v: string) => {
-      if (v === value) return;
-      value = String(v);
-      sel = [value.length, value.length];
-    },
-  });
-  Object.defineProperty(el, 'selectionStart', { configurable: true, get: () => sel[0] });
-  Object.defineProperty(el, 'selectionEnd', { configurable: true, get: () => sel[1] });
-  el.setSelectionRange = (a: number | null, b: number | null) => void (sel = [a ?? 0, b ?? 0]);
-  el.select = () => void (sel = [0, value.length]);
-  Object.defineProperty(document, 'activeElement', { configurable: true, get: () => (focused ? el : document.body) });
-  return {
-    focus: () => (focused = true),
-    sel: () => sel,
-    /** Type one character the way a keyboard does: it replaces the selection. */
-    type: (ch: string) => {
-      const v = value.slice(0, sel[0]) + ch + value.slice(sel[1]);
-      const caret = sel[0] + ch.length;
-      value = v;
-      sel = [caret, caret];
-    },
-    backspace: () => {
-      const from = sel[0] === sel[1] ? Math.max(0, sel[0] - 1) : sel[0];
-      value = value.slice(0, from) + value.slice(sel[1]);
-      sel = [from, from];
-    },
-  };
-}
-
-async function mount(t: TestContext, suggestions: UrlSuggestion[]) {
+async function mount(t: TestContext, suggestions: UrlSuggestion[] | (() => Promise<UrlSuggestion[]>)) {
   const { document, Event: DomEvent } = parseHTML('<html><body><div id="app"></div></body></html>');
   const root = document.getElementById('app')!;
   Object.assign(globalThis, { document, requestAnimationFrame: () => 0 });
@@ -79,7 +42,7 @@ async function mount(t: TestContext, suggestions: UrlSuggestion[]) {
         onSettings() {},
         onKeyboard() {},
         tabs: [],
-        onSuggest: async () => suggestions,
+        onSuggest: typeof suggestions === 'function' ? suggestions : async () => suggestions,
         onSwitchTab() {},
       }),
       root,
@@ -115,7 +78,7 @@ async function mount(t: TestContext, suggestions: UrlSuggestion[]) {
     await settle();
   };
   const submit = () => act(async () => void root.querySelector('form.url')!.dispatchEvent(new DomEvent('submit', { bubbles: true, cancelable: true })));
-  return { input, caret, type, backspace, submit, goto };
+  return { input, caret, type, backspace, submit, goto, fire };
 }
 
 const B: UrlSuggestion[] = [{ url: 'https://b.test', title: 'B', source: 'history' } as UrlSuggestion];
@@ -145,4 +108,38 @@ test('B-036 typing past the completion drops it, Backspace removes it without re
   assert.equal(input.value, 'b.testx', 'a key past the completion is kept as typed');
   await submit();
   assert.deepEqual(goto, ['b.testx']);
+});
+
+/** A suggestion reply the test lets through when it wants, as on a slow connection. */
+function heldReply(items: UrlSuggestion[]) {
+  const waiting: (() => void)[] = [];
+  return {
+    suggest: () => new Promise<UrlSuggestion[]>((r) => waiting.push(() => r(items))),
+    release: () => act(async () => void waiting.splice(0).forEach((go) => go())),
+  };
+}
+
+test('B-036 a late suggestion does not complete once the caret left the end of the field', async (t) => {
+  const reply = heldReply(B);
+  const { input, caret, type, submit, goto } = await mount(t, reply.suggest);
+  await type('b');
+  assert.equal(input.value, 'b', 'the reply is still on its way');
+  input.setSelectionRange(0, 0); // the user moves the caret to the start
+  await reply.release();
+  assert.equal(input.value, 'b', 'the late reply leaves the field alone');
+  assert.deepEqual(caret.sel(), [0, 0]);
+  await type('x');
+  assert.equal(input.value, 'xb');
+  await submit();
+  assert.deepEqual(goto, ['xb']);
+});
+
+test('B-036 a late suggestion does not complete while a keyboard composition is in progress', async (t) => {
+  const reply = heldReply(B);
+  const { input, type, fire } = await mount(t, reply.suggest);
+  await type('b');
+  await fire('compositionstart');
+  await reply.release();
+  assert.equal(input.value, 'b', 'nothing is added in the middle of a composition');
+  await fire('compositionend');
 });

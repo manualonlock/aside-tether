@@ -1,11 +1,12 @@
 import type { AgentOptions, BookmarkNode, TabInfo, UrlSuggestion } from '@aside-tether/protocol';
-import { useEffect, useLayoutEffect, useRef, useState } from 'preact/hooks';
+import { useEffect, useRef, useState } from 'preact/hooks';
 import { bookmarkShortcuts, bookmarksProfile, type BookmarkMemory, type TabSheetMode } from '../state/bookmarks.ts';
 import { profileLabel } from '../state/options.ts';
 import { CLOSE_HINT, closeAction, newTabTarget, profileButton } from '../state/tab-sheet.ts';
-import { inlineCompletion, rowLabel, suggestRows, type SuggestRow } from '../state/url-bar.ts';
+import { rowLabel, suggestRows, type SuggestRow } from '../state/url-bar.ts';
 import { BookmarkList } from './BookmarkList.tsx';
 import { IconArrowUp, IconBookmarks, IconClock, IconClose, IconFolder, IconSearch, IconStar, IconTab } from './icons.tsx';
+import { useInlineCompletion } from './inline-complete.ts';
 import { Favicon, hostOf, withFavicon } from './tabs.tsx';
 
 /** Wait this long after a keystroke before asking the bridge, so fast typing sends one request. */
@@ -72,7 +73,6 @@ export function TabSheet({
   const canComplete = useRef(false);
   const seq = useRef(0);
   const timer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
-  const selection = useRef<[number, number] | null>(null);
   const bmAsked = useRef(0);
   const bmProfile = bookmarksProfile(profileId, pendingProfileId);
   // The shortcut strip: the bookmarks bar of the profile listed, from the shared memory, refreshed on open.
@@ -130,25 +130,15 @@ export function TabSheet({
 
   useEffect(() => () => clearTimeout(timer.current), []);
 
-  useLayoutEffect(() => {
-    const r = selection.current;
-    selection.current = null;
-    const el = inputRef.current;
-    if (r && el && document.activeElement === el) el.setSelectionRange(r[0], r[1]);
-  }, [draft]);
-
-  const completeInline = (value: string, best: SuggestRow | undefined) => {
-    const rest = best ? inlineCompletion(value, best.url) : null;
-    if (!rest || inputRef.current?.value === value + rest) return;
-    selection.current = [value.length, value.length + rest.length];
-    setDraft(value + rest);
-  };
+  // Shared with the top bar: a late reply completes only a field still as typed (B-043).
+  const inline = useInlineCompletion(inputRef, draft, setDraft);
+  const completeInline = inline.complete;
 
   const onType = (e: Event) => {
     const el = e.target as HTMLInputElement;
     const ie = e as InputEvent;
     const value = el.value;
-    selection.current = null;
+    inline.forget();
     typedRef.current = value;
     setTyped(value);
     setDraft(value);

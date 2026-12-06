@@ -1,8 +1,7 @@
 import type { PageState, TabInfo, UrlSuggestion } from '@aside-tether/protocol';
-import { useEffect, useLayoutEffect, useRef, useState } from 'preact/hooks';
+import { useEffect, useRef, useState } from 'preact/hooks';
 import {
   barLabel,
-  inlineCompletion,
   navButtons,
   navLoading,
   navSettled,
@@ -17,6 +16,7 @@ import {
 } from '../state/url-bar.ts';
 import { longPress } from '../state/long-press.ts';
 import { preserveKeyboardFocus } from '../viewport/keyboard-toggle.ts';
+import { useInlineCompletion } from './inline-complete.ts';
 import { IconBack, IconClock, IconForward, IconKeyboard, IconMore, IconReload, IconSearch, IconStar, IconTab } from './icons.tsx';
 
 /** Wait this long after a keystroke before asking the bridge, so fast typing sends one request. */
@@ -80,28 +80,11 @@ export function TopBar({ page, tabCount, status, keyboardOpen, onNav, onTabs, on
   const canComplete = useRef(false);
   const seq = useRef(0);
   const timer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
-  const selection = useRef<[number, number] | null>(null);
-  // Bumped with each completion: one that ends equal to the previous text (typing `b.` over the
-  // completion `b.test`) does not change `url`, yet its selection must still be drawn (B-036).
-  const [completed, setCompleted] = useState(0);
   const rowsFor = (q: string, items: UrlSuggestion[]) => suggestRows(q, items, tabs, page?.tabId ?? null);
   const rows = editing ? rowsFor(typed, pages) : [];
 
-  useLayoutEffect(() => {
-    const r = selection.current;
-    selection.current = null;
-    const el = inputRef.current;
-    if (r && el && document.activeElement === el) el.setSelectionRange(r[0], r[1]);
-  }, [url, completed]);
-
-  /** Show `value` followed by the rest of the best row's address, selected. */
-  const completeInline = (value: string, best: SuggestRow | undefined) => {
-    const rest = best ? inlineCompletion(value, best.url) : null;
-    if (!rest || inputRef.current?.value === value + rest) return; // nothing new: the selection is already there
-    selection.current = [value.length, value.length + rest.length];
-    setUrl(value + rest);
-    setCompleted((n) => n + 1);
-  };
+  const inline = useInlineCompletion(inputRef, url, setUrl);
+  const completeInline = inline.complete;
 
   const resetSuggest = () => {
     clearTimeout(timer.current);
@@ -115,7 +98,7 @@ export function TopBar({ page, tabCount, status, keyboardOpen, onNav, onTabs, on
     const el = e.target as HTMLInputElement;
     const ie = e as InputEvent;
     const value = el.value;
-    selection.current = null; // a completion not drawn yet must not select part of what was just typed
+    inline.forget();
     typedRef.current = value;
     setTyped(value);
     setUrl(value);

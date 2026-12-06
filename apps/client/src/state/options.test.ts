@@ -54,32 +54,62 @@ test('M7: formatRunCaption renders profile, model, effort, fast and skills for l
   assert.equal(sessionToRunMeta(null), undefined);
 });
 
-test('B-039 a chosen skill the Mac no longer lists is dropped from the selection and not sent', async () => {
+/** Mount `useRunPrefs` over a saved profile entry; `saved` collects what it writes back. */
+async function runPrefsProbe(entry: Record<string, unknown>) {
   const { parseHTML } = await import('linkedom');
   const { h, render } = await import('preact');
   const { act } = await import('preact/test-utils');
-  const { useRunPrefs } = await import('./options.ts');
+  const { useRunPrefs, newRunParams } = await import('./options.ts');
   const { document } = parseHTML('<html><body><div id="app"></div></body></html>');
-  const stored = JSON.stringify({ lastProfileId: 'p1', byProfile: { p1: { model: null, effort: null, fast: false, skills: ['a', 'gone'] } } });
-  const saved: string[] = [];
-  Object.assign(globalThis, { document, localStorage: { getItem: () => stored, setItem: (_k: string, v: string) => void saved.push(v), removeItem() {} } });
+  const saved: string[] = [JSON.stringify({ lastProfileId: 'p1', byProfile: { p1: entry } })];
+  Object.assign(globalThis, { document, localStorage: { getItem: () => saved.at(-1)!, setItem: (_k: string, v: string) => void saved.push(v), removeItem() {} } });
   const skill = (name: string) => ({ name, description: '', source: 'user' as const });
   const opts = (skills: string[]) =>
     ({ profiles: [{ id: 'p1', label: 'P', connected: true }], browserProfileId: 'p1', defaultProfileId: 'p1', models: [], defaultModel: null, skills: skills.map(skill) }) as unknown as AgentOptions;
   let seen: string[] = [];
+  let sent: string[] | undefined;
   let change: ((p: { skills: string[] }) => void) | null = null;
   function Probe({ o }: { o: AgentOptions | null }) {
     const [prefs, update] = useRunPrefs(o);
     seen = prefs.skills;
+    sent = newRunParams(prefs, o).skills; // what ChatSheet's new run sends
     change = update;
     return null;
   }
   const root = document.getElementById('app')!;
-  await act(async () => render(h(Probe, { o: null }), root));
-  assert.deepEqual(seen, ['a', 'gone'], 'before the options load, the stored choice is kept as is');
-  await act(async () => render(h(Probe, { o: opts(['a', 'b']) }), root));
-  assert.deepEqual(seen, ['a'], 'once the Mac lists its skills, only existing ones stay chosen (and are sent)');
-  await act(async () => change!({ skills: [...seen, 'b'] }));
-  assert.deepEqual(JSON.parse(saved.at(-1)!).byProfile.p1.skills, ['a', 'b'], 'choosing another skill saves without the gone one');
-  await act(async () => render(null, root));
+  return {
+    show: (skills: string[] | null) => act(async () => render(h(Probe, { o: skills && opts(skills) }), root)),
+    seen: () => seen,
+    sent: () => sent,
+    change: (skills: string[]) => act(async () => change!({ skills })),
+    savedSkills: () => JSON.parse(saved.at(-1)!).byProfile.p1.skills,
+    end: () => act(async () => render(null, root)),
+  };
+}
+
+test('B-039 a chosen skill the Mac no longer lists is dropped from the selection and not sent', async () => {
+  const p = await runPrefsProbe({ model: null, effort: null, fast: false, skills: ['a', 'gone'] });
+  await p.show(null);
+  assert.deepEqual(p.seen(), [], 'before the Mac lists its skills, none is chosen');
+  assert.equal(p.sent(), undefined, 'and a new run sends none');
+  await p.show(['a', 'b']);
+  assert.deepEqual(p.seen(), ['a'], 'once the Mac lists its skills, only existing ones stay chosen');
+  assert.deepEqual(p.sent(), ['a'], 'and only those are sent');
+  assert.deepEqual(p.savedSkills(), ['a'], 'the gone one is removed from the saved choice');
+  await p.show(['a', 'b', 'gone']);
+  assert.deepEqual(p.seen(), ['a'], 'a skill of the same name added back later is not chosen again by itself');
+  assert.deepEqual(p.sent(), ['a']);
+  await p.change([...p.seen(), 'b']);
+  assert.deepEqual(p.savedSkills(), ['a', 'b'], 'choosing another skill saves without the gone one');
+  await p.end();
+});
+
+test('B-039 a saved skills field that is not a list of names is read as none, without breaking the screen', async () => {
+  for (const skills of ['gone', 42, null, { a: 1 }, ['a', 7, null]]) {
+    const p = await runPrefsProbe({ model: null, effort: null, fast: false, skills });
+    await p.show(null);
+    await p.show(['a']);
+    assert.deepEqual(p.seen(), Array.isArray(skills) ? ['a'] : [], JSON.stringify(skills));
+    await p.end();
+  }
 });
