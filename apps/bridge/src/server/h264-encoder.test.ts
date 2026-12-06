@@ -124,3 +124,32 @@ test('a missing RTP packet drops the access unit in progress', () => {
   const next = d.push(rtp(4, [0x41, 7], true, 2000));
   assert.deepEqual(next, { data: Buffer.from([0, 0, 0, 1, 0x41, 7]), key: false });
 });
+
+/** A JPEG header with just its size (SOF0); enough for `push`, never decoded. */
+function fakeJpeg(width: number, height: number): Buffer {
+  return Buffer.from([0xff, 0xd8, 0xff, 0xc0, 0x00, 0x11, 0x08, height >> 8, height & 0xff, width >> 8, width & 0xff, 3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+}
+
+test('an encoder that cannot start is restarted with backoff, not on every frame, and reports failing until a unit comes out', async (t) => {
+  const logs: string[] = [];
+  const failing: boolean[] = [];
+  const enc = new H264Encoder<number>({
+    onUnit: () => {},
+    ffmpeg: '/nonexistent/aside-tether-test/ffmpeg',
+    log: (m) => logs.push(m),
+    onFailing: (f) => failing.push(f),
+  });
+  t.after(() => enc.stop());
+  const jpeg = fakeJpeg(64, 96);
+  // ~15 frames a second for 1.5 s, as REPL frames come in.
+  const end = Date.now() + 1500;
+  for (let i = 0; Date.now() < end; i++) {
+    enc.push(jpeg, i);
+    await sleep(66, undefined, { signal: t.signal });
+  }
+  const epochs = logs.filter((l) => /encoder epoch/.test(l)).length;
+  assert.ok(epochs <= 5, `${epochs} encoder starts in 1.5 s (was one per frame)`);
+  assert.ok(epochs >= 2, 'it does try again');
+  assert.equal(enc.failing, true, 'repeated start failures mark the encoder as failing');
+  assert.deepEqual(failing, [true], 'one notice, not one per restart');
+});

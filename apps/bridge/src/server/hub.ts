@@ -1472,10 +1472,15 @@ export class Hub {
       this.lastJpeg = f.codec === Codec.Jpeg ? { jpeg: f.data, meta: { streamId: this.streamId, seq: this.seq, viewport: f.viewport, captureTs: f.ts, flags }, receivedAt: Date.now() } : null;
     }
     let h264 = false;
+    // ffmpeg keeps failing to start: H.264 viewers on the WebSocket get the JPEG frames (the phone
+    // decodes either, and a JPEG needs no earlier frame) while the encoder retries with backoff.
+    const jpegFallback = this.encoder?.failing === true && f.codec === Codec.Jpeg;
     for (const s of this.sessions) {
       if (!frameViewer(s)) continue;
-      if (s.codec === 'h264') h264 = true;
-      else s.pump.offer(this.streamId, this.seq, bytes);
+      if (s.codec === 'h264') {
+        h264 = true;
+        if (jpegFallback && !s.rtc?.live) s.pump.offer(this.streamId, this.seq, bytes, true);
+      } else s.pump.offer(this.streamId, this.seq, bytes);
     }
     if (h264 && f.codec === Codec.Jpeg && this.makeEncoder) {
       this.h264Held = { jpeg: f.data, meta: { streamId: this.streamId, seq: this.seq, viewport: f.viewport, captureTs: f.ts, flags } };

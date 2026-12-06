@@ -289,8 +289,12 @@ test('REPL with CDP frames: every tab closes over CDP, sleeping, with back histo
     close() {},
     on() {},
   };
-  const frames = new CdpFrames({ connect: async () => link });
+  // Aside shows its Allow prompt until `allow()`: the connection attempt is pending ('waiting').
+  let allow!: () => void;
+  const allowed = new Promise<void>((resolve) => (allow = resolve));
+  const frames = new CdpFrames({ connect: async () => (await allowed, link) });
   t.after(() => frames.close());
+  const warming = frames.warmUp();
   const before = await replDriver(t, frames);
   pages = before.pages;
   const { driver } = before;
@@ -305,7 +309,8 @@ test('REPL with CDP frames: every tab closes over CDP, sleeping, with back histo
   assert.match(toRequestError(pending).message, /Click Allow in Aside on the laptop/, 'before Allow the phone is told how to close any tab');
   assert.deepEqual(calls, [], 'no CDP call before the connection is up');
 
-  await frames.warmUp();
+  allow();
+  await warming;
   assert.equal((await driver.listTabs()).find((x) => x.id === 'B')?.closeable, undefined, 'with CDP a sleeping tab can be closed');
   await driver.closeTab('B');
   assert.equal(pages.get('B')!.closed, true);
@@ -327,6 +332,27 @@ test('REPL with CDP frames: every tab closes over CDP, sleeping, with back histo
   pages.get('A')!.foreign = true;
   await driver.closeTab('A');
   assert.equal(pages.get('A')!.closed, true);
+});
+
+test('REPL with CDP frames that cannot connect: the close toast gives the plain reason, not "Click Allow"', async (t) => {
+  const frames = new CdpFrames({ connect: async () => { throw new Error('connect ECONNREFUSED 127.0.0.1:9222'); } });
+  t.after(() => frames.close());
+  await frames.warmUp();
+  assert.equal(frames.status, 'retrying');
+  const { driver, pages } = await replDriver(t, frames);
+  const c = new FakePage('C');
+  c.foreign = true;
+  c.historyLength = 3;
+  pages.set('C', c);
+  const err = await driver.closeTab('C').then(() => null, (e: unknown) => e);
+  const msg = toRequestError(err).message;
+  assert.doesNotMatch(msg, /Click Allow/, 'no Allow prompt is shown, so there is nothing to click');
+  assert.match(msg, /Close it on the laptop/);
+  // A connection that was up and is lost ('idle') has no prompt either.
+  frames.close();
+  assert.equal(frames.status, 'idle');
+  const err2 = await driver.closeTab('C').then(() => null, (e: unknown) => e);
+  assert.match(toRequestError(err2).message, /Close it on the laptop/);
 });
 
 test('M7 REPL: createTab does not stall when the new page title() hangs', { timeout: 3000 }, async (t) => {

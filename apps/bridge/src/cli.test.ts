@@ -86,6 +86,17 @@ test('bad env values still fail in loadConfig', () => {
   assert.throws(() => loadConfig({ ...base, TETHER_FRAMES: 'x' }), /TETHER_FRAMES must be repl\|cdp/);
 });
 
+test('TETHER_PORT that is not a port 1-65535 fails with a clear message; a valid one is used as is', () => {
+  for (const v of ['0', '70000', '-1', '65536', 'abc', '8787.9']) {
+    assert.throws(() => loadConfig({ ...base, TETHER_PORT: v }), new RegExp(`TETHER_PORT must be a whole number from 1 to 65535, got "${v.replace('.', '\\.')}"`), v);
+  }
+  assert.equal(loadConfig({ ...base, TETHER_PORT: '19410' }).port, 19410);
+  assert.equal(loadConfig({ ...base, TETHER_PORT: '65535' }).port, 65535);
+  assert.equal(loadConfig({ ...base, TETHER_PORT: '1' }).port, 1);
+  assert.equal(loadConfig({ ...base }).port, 8787);
+  assert.equal(loadConfig({ ...base, TETHER_PORT: '' }).port, 8787);
+});
+
 test('--rtc: off by default, incompatible with --no-h264, validates host and ports', () => {
   const off = configFor([]);
   assert.equal(off.cfg.rtc, false);

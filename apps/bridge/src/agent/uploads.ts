@@ -50,10 +50,14 @@ export interface Delivered {
 export class UploadStore {
   private dir: string | null = null;
   private items = new Map<string, Staged>();
+  /** Bytes of uploads still streaming in, so concurrent uploads count against the staging cap too. */
+  private inFlight = 0;
   private now: () => number;
+  private maxStagedBytes: number;
 
-  constructor(opts: { now?: () => number } = {}) {
+  constructor(opts: { now?: () => number; maxStagedBytes?: number } = {}) {
     this.now = opts.now ?? Date.now;
+    this.maxStagedBytes = opts.maxStagedBytes ?? MAX_STAGED_BYTES;
   }
 
   /** Streams the body into the staging folder; refuses past `MAX_UPLOAD_BYTES`. */
@@ -61,12 +65,24 @@ export class UploadStore {
     this.prune();
     const clean = safeFileName(name);
     if (declared !== undefined && declared > MAX_UPLOAD_BYTES) throw new UploadError(413, `file is larger than ${MAX_UPLOAD_BYTES / 1024 / 1024} MB`);
-    if (this.stagedBytes() + (declared ?? 0) > MAX_STAGED_BYTES) throw new UploadError(507, 'too many uploads waiting; send or remove some first');
+    if (this.stagedBytes() + this.inFlight + (declared ?? 0) > this.maxStagedBytes) throw full();
     const id = randomUUID();
+    let size = 0;
+    // Bytes this upload holds against the cap: charged chunk by chunk as they arrive, released on any
+    // failure, and moved to the staged total in the same synchronous step that stages the file.
+    let charged = 0;
+    const charge = (n: number) => {
+      if (this.stagedBytes() + this.inFlight + n > this.maxStagedBytes) throw full();
+      this.inFlight += n;
+      charged += n;
+    };
+    const release = () => {
+      this.inFlight -= charged;
+      charged = 0;
+    };
     const folder = join(this.root(), id);
     mkdirSync(folder, { mode: 0o700 });
     const path = join(folder, clean);
-    let size = 0;
     try {
       await pipeline(
         body,
@@ -74,15 +90,18 @@ export class UploadStore {
           for await (const chunk of src) {
             size += chunk.length;
             if (size > MAX_UPLOAD_BYTES) throw new UploadError(413, `file is larger than ${MAX_UPLOAD_BYTES / 1024 / 1024} MB`);
+            charge(chunk.length);
             yield chunk;
           }
         },
         createWriteStream(path, { mode: 0o600 }),
       );
     } catch (e) {
+      release();
       rmSync(folder, { recursive: true, force: true });
       throw e;
     }
+    release();
     if (size === 0) {
       rmSync(folder, { recursive: true, force: true });
       throw new UploadError(400, 'file is empty');
@@ -112,10 +131,12 @@ export class UploadStore {
 
   /** Names the files will get in `attachments/` (no clash with each other or with what `taken` reports). */
   plan(files: Staged[], taken: (name: string) => boolean = () => false): Delivered[] {
+    // APFS treats names that differ in case or Unicode normalization (NFC/NFD) as one name.
+    const key = (n: string) => n.normalize('NFC').toLowerCase();
     const used = new Set<string>();
     return files.map((f) => {
-      const name = uniqueName(f.name, (n) => used.has(n.toLowerCase()) || taken(n));
-      used.add(name.toLowerCase());
+      const name = uniqueName(f.name, (n) => used.has(key(n)) || taken(n));
+      used.add(key(name));
       return { name, rel: `./attachments/${name}`, size: f.size, mime: f.mime };
     });
   }
@@ -204,6 +225,7 @@ export class UploadStore {
 /** A file name safe on macOS and in a prompt: no folders, no control characters, no leading dot. */
 export function safeFileName(raw: string): string {
   let n = String(raw ?? '')
+    .normalize('NFC')
     .replace(/[\\/]/g, '_')
     .replace(/[\u0000-\u001f\u007f:]/g, '')
     .replace(/\s+/g, ' ')
@@ -227,6 +249,10 @@ function uniqueName(name: string, taken: (n: string) => boolean): string {
     const n = `${base} (${i})${ext}`;
     if (!taken(n)) return n;
   }
+}
+
+function full(): UploadError {
+  return new UploadError(507, 'too many uploads waiting; send or remove some first');
 }
 
 function cleanMime(m: string): string {

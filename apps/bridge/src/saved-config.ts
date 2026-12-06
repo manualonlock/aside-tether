@@ -131,7 +131,17 @@ export function removePidFile(file: string, expectedPid?: number): void {
   }
 }
 
-export function readSavedConfig(opts: StateDirOptions = {}): SavedConfig | null {
+/** Config files already reported as unreadable by this process (start reads it more than once). */
+const warnedConfigs = new Set<string>();
+
+/**
+ * The saved settings, or null. A file that cannot be read or is not valid JSON is not silently taken
+ * as "no settings": `warn` names it once (the defaults are used, as before).
+ */
+export function readSavedConfig(
+  opts: StateDirOptions = {},
+  warn: (msg: string) => void = (m) => console.warn(`aside-tether: ${m}`),
+): SavedConfig | null {
   const candidates = [configFilePath(opts)];
   const legacy = resolveLegacyStateDir(opts);
   if (legacy) candidates.push(join(legacy, 'config.json'));
@@ -141,7 +151,12 @@ export function readSavedConfig(opts: StateDirOptions = {}): SavedConfig | null 
     try {
       const raw = JSON.parse(readFileSync(file, 'utf8')) as Record<string, unknown>;
       return parseSavedConfig(raw);
-    } catch {
+    } catch (e) {
+      if (!warnedConfigs.has(file)) {
+        warnedConfigs.add(file);
+        const why = e instanceof SyntaxError ? 'is not valid JSON' : `could not be read (${(e as Error).message})`;
+        warn(`warning: ${file} ${why.replace(/[\r\n]+/g, ' ')}; using the default settings (fix or remove the file)`);
+      }
       return null;
     }
   }

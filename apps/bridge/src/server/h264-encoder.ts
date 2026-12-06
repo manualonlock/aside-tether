@@ -44,6 +44,11 @@ export interface FrameEncoder<M> {
   /** Kill ffmpeg (if any); resolves when it has exited. The next push starts a new one. */
   stop(): Promise<void>;
   readonly running: boolean;
+  /**
+   * ffmpeg failed to start (or died) several times in a row and no unit has come out since: the
+   * caller should get its viewers a picture some other way until it works again.
+   */
+  readonly failing?: boolean;
   /** Frames pushed that have not come out yet (each will take a slot in every viewer's window). */
   readonly inside: number;
 }
@@ -57,10 +62,18 @@ export interface H264EncoderOptions<M> {
   /** Shortest gap between throttled keyframe restarts (a viewer that keeps dropping frames). */
   minKeyGapMs?: number;
   log?: (msg: string) => void;
+  /** `failing` changed (see `FrameEncoder.failing`). */
+  onFailing?: (failing: boolean) => void;
 }
 
 /** Frames ffmpeg may hold that have not come out yet. */
 const MAX_INSIDE = 2;
+/** Failed starts in a row before `failing` is set. */
+const FAILS_BEFORE_FAILING = 3;
+/** Wait before the next start after `n` failures in a row: the first retry is at once, then 0.5 s doubling to 10 s. */
+function retryDelayMs(n: number): number {
+  return n <= 1 ? 0 : Math.min(10_000, 500 * 2 ** (n - 2));
+}
 
 /** True when `bin` runs and has libx264. */
 export function ffmpegHasH264(bin = 'ffmpeg'): boolean {
@@ -73,8 +86,12 @@ export function ffmpegHasH264(bin = 'ffmpeg'): boolean {
 }
 
 export class H264Encoder<M> implements FrameEncoder<M> {
-  private opts: Required<Omit<H264EncoderOptions<M>, 'onUnit' | 'log'>> & Pick<H264EncoderOptions<M>, 'onUnit' | 'log'>;
+  private opts: Required<Omit<H264EncoderOptions<M>, 'onUnit' | 'log' | 'onFailing'>> & Pick<H264EncoderOptions<M>, 'onUnit' | 'log' | 'onFailing'>;
   private epoch: Epoch<M> | null = null;
+  /** ffmpeg processes in a row that died before a unit came out of them; and when the next may start. */
+  private failures = 0;
+  private retryAt = 0;
+  private failingNow = false;
   private epochSeq = 0;
   private lastRestartAt = 0;
   private keyWanted: 'now' | 'throttled' | null = null;
@@ -90,6 +107,10 @@ export class H264Encoder<M> implements FrameEncoder<M> {
 
   get running(): boolean {
     return this.epoch !== null;
+  }
+
+  get failing(): boolean {
+    return this.failingNow;
   }
 
   get inside(): number {
@@ -111,6 +132,11 @@ export class H264Encoder<M> implements FrameEncoder<M> {
     const size = { width: raw.width & ~1, height: raw.height & ~1 };
     const now = Date.now();
     const e = this.epoch;
+    // ffmpeg died: the next one starts after a pause, not on every frame (this frame is dropped).
+    if (e?.dead && now < this.retryAt) {
+      this.waiting = null;
+      return;
+    }
     const restart =
       !e ||
       e.dead ||
@@ -154,6 +180,7 @@ export class H264Encoder<M> implements FrameEncoder<M> {
     this.lastRestartAt = now;
     const e = new Epoch<M>(++this.epochSeq, size, this.opts, (unit) => {
       if (this.epoch !== e) return;
+      if (this.failures) this.recovered();
       this.opts.onUnit(unit);
       // A slot inside ffmpeg is free again: the waiting frame goes in (it may restart the encoder).
       const w = this.waiting;
@@ -164,12 +191,34 @@ export class H264Encoder<M> implements FrameEncoder<M> {
     });
     e.onBroken = (why) => {
       if (this.epoch !== e) return;
+      // Dead: ffmpeg did not start or exited (not a lost RTP packet, which only needs a keyframe).
+      if (e.dead) {
+        this.failures++;
+        const wait = retryDelayMs(this.failures);
+        this.retryAt = Date.now() + wait;
+        if (wait) why += ` (${this.failures} in a row, next try in ${wait / 1000} s)`;
+        if (this.failures >= FAILS_BEFORE_FAILING && !this.failingNow) {
+          this.failingNow = true;
+          this.opts.log?.(`h264: the encoder keeps failing; H.264 viewers get JPEG until it starts again`);
+          this.opts.onFailing?.(true);
+        }
+      }
       this.opts.log?.(`h264: ${why}; restarting the encoder`);
       this.keyWanted = 'now';
       this.keyReason = why;
     };
     this.epoch = e;
     this.opts.log?.(`h264: encoder epoch ${e.n} at ${size.width}x${size.height} (${why})`);
+  }
+
+  /** A unit came out: ffmpeg works (again). */
+  private recovered(): void {
+    this.failures = 0;
+    this.retryAt = 0;
+    if (!this.failingNow) return;
+    this.failingNow = false;
+    this.opts.log?.('h264: the encoder works again');
+    this.opts.onFailing?.(false);
   }
 }
 
@@ -192,7 +241,7 @@ class Epoch<M> {
   private curMeta: M | undefined;
   private exited: Promise<void> | null = null;
   private emit: (unit: EncodedUnit<M>) => void;
-  private opts: Required<Omit<H264EncoderOptions<M>, 'onUnit' | 'log'>> & Pick<H264EncoderOptions<M>, 'log'>;
+  private opts: Required<Omit<H264EncoderOptions<M>, 'onUnit' | 'log' | 'onFailing'>> & Pick<H264EncoderOptions<M>, 'log'>;
 
   constructor(n: number, size: Size, opts: Epoch<M>['opts'], emit: (unit: EncodedUnit<M>) => void) {
     this.n = n;

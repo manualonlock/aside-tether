@@ -1,8 +1,8 @@
 import assert from 'node:assert/strict';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { Readable } from 'node:stream';
+import { PassThrough, Readable } from 'node:stream';
 import { test } from 'node:test';
 import { MAX_UPLOAD_BYTES, UploadStore, safeFileName, takenIn } from './uploads.ts';
 
@@ -81,4 +81,68 @@ test('unused uploads expire after an hour and a dropped one is deleted', async (
   assert.equal(existsSync(path), false);
   now += 61 * 60_000;
   assert.throws(() => store.resolve([old.id]), { status: 410 });
+});
+
+test('two names that differ only in Unicode normalization (NFC/NFD) get two files, both kept', async (t) => {
+  const store = new UploadStore();
+  const session = mkdtempSync(join(tmpdir(), 'tether-upload-session-'));
+  t.after(() => {
+    store.clear();
+    rmSync(session, { recursive: true, force: true });
+  });
+  const nfc = 'Résumé.pdf'.normalize('NFC');
+  const nfd = 'Résumé.pdf'.normalize('NFD');
+  assert.equal(safeFileName(nfd), nfc, 'a staged name is NFC');
+  const a = await store.put(nfc, 'application/pdf', body('AAAA first'));
+  const b = await store.put(nfd, 'application/pdf', body('BBBB second'));
+  const staged = store.resolve([a.id, b.id]);
+  const out = store.deliver(staged, store.plan(staged, takenIn(session)), session);
+  assert.deepEqual(out.map((f) => f.name), [nfc, 'Résumé (2).pdf'.normalize('NFC')]);
+  assert.equal(readFileSync(out[0]!.abs!, 'utf8'), 'AAAA first');
+  assert.equal(readFileSync(out[1]!.abs!, 'utf8'), 'BBBB second');
+  const planned = store.plan(
+    [{ ...staged[0]!, name: nfc }, { ...staged[1]!, name: nfd }],
+    () => false,
+  );
+  assert.notEqual(planned[1]!.name.normalize('NFC'), planned[0]!.name.normalize('NFC'), 'plan compares names in one normal form');
+});
+
+test('the staging cap counts bytes of uploads still streaming: concurrent uploads past it get 507 and leave nothing behind', async (t) => {
+  const cap = 1000;
+  const store = new UploadStore({ maxStagedBytes: cap });
+  t.after(() => store.clear());
+  const gates = [0, 1, 2].map(() => new PassThrough());
+  const puts = gates.map((g, i) => store.put(`f${i}.bin`, 'application/octet-stream', g).then(
+    (info) => ({ ok: true as const, info }),
+    (e: { status?: number }) => ({ ok: false as const, status: e.status }),
+  ));
+  // Every stream sends 200 bytes, then another 200: 1200 bytes in flight against a 1000-byte cap.
+  for (const g of gates) g.write(Buffer.alloc(200, 1));
+  await new Promise((r) => setTimeout(r, 20));
+  for (const g of gates) {
+    g.write(Buffer.alloc(200, 2));
+    await new Promise((r) => setTimeout(r, 20));
+  }
+  for (const g of gates) g.end();
+  const results = await Promise.all(puts);
+  const ok = results.filter((r) => r.ok);
+  const refused = results.filter((r) => !r.ok);
+  assert.ok(refused.length >= 1, 'at least one upload is refused');
+  for (const r of refused) assert.equal(r.status, 507);
+  const total = ok.reduce((n, r) => n + (r.ok ? r.info.size : 0), 0);
+  assert.ok(total <= cap, `staged ${total} bytes, cap ${cap}`);
+  const dir = (store as unknown as { dir: string }).dir;
+  assert.equal(readdirSync(dir).length, ok.length, 'a refused upload leaves no partial file');
+  // Once the refused bytes are released, an upload that fits is taken.
+  const room = cap - total;
+  if (room > 0) await store.put('fits.bin', 'application/octet-stream', body(Buffer.alloc(room, 3)));
+  await assert.rejects(store.put('over.bin', 'application/octet-stream', body('x')), { status: 507 });
+});
+
+test('the staging cap also stops a single body without a length that would pass it', async (t) => {
+  const store = new UploadStore({ maxStagedBytes: 1000 });
+  t.after(() => store.clear());
+  await store.put('a.bin', 'application/octet-stream', body(Buffer.alloc(800)));
+  await assert.rejects(store.put('b.bin', 'application/octet-stream', body(Buffer.alloc(400))), { status: 507 });
+  await store.put('c.bin', 'application/octet-stream', body(Buffer.alloc(200)));
 });

@@ -37,6 +37,7 @@ class FakeEncoder implements FrameEncoder<Meta> {
   keyRequests: ('now' | 'throttled')[] = [];
   stops = 0;
   running = false;
+  failing = false;
   private emitted = 0;
   private onUnit: (u: EncodedUnit<Meta>) => void;
   constructor(onUnit: (u: EncodedUnit<Meta>) => void) {
@@ -676,4 +677,29 @@ test('end to end with ffmpeg: keyframe first, restart on resize, no ffmpeg left 
   hub.remove(b);
   await until(() => !alive(pidB), 'no ffmpeg left after the last H.264 viewer leaves');
   assert.equal(encoderInternal()!.running, false);
+});
+
+test('while the encoder keeps failing to start, H.264 viewers get the JPEG frames; once it works again they get H.264', async (t) => {
+  const { hub, phone, frame, encoder } = testHub(t);
+  const p = phone();
+  const r = await hub.handlers['view.start'](p, { tabId: '1', viewport: vpA, codec: 'h264' });
+  frame(Buffer.from([0xff, 0xd8, 1, 1]));
+  assert.equal(decoded(p).length, 0, 'a working encoder: nothing until its unit comes out');
+  const enc = encoder()!;
+  enc.failing = true;
+  enc.stop();
+  frame(Buffer.from([0xff, 0xd8, 2, 2]));
+  const got = decoded(p);
+  assert.equal(got.length, 1, 'the phone is not left without a picture');
+  assert.equal(got[0]!.header.codec, Codec.Jpeg);
+  assert.equal(got[0]!.header.streamId, r.streamId);
+  assert.deepEqual([...got[0]!.payload], [0xff, 0xd8, 2, 2]);
+  assert.ok(enc.pushes.length >= 2, 'the encoder is still fed, so it can come back');
+  ack(hub, p, r.streamId, got[0]!.header.seq);
+  enc.failing = false;
+  frame(Buffer.from([0xff, 0xd8, 3, 3]));
+  const last = enc.pushes.at(-1)!;
+  enc.unit(last, true);
+  const after = decoded(p).slice(1);
+  assert.deepEqual(after.map((f) => f.header.codec), [Codec.H264], 'back on H.264, no JPEG once it works');
 });

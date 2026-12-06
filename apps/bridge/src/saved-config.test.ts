@@ -5,7 +5,7 @@ import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSyn
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test, type TestContext } from 'node:test';
-import { listPidFiles, pidFilePath, readPidFile, removePidFile, writePidFile } from './saved-config.ts';
+import { configFilePath, listPidFiles, pidFilePath, readPidFile, readSavedConfig, removePidFile, writePidFile } from './saved-config.ts';
 
 function makeStateDir(t: TestContext): string {
   const root = mkdtempSync(join(tmpdir(), 'tether-pid-test-'));
@@ -185,4 +185,26 @@ test('a reader never sees an empty or half-written PID file while a bridge write
   assert.ok(changes > 50, `the reader saw only ${changes} different contents in ${reads} reads`);
   assert.deepEqual([...bad], [], `${reads} reads, ${out.trim()} writes`);
   assert.equal(readdirSync(stateDir).some((name) => name.endsWith('.tmp')), false);
+});
+
+test('a config.json that is not valid JSON is reported in one warning that names the file; the defaults are used', (t) => {
+  const stateDir = makeStateDir(t);
+  mkdirSync(stateDir, { recursive: true });
+  const file = configFilePath({ stateDir });
+  writeFileSync(file, '{"version":1,"port":19411,"asideProfile":"work","tailscale":true,}');
+  const warnings: string[] = [];
+  assert.equal(readSavedConfig({ stateDir }, (m) => warnings.push(m)), null);
+  assert.equal(warnings.length, 1);
+  assert.ok(warnings[0]!.includes(file), warnings[0]);
+  assert.match(warnings[0]!, /not valid JSON/);
+  assert.doesNotMatch(warnings[0]!, /\n/, 'one line');
+  readSavedConfig({ stateDir }, (m) => warnings.push(m));
+  assert.equal(warnings.length, 1, 'said once per file, not on every read');
+
+  const good = makeStateDir(t);
+  mkdirSync(good, { recursive: true });
+  writeFileSync(configFilePath({ stateDir: good }), '{"version":1,"port":19411}');
+  assert.deepEqual(readSavedConfig({ stateDir: good }, (m) => warnings.push(m)), { version: 1, port: 19411 });
+  assert.equal(readSavedConfig({ stateDir: join(good, 'none') }, (m) => warnings.push(m)), null, 'no file: no warning');
+  assert.equal(warnings.length, 1);
 });

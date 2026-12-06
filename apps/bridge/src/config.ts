@@ -113,7 +113,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env, opts: LoadConfi
   const asideUserData = effectiveEnv.TETHER_ASIDE_USER_DATA || join(home, 'Library', 'Application Support', 'Aside');
   return {
     host: effectiveEnv.TETHER_HOST || '127.0.0.1',
-    port: int(effectiveEnv.TETHER_PORT, 8787),
+    port: port(effectiveEnv.TETHER_PORT),
     token,
     tokenSource,
     tokenPath,
@@ -138,6 +138,14 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env, opts: LoadConfi
     dom: effectiveEnv.TETHER_DOM === '1',
     stateDir: resolveStateDir(stateOpts),
   };
+}
+
+/** TETHER_PORT (or the saved config's port): unset is 8787, anything but 1-65535 is refused like `--port`. */
+function port(v: string | undefined): number {
+  if (!v) return 8787;
+  const n = Number(v);
+  if (!/^\d+$/.test(v.trim()) || !Number.isInteger(n) || n < 1 || n > 65535) throw new Error(`TETHER_PORT must be a whole number from 1 to 65535, got "${v}"`);
+  return n;
 }
 
 function frameSource(v: string | undefined): FrameSource {
