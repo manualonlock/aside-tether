@@ -77,6 +77,10 @@ export function TabSheet({
   const bmProfile = bookmarksProfile(profileId, pendingProfileId);
   // The shortcut strip: the bookmarks bar of the profile listed, from the shared memory, refreshed on open.
   const [roots, setRoots] = useState<BookmarkNode[] | null>(() => bookmarkMemory.get(bmProfile).roots);
+  /** The strip's last read failed and nothing was cached: it offers a Retry. */
+  const [stripFailed, setStripFailed] = useState(false);
+  const [stripAttempt, setStripAttempt] = useState(0);
+  const stripShown = showShortcuts && mode !== 'bookmarks';
 
   const rowsFor = (q: string, items: UrlSuggestion[]) => suggestRows(q, items, tabs, currentTabId);
   const searching = typed.trim().length > 0;
@@ -101,17 +105,28 @@ export function TabSheet({
   useEffect(() => {
     resetSuggest();
     setDraft('');
+  }, [bmProfile]);
+
+  // Read when the strip shows (sheet opened, back from All, another profile, Retry): the cached
+  // bar at once (All may have filled it), then a fresh read.
+  useEffect(() => {
     const n = ++bmAsked.current;
-    setRoots(bookmarkMemory.get(bmProfile).roots);
+    setStripFailed(false);
+    const seen = bookmarkMemory.get(bmProfile).roots;
+    setRoots(seen);
+    if (!stripShown) return;
     loadBookmarks(bmProfile).then(
       (r) => {
         if (n !== bmAsked.current) return; // answers a profile no longer listed
         bookmarkMemory.setRoots(bmProfile, r);
         setRoots(r);
       },
-      () => {},
+      () => {
+        if (n !== bmAsked.current) return;
+        if (!seen) setStripFailed(true);
+      },
     );
-  }, [bmProfile]);
+  }, [bmProfile, stripShown, stripAttempt]);
 
   useEffect(() => () => clearTimeout(timer.current), []);
 
@@ -237,6 +252,11 @@ export function TabSheet({
                   </li>
                 ))}
               </ul>
+            )}
+            {stripFailed && (
+              <button type="button" class="pill small ghost fav-retry" aria-label="Retry loading the bookmarks bar" onClick={() => setStripAttempt((n) => n + 1)}>
+                Retry
+              </button>
             )}
             <button type="button" class="fav-tile fav-all" onClick={openAllBookmarks}>
               <span class="fav-circle">

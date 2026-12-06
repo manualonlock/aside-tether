@@ -809,6 +809,7 @@ a.pill { text-decoration: none; }
 .fav-tile:active .fav-circle { transform: scale(0.92); }
 .fav-label { max-width: 56px; font-size: 11px; line-height: 1.2; color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .fav-all { margin-left: auto; }
+.fav-retry { align-self: center; }
 .fav-all .fav-circle { color: var(--accent); }
 .bm-failed { display: grid; justify-items: center; gap: 4px; padding: 12px 0; }
 /* Suggestions while typing take the list's place. */

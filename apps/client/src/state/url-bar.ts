@@ -80,7 +80,8 @@ const sameUrl = (a: string, b: string) => bareUrl(a).replace(/#.*$/, '').replace
 
 /**
  * The rows for what was typed: up to `maxTabs` open tabs whose address or title contains every
- * word (except the one on screen), then the bridge's suggestions not already open as a tab.
+ * word (except the one on screen), then the bridge's suggestions that match what is typed now and
+ * are not already open as a tab.
  */
 export function suggestRows(
   typed: string,
@@ -97,7 +98,11 @@ export function suggestRows(
     .filter((t) => words.every((w) => bareUrl(t.url).includes(w) || t.title.toLowerCase().includes(w)))
     .slice(0, maxTabs)
     .map((t) => ({ kind: 'tab', tabId: t.id, url: t.url, title: t.title }));
+  // The bridge's words (typed scheme and `www.` dropped, at most 6): rows fetched for an earlier text that no
+  // longer match are not offered while the reply for this text is on its way.
+  const pageWords = bareUrl(typed).split(/\s+/).filter(Boolean).slice(0, 6);
   const pageRows: SuggestRow[] = pages
+    .filter((p) => pageWords.every((w) => bareUrl(p.url).includes(w) || p.title.toLowerCase().includes(w)))
     .filter((p) => !tabRows.some((t) => sameUrl(t.url, p.url)))
     .map((p) => ({ kind: 'page', url: p.url, title: p.title, source: p.source }));
   return [...tabRows, ...pageRows].slice(0, limit);

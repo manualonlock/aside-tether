@@ -127,7 +127,8 @@ function Remote({ token, notice, trying, onWelcome, onUnauthorized, onUnpair }: 
   // ?tab=<targetId> deep-links to a specific tab; without one the app reopens on the tab it streamed
   // last. Either falls back to the active tab when it is gone.
   const [boot] = useState(() => startTab(location.search, loadLastTab()));
-  const [streamTab, setStreamTab] = useState<string | null>(boot.tabId);
+  // The tab streamed on this phone: none until a start succeeds (the boot tab is only wanted, below).
+  const [streamTab, setStreamTab] = useState<string | null>(null);
   // The tab the user *wants* to stream; restarts (reconnect, wake, tab closed) ask for exactly that
   // tab. When it is gone the user picks another one: no other tab is ever shown in its place.
   const view = useRef<ViewIntent>(initialView(boot.tabId, boot.profile, boot.restored));
@@ -355,7 +356,16 @@ function Remote({ token, notice, trying, onWelcome, onUnauthorized, onUnpair }: 
       const f = failed(view.current, gen, (e as { code?: string }).code, tabId, profileRef.current);
       setView(f.view);
       setSwitching((w) => (w && w.tabId === tabId ? null : w));
-      if (f.effect === 'toast') notify((e as Error).message);
+      if (f.effect === 'toast') {
+        // Nothing streams after the failure: offer the start again (the automatic one, which can
+        // join a stream). A tap counts only while nothing was chosen or started since.
+        const g = f.view.gen;
+        const retry = () => {
+          if (view.current.gen !== g || view.current.streaming !== null || conn.state !== 'open' || !driverReady.current) return;
+          restartView();
+        };
+        notify((e as Error).message, f.view.streaming === null ? { label: 'Retry', run: retry } : undefined);
+      }
       if (f.effect === 'pick' || f.effect === 'wait') askPick(f.effect);
       if (f.effect === 'fallback') {
         safe(() => {

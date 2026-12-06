@@ -55,11 +55,11 @@ function tokensOf(q: string): string[] {
   return q.split(/\s+/).filter(Boolean).slice(0, MAX_TOKENS);
 }
 
-/** Starts at a word boundary of `text` (start, or after a non-alphanumeric). */
+/** Starts at a word boundary of `text` (start, or after a character that is not a letter or digit in any script). */
 function atBoundary(text: string, token: string): boolean {
   let i = text.indexOf(token);
   while (i >= 0) {
-    if (i === 0 || !/[a-z0-9]/i.test(text[i - 1]!)) return true;
+    if (i === 0 || !/[\p{L}\p{N}]/u.test(text[i - 1]!)) return true;
     i = text.indexOf(token, i + 1);
   }
   return false;
@@ -181,7 +181,6 @@ function parseLocalState(raw: unknown): ProfileMap {
   return { dirs, lastUsed };
 }
 
-const escapeLike = (s: string) => s.replace(/[\\%_]/g, (ch) => `\\${ch}`);
 
 /**
  * Address-bar suggestions from an Aside (Chromium) profile's own `History` database and `Bookmarks`
@@ -230,14 +229,19 @@ export class UrlSuggester {
     let db: DatabaseSync | null = null;
     try {
       db = new DatabaseSync(`${pathToFileURL(file).href}?immutable=1`, { readOnly: true });
-      const where = tokens.map(() => `(url LIKE ? ESCAPE '\\' OR title LIKE ? ESCAPE '\\')`).join(' AND ');
-      const args = tokens.flatMap((t) => [`%${escapeLike(t)}%`, `%${escapeLike(t)}%`]);
+      // SQLite's LIKE folds ASCII case only ("яндекс" would miss "Яндекс"), so match in JS: every
+      // word occurs, literally and case-insensitively, in the address or the title.
+      db.function('tether_match', { deterministic: true }, (url, title) => {
+        const u = String(url ?? '').toLowerCase();
+        const ti = String(title ?? '').toLowerCase();
+        return tokens.every((t) => u.includes(t) || ti.includes(t)) ? 1 : 0;
+      });
       const rows = db
         .prepare(
-          `SELECT url, title, visit_count, typed_count, last_visit_time / 1000 AS last_visit_ms FROM urls WHERE hidden = 0 AND ${where}
+          `SELECT url, title, visit_count, typed_count, last_visit_time / 1000 AS last_visit_ms FROM urls WHERE hidden = 0 AND tether_match(url, title)
            ORDER BY typed_count DESC, visit_count DESC, last_visit_time DESC LIMIT ${SQL_CANDIDATES}`,
         )
-        .all(...args) as { url: string; title: string | null; visit_count: number; typed_count: number; last_visit_ms: number }[];
+        .all() as { url: string; title: string | null; visit_count: number; typed_count: number; last_visit_ms: number }[];
       return rows.map((r) => ({
         url: r.url,
         title: r.title ?? '',

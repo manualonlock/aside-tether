@@ -98,3 +98,28 @@ test('an unknown profile, a missing database or a bad directory suggests nothing
   assert.deepEqual(new UrlSuggester(join(dir, 'missing')).suggest('work-id', 'jira'), []);
   assert.deepEqual(new UrlSuggester('').suggest('work-id', 'jira'), []);
 });
+
+test('history titles and addresses match case-insensitively beyond ASCII (Cyrillic, accented)', (t) => {
+  const dir = fakeUserData(t);
+  const db = new DatabaseSync(join(dir, 'Profile 2', 'History'));
+  const ins = db.prepare('INSERT INTO urls (url, title, visit_count, typed_count, last_visit_time, hidden) VALUES (?, ?, ?, ?, ?, ?)');
+  ins.run('https://market.example.ru/', 'Яндекс Маркет', 5, 0, toChromium(NOW - DAY), 0);
+  ins.run('https://lower.example.ru/', 'яндекс нижний', 1, 0, toChromium(NOW - 30 * DAY), 0);
+  ins.run('https://school.example.fr/', 'École Café', 2, 0, toChromium(NOW - DAY), 0);
+  ins.run('https://hidden.example.ru/', 'Яндекс скрытый', 99, 99, toChromium(NOW), 1);
+  ins.run('https://xn--e1afmkfd.example/ПУТЬ', null, 1, 0, toChromium(NOW - DAY), 0);
+  db.close();
+  const s = new UrlSuggester(dir);
+  for (const q of ['яндекс', 'Яндекс', 'ЯНДЕКС']) {
+    assert.deepEqual(s.suggest('work-id', q, 8, NOW).map((i) => i.url), ['https://market.example.ru/', 'https://lower.example.ru/'], q);
+  }
+  assert.deepEqual(s.suggest('work-id', 'маркет', 8, NOW).map((i) => i.url), ['https://market.example.ru/']);
+  for (const q of ['école', 'École', 'café']) assert.deepEqual(s.suggest('work-id', q, 8, NOW).map((i) => i.url), ['https://school.example.fr/'], q);
+  assert.deepEqual(s.suggest('work-id', 'путь', 8, NOW).map((i) => i.url), ['https://xn--e1afmkfd.example/ПУТЬ'], 'a null-title page matches by its address');
+  assert.ok(!s.suggest('work-id', 'скрытый', 8, NOW).length, 'hidden rows stay out');
+});
+
+test('a word after a non-ASCII letter is not at a word start; after a space it is', () => {
+  assert.equal(matchScore('маркет', { url: 'https://a.example/', title: 'Яндекс Маркет' }), 40);
+  assert.equal(matchScore('ркет', { url: 'https://a.example/', title: 'Яндекс Маркет' }), 15);
+});

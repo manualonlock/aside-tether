@@ -36,6 +36,21 @@ test('open tabs that match come first as "switch to tab", without repeating them
   assert.equal(suggestRows('git', pages, tabs, null, 2).length, 2);
 });
 
+test('B-029: pages fetched for an earlier query are not offered once the text no longer matches them', () => {
+  const alpha = [
+    { url: 'https://alpha.example/', title: 'Alpha home', source: 'history' as const },
+    { url: 'https://example.org/a', title: 'Alpha docs', source: 'bookmark' as const },
+  ];
+  assert.equal(suggestRows('alpha', alpha, [], null).length, 2);
+  assert.equal(suggestRows('alp', alpha, [], null).length, 2, 'still matching while the text is a prefix');
+  assert.deepEqual(suggestRows('bravo', alpha, [], null), [], 'the reply for "bravo" has not arrived: no alpha rows');
+  const tab = { id: 't1', url: 'https://bravo.example/', title: 'Bravo' };
+  assert.deepEqual(suggestRows('bravo', alpha, [tab], null).map((r) => r.kind), ['tab'], 'local tabs still offered');
+  assert.equal(suggestRows('https://www.alpha.ex', alpha, [], null).length, 1, 'a typed scheme and www. are ignored, as on the bridge');
+  const ru = [{ url: 'https://market.example.ru/', title: 'Яндекс Маркет', source: 'history' as const }];
+  assert.equal(suggestRows('яндекс', ru, [], null).length, 1, 'titles compare case-insensitively beyond ASCII');
+});
+
 test('row addresses drop scheme, www. and the trailing slash', () => {
   assert.equal(rowLabel('https://www.github.com/'), 'github.com');
   assert.equal(rowLabel('http://example.com/a/'), 'example.com/a');

@@ -557,6 +557,70 @@ test('B-021 the retry after a closed tab waits while the page is hidden', (t) =>
   assert.deepEqual([app.starts()[1].tabId, app.starts()[1].join], ['example', true]);
 });
 
+test('B-031 a first start that fails is not shown as streaming, and its notice offers Retry, which starts again', async (t) => {
+  const app = mountApp(t, '#token=t');
+  const ws = app.sockets[0]!;
+  app.setVisibility('visible');
+  ws.accept();
+  const flush = () => act(async () => { await new Promise((r) => setImmediate(r)); });
+  const screenshots = () => {
+    if (!app.root.querySelector('.sheet.settings')) act(() => (app.root.querySelector('button[aria-label="Menu"]') as unknown as { click(): void }).click());
+    return [...app.root.querySelectorAll('.sheet.settings .shot-pick-btn')].map((b) => (b as unknown as { disabled: boolean }).disabled);
+  };
+  assert.equal(app.starts().length, 1);
+  assert.equal(app.starts()[0].tabId, 'example');
+  ws.receive({ t: 'result', id: app.starts()[0].id, ok: false, error: { code: 'timeout', message: 'The browser did not answer.' } });
+  await flush();
+  assert.equal(app.root.querySelector('.toast .toast-msg')?.textContent, 'The browser did not answer.');
+  const retry = app.root.querySelector<HTMLButtonElement>('.toast .toast-action');
+  assert.equal(retry?.textContent, 'Retry', 'the failed start can be tried again');
+  assert.deepEqual(screenshots(), [true, true], 'nothing streams yet: no screenshot of a tab that is not shown');
+
+  act(() => retry!.click());
+  assert.equal(app.starts().length, 2, 'Retry asks for the stream once more');
+  assert.equal(app.starts()[1].tabId, 'example');
+  assert.equal(app.root.querySelector('.toast'), null, 'the notice is gone');
+  ws.receive({ t: 'view.started', streamId: 1, tabId: 'example', viewport: { width: 390, height: 700, dpr: 2 } });
+  ws.receive({ t: 'result', id: app.starts()[1].id, ok: true, data: { streamId: 1, tabId: 'example' } });
+  await flush();
+  assert.deepEqual(screenshots(), [false, false], 'streaming now');
+});
+
+test('B-031 a stale Retry does nothing once a stream runs', async (t) => {
+  const app = mountApp(t, '#token=t');
+  const ws = app.sockets[0]!;
+  app.setVisibility('visible');
+  ws.accept();
+  ws.receive({ t: 'result', id: app.starts()[0].id, ok: false, error: { code: 'timeout', message: 'The browser did not answer.' } });
+  await act(async () => { await new Promise((r) => setImmediate(r)); });
+  const retry = app.root.querySelector<HTMLButtonElement>('.toast .toast-action');
+  assert.equal(retry?.textContent, 'Retry');
+  ws.receive({ t: 'view.started', streamId: 1, tabId: 'example', viewport: { width: 390, height: 700, dpr: 2 } });
+  act(() => retry!.click());
+  assert.equal(app.starts().length, 1, 'already streaming: nothing is started');
+});
+
+test('B-032 the bookmarks bar strip offers Retry after its read fails, and fills when the retry succeeds', async (t) => {
+  const app = mountApp(t, '#token=t');
+  const ws = app.sockets[0]!;
+  ws.accept();
+  const flush = () => act(async () => { await new Promise((r) => setImmediate(r)); });
+  const lists = () => ws.sent.map((data) => JSON.parse(data)).filter((m) => m.t === 'bookmarks.list');
+  act(() => (app.root.querySelector('button.icon.tabs') as unknown as { click(): void }).click());
+  assert.equal(lists().length, 1, 'the sheet reads the bookmarks bar');
+  ws.receive({ t: 'result', id: lists()[0].id, ok: false, error: { code: 'internal', message: 'boom' } });
+  await flush();
+  const retry = [...app.root.querySelectorAll('.fav-strip-wrap button')].find((b) => b.textContent?.trim() === 'Retry') as unknown as { click(): void } | undefined;
+  assert.ok(retry, 'a failed read offers Retry in the strip');
+  act(() => retry!.click());
+  assert.equal(lists().length, 2, 'Retry reads again');
+  const roots = [{ id: '1', title: 'Bookmarks bar', children: [{ id: '2', title: 'Docs', url: 'https://docs.example/' }] }];
+  ws.receive({ t: 'result', id: lists()[1].id, ok: true, data: { roots } });
+  await flush();
+  assert.deepEqual([...app.root.querySelectorAll('.fav-strip .fav-label')].map((l) => l.textContent), ['Docs'], 'the strip is filled');
+  assert.equal([...app.root.querySelectorAll('.fav-strip-wrap button')].some((b) => b.textContent?.trim() === 'Retry'), false, 'no Retry once loaded');
+});
+
 test('B-033 a notice shown again restarts its five seconds, and a different notice gets its own', (t) => {
   t.mock.timers.enable({ apis: ['setTimeout', 'setInterval'] });
   const app = mountApp(t, '#token=t');
