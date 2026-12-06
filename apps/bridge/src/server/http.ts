@@ -1,6 +1,8 @@
-import { createReadStream, existsSync, statSync } from 'node:fs';
+import { createReadStream, existsSync, statSync, type Stats } from 'node:fs';
+import { readFile } from 'node:fs/promises';
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
 import { extname, join, normalize, sep } from 'node:path';
+import { brotliCompress, constants as zlibConstants, gzip } from 'node:zlib';
 import { WebSocketServer } from 'ws';
 import { MAX_CLIENT_MESSAGE_BYTES } from '@aside-tether/protocol';
 import { checkUpgrade, tokenMatches } from './auth.ts';
@@ -202,15 +204,89 @@ function serveStatic(root: string, req: IncomingMessage, res: ServerResponse): v
     if (pathname.startsWith('/assets/') || extname(pathname) !== '') return text(res, 404, 'not found');
     file = join(root, 'index.html');
   }
+  let stat: Stats;
+  try {
+    stat = statSync(file);
+  } catch {
+    return void res.destroy();
+  }
   const hashed = file.includes(`${sep}assets${sep}`);
-  res.writeHead(200, {
+  const compressible = COMPRESSIBLE.has(extname(file));
+  // Weak: the gzip and br bodies are the same file, so one validator serves every encoding.
+  const etag = `W/"${stat.size.toString(16)}-${Math.floor(stat.mtimeMs).toString(16)}"`;
+  const headers: Record<string, string | number> = {
     'Content-Type': MIME[extname(file)] ?? 'application/octet-stream',
     'Cache-Control': hashed ? 'public, max-age=31536000, immutable' : 'no-cache',
+    ETag: etag,
+    'Last-Modified': stat.mtime.toUTCString(),
     'X-Content-Type-Options': 'nosniff',
     'Referrer-Policy': 'no-referrer',
-  });
-  if (req.method === 'HEAD') return void res.end();
-  pipeFile(file, res);
+  };
+  if (compressible) headers.Vary = 'Accept-Encoding';
+  if (etagMatches(req.headers['if-none-match'], etag)) {
+    delete headers['Content-Type'];
+    return void res.writeHead(304, headers).end();
+  }
+  const encoding = compressible ? pickEncoding(req.headers['accept-encoding']) : null;
+  if (!encoding) {
+    res.writeHead(200, headers);
+    if (req.method === 'HEAD') return void res.end();
+    return pipeFile(file, res);
+  }
+  compressed(file, stat, encoding).then(
+    (body) => {
+      res.writeHead(200, { ...headers, 'Content-Encoding': encoding, 'Content-Length': body.length });
+      res.end(req.method === 'HEAD' ? undefined : body);
+    },
+    () => res.destroy(),
+  );
+}
+
+/** Text the phone downloads on every cold start; images and fonts are already compressed. */
+const COMPRESSIBLE = new Set(['.js', '.css', '.html', '.svg', '.json', '.webmanifest', '.txt']);
+
+/** br when the phone takes it, else gzip; null for identity (no header, or both refused with q=0). */
+function pickEncoding(header: string | string[] | undefined): 'br' | 'gzip' | null {
+  const q = new Map<string, number>();
+  for (const part of String(header ?? '').split(',')) {
+    const [name, ...params] = part.trim().toLowerCase().split(';');
+    if (!name) continue;
+    const qv = params.map((p) => p.trim()).find((p) => p.startsWith('q='));
+    q.set(name, qv ? Number(qv.slice(2)) || 0 : 1);
+  }
+  const accepts = (name: string) => (q.get(name) ?? q.get('*') ?? 0) > 0;
+  return accepts('br') ? 'br' : accepts('gzip') ? 'gzip' : null;
+}
+
+function etagMatches(header: string | undefined, etag: string): boolean {
+  if (!header) return false;
+  const weak = (tag: string) => tag.trim().replace(/^W\//, '');
+  return header.split(',').some((tag) => tag.trim() === '*' || weak(tag) === weak(etag));
+}
+
+/** Compressed bodies per file and encoding, valid while the file's size and mtime are unchanged; a few builds' worth at most. */
+const compressedCache = new Map<string, { size: number; mtimeMs: number; body: Promise<Buffer> }>();
+const COMPRESSED_CACHE_ENTRIES = 64;
+
+function compressed(file: string, stat: Stats, encoding: 'br' | 'gzip'): Promise<Buffer> {
+  const key = `${encoding}:${file}`;
+  const hit = compressedCache.get(key);
+  if (hit && hit.size === stat.size && hit.mtimeMs === stat.mtimeMs) return hit.body;
+  const body = readFile(file).then(
+    (bytes) =>
+      new Promise<Buffer>((resolve, reject) => {
+        const done = (err: Error | null, out: Buffer) => (err ? reject(err) : resolve(out));
+        if (encoding === 'gzip') gzip(bytes, done);
+        // Quality 5 compresses a large bundle in tens of ms, close to the best ratio; done once per build.
+        else brotliCompress(bytes, { params: { [zlibConstants.BROTLI_PARAM_QUALITY]: 5, [zlibConstants.BROTLI_PARAM_SIZE_HINT]: bytes.length } }, done);
+      }),
+  );
+  compressedCache.delete(key);
+  compressedCache.set(key, { size: stat.size, mtimeMs: stat.mtimeMs, body });
+  // A failed read or compression is not remembered.
+  body.catch(() => compressedCache.get(key)?.body === body && compressedCache.delete(key));
+  while (compressedCache.size > COMPRESSED_CACHE_ENTRIES) compressedCache.delete(compressedCache.keys().next().value!);
+  return body;
 }
 
 function pipeFile(path: string, res: ServerResponse): void {

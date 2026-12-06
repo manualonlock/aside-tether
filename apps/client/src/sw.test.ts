@@ -3,11 +3,18 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { runInNewContext } from 'node:vm';
 
+/** A page navigation (the Request constructor refuses mode 'navigate'). */
+function navigation(url: string): Request {
+  const req = new Request(url);
+  Object.defineProperty(req, 'mode', { value: 'navigate' });
+  return req;
+}
+
 /** Load public/sw.js with a fake worker scope and return a fetch dispatcher plus what it cached. */
 function loadWorker(network: (url: string) => Response) {
   const listeners = new Map<string, (e: unknown) => void>();
   const puts: string[] = [];
-  const cache = { put: async (req: Request) => void puts.push(new URL(req.url).pathname), addAll: async () => {} };
+  const cache = { put: async (req: Request) => void puts.push(new URL(req.url).pathname), addAll: async () => {}, match: async () => undefined };
   runInNewContext(readFileSync(new URL('../public/sw.js', import.meta.url), 'utf8'), {
     self: { addEventListener: (type: string, fn: (e: unknown) => void) => listeners.set(type, fn), skipWaiting: () => {}, clients: { claim: async () => {} } },
     caches: { open: async () => cache, match: async () => undefined },
@@ -40,7 +47,7 @@ test('service worker never caches a failed or HTML response under /assets/', asy
   assert.deepEqual(puts, ['/assets/app-1.js', '/']);
 });
 
-test('service worker ignores /screenshots/ and /media/ requests', () => {
+test('service worker ignores /screenshots/, /media/, /res/ and /ws requests', () => {
   const listeners = new Map<string, (e: unknown) => void>();
   runInNewContext(readFileSync(new URL('../public/sw.js', import.meta.url), 'utf8'), {
     self: { addEventListener: (type: string, fn: (e: unknown) => void) => listeners.set(type, fn), skipWaiting: () => {}, clients: { claim: async () => {} } },
@@ -49,7 +56,7 @@ test('service worker ignores /screenshots/ and /media/ requests', () => {
     location: { origin: 'https://tether.test' },
     URL,
   });
-  for (const path of ['/screenshots/abc', '/media/s1/tmp/a.png']) {
+  for (const path of ['/screenshots/abc', '/media/s1/tmp/a.png', '/res/key/id1', '/ws']) {
     let called = false;
     listeners.get('fetch')!({ request: new Request('https://tether.test' + path), respondWith: () => { called = true; } });
     assert.equal(called, false, `expected SW to ignore ${path}`);
@@ -98,13 +105,68 @@ test('B-060 service worker: activation deletes older shell caches; offline, only
   };
   await run('install');
   await run('activate');
-  assert.deepEqual([...stores.keys()], ['tether-shell-v4'], 'only the current shell cache is left');
+  assert.deepEqual([...stores.keys()], ['tether-shell-v5'], 'only the current shell cache is left');
   // An older cache that is back (and searched first, being older): still not served.
-  const current = stores.get('tether-shell-v4')!;
+  const current = stores.get('tether-shell-v5')!;
   stores.clear();
   stores.set('tether-shell-v3', new Map([['/', new Response('STALE V3 SHELL')]]));
-  stores.set('tether-shell-v4', current);
+  stores.set('tether-shell-v5', current);
   let answer: Promise<Response> | undefined;
-  listeners.get('fetch')!({ request: new Request('https://tether.test/?tab=t1'), respondWith: (p: Promise<Response>) => { answer = p; } });
+  listeners.get('fetch')!({ request: navigation('https://tether.test/?tab=t1'), respondWith: (p: Promise<Response>) => { answer = p; } });
   assert.equal(await (await answer!).text(), 'CURRENT SHELL', 'the fallback comes from the current cache');
+});
+
+/** P-cache-static M3: a worker over one in-memory cache, with counted network calls and cache writes. */
+function loadCachingWorker(network: (url: string) => Response | Promise<Response>, seed: Record<string, string> = {}) {
+  const listeners = new Map<string, (e: unknown) => void>();
+  const store = new Map<string, Response>(Object.entries(seed).map(([k, v]) => [k, new Response(v, { headers: { 'Content-Type': k === '/' ? 'text/html' : 'text/javascript' } })]));
+  const fetched: string[] = [];
+  const puts: string[] = [];
+  const key = (req: Request | string) => (typeof req === 'string' ? req : new URL(req.url).pathname);
+  const cache = {
+    put: async (req: Request | string, res: Response) => { puts.push(key(req)); store.set(key(req), res); },
+    addAll: async () => {},
+    match: async (req: Request | string) => store.get(key(req))?.clone(),
+  };
+  runInNewContext(readFileSync(new URL('../public/sw.js', import.meta.url), 'utf8'), {
+    self: { addEventListener: (type: string, fn: (e: unknown) => void) => listeners.set(type, fn), skipWaiting: () => {}, clients: { claim: async () => {} } },
+    caches: { open: async () => cache, match: cache.match, keys: async () => [], delete: async () => true },
+    fetch: async (req: Request) => { fetched.push(new URL(req.url).pathname); return network(req.url); },
+    location: { origin: 'https://tether.test' },
+    URL,
+    Response,
+  });
+  const dispatch = async (req: Request) => {
+    let answer: Promise<Response> | undefined;
+    listeners.get('fetch')!({ request: req, respondWith: (p: Promise<Response>) => { answer = p; } });
+    try {
+      return await answer!;
+    } finally {
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    }
+  };
+  return { dispatch, fetched, puts };
+}
+
+test('P-cache-static M3 a cached hashed asset is served from Cache Storage without the network or a re-write; a miss is fetched and stored once', async () => {
+  const { dispatch, fetched, puts } = loadCachingWorker(
+    () => new Response('export {}', { headers: { 'Content-Type': 'text/javascript' } }),
+    { '/assets/app-1.js': 'CACHED APP' },
+  );
+  assert.equal(await (await dispatch(new Request('https://tether.test/assets/app-1.js'))).text(), 'CACHED APP');
+  assert.deepEqual(fetched, [], 'no network for a cached immutable asset');
+  assert.deepEqual(puts, [], 'no Cache Storage write on a hit');
+  assert.equal(await (await dispatch(new Request('https://tether.test/assets/app-2.js'))).text(), 'export {}');
+  assert.equal(await (await dispatch(new Request('https://tether.test/assets/app-2.js'))).text(), 'export {}');
+  assert.deepEqual(fetched, ['/assets/app-2.js'], 'fetched once, then served from the cache');
+  assert.deepEqual(puts, ['/assets/app-2.js']);
+});
+
+test('P-cache-static M3 offline, only a navigation falls back to the shell; an uncached asset or file is a network error, never index.html', async () => {
+  const { dispatch } = loadCachingWorker(() => Promise.reject(new TypeError('bridge down')), { '/': 'SHELL', '/manifest.webmanifest': 'CACHED MANIFEST' });
+  assert.equal(await (await dispatch(navigation('https://tether.test/session/abc'))).text(), 'SHELL');
+  assert.equal(await (await dispatch(new Request('https://tether.test/manifest.webmanifest'))).text(), 'CACHED MANIFEST', 'a cached copy still answers offline');
+  for (const path of ['/assets/app-9.js', '/assets/app-9.css', '/sw-missing.json', '/session/abc']) {
+    await assert.rejects(dispatch(new Request('https://tether.test' + path)), TypeError, `${path} must not get the shell`);
+  }
 });

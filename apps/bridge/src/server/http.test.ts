@@ -1,11 +1,12 @@
 import assert from 'node:assert/strict';
 import { once } from 'node:events';
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
-import { IncomingMessage, ServerResponse, createServer } from 'node:http';
+import { mkdirSync, mkdtempSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
+import { IncomingMessage, ServerResponse, createServer, request as httpRequest } from 'node:http';
 import { Socket, type AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test, type TestContext } from 'node:test';
+import { brotliDecompressSync, gunzipSync } from 'node:zlib';
 import { CloseCode, PROTOCOL_VERSION } from '@aside-tether/protocol';
 import WebSocket from 'ws';
 import type { ClientSession } from './client-session.ts';
@@ -546,4 +547,107 @@ test('a malformed upload id or resource path answers an error and the bridge kee
   assert.equal((await fetch(`${base}/res/%ZZ/%E0%A4%A`)).status, 404);
   assert.equal((await fetch(`${base}/res/boom/x`)).status, 500);
   assert.equal((await fetch(`${base}/healthz`)).status, 200);
+});
+
+/** P-cache-static: a raw GET/HEAD (no automatic decompression) against a static client dir. */
+async function staticBridge(t: TestContext) {
+  const clientDist = mkdtempSync(join(tmpdir(), 'tether-test-static-'));
+  t.after(() => rmSync(clientDist, { recursive: true, force: true }));
+  mkdirSync(join(clientDist, 'assets'));
+  const bridge = createBridgeServer({ cfg: { clientDist, token: 'unit-test', allowedTailscaleUsers: [] } } as unknown as Hub, () => {});
+  bridge.listen(0, '127.0.0.1');
+  await once(bridge, 'listening');
+  t.after(() => bridge.close());
+  const port = (bridge.address() as AddressInfo).port;
+  const raw = (path: string, headers: Record<string, string> = {}, method = 'GET') =>
+    new Promise<{ status: number; headers: Record<string, string | string[] | undefined>; body: Buffer }>((resolve, reject) => {
+      const req = httpRequest({ host: '127.0.0.1', port, path, method, headers }, (res) => {
+        const chunks: Buffer[] = [];
+        res.on('data', (c: Buffer) => chunks.push(c));
+        res.on('end', () => resolve({ status: res.statusCode!, headers: res.headers, body: Buffer.concat(chunks) }));
+      });
+      req.on('error', reject);
+      req.end();
+    });
+  return { clientDist, raw };
+}
+
+test('P-cache-static M1 text files are sent gzip/br when accepted (identity otherwise), images never; HEAD matches GET', async (t) => {
+  const { clientDist, raw } = await staticBridge(t);
+  const js = Buffer.from('export const value = "tether";\n'.repeat(400));
+  const png = Buffer.concat([Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]), Buffer.alloc(4000, 7)]);
+  writeFileSync(join(clientDist, 'assets', 'app-1.js'), js);
+  writeFileSync(join(clientDist, 'index.html'), '<!doctype html><title>t</title>' + ' '.repeat(2000));
+  writeFileSync(join(clientDist, 'icon-192.png'), png);
+
+  const gz = await raw('/assets/app-1.js', { 'Accept-Encoding': 'gzip, deflate' });
+  assert.equal(gz.status, 200);
+  assert.equal(gz.headers['content-encoding'], 'gzip');
+  assert.match(String(gz.headers.vary), /Accept-Encoding/i);
+  assert.equal(gz.headers['cache-control'], 'public, max-age=31536000, immutable');
+  assert.ok(gz.body.length < js.length / 4, 'compressed');
+  assert.deepEqual(gunzipSync(gz.body), js);
+  assert.equal(Number(gz.headers['content-length']), gz.body.length);
+
+  const br = await raw('/assets/app-1.js', { 'Accept-Encoding': 'gzip, deflate, br' });
+  assert.equal(br.headers['content-encoding'], 'br');
+  assert.deepEqual(brotliDecompressSync(br.body), js);
+
+  for (const ae of [undefined, 'identity', 'gzip;q=0, br;q=0']) {
+    const plain = await raw('/assets/app-1.js', ae ? { 'Accept-Encoding': ae } : {});
+    assert.equal(plain.headers['content-encoding'], undefined, String(ae));
+    assert.match(String(plain.headers.vary), /Accept-Encoding/i);
+    assert.deepEqual(plain.body, js);
+  }
+
+  const shell = await raw('/session/abc', { 'Accept-Encoding': 'gzip' });
+  assert.equal(shell.headers['content-encoding'], 'gzip');
+  assert.match(gunzipSync(shell.body).toString(), /^<!doctype html>/);
+
+  const image = await raw('/icon-192.png', { 'Accept-Encoding': 'gzip, br' });
+  assert.equal(image.headers['content-encoding'], undefined);
+  assert.equal(image.headers.vary, undefined);
+  assert.deepEqual(image.body, png);
+
+  const head = await raw('/assets/app-1.js', { 'Accept-Encoding': 'gzip' }, 'HEAD');
+  assert.equal(head.status, 200);
+  assert.equal(head.body.length, 0);
+  assert.equal(head.headers['content-encoding'], 'gzip');
+  assert.equal(head.headers['content-length'], gz.headers['content-length']);
+  assert.equal(head.headers.etag, gz.headers.etag);
+
+  // A rebuilt file (new size and mtime) is compressed again, not served from the memo.
+  const js2 = Buffer.from('export const value = "rebuilt";\n'.repeat(300));
+  writeFileSync(join(clientDist, 'assets', 'app-1.js'), js2);
+  utimesSync(join(clientDist, 'assets', 'app-1.js'), new Date(), new Date(Date.now() + 5000));
+  assert.deepEqual(gunzipSync((await raw('/assets/app-1.js', { 'Accept-Encoding': 'gzip' })).body), js2);
+});
+
+test('P-cache-static M2 the shell, sw.js, manifest and icons carry ETag/Last-Modified and answer 304 to a matching If-None-Match', async (t) => {
+  const { clientDist, raw } = await staticBridge(t);
+  writeFileSync(join(clientDist, 'index.html'), '<!doctype html>v1');
+  writeFileSync(join(clientDist, 'sw.js'), '// sw');
+  writeFileSync(join(clientDist, 'manifest.webmanifest'), '{"name":"t"}');
+  writeFileSync(join(clientDist, 'icon-192.png'), Buffer.from([0x89, 0x50, 0x4e, 0x47]));
+  for (const path of ['/', '/settings', '/sw.js', '/manifest.webmanifest', '/icon-192.png']) {
+    const first = await raw(path, { 'Accept-Encoding': 'gzip' });
+    assert.equal(first.status, 200, path);
+    assert.equal(first.headers['cache-control'], 'no-cache', path);
+    assert.ok(first.headers.etag, `${path} has an ETag`);
+    assert.ok(first.headers['last-modified'], `${path} has Last-Modified`);
+    const again = await raw(path, { 'Accept-Encoding': 'gzip', 'If-None-Match': String(first.headers.etag) });
+    assert.equal(again.status, 304, path);
+    assert.equal(again.body.length, 0, path);
+    assert.equal(again.headers.etag, first.headers.etag, path);
+    assert.equal(again.headers['cache-control'], 'no-cache', path);
+    const listed = await raw(path, { 'If-None-Match': `"other", ${String(first.headers.etag)}` });
+    assert.equal(listed.status, 304, `${path} in a list`);
+  }
+  const before = await raw('/');
+  writeFileSync(join(clientDist, 'index.html'), '<!doctype html>v2 rebuilt');
+  utimesSync(join(clientDist, 'index.html'), new Date(), new Date(Date.now() + 5000));
+  const after = await raw('/', { 'If-None-Match': String(before.headers.etag) });
+  assert.equal(after.status, 200);
+  assert.notEqual(after.headers.etag, before.headers.etag);
+  assert.equal(after.body.toString(), '<!doctype html>v2 rebuilt');
 });
