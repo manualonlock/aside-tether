@@ -486,7 +486,7 @@ test('B-102 a session whose transcript is only in state.db (an Aside routine run
   assert.deepEqual(h.page('unknownSess01', {}), { turns: [], hasMore: false }, 'a session with no transcript anywhere is still empty');
 });
 
-test('B-102 without bayside.sqlite (older Aside) a state.db-only session still loads; an unreadable state.db leaves it empty', (t) => {
+test('B-102 without bayside.sqlite (older Aside) a state.db-only session still loads', (t) => {
   const home = mkdtempSync(join(tmpdir(), 'tether-stateturns-'));
   t.after(() => rmSync(home, { recursive: true, force: true }));
   const id = 'routineRun0002';
@@ -494,13 +494,40 @@ test('B-102 without bayside.sqlite (older Aside) a state.db-only session still l
   const h = new SessionHistory(home);
   t.after(() => h.close());
   assert.deepEqual(h.page(id, {}).turns.map((x) => [x.user, x.answer]), [['check the inbox', 'Inbox is empty.']]);
-  const broken = mkdtempSync(join(tmpdir(), 'tether-stateturns-'));
-  t.after(() => rmSync(broken, { recursive: true, force: true }));
-  writeFileSync(join(broken, 'state.db'), 'not a database');
+  assert.deepEqual(h.page('unknownSess03', {}), { turns: [], hasMore: false }, 'a session with no rows is empty');
+});
+
+test('B-102 a failed state.db read fails the history request (Retry), not an empty session; once the db recovers it loads', (t) => {
+  const home = mkdtempSync(join(tmpdir(), 'tether-stateturns-'));
+  t.after(() => rmSync(home, { recursive: true, force: true }));
+  const id = 'routineRun0003';
+  const path = join(home, 'state.db');
+  writeFileSync(path, 'not a database');
   const logs: string[] = [];
-  const hb = new SessionHistory(broken, (m) => logs.push(m));
-  t.after(() => hb.close());
-  assert.deepEqual(hb.page(id, {}), { turns: [], hasMore: false });
-  hb.page(id, {});
+  const h = new SessionHistory(home, (m) => logs.push(m));
+  t.after(() => h.close());
+  assert.throws(() => h.page(id, {}), /transcript/i);
+  assert.throws(() => h.page(id, {}), /transcript/i);
   assert.equal(logs.length, 1, 'the read error is logged once');
+  assert.match(logs[0]!, /session_turns/);
+  // The handle was reset: once the file is a valid db the next read sees it.
+  rmSync(path);
+  seedStateTurns(home, [{ session: id, at: 100, user: [{ role: 'user', content: 'check the inbox' }], final: [{ role: 'assistant', content: [{ type: 'text', text: 'Inbox is empty.' }] }] }]);
+  assert.deepEqual(h.page(id, {}).turns.map((x) => [x.user, x.answer]), [['check the inbox', 'Inbox is empty.']]);
+});
+
+test('B-102 a state.db without session_turns (another schema) or no state.db leaves a session empty', (t) => {
+  const home = mkdtempSync(join(tmpdir(), 'tether-stateturns-'));
+  t.after(() => rmSync(home, { recursive: true, force: true }));
+  const none = new SessionHistory(home);
+  t.after(() => none.close());
+  assert.deepEqual(none.page('routineRun0004', {}), { turns: [], hasMore: false }, 'no state.db');
+  const db = new DatabaseSync(join(home, 'state.db'));
+  db.exec('CREATE TABLE other (x INTEGER)');
+  db.close();
+  const logs: string[] = [];
+  const h = new SessionHistory(home, (m) => logs.push(m));
+  t.after(() => h.close());
+  assert.deepEqual(h.page('routineRun0004', {}), { turns: [], hasMore: false }, 'no session_turns table');
+  assert.equal(logs.length, 0);
 });

@@ -279,7 +279,8 @@ class BaysideLog {
 /**
  * Aside's per-turn records in `state.db` (`session_turns`): the turn's input messages and its final
  * answer. Some sessions have nothing else: Aside's own routine runs write no messages.jsonl and no
- * bayside.sqlite events (B-102). Read-only; a missing or unreadable db leaves the session empty, as before.
+ * bayside.sqlite events (B-102). Read-only; a missing db or one without `session_turns` leaves the session
+ * empty, while a failed read (locked, corrupt) throws so the phone offers Retry.
  */
 class StateTurns {
   private path: string;
@@ -303,7 +304,10 @@ class StateTurns {
         .prepare('SELECT user_message, final_assistant_message, started_at FROM session_turns WHERE session_id = ? ORDER BY started_at, id')
         .all(sessionId) as unknown as typeof records;
     } catch (e) {
-      const msg = `history: state.db session_turns: ${(e as Error).message}`;
+      const err = (e as Error).message;
+      // A state.db of another schema has no turn records: the session simply has none.
+      if (/no such table:\s*session_turns\b/i.test(err)) return [];
+      const msg = `history: state.db session_turns: ${err}`;
       if (!this.logged.has(msg)) {
         this.logged.add(msg);
         this.log(msg);
@@ -312,7 +316,8 @@ class StateTurns {
         this.db?.close();
       } catch {}
       this.db = null; // reopen next time (a lock or a replaced file)
-      return [];
+      // Fails the request so the phone offers Retry instead of showing an empty session (B-102).
+      throw new Error(`could not read the transcript (${msg})`);
     }
     const rows: Row[] = [];
     for (const r of records) {
