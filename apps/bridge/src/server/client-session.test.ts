@@ -291,3 +291,29 @@ test('B-033 a thrown value whose message getter throws ends in an error reply or
   assert.match(String(errors.mock.calls[0]?.arguments[0]), /message handling failed/, 'the snapshot failure is logged');
   assert.deepEqual(rejections, [], 'no unhandled rejection from the fallback (it would end the bridge)');
 });
+
+test('P-fps the H.264 window of a phone grows with its ack round trip toward the configured max fps', (t) => {
+  t.mock.timers.enable({ apis: ['setInterval', 'Date'], now: 1_000_000 });
+  const window = (maxFps: number | undefined) => {
+    const hub = { ...fakeHub([]), cfg: { token: 'test-token', ...(maxFps === undefined ? {} : { maxFps }) } } as unknown as Hub;
+    const ws = new FakeWebSocket();
+    const session = new ClientSession(ws as unknown as WebSocket, hub, null);
+    t.after(() => ws.close());
+    const { pump } = session;
+    assert.equal(pump.maxInFlight, 2, 'JPEG');
+    pump.setKeyed(true);
+    pump.reset(1);
+    assert.equal(pump.maxInFlight, 3, 'H.264 before any ack');
+    pump.offer(1, 1, new Uint8Array([1]), true);
+    t.mock.timers.tick(100);
+    pump.ack(1, 1);
+    const keyed = pump.maxInFlight;
+    pump.setKeyed(false);
+    assert.equal(pump.maxInFlight, 2, 'the JPEG window does not change');
+    assert.equal(session.domPump.maxInFlight, 4, 'the DOM window does not change');
+    return keyed;
+  };
+  assert.equal(window(60), 7, '60 fps at 100 ms: ceil(6) + 1');
+  assert.equal(window(24), 4, '24 fps at 100 ms: ceil(2.4) + 1');
+  assert.equal(window(undefined), 7, 'unknown max fps: 60');
+});

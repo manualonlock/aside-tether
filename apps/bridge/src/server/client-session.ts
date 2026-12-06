@@ -42,6 +42,8 @@ const LIVENESS_MS = 20_000;
 /** Unacked frames per socket: ~2 per round trip is ~30 fps at 60 ms; H.264 frames are small enough for 3. */
 const JPEG_WINDOW = 2;
 const H264_WINDOW = 3;
+/** H.264 grows from H264_WINDOW to enough for the max fps over the measured ack round trip, at most this (P-fps). */
+const H264_WINDOW_CAP = 12;
 /** HTML mode: patches are small and arrive in bursts; a snapshot can be up to 512 KiB. */
 const DOM_WINDOW = 4;
 const DOM_BUFFER = 1024 * 1024;
@@ -134,7 +136,9 @@ export class ClientSession {
     this.hub = hub;
     this.user = user;
     const sink = { send: (b: Uint8Array) => ws.send(b, { binary: true }), bufferedAmount: () => ws.bufferedAmount };
-    this.pump = new FramePump(sink, { maxInFlight: JPEG_WINDOW, keyedMaxInFlight: H264_WINDOW });
+    // The stream's fps cap (TETHER_MAX_FPS); 60 when unknown.
+    const targetFps = hub.cfg?.maxFps ?? 60;
+    this.pump = new FramePump(sink, { maxInFlight: JPEG_WINDOW, keyedMaxInFlight: H264_WINDOW, keyedMaxInFlightCap: H264_WINDOW_CAP, keyedTargetFps: targetFps });
     this.domPump = new FramePump(sink, { maxInFlight: DOM_WINDOW, maxBuffered: DOM_BUFFER, ackTimeoutMs: 3000 });
     this.domPump.setKeyed(true);
     this.helloTimer = setTimeout(() => ws.close(CloseCode.HelloTimeout, 'hello timeout'), HELLO_TIMEOUT_MS);

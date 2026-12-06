@@ -1,4 +1,4 @@
-import { test } from 'node:test';
+import { test, type TestContext } from 'node:test';
 import assert from 'node:assert/strict';
 import { FramePump } from './frame-pump.ts';
 
@@ -207,4 +207,117 @@ test('B-038 the timeout counts from the last send when that is later than the la
   t.mock.timers.tick(6);
   assert.equal(p.slots(), 0);
   assert.equal(p.stalled, true);
+});
+
+/**
+ * An H.264 viewer on a fake clock: frames at `fps`, each acked `rtt` ms after it was sent, in order
+ * (a late ack holds back the ones after it, as on a WebSocket). A broken chain gets a keyframe next,
+ * as the encoder does after `requireKey`.
+ */
+function h264Link(t: TestContext, opts: { targetFps?: number } = {}) {
+  t.mock.timers.enable({ apis: ['Date'], now: 1_000_000 });
+  const acks: { at: number; seq: number }[] = [];
+  let rtt = 0;
+  let buffered = 0;
+  let sends = 0;
+  const p = new FramePump(
+    {
+      send: (b) => {
+        sends++;
+        const at = Math.max(Date.now() + rtt, acks.at(-1)?.at ?? 0);
+        acks.push({ at, seq: new DataView(b.buffer).getUint32(0) });
+      },
+      bufferedAmount: () => buffered,
+    },
+    { maxInFlight: 2, keyedMaxInFlight: 3, keyedMaxInFlightCap: 12, keyedTargetFps: opts.targetFps ?? 60 },
+  );
+  p.setKeyed(true);
+  p.reset(1);
+  let seq = 0;
+  let clock = 0;
+  let nextFrame = 0;
+  return {
+    p,
+    sends: () => sends,
+    setBuffered: (n: number) => (buffered = n),
+    /** Runs `ms` of stream; returns the most frames in flight and the largest window seen. */
+    run(ms: number, rttMs: number, fps = 60): { peakInFlight: number; peakWindow: number } {
+      rtt = rttMs;
+      let peakInFlight = 0;
+      let peakWindow = 0;
+      for (let i = 0; i < ms; i++) {
+        while (acks.length && acks[0]!.at <= Date.now()) p.ack(1, acks.shift()!.seq);
+        if (clock >= nextFrame) {
+          nextFrame += 1000 / fps;
+          const b = new Uint8Array(4);
+          new DataView(b.buffer).setUint32(0, ++seq);
+          p.offer(1, seq, b, p.needKey);
+        }
+        peakInFlight = Math.max(peakInFlight, p.state.inFlight);
+        peakWindow = Math.max(peakWindow, p.maxInFlight);
+        t.mock.timers.tick(1);
+        clock++;
+      }
+      return { peakInFlight, peakWindow };
+    },
+  };
+}
+
+test('P-fps keyed window grows from the ack round trip: 100 ms at 60 fps allows 7 in flight', (t) => {
+  const link = h264Link(t);
+  assert.equal(link.p.maxInFlight, 3, 'no ack measured yet: the old window');
+  const { peakInFlight } = link.run(3000, 100);
+  assert.equal(link.p.maxInFlight, 7, 'ceil(60 fps x 0.1 s) + 1');
+  assert.ok(peakInFlight >= 6, `at least 6 frames in flight (got ${peakInFlight})`);
+  link.p.setKeyed(false);
+  assert.equal(link.p.maxInFlight, 2, 'the JPEG window does not change');
+});
+
+test('P-fps keyed window stays at 3 when acks come back in 10 ms', (t) => {
+  const link = h264Link(t);
+  const { peakWindow } = link.run(3000, 10);
+  assert.equal(peakWindow, 3);
+  assert.equal(link.p.maxInFlight, 3);
+});
+
+test('P-fps a round-trip spike does not raise the window above the one the minimum gives', (t) => {
+  const link = h264Link(t);
+  link.run(2000, 100);
+  assert.equal(link.p.maxInFlight, 7);
+  const spike = link.run(400, 400);
+  assert.equal(spike.peakWindow, 7, 'queueing on a choked link must not grow the window');
+  const after = link.run(1000, 100);
+  assert.equal(after.peakWindow, 7);
+  assert.equal(link.p.maxInFlight, 7);
+});
+
+test('P-fps the window follows the target fps and forgets round trips older than ~10 s', (t) => {
+  const link = h264Link(t, { targetFps: 24 });
+  link.run(2000, 100, 24);
+  assert.equal(link.p.maxInFlight, 4, 'ceil(24 fps x 0.1 s) + 1');
+  link.run(1000, 10, 24);
+  assert.equal(link.p.maxInFlight, 3, 'a faster round trip lowers it at once');
+  link.run(11_000, 300, 24);
+  assert.equal(link.p.maxInFlight, 9, 'the 10 ms samples expired: ceil(24 x 0.3) + 1');
+});
+
+test('P-fps the keyed window is capped at 12', (t) => {
+  const fast = h264Link(t, { targetFps: 60 });
+  fast.run(11_000, 300);
+  assert.equal(fast.p.maxInFlight, 12, 'ceil(60 x 0.3) + 1 = 19, capped at 12');
+});
+
+test('P-fps a grown window still sends nothing while the socket buffer is full', (t) => {
+  const link = h264Link(t);
+  link.run(2000, 100);
+  assert.equal(link.p.maxInFlight, 7);
+  link.setBuffered(512 * 1024);
+  link.run(200, 100); // lets every ack in flight arrive
+  const before = link.sends();
+  link.run(500, 100);
+  assert.equal(link.sends(), before, 'no frame goes out over a full socket buffer');
+  assert.equal(link.p.slots(), 0);
+  link.setBuffered(0);
+  link.run(200, 100);
+  assert.ok(link.sends() > before, 'drained: frames flow again');
 });

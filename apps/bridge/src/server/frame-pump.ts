@@ -10,6 +10,11 @@
  * replaced. When a delta does not fit, the pump drops it and every delta after it (`needKey`)
  * until a keyframe arrives; the caller asks the encoder for one. Keyframes are parked latest-wins
  * like JPEG frames. Acks and the window work exactly as in the default mode.
+ *
+ * With `keyedTargetFps` the keyed window follows the link: ceil(target fps x base round trip) + 1,
+ * clamped to [`keyedMaxInFlight`, `keyedMaxInFlightCap`]. The base round trip is the smallest
+ * send->ack time of the last ~10 s, so queueing on a choked link does not grow the window. Until a
+ * keyed frame has been acked it stays at `keyedMaxInFlight`.
  */
 export interface PumpSink {
   send(bytes: Uint8Array): void;
@@ -17,14 +22,22 @@ export interface PumpSink {
   bufferedAmount(): number;
 }
 
+/** Ack round trips older than this no longer count for the base round trip. */
+const RTT_WINDOW_MS = 10_000;
+
 export class FramePump {
   private window: number;
   /** Keyed (H.264) frames are 5-10x smaller than JPEG: one more in flight costs little and lifts the fps cap. */
   private keyedWindow: number;
+  /** Adaptive keyed window: fps it should sustain (0 = fixed window) and its upper bound. */
+  private keyedTargetFps: number;
+  private keyedWindowCap: number;
+  /** Keyed send->ack round trips, oldest first, each smaller than the ones after it (sliding minimum). */
+  private rtts: { at: number; ms: number }[] = [];
   readonly maxBuffered: number;
   readonly ackTimeoutMs: number;
   private sink: PumpSink;
-  private inFlight: number[] = [];
+  private inFlight: { seq: number; at: number }[] = [];
   private parked: { seq: number; bytes: Uint8Array } | null = null;
   private lastSentAt = 0;
   private lastAckAt = 0;
@@ -47,10 +60,15 @@ export class FramePump {
   dropped = 0;
   private sent = { frames: 0, bytes: 0, dropped: 0 };
 
-  constructor(sink: PumpSink, opts: { maxInFlight?: number; keyedMaxInFlight?: number; maxBuffered?: number; ackTimeoutMs?: number } = {}) {
+  constructor(
+    sink: PumpSink,
+    opts: { maxInFlight?: number; keyedMaxInFlight?: number; keyedMaxInFlightCap?: number; keyedTargetFps?: number; maxBuffered?: number; ackTimeoutMs?: number } = {},
+  ) {
     this.sink = sink;
     this.window = opts.maxInFlight ?? 2;
     this.keyedWindow = opts.keyedMaxInFlight ?? this.window;
+    this.keyedTargetFps = opts.keyedTargetFps ?? 0;
+    this.keyedWindowCap = Math.max(this.keyedWindow, opts.keyedMaxInFlightCap ?? this.keyedWindow);
     this.maxBuffered = opts.maxBuffered ?? 512 * 1024;
     this.ackTimeoutMs = opts.ackTimeoutMs ?? 2000;
   }
@@ -65,7 +83,16 @@ export class FramePump {
 
   /** Unacked frames allowed now: the window caps fps at about window / round trip. */
   get maxInFlight(): number {
-    return this.keyed ? this.keyedWindow : this.window;
+    if (!this.keyed) return this.window;
+    const base = this.baseRttMs();
+    if (!this.keyedTargetFps || base === null) return this.keyedWindow;
+    return Math.min(this.keyedWindowCap, Math.max(this.keyedWindow, Math.ceil((this.keyedTargetFps * base) / 1000) + 1));
+  }
+
+  /** Smallest keyed ack round trip of the last ~10 s, or null when there is none. */
+  private baseRttMs(now = Date.now()): number | null {
+    while (this.rtts.length && now - this.rtts[0]!.at > RTT_WINDOW_MS) this.rtts.shift();
+    return this.rtts[0]?.ms ?? null;
   }
 
   /** Switch between latest-wins (JPEG) and drop-until-keyframe (H.264). Call `reset` after it. */
@@ -151,10 +178,17 @@ export class FramePump {
   ack(streamId: number, seq: number): void {
     // Any ack shows the peer is alive. One for an old stream counts for nothing else.
     this.stalled = false;
-    this.lastAckAt = Date.now();
+    const now = Date.now();
+    this.lastAckAt = now;
     if (this.owed && streamId === this.owed.streamId && seq >= this.owed.seq) this.owed = null;
     if (streamId !== this.streamId) return;
-    this.inFlight = this.inFlight.filter((s) => s > seq);
+    const acked = this.inFlight.find((f) => f.seq === seq);
+    if (acked && this.keyed) {
+      const ms = now - acked.at;
+      while (this.rtts.length && this.rtts.at(-1)!.ms >= ms) this.rtts.pop();
+      this.rtts.push({ at: now, ms });
+    }
+    this.inFlight = this.inFlight.filter((f) => f.seq > seq);
     if (this.parked && this.hasCapacity()) {
       const p = this.parked;
       this.parked = null;
@@ -172,9 +206,9 @@ export class FramePump {
   private transmit(seq: number, bytes: Uint8Array): void {
     this.sent.frames++;
     this.sent.bytes += bytes.byteLength;
-    this.inFlight.push(seq);
-    this.owed = { streamId: this.streamId, seq };
     this.lastSentAt = Date.now();
+    this.inFlight.push({ seq, at: this.lastSentAt });
+    this.owed = { streamId: this.streamId, seq };
     this.sink.send(bytes);
   }
 }
