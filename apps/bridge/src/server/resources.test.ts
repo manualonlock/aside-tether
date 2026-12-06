@@ -11,13 +11,15 @@ const PNG_B = Buffer.concat([Buffer.from('\x89PNG\r\n\x1a\n', 'latin1'), Buffer.
 type Reply = { status?: number; headers?: OutgoingHttpHeaders; body?: Buffer | string; hold?: Promise<void> };
 
 /** An upstream on 127.0.0.1 (as cdn.test) whose answers a test scripts per path; counts the requests per path. */
-async function rig(t: TestContext, opts: { browserFetch?: BrowserFetch; pageFetch?: BrowserFetch } = {}) {
+async function rig(t: TestContext, opts: { browserFetch?: BrowserFetch; pageFetch?: BrowserFetch; maxCacheBytes?: number } = {}) {
   const replies = new Map<string, (n: number) => Reply>();
   const hits = new Map<string, number>();
+  const referers = new Map<string, string | undefined>();
   const upstream = createServer(async (req, res) => {
     const path = req.url ?? '/';
     const n = (hits.get(path) ?? 0) + 1;
     hits.set(path, n);
+    referers.set(path, req.headers.referer);
     const r = replies.get(path)?.(n) ?? { status: 404 };
     if (r.hold) await r.hold;
     res.writeHead(r.status ?? 200, { 'Content-Type': 'image/png', ...r.headers }).end(r.body ?? PNG);
@@ -35,6 +37,7 @@ async function rig(t: TestContext, opts: { browserFetch?: BrowserFetch; pageFetc
     now: () => clock,
     browserFetch: opts.browserFetch ?? null,
     pageFetch: opts.pageFetch ?? null,
+    ...(opts.maxCacheBytes ? { maxCacheBytes: opts.maxCacheBytes } : {}),
   });
   const port = (upstream.address() as AddressInfo).port;
   const url = (path: string) => `http://cdn.test:${port}${path}`;
@@ -48,6 +51,8 @@ async function rig(t: TestContext, opts: { browserFetch?: BrowserFetch; pageFetc
     reply: (path: string, fn: (n: number) => Reply) => void replies.set(path, fn),
     hits: (path: string) => hits.get(path) ?? 0,
     tick: (ms: number) => void (clock += ms),
+    setClock: (ms: number) => void (clock = ms),
+    referer: (path: string) => referers.get(path),
   };
 }
 
@@ -228,4 +233,122 @@ test('P-cache-res M4 at most 6 warms run at once; the rest are skipped', async (
   await new Promise((res) => setTimeout(res, 50));
   assert.equal([...Array(9).keys()].reduce((s, k) => s + r.hits(`/w${k}.css`), 0), 6);
   gate.resolve();
+});
+
+// ---------------------------------------------------------------- attempt 2 (review items)
+
+test('P-cache-res a2 item 1: a load of profile A that falls back to the browser after a switch asks neither the browser nor the page', async (t) => {
+  let browserCalls = 0;
+  let pageCalls = 0;
+  const browserGate = deferred();
+  const r = await rig(t, {
+    browserFetch: async (url) => {
+      browserCalls++;
+      await browserGate.promise;
+      return { status: 401, type: '', body: Buffer.alloc(0), url };
+    },
+    pageFetch: async (url) => (pageCalls++, { status: 200, type: 'image/png', body: PNG, url }),
+  });
+  const gate = deferred();
+  r.reply('/a.png', () => ({ status: 403, hold: gate.promise }));
+  const a = r.serve(r.store.register(r.url('/a.png'), 'asset')!);
+  a.catch(() => {});
+  await until(() => r.hits('/a.png') === 1);
+  r.store.resetProfile();
+  gate.resolve();
+  await assert.rejects(a, (e: unknown) => e instanceof ResourceError && e.status === 404);
+  assert.equal(browserCalls, 0, "the new profile's browser is never asked for A's resource");
+  // The switch while the browser tier runs: the page tier is not asked.
+  r.reply('/b.png', () => ({ status: 403 }));
+  const b = r.serve(r.store.register(r.url('/b.png'), 'asset')!);
+  b.catch(() => {});
+  await until(() => browserCalls === 1);
+  r.store.resetProfile();
+  browserGate.resolve();
+  await assert.rejects(b, (e: unknown) => e instanceof ResourceError && e.status === 404);
+  assert.equal(pageCalls, 0, "the new profile's page is never asked for the old profile's resource");
+});
+
+test('P-cache-res a2 item 3: freshness is what remains by Date/Age against the store clock; an expired answer is not revived', async (t) => {
+  const r = await rig(t);
+  r.setClock(Date.parse('Sun, 06 Dec 2026 12:10:00 GMT'));
+  r.reply('/stale.png', () => ({ headers: { Date: 'Sun, 06 Dec 2026 12:00:00 GMT', 'Cache-Control': 'max-age=300' } }));
+  r.reply('/stale-exp.png', () => ({ headers: { Date: 'Sun, 06 Dec 2026 12:00:00 GMT', Expires: 'Sun, 06 Dec 2026 12:05:00 GMT' } }));
+  r.reply('/part.png', () => ({ headers: { Date: 'Sun, 06 Dec 2026 12:08:00 GMT', 'Cache-Control': 'max-age=300' } }));
+  r.reply('/part-exp.png', () => ({ headers: { Date: 'Sun, 06 Dec 2026 12:08:00 GMT', Expires: 'Sun, 06 Dec 2026 12:13:00 GMT', Age: '30' } }));
+  const stale = r.store.register(r.url('/stale.png'), 'asset')!;
+  assert.equal(r.store.freshFor(await r.serve(stale)), 0, 'max-age 300 of an answer 600 s old: expired');
+  await r.serve(stale);
+  assert.equal(r.hits('/stale.png'), 2, 'not retained');
+  assert.equal(r.store.freshFor(await r.serve(r.store.register(r.url('/stale-exp.png'), 'asset')!)), 0);
+  assert.equal(r.store.freshFor(await r.serve(r.store.register(r.url('/part.png'), 'asset')!)), 180);
+  assert.equal(r.store.freshFor(await r.serve(r.store.register(r.url('/part-exp.png'), 'asset')!)), 180, 'Age smaller than the apparent age');
+});
+
+test('P-cache-res a2 item 3: an answer too large for the cache is not kept by the phone', async (t) => {
+  const r = await rig(t, { maxCacheBytes: 4000 });
+  r.reply('/big.png', () => ({ body: Buffer.concat([PNG, Buffer.alloc(2000)]) }));
+  const path = r.store.register(r.url('/big.png'), 'asset')!;
+  assert.equal(r.store.freshFor(await r.serve(path)), 0);
+});
+
+test('P-cache-res a2 item 4: compressed variants count against the cache budget; one compression per answer and encoding', async (t) => {
+  const r = await rig(t, { maxCacheBytes: 4000 });
+  const noise = (k: number) => 'a{b:"' + Buffer.from(Uint8Array.from({ length: 900 }, (_, i) => 33 + ((i * 7919 + k * 31) % 90))).toString('latin1').replace(/["\\]/g, 'x') + '"}';
+  const paths: string[] = [];
+  for (let k = 0; k < 4; k++) {
+    r.reply(`/n${k}.css`, () => ({ headers: { 'Content-Type': 'text/css' }, body: noise(k) }));
+    paths.push(r.store.register(r.url(`/n${k}.css`), 'css')!);
+  }
+  const internals = r.store as unknown as { cacheBytes: number; cache: Map<string, { body: Buffer; gzip?: Buffer; br?: Buffer }> };
+  for (const p of paths) {
+    const s = await r.serve(p);
+    const [a, b] = await Promise.all([r.store.variant(s, 'gzip'), r.store.variant(s, 'gzip')]);
+    assert.equal(a, b, 'concurrent requests share one compression');
+    await r.store.variant(s, 'br');
+    const counted = [...internals.cache.values()].reduce((n, c) => n + c.body.length + (c.gzip?.length ?? 0) + (c.br?.length ?? 0), 0);
+    assert.equal(internals.cacheBytes, counted, 'the budget counts bodies and their variants');
+    assert.ok(internals.cacheBytes <= 4000, `within the budget (${internals.cacheBytes})`);
+  }
+});
+
+test('P-cache-res a2 item 5: a warm that needs the browser is remembered; the joining GET goes straight to the browser and later snapshots do not warm it again', async (t) => {
+  let browserCalls = 0;
+  const r = await rig(t, { browserFetch: async (url) => (browserCalls++, { status: 200, type: 'text/css', body: Buffer.from('p{}'), url }) });
+  const gate = deferred();
+  r.reply('/locked.css', () => ({ status: 403, hold: gate.promise }));
+  const path = r.store.register(r.url('/locked.css'), 'css', null, true)!;
+  await until(() => r.hits('/locked.css') === 1);
+  const phone = r.serve(path);
+  gate.resolve();
+  assert.equal((await phone).body.toString(), 'p{}');
+  assert.equal(r.hits('/locked.css'), 1, 'the joining GET did not ask Node a second time');
+  assert.equal(browserCalls, 1);
+  r.reply('/wall.css', () => ({ status: 401 }));
+  for (let k = 0; k < 4; k++) {
+    r.store.register(r.url('/wall.css'), 'css', null, true);
+    await new Promise((res) => setTimeout(res, 20));
+  }
+  assert.equal(r.hits('/wall.css'), 1, 'repeated snapshots do not warm it again within 30 s');
+  assert.equal(browserCalls, 1, 'and never call the browser');
+});
+
+test('P-cache-res a2 item 6: a warm sends only the page origin as Referer to another origin', async (t) => {
+  const r = await rig(t);
+  r.reply('/x.css', () => ({ headers: { 'Content-Type': 'text/css' }, body: 'a{}' }));
+  r.store.register(r.url('/x.css'), 'css', 'http://page.test/private/path?q=secret', true);
+  await until(() => r.hits('/x.css') === 1);
+  assert.equal(r.referer('/x.css'), 'http://page.test/');
+});
+
+test('P-cache-res a2 blob: a blob image read from the page is kept past 5 minutes (a revoked blob cannot be read again)', async (t) => {
+  let pageCalls = 0;
+  const r = await rig(t, { pageFetch: async (url) => (pageCalls++, { status: 200, type: 'image/png', body: PNG, url }) });
+  const path = r.store.register('blob:https://page.test/1234', 'asset')!;
+  await until(() => pageCalls === 1);
+  r.tick(30 * 60_000);
+  const s = await r.serve(path);
+  assert.deepEqual(s.body, PNG);
+  assert.equal(pageCalls, 1, 'not read again');
+  assert.equal(r.store.freshFor(s), 3600);
 });

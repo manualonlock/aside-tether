@@ -162,10 +162,11 @@ const PNG = Buffer.concat([Buffer.from('\x89PNG\r\n\x1a\n', 'latin1'), Buffer.al
 const WOFF2 = Buffer.concat([Buffer.from('wOF2'), Buffer.alloc(16)]);
 
 /** An upstream site on 127.0.0.1 that tests reach as allowed.test (public) or evil.test (private). */
-async function resourceRig(t: TestContext, opts: { maxEntries?: number; browser?: boolean | 'refused' | 'html' | 'throws' | 'oversize'; page?: boolean | 'html'; allowedTailscaleUsers?: string[] } = {}) {
+async function resourceRig(t: TestContext, opts: { maxEntries?: number; maxCacheBytes?: number; browser?: boolean | 'refused' | 'html' | 'throws' | 'oversize'; page?: boolean | 'html'; allowedTailscaleUsers?: string[] } = {}) {
   const upstream = createServer((req, res) => {
     const url = req.url ?? '/';
     if (url === '/a.png') return void res.writeHead(200, { 'Content-Type': 'image/png' }).end(PNG);
+    if (url === '/big.png') return void res.writeHead(200, { 'Content-Type': 'image/png' }).end(Buffer.concat([PNG, Buffer.alloc(2000)]));
     if (url === '/nostore.png') return void res.writeHead(200, { 'Content-Type': 'image/png', 'Cache-Control': 'no-store' }).end(PNG);
     if (url === '/mislabelled-font') return void res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' }).end(WOFF2);
     if (url === '/svg-page') return void res.writeHead(200, { 'Content-Type': 'text/html' }).end('<svg onload="alert(1)"></svg>');
@@ -188,6 +189,7 @@ async function resourceRig(t: TestContext, opts: { maxEntries?: number; browser?
   const pageCalls: string[] = [];
   const store = new ResourceStore({
     maxEntries: opts.maxEntries,
+    ...(opts.maxCacheBytes ? { maxCacheBytes: opts.maxCacheBytes } : {}),
     lookup: ((host: string, o: unknown, cb: (e: Error | null, a: { address: string; family: number }[]) => void) => cb(null, [{ address: '127.0.0.1', family: 4 }])) as never,
     allowAddress: (_ip, host) => host === 'allowed.test',
     browserFetch: opts.browser
@@ -721,4 +723,34 @@ test('P-cache-res M2 /res tells the phone how long it may keep a resource; no-st
   const nostore = await get(store.register(up('/nostore.png'), 'asset')!);
   assert.equal(nostore.status, 200);
   assert.equal(nostore.headers.get('cache-control'), 'private, no-store');
+});
+
+test('P-cache-res a2 item 3: /res tells the phone no-store for an answer too large for the bridge cache', async (t) => {
+  const { store, get, up } = await resourceRig(t, { maxCacheBytes: 4000 });
+  const r = await get(store.register(up('/big.png'), 'asset')!);
+  assert.equal(r.status, 200);
+  assert.equal(r.headers.get('cache-control'), 'private, no-store');
+});
+
+test('P-cache-res a2 item 1: a stylesheet whose compression is still running when the profile switches is not sent', async (t) => {
+  const { store, get, up } = await resourceRig(t);
+  const path = store.register(up('/s.css'), 'css')!;
+  const plain = await get(path);
+  const base = plain.url.slice(0, -path.length);
+  let release!: () => void;
+  const gate = new Promise<void>((r) => (release = r));
+  let started = false;
+  const orig = store.variant.bind(store);
+  store.variant = async (s, enc) => {
+    started = true;
+    await gate;
+    return orig(s, enc);
+  };
+  const pending = rawGet(base + path, { 'Accept-Encoding': 'gzip' });
+  const end = Date.now() + 2000;
+  while (!started && Date.now() < end) await new Promise((r) => setTimeout(r, 5));
+  assert.ok(started, 'the compression started');
+  store.resetProfile();
+  release();
+  assert.equal((await pending).status, 404);
 });

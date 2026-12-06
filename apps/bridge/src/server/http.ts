@@ -11,10 +11,6 @@ import { ClientSession } from './client-session.ts';
 import type { Hub } from './hub.ts';
 import { ResourceError } from './resources.ts';
 import { UploadError } from '../agent/uploads.ts';
-import { promisify } from 'node:util';
-
-const gzipAsync = promisify(gzip);
-const brotliAsync = promisify(brotliCompress);
 
 const MIME: Record<string, string> = {
   '.html': 'text/html; charset=utf-8',
@@ -131,6 +127,11 @@ async function serveResource(hub: Hub, req: IncomingMessage, res: ServerResponse
   const parts = new URL(req.url ?? '/', 'http://x').pathname.split('/').slice(2);
   const entry = parts.length === 2 && hub.resources ? hub.resources.lookup(parts[0]!, parts[1]!) : null;
   if (!entry) return json(res, 404, { error: 'not found' });
+  // P-cache-res M1: nothing fetched for a browser profile goes out once another one is current.
+  const store = hub.resources;
+  const generation = store.profileGeneration;
+  const current = () => store.profileGeneration === generation && !!store.lookup(parts[0]!, parts[1]!);
+  const gone = () => json(res, 404, { error: 'the browser profile changed' });
   let served;
   try {
     served = await hub.resources.serve(entry);
@@ -158,13 +159,22 @@ async function serveResource(hub: Hub, req: IncomingMessage, res: ServerResponse
     ...(text ? { Vary: 'Accept-Encoding' } : {}),
     ...(font ? { 'Access-Control-Allow-Origin': '*' } : {}),
   };
+  if (!current()) return gone();
   if (noneMatch(req.headers['if-none-match'], etag)) {
     res.writeHead(304, headers);
     return void res.end();
   }
   let body = served.body;
-  if (encoding === 'br') body = served.br ??= await brotliAsync(served.body, { params: { [zlibConstants.BROTLI_PARAM_QUALITY]: 5 } });
-  else if (encoding === 'gzip') body = served.gzip ??= await gzipAsync(served.body);
+  if (encoding) {
+    try {
+      body = await store.variant(served, encoding);
+    } catch (e) {
+      log(`html: resource ${entry.id} not compressed: ${(e as Error).message}`);
+      if (!res.headersSent) json(res, 500, { error: 'compression failed' });
+      return;
+    }
+    if (!current()) return gone();
+  }
   res.writeHead(200, { ...headers, 'Content-Length': String(body.length), ...(encoding ? { 'Content-Encoding': encoding } : {}) });
   if (req.method === 'HEAD') return void res.end();
   res.end(body);

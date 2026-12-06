@@ -768,3 +768,22 @@ test('F2 a node a patch adds gets the still the bridge holds for it; stills go w
   await hub.onEvent(p, { t: 'view.stop' });
   assert.equal(hub.resources.lookup(key, src.split('/')[3]!), null);
 });
+
+test('P-cache-res a2 item 2: a DOM take of the old profile queued across a switch registers nothing under the new key', async (t) => {
+  const { hub, driver, phone, flush } = testHub(t);
+  const p = phone();
+  await hub.handlers['view.start'](p, { tabId: 'A', viewport, mode: 'dom' });
+  const internals = hub as unknown as {
+    switchProfile: (v: { profileId: string; order: number }) => Promise<void>;
+    settleProfileWaiters: (e?: unknown) => void;
+  };
+  driver.emit('dom', snap());
+  const switching = internals.switchProfile.call(hub, { profileId: 'other', order: 1 });
+  driver.emit('dom', snap(8)); // the outgoing driver keeps talking while it closes
+  await flush();
+  const byId = (hub.resources as unknown as { byId: Map<string, unknown> }).byId;
+  assert.equal(byId.size, 0, 'no URL of profile A is registered under the new key');
+  assert.equal(p.doms.length, 0, 'nothing of profile A goes out after the switch');
+  internals.settleProfileWaiters.call(hub);
+  await switching;
+});

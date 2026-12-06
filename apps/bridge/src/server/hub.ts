@@ -1308,13 +1308,15 @@ export class Hub {
           continue;
         }
         const down = new Promise<void>((resolve) => d.once('down', (err) => {
+          // P-cache-res M1: whatever the outgoing profile's driver registered while closing goes too.
+          if (generation !== this.profileGeneration) this.resources.resetProfile();
           this.driver = null;
           this.setDriverState('down', driverDownDetail(err));
           this.endStream('driver_lost');
           this.log(`driver down: ${err.message}`);
           resolve();
         }));
-        this.wire(d);
+        this.wire(d, generation);
         this.driver = d;
         this.setDriverState('ready');
         this.settleProfileWaiters(d.kind === 'cdp'
@@ -1343,9 +1345,12 @@ export class Hub {
     }
   }
 
-  private wire(d: BrowserDriver): void {
+  private wire(d: BrowserDriver, generation = this.profileGeneration): void {
     d.on('frame', (f) => this.onFrame(f));
-    d.on('dom', (dom) => this.onDom(dom));
+    // P-cache-res M1: a take of the outgoing profile's driver never registers under the new profile's key.
+    d.on('dom', (dom) => {
+      if (generation === this.profileGeneration) this.onDom(dom, generation);
+    });
     d.on('domFail', (reason, detail) => {
       this.log(reason === "blocked" ? `html: Aside refuses to run anything in this tab: ${detail.slice(0, 200)}` : `html: takes keep failing (${reason}): ${detail.slice(0, 200)}`);
       this.domUnavailable(reason);
@@ -1769,17 +1774,17 @@ export class Hub {
    * HTML mode: a DOM take of the streamed tab. Like a first frame it opens input; then its URLs are
    * rewritten to capability URLs and it is sent, in take order, to the DOM viewers.
    */
-  private onDom(d: RawDom): void {
+  private onDom(d: RawDom, generation = this.profileGeneration): void {
     if (this.streamTabId === null || this.closing) return;
     this.frameViewport = d.viewport;
     this.freshStream = false;
     this.keyboardReady = true;
     const streamId = this.streamId;
-    this.domChain = this.domChain.then(() => this.sendDom(d, streamId)).catch((e) => this.log(`html: batch failed: ${(e as Error).message}`));
+    this.domChain = this.domChain.then(() => this.sendDom(d, streamId, generation)).catch((e) => this.log(`html: batch failed: ${(e as Error).message}`));
   }
 
-  private async sendDom(d: RawDom, streamId: number): Promise<void> {
-    if (streamId !== this.streamId || ![...this.sessions].some((s) => domViewer(s))) return;
+  private async sendDom(d: RawDom, streamId: number, generation = this.profileGeneration): Promise<void> {
+    if (streamId !== this.streamId || generation !== this.profileGeneration || ![...this.sessions].some((s) => domViewer(s))) return;
     if (d.kind === 'snap') {
       const prev = this.domDoc;
       if (prev?.doc !== d.doc) this.resources.clearStills();
@@ -1820,7 +1825,7 @@ export class Hub {
       json = JSON.stringify({ doc: d.doc, ops });
     }
     const gz = await gzipAsync(json);
-    if (streamId !== this.streamId || this.closing) return;
+    if (streamId !== this.streamId || generation !== this.profileGeneration || this.closing) return;
     if (d.kind === 'snap' && gz.length > MAX_DOM_SNAPSHOT) {
       this.log(`html: snapshot is ${Math.round(gz.length / 1024)} KB gzip (cap ${MAX_DOM_SNAPSHOT / 1024} KB)`);
       return this.domUnavailable('too_large');

@@ -157,3 +157,16 @@ test('P-cache-res M4 only <link rel=stylesheet> and @import ask for a warm fetch
     ['https://site.test/a.png', false],
   ]);
 });
+
+test('P-cache-res a2 item 6: @import text inside a CSS comment or string is not warmed; a real @import after it is', () => {
+  const warmed: [string, boolean][] = [];
+  const register = (url: string, _kind: unknown, warm?: boolean) => (warmed.push([url, !!warm]), `/res/K/${warmed.length}`);
+  const out = rewriteCss(
+    '/* @import "c1.css"; @import url(c2.css); */ .x::before{content:"@import \'s1.css\'"} .y{content:\'@import url(s2.css)\'} @import "real.css";',
+    'https://site.test/',
+    { register },
+  );
+  const warm = warmed.filter(([, w]) => w).map(([u]) => u);
+  assert.deepEqual(warm, ['https://site.test/real.css']);
+  assert.match(out, /@import url\("\/res\/K\/\d+"\);$/);
+});

@@ -107,21 +107,43 @@ const unescapeCss = (s: string) => s.replace(/\\([0-9a-fA-F]{1,6}\s?|[^])/g, (_m
 /** A CSS string token (JSON escapes are not CSS escapes). */
 const cssQuote = (s: string) => '"' + s.replace(/[\\"]/g, '\\$&').replace(/[\n\r\f]/g, (c) => '\\' + c.charCodeAt(0).toString(16) + ' ') + '"';
 
+/**
+ * P-cache-res M4: offsets of the `@import` rules that are real (not text inside a comment or a string),
+ * the only ones whose stylesheet is warmed.
+ */
+function realImports(css: string): Set<number> {
+  const at = new Set<number>();
+  for (let i = 0; i < css.length; i++) {
+    const ch = css[i];
+    if (ch === '/' && css[i + 1] === '*') {
+      const end = css.indexOf('*/', i + 2);
+      i = end < 0 ? css.length : end + 1;
+    } else if (ch === '"' || ch === "'") {
+      for (i++; i < css.length && css[i] !== ch && css[i] !== '\n'; i++) if (css[i] === '\\') i++;
+    } else if (ch === '@' && /^@import\b/i.test(css.slice(i, i + 8))) at.add(i);
+  }
+  return at;
+}
+
 /** CSS text with every `url()` and `@import` resolved against `base` and rewritten. */
 export function rewriteCss(css: string, base: string, ctx: Pick<RewriteCtx, 'register' | 'maxDataUrl'>): string {
   const c = { ...ctx, base };
+  const imports = css.includes('@') ? realImports(css) : null;
   const urls = css.replace(CSS_URL, (_m, dq: string | undefined, sq: string | undefined, bare: string | undefined, offset: number, all: string) => {
     const raw = unescapeCss(dq ?? sq ?? bare ?? '');
     // `@import url(…)` loads CSS, every other url() an image or a font.
-    const kind = /@import\s*$/i.test(all.slice(Math.max(0, offset - 16), offset)) ? 'css' : 'asset';
-    return `url(${cssQuote(cssTarget(raw, c, kind))})`;
+    const before = all.slice(Math.max(0, offset - 16), offset);
+    const imp = /@import\s*$/i.exec(before);
+    const kind = imp ? 'css' : 'asset';
+    return `url(${cssQuote(cssTarget(raw, c, kind, !!imp && !!imports?.has(offset - before.length + imp.index)))})`;
   });
   // After url(): the rewritten `@import url("/res/…")` must not be resolved a second time.
-  return urls.replace(CSS_IMPORT, (_m, _q, url: string) => `@import url(${cssQuote(cssTarget(unescapeCss(url), c, 'css'))})`);
+  const imports2 = urls.includes('@') ? realImports(urls) : null;
+  return urls.replace(CSS_IMPORT, (_m, _q, url: string, offset: number) => `@import url(${cssQuote(cssTarget(unescapeCss(url), c, 'css', !!imports2?.has(offset)))})`);
 }
 
-function cssTarget(raw: string, ctx: Pick<RewriteCtx, 'base' | 'register' | 'maxDataUrl'>, kind: ResourceKind): string {
-  const r = rewriteUrl(raw, ctx, kind, kind === 'css');
+function cssTarget(raw: string, ctx: Pick<RewriteCtx, 'base' | 'register' | 'maxDataUrl'>, kind: ResourceKind, warm = false): string {
+  const r = rewriteUrl(raw, ctx, kind, warm);
   // An empty data: URL keeps the declaration valid and loads nothing.
   return r.ok ? r.value : 'data:,';
 }
