@@ -175,8 +175,8 @@ export class Hub {
   private frameViewport = { width: 0, height: 0 };
   /** Sub-pixel scroll left over from earlier input.scroll messages (CSS px). */
   private scrollRest = { x: 0, y: 0 };
-  /** agent.run idempotency keys (see `runOnce`), oldest first. */
-  private runKeys = new Map<string, { at: number; result: Promise<{ runId: string }> }>();
+  /** agent.run / agent.steer / agent.queue idempotency keys (see `runOnce`), oldest first. */
+  private runKeys = new Map<string, { at: number; result: Promise<unknown> }>();
   private freshStream = false;
   private inputTransitions = 0;
   /** Tab attaches in flight; a same-tab viewport change does not unbind the keyboard. */
@@ -684,7 +684,7 @@ export class Hub {
       };
     },
     'agent.run': (s, p) =>
-      this.runOnce(s, p.idempotencyKey, async () => {
+      this.runOnce(s, 'agent.run', p.idempotencyKey, async () => {
         validatePrompt(p.prompt);
         const isNew = p.sessionId === undefined;
         if (!isNew) validateSessionId(p.sessionId);
@@ -732,34 +732,38 @@ export class Hub {
         }
         return { runId };
       }),
-    'agent.steer': async (_s, p) => {
-      validateSessionId(p.sessionId);
-      validatePrompt(p.prompt);
-      if (!(await this.agent.isSessionRunning(p.sessionId))) {
-        this.emitAgentStateIfChanged();
-        throw new RequestError('agent_failed', NOT_RUNNING_MSG);
-      }
-      const tabs = this.resolveTabRefs(p.tabRefs);
-      const staged = this.resolveUploads(p.uploads);
-      const files = staged.length ? this.copyUploads(p.sessionId, staged) : [];
-      await this.sendWithUploads(staged, files, () => this.agent.steer(p.sessionId, buildPrompt(p.prompt, { tabs, files })));
-      this.triggerAgentStateRefresh();
-      return {};
-    },
-    'agent.queue': async (_s, p) => {
-      validateSessionId(p.sessionId);
-      validatePrompt(p.prompt);
-      if (!(await this.agent.isSessionRunning(p.sessionId))) {
-        this.emitAgentStateIfChanged();
-        throw new RequestError('agent_failed', NOT_RUNNING_MSG);
-      }
-      const tabs = this.resolveTabRefs(p.tabRefs);
-      const staged = this.resolveUploads(p.uploads);
-      const files = staged.length ? this.copyUploads(p.sessionId, staged) : [];
-      await this.sendWithUploads(staged, files, () => this.agent.queue(p.sessionId, buildPrompt(p.prompt, { tabs, files })));
-      this.triggerAgentStateRefresh();
-      return {};
-    },
+    // A resend with the same key (after a lost reply) gets the first answer: Aside gets the message once (B-048).
+    'agent.steer': (s, p) =>
+      this.runOnce(s, `agent.steer:${typeof p.sessionId === 'string' ? p.sessionId : ''}`, p.idempotencyKey, async () => {
+        validateSessionId(p.sessionId);
+        validatePrompt(p.prompt);
+        if (!(await this.agent.isSessionRunning(p.sessionId))) {
+          this.emitAgentStateIfChanged();
+          throw new RequestError('agent_failed', NOT_RUNNING_MSG);
+        }
+        const tabs = this.resolveTabRefs(p.tabRefs);
+        const staged = this.resolveUploads(p.uploads);
+        const files = staged.length ? this.copyUploads(p.sessionId, staged) : [];
+        await this.sendWithUploads(staged, files, () => this.agent.steer(p.sessionId, buildPrompt(p.prompt, { tabs, files })));
+        this.triggerAgentStateRefresh();
+        return {};
+      }),
+    // A resend with the same key (after a lost reply) gets the first answer: Aside gets the message once (B-048).
+    'agent.queue': (s, p) =>
+      this.runOnce(s, `agent.queue:${typeof p.sessionId === 'string' ? p.sessionId : ''}`, p.idempotencyKey, async () => {
+        validateSessionId(p.sessionId);
+        validatePrompt(p.prompt);
+        if (!(await this.agent.isSessionRunning(p.sessionId))) {
+          this.emitAgentStateIfChanged();
+          throw new RequestError('agent_failed', NOT_RUNNING_MSG);
+        }
+        const tabs = this.resolveTabRefs(p.tabRefs);
+        const staged = this.resolveUploads(p.uploads);
+        const files = staged.length ? this.copyUploads(p.sessionId, staged) : [];
+        await this.sendWithUploads(staged, files, () => this.agent.queue(p.sessionId, buildPrompt(p.prompt, { tabs, files })));
+        this.triggerAgentStateRefresh();
+        return {};
+      }),
     'agent.stop': async (_s, p) => {
       if (p.runId !== undefined) {
         validateRunId(p.runId);
@@ -918,20 +922,21 @@ export class Hub {
    * again. A timeout leaves it unknown whether Aside took the message: the copies stay, so do the ids.
    */
   /**
-   * agent.run with an idempotency key (B-034): a resend after a lost reply (same key, same user) gets
-   * the first request's outcome, in flight or done, instead of a second `aside exec`. A request that
-   * failed is forgotten so a retry can start it, unless it timed out (the run may have started).
+   * A request with an idempotency key (B-034: agent.run; B-048: agent.steer / agent.queue, `scope`
+   * names the kind and session): a resend after a lost reply (same key, same user, same scope) gets the
+   * first request's outcome, in flight or done, instead of a second `aside exec` / message. A request
+   * that failed is forgotten so a retry can send it, unless it timed out (Aside may have taken it).
    */
-  private runOnce(s: ClientSession, key: unknown, start: () => Promise<{ runId: string }>): Promise<{ runId: string }> {
+  private runOnce<T>(s: ClientSession, scope: string, key: unknown, start: () => Promise<T>): Promise<T> {
     if (key === undefined) return start();
     if (typeof key !== 'string' || !/^[\w-]{8,128}$/.test(key)) {
       return Promise.reject(new RequestError('bad_request', 'idempotencyKey must be 8-128 letters, digits, - or _'));
     }
     const now = Date.now();
-    const id = `${s.user ?? ''}\n${key}`;
+    const id = `${s.user ?? ''}\n${scope}\n${key}`;
     // Look the key up first: making room before would let a retry of the oldest key evict itself.
     const seen = this.runKeys.get(id);
-    if (seen && now - seen.at < RUN_KEY_TTL_MS) return seen.result;
+    if (seen && now - seen.at < RUN_KEY_TTL_MS) return seen.result as Promise<T>;
     if (seen) this.runKeys.delete(id);
     // A new key: drop expired keys, then the oldest ones over the cap.
     for (const [k, e] of this.runKeys) {

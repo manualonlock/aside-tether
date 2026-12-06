@@ -22,7 +22,7 @@ function phone(sel: ChatSel = LATEST) {
     events: [] as AgentEvent[],
     online: true,
     requests: [] as Sendable[],
-    /** The idempotency key each request was sent with (agent.run only). */
+    /** The idempotency key each request was sent with. */
     keys: [] as (string | undefined)[],
     reply: (async () => ({ runId: 'own' })) as (plan: Sendable) => Promise<{ runId?: string }>,
     sender,
@@ -638,7 +638,7 @@ test('B-034 a resume whose reply was lost is replayed as the same agent.run even
   p.type('now steer it');
   await p.submit();
   assert.equal(p.requests[2]?.kind, 'steer', 'a new message to the running session steers as before');
-  assert.equal(p.keys[2], undefined);
+  assert.ok(p.keys[2] && p.keys[2] !== p.keys[0], 'with its own key (B-048), not the run\'s');
 });
 
 test('B-034 files changed while the lost send was in flight make the retry a new operation with a new key', async () => {
@@ -654,3 +654,113 @@ test('B-034 files changed while the lost send was in flight make the retry a new
   await p.submit();
   assert.ok(p.keys[0] && p.keys[1] && p.keys[1] !== p.keys[0], 'edited input is not the first send replayed');
 });
+
+/** The bridge refused the request (`RequestFailed` carries its code): nothing was started. */
+const refused = (message: string) => Object.assign(new Error(message), { code: 'agent_failed' });
+const lost = () => new Error('agent.run timed out');
+
+test('B-046 a new-session send whose reply was lost keeps its key after leaving and reopening New session: one run', async () => {
+  const p = phone({ kind: 'new' });
+  p.type('my task');
+  p.reply = async () => {
+    throw lost();
+  };
+  assert.equal((await p.submit()).status, 'failed');
+  assert.equal(p.c.error, 'agent.run timed out');
+  p.open({ kind: 'session', id: 'OTHER' }); // checks whether the run started
+  p.open({ kind: 'new' });
+  assert.equal(p.c.draft, 'my task', 'the draft is back');
+  p.reply = async () => ({ runId: 'r1' });
+  assert.equal((await p.submit()).status, 'sent');
+  assert.deepEqual(p.requests.map((r) => r.kind), ['new', 'new']);
+  assert.ok(p.keys[0]);
+  assert.equal(p.keys[1], p.keys[0], 'the resend carries the first key: the bridge answers with the first run');
+});
+
+test('B-046 leaving and reopening the chat while the send is pending: the failure is shown and the key kept', async () => {
+  const p = phone({ kind: 'new' });
+  p.type('my task');
+  p.reply = async () => {
+    p.open({ kind: 'session', id: 'OTHER' });
+    p.open({ kind: 'new' }); // back before the reply: a new selection object for the same chat
+    throw lost();
+  };
+  assert.equal((await p.submit()).status, 'failed');
+  assert.equal(p.c.error, 'agent.run timed out', 'the failure is shown');
+  assert.equal(p.c.draft, 'my task');
+  p.reply = async () => ({ runId: 'r1' });
+  await p.submit();
+  assert.equal(p.keys[1], p.keys[0], 'same key');
+});
+
+test('B-046 a send that fails while its chat is left keeps the key with the put-aside draft', async () => {
+  const p = phone({ kind: 'session', id: 'S' });
+  p.events.push(ev('a', 'started', 'S'), ev('a', 'done', 'S'));
+  p.type('follow up');
+  p.reply = async () => {
+    p.open({ kind: 'session', id: 'OTHER' });
+    throw lost();
+  };
+  assert.equal((await p.submit()).status, 'failed');
+  assert.equal(p.c.error, undefined, 'the open chat shows no error of another chat');
+  p.open({ kind: 'session', id: 'S' });
+  assert.equal(p.c.draft, 'follow up');
+  p.reply = async () => ({ runId: 'r1' });
+  await p.submit();
+  assert.deepEqual(p.requests.map((r) => r.kind), ['resume', 'resume']);
+  assert.equal(p.keys[1], p.keys[0], 'same key');
+});
+
+for (const mode of ['queue', 'steer'] as const) {
+  test(`B-047 after the bridge refused agent.run ("session is already running"), ${mode} on the unchanged draft sends agent.${mode} once`, async () => {
+    const p = phone({ kind: 'session', id: 'S' });
+    p.events.push(ev('a', 'started', 'S'), ev('a', 'done', 'S')); // S looks idle here
+    p.type('follow up');
+    p.reply = async () => {
+      throw refused('session is already running'); // another phone started a run first
+    };
+    assert.equal((await p.submit()).status, 'failed');
+    assert.equal(p.c.error, 'session is already running');
+    p.events.push(ev('b', 'started', 'S')); // now shown running: Steer / Queue offered
+    p.reply = async () => ({});
+    assert.equal((await p.submit(mode)).status, 'sent');
+    assert.deepEqual(p.requests.map((r) => r.kind), ['resume', mode], `the user's ${mode} is sent, not agent.run again`);
+    assert.notEqual(p.keys[1], p.keys[0], 'a new operation, not the refused run');
+  });
+}
+
+test('B-047 a refused replay disarms the retry: the next tap sends what the button says', async () => {
+  const p = phone({ kind: 'session', id: 'S' });
+  p.events.push(ev('a', 'started', 'S'), ev('a', 'done', 'S'));
+  p.type('follow up');
+  p.reply = async () => {
+    throw lost();
+  };
+  await p.submit();
+  p.reply = async () => {
+    throw refused('session is already running');
+  };
+  await p.submit(); // the replayed agent.run is refused: the bridge never had the first one
+  p.events.push(ev('b', 'started', 'S'));
+  p.reply = async () => ({});
+  assert.equal((await p.submit('queue')).status, 'sent');
+  assert.deepEqual(p.requests.map((r) => r.kind), ['resume', 'resume', 'queue']);
+});
+
+for (const mode of ['queue', 'steer'] as const) {
+  test(`B-048 an agent.${mode} whose reply was lost is resent with the same key`, async () => {
+    const p = phone({ kind: 'session', id: 'S' });
+    p.events.push(ev('a', 'started', 'S')); // running
+    p.type('also do this');
+    p.reply = async () => {
+      throw new Error(`agent.${mode} timed out`);
+    };
+    assert.equal((await p.submit(mode)).status, 'failed');
+    assert.equal(p.c.draft, 'also do this');
+    p.reply = async () => ({});
+    assert.equal((await p.submit(mode)).status, 'sent');
+    assert.deepEqual(p.requests.map((r) => r.kind), [mode, mode]);
+    assert.ok(p.keys[0], `agent.${mode} carries a key`);
+    assert.equal(p.keys[1], p.keys[0], 'the resend carries the same key: the bridge answers with the first result');
+  });
+}

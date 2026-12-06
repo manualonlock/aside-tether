@@ -240,19 +240,21 @@ export interface Composer {
   files?: AttachedFile[];
   /** The bridge rejected the last send (shown inline; the draft stays). */
   error?: string;
-  /** The agent.run that failed with this unchanged draft (B-034): a retry replays it with the same key. */
+  /** The send whose reply was lost with this unchanged draft (B-034, B-048): a retry replays it with the same key. */
   retry?: RunRetry;
   /** Unsent drafts of the chats that were left (see `openChat`). In memory only. */
   stash?: readonly Stashed[];
 }
 
 /**
- * An agent.run whose outcome is unknown (its reply was lost): `key` is its idempotency key, `sessionId`
- * the session it resumed (null: it started a new one). Its retry is that same agent.run, even when the
- * session shows running by now (the run it may have started), never a steer of the same prompt (B-034).
+ * A send whose outcome is unknown (its reply was lost): `key` is its idempotency key, `kind` what was
+ * sent, `sessionId` the session it went to (null: it started a new one). Its retry is that same request,
+ * even when the session shows running by now (the run it may have started), never a steer of the same
+ * prompt (B-034); a lost steer or queue is resent as that steer or queue (B-048).
  */
 export interface RunRetry {
   key: string;
+  kind: Sendable['kind'];
   sessionId: string | null;
 }
 
@@ -262,6 +264,8 @@ export interface Stashed {
   draft: string;
   refs: string[];
   files?: AttachedFile[];
+  /** Its send's reply was lost (see `Composer.retry`): kept while the chat is left (B-046). */
+  retry?: RunRetry;
 }
 
 const hasInput = (e: { draft: string; refs: string[]; files?: AttachedFile[] }) => !!(e.draft || e.refs.length || e.files?.length);
@@ -287,13 +291,14 @@ export function openChat(c: Composer, to: ChatSel, runs: RunLike[]): Composer {
   if (from === key) return { ...c, sel: to, error: undefined };
   // Keys are read now: a draft typed for a run is found under the session it has become since.
   const kept = (c.stash ?? []).filter((e) => draftKey(e.sel, runs) !== from);
-  if (hasInput(c)) kept.push({ sel: c.sel, draft: c.draft, refs: c.refs, ...(c.files?.length ? { files: c.files } : {}) });
+  if (hasInput(c)) kept.push({ sel: c.sel, draft: c.draft, refs: c.refs, ...(c.files?.length ? { files: c.files } : {}), ...(c.retry ? { retry: c.retry } : {}) });
   const own = kept.findLast((e) => draftKey(e.sel, runs) === key);
   return {
     sel: to,
     draft: own?.draft ?? '',
     refs: own?.refs ?? [],
     ...(own?.files?.length ? { files: own.files } : {}),
+    ...(own?.retry ? { retry: own.retry } : {}),
     stash: kept.filter((e) => draftKey(e.sel, runs) !== key),
   };
 }
@@ -384,21 +389,34 @@ export function planSend(c: Composer, runs: RunLike[], ctx: { online: boolean; b
 export type SendResult =
   | { status: 'none' }
   | { status: 'blocked'; reason: BlockReason }
-  /** `error.uploadIds`: the bridge no longer has these staged uploads (see `settleSend`). `retry`: the agent.run sent. */
+  /** `error.uploadIds`: the bridge no longer has these staged uploads (see `settleSend`). `retry`: the request sent, when its reply was lost. */
   | { status: 'failed'; error: Error & { uploadIds?: string[] }; retry?: RunRetry }
   | { status: 'sent'; kind: Sendable['kind']; runId: string | undefined };
 
-/** A fresh agent.run idempotency key (randomUUID needs a secure context; a LAN http page has none). */
+/** A fresh idempotency key (randomUUID needs a secure context; a LAN http page has none). */
 function newRunKey(): string {
   const uuid = globalThis.crypto?.randomUUID?.();
   return uuid ?? `${Date.now().toString(36)}-${Math.random().toString(36).slice(2)}-${Math.random().toString(36).slice(2)}`;
 }
 
-/** The unchanged draft's retry: the same agent.run as the send whose reply was lost (B-034). */
+/** The unchanged draft's retry: the same request as the send whose reply was lost (B-034, B-048). */
 function replay(plan: Sendable, retry: RunRetry): Sendable {
   const { prompt, tabRefs, uploads } = plan;
   const up = uploads ? { uploads } : {};
-  return retry.sessionId === null ? { kind: 'new', prompt, tabRefs, ...up } : { kind: 'resume', sessionId: retry.sessionId, prompt, tabRefs, ...up };
+  if (retry.kind === 'new' || retry.sessionId === null) return { kind: 'new', prompt, tabRefs, ...up };
+  return { kind: retry.kind, sessionId: retry.sessionId, prompt, tabRefs, ...up };
+}
+
+/**
+ * The request may have reached the bridge (timed out, connection lost), so its resend must be the same
+ * request with the same key. A refusal from the bridge (`RequestFailed` carries its code) is definite:
+ * nothing was started, unless it is the bridge's own " timed out" (Aside may have taken it) (B-047).
+ */
+function outcomeUnknown(e: unknown): boolean {
+  const code = (e as { code?: unknown } | null)?.code;
+  if (typeof code !== 'string') return true;
+  const msg = (e as { message?: unknown }).message;
+  return typeof msg === 'string' && / timed out$/.test(msg);
 }
 
 /** Single-flight sender: while one request is in flight every other submit is `blocked: busy`. */
@@ -409,20 +427,20 @@ export function createSender() {
       return busy;
     },
     /** `live`: sessions running per agent.state (see `resolveChat`). */
-    /** `runKey`: the idempotency key for an agent.run (new or resume); a failed send of the same draft is replayed as is (B-034). */
+    /** `runKey`: the request's idempotency key; a send of the same draft whose reply was lost is replayed as is (B-034, B-048). */
     async submit(c: Composer, runs: RunLike[], online: boolean, mode: SendMode, request: (plan: Sendable, runKey: string | undefined) => Promise<{ runId?: string }>, live?: ReadonlySet<string>): Promise<SendResult> {
       const planned = planSend(c, runs, { online, busy, live }, mode);
       if (planned.kind === 'none') return { status: 'none' };
       if (planned.kind === 'blocked') return { status: 'blocked', reason: planned.reason };
       const plan = c.retry ? replay(planned, c.retry) : planned;
       busy = true; // before the first await: a second submit in the same tick is refused
-      const retry: RunRetry | undefined =
-        plan.kind === 'new' || plan.kind === 'resume' ? { key: c.retry?.key ?? newRunKey(), sessionId: plan.kind === 'resume' ? plan.sessionId : null } : undefined;
+      const retry: RunRetry = { key: c.retry?.key ?? newRunKey(), kind: plan.kind, sessionId: plan.kind === 'new' ? null : plan.sessionId };
       try {
-        const r = await request(plan, retry?.key);
+        const r = await request(plan, retry.key);
         return { status: 'sent', kind: plan.kind, runId: r.runId };
       } catch (e) {
-        return { status: 'failed', error: e as Error, ...(retry ? { retry } : {}) };
+        // Only a lost reply arms the retry: after a refusal the next tap sends what its button says (B-047).
+        return { status: 'failed', error: e as Error, ...(outcomeUnknown(e) ? { retry } : {}) };
       } finally {
         busy = false;
       }
@@ -445,10 +463,24 @@ export function settleSend(cur: Composer, sent: Composer, res: SendResult, runs:
     for (const f of sent.files ?? []) {
       if (f.uploadId && res.error.uploadIds?.includes(f.uploadId)) next = patchFile(next, f.key, { status: 'failed', uploadId: undefined, error: res.error.message });
     }
-    // The same draft (text, refs and files) sent again replays the same agent.run with the same key:
-    // if the bridge got the first one, it answers with that run (B-034). Edited input is a new message.
-    const keep = res.retry && cur.draft === sent.draft && cur.refs === sent.refs && cur.files === sent.files ? { retry: res.retry } : {};
-    return cur.sel === sent.sel ? { ...next, error: res.error.message, ...keep } : next;
+    // The same draft (text, refs and files) sent again replays the same request with the same key:
+    // if the bridge got the first one, it answers with its outcome (B-034). Edited input is a new message.
+    // A refusal drops an older retry: the bridge never had it (B-047).
+    const same = (e: { draft: string; refs: string[]; files?: AttachedFile[] }) => e.draft === sent.draft && e.refs === sent.refs && e.files === sent.files;
+    const key = draftKey(sent.sel, runs);
+    // The chat it was sent from, by its key: leaving and reopening it makes a new selection object (B-046).
+    if (draftKey(cur.sel, runs) === key) {
+      const { retry: _old, ...rest } = next;
+      return { ...rest, error: res.error.message, ...(res.retry && same(cur) ? { retry: res.retry } : {}) };
+    }
+    // Left meanwhile: the retry goes with its put-aside draft.
+    if (!next.stash?.some((e) => draftKey(e.sel, runs) === key)) return next;
+    const stash = next.stash.map((e) => {
+      if (draftKey(e.sel, runs) !== key) return e;
+      const { retry: _old, ...rest } = e;
+      return res.retry && same(e) ? { ...rest, retry: res.retry } : rest;
+    });
+    return { ...next, stash };
   }
   if (res.status !== 'sent') return cur;
   const key = draftKey(sent.sel, runs);

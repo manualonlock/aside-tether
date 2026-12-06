@@ -642,8 +642,9 @@ export interface RequestMap {
     },
     { runId: string },
   ];
-  'agent.steer': [{ sessionId: string; prompt: string; tabRefs?: string[]; uploads?: string[] }, {}];
-  'agent.queue': [{ sessionId: string; prompt: string; tabRefs?: string[]; uploads?: string[] }, {}];
+  /** `idempotencyKey`: as for agent.run; a resend with the same key for the same session is answered once, not sent to Aside again. */
+  'agent.steer': [{ sessionId: string; prompt: string; tabRefs?: string[]; uploads?: string[]; idempotencyKey?: string }, {}];
+  'agent.queue': [{ sessionId: string; prompt: string; tabRefs?: string[]; uploads?: string[]; idempotencyKey?: string }, {}];
   /** `runId` instead of `sessionId`: stop a run of this bridge, also before its session id is known. */
   'agent.stop': [{ sessionId: string; runId?: undefined } | { runId: string; sessionId?: undefined }, {}];
   /** Human finished the manual step (2FA, CAPTCHA...): continue the session. */

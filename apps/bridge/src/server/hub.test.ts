@@ -33,6 +33,8 @@ const invalidRequests = [
   ['agent.run', { prompt: 'Start', idempotencyKey: 5 }],
   ['agent.run', { prompt: 'Start', idempotencyKey: 'short' }],
   ['agent.run', { prompt: 'Start', idempotencyKey: 'not a key with spaces' }],
+  ['agent.steer', { sessionId, prompt: 'x', idempotencyKey: 'short' }],
+  ['agent.queue', { sessionId, prompt: 'x', idempotencyKey: 7 }],
   ['browser.profile', {}],
   ['browser.profile', { profileId: '' }],
   ['browser.profile', { profileId: 5 }],
@@ -171,6 +173,56 @@ test('B-033 an agent.run with a key failing with an odd error (non-string or thr
   await new Promise((r) => setImmediate(r));
   assert.deepEqual(rejections, [], 'no unhandled rejection (it would end the bridge)');
 });
+
+for (const kind of ['queue', 'steer'] as const) {
+  test(`B-048 agent.${kind} with a key already seen answers with the first result instead of sending it to Aside again`, async (t) => {
+    const hub = testHub(t);
+    t.mock.method(hub.agent, 'isSessionRunning', async () => true);
+    const call = t.mock.method(hub.agent, kind, async () => '');
+    const key = `k-${kind}-0123456789`;
+    const first = hub.handlers[`agent.${kind}`](client, { sessionId, prompt: 'Also this', idempotencyKey: key });
+    const inFlight = hub.handlers[`agent.${kind}`](client, { sessionId, prompt: 'Also this', idempotencyKey: key });
+    assert.deepEqual(await first, {});
+    assert.deepEqual(await inFlight, {});
+    assert.deepEqual(await hub.handlers[`agent.${kind}`](client, { sessionId, prompt: 'Also this', idempotencyKey: key }), {}, 'a resend after the reply was lost');
+    assert.equal(call.mock.callCount(), 1, `one aside session ${kind}`);
+
+    await hub.handlers[`agent.${kind}`](client, { sessionId: 'otherSession1', prompt: 'Also this', idempotencyKey: key });
+    assert.equal(call.mock.callCount(), 2, 'keys are per session');
+    await hub.handlers[`agent.${kind}`](client, { sessionId, prompt: 'Also this' });
+    await hub.handlers[`agent.${kind}`](client, { sessionId, prompt: 'Also this' });
+    assert.equal(call.mock.callCount(), 4, 'without a key every request is sent, as before');
+  });
+
+  test(`B-048 a deduped agent.${kind} resend does not copy its uploads a second time`, async (t) => {
+    const hub = testHub(t);
+    const dir = join(hub.cfg.asideHome, 'sessions', `2026-12-06_${sessionId}`);
+    mkdirSync(dir, { recursive: true });
+    const info = await hub.uploads.put('a.txt', 'text/plain', Readable.from([Buffer.from('a')]));
+    t.mock.method(hub.agent, 'isSessionRunning', async () => true);
+    const call = t.mock.method(hub.agent, kind, async () => '');
+    const params = { sessionId, prompt: 'See file', uploads: [info.id], idempotencyKey: `k-${kind}-up-0123456789` };
+    assert.deepEqual(await hub.handlers[`agent.${kind}`](client, params), {});
+    assert.deepEqual(await hub.handlers[`agent.${kind}`](client, params), {}, 'the spent upload id is not looked up again');
+    assert.equal(call.mock.callCount(), 1);
+    assert.deepEqual(readdirSync(join(dir, 'attachments')), ['a.txt'], 'one copy');
+  });
+
+  test(`B-048 an agent.${kind} Aside refused can be sent again with the same key`, async (t) => {
+    const hub = testHub(t);
+    t.mock.method(hub.agent, 'isSessionRunning', async () => true);
+    let fail = true;
+    const call = t.mock.method(hub.agent, kind, async () => {
+      if (fail) throw new Error('aside refused');
+      return '';
+    });
+    const params = { sessionId, prompt: 'x', idempotencyKey: `k-${kind}-fail-0123456789` };
+    await assert.rejects(hub.handlers[`agent.${kind}`](client, params), /aside refused/);
+    fail = false;
+    assert.deepEqual(await hub.handlers[`agent.${kind}`](client, params), {});
+    assert.equal(call.mock.callCount(), 2);
+  });
+}
 
 test('nav.suggest asks the suggester for the streamed profile, 8 rows by default', async (t) => {
   const hub = testHub(t);

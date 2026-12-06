@@ -415,7 +415,7 @@ export function ChatSheet({ conn, events, runState, online, opts, prefs, onPrefs
         });
       }
       if (plan.kind === 'resume') return conn.request('agent.run', { prompt: plan.prompt, sessionId: plan.sessionId, tabRefs: plan.tabRefs, uploads: plan.uploads, idempotencyKey: runKey });
-      return conn.request(plan.kind === 'steer' ? 'agent.steer' : 'agent.queue', { sessionId: plan.sessionId, prompt: plan.prompt, tabRefs: plan.tabRefs, uploads: plan.uploads });
+      return conn.request(plan.kind === 'steer' ? 'agent.steer' : 'agent.queue', { sessionId: plan.sessionId, prompt: plan.prompt, tabRefs: plan.tabRefs, uploads: plan.uploads, idempotencyKey: runKey });
     }, live);
     setBusy(sender.busy);
     const res = await pending;
