@@ -263,6 +263,8 @@ function newIsolate() {
       return { data: picture.toString('base64') };
     },
     async evaluate(fn, arg) {
+      // Before a navigation commits, nothing that runs in the page answers (Stop and page fetches included).
+      if (tab.nav?.uncommitted) return new Promise(() => {});
       // /res fallback, the page's own fetch: `?ms=N` answers after N ms, unless the deadline (arg.ms) comes first.
       if (typeof fn === 'function' && fn.name === 'tetherPageFetch') {
         if (tab.hang || tab.domHang) return new Promise(() => {});
@@ -274,15 +276,18 @@ function newIsolate() {
       // The same in the background: `start` returns at once, `collect` hands over the finished ones.
       if (typeof fn === 'function' && fn.name === 'tetherPageFetchJob') {
         if (tab.hang || tab.domHang) return new Promise(() => {});
+        // Per window (a commit starts a new one) and per bridge (`owner`), like the helper.
         const jobs = (tab.fetchJobs ??= new Map());
+        const key = (id) => `${arg.owner ?? ''}#${id}`;
         if (arg.op === 'collect') {
-          for (const id of arg.drop) jobs.delete(id);
+          for (const id of arg.drop) jobs.delete(key(id));
           const out = [];
           for (const id of arg.ids) {
-            const job = jobs.get(id);
-            if (job?.res) {
+            const job = jobs.get(key(id));
+            if (!job) out.push({ id, res: { err: 'page navigated' } });
+            else if (job.res) {
               out.push({ id, res: job.res });
-              jobs.delete(id);
+              jobs.delete(key(id));
             }
           }
           trace(`page jobs ${tab.targetId} ${jobs.size}`);
@@ -291,14 +296,12 @@ function newIsolate() {
         trace('page fetch ' + arg.url);
         const delay = Number(new URL(arg.url).searchParams.get('ms') ?? 0);
         const job = {};
-        jobs.set(arg.id, job);
-        const done = (res) => { if (jobs.get(arg.id) === job) job.res = res; };
+        jobs.set(key(arg.id), job);
+        const done = (res) => { if (jobs.get(key(arg.id)) === job) job.res = res; };
         if (delay > arg.ms) setTimeout(() => done({ err: 'timed out' }), arg.ms);
         else setTimeout(() => done({ status: 200, type: 'image/png', url: arg.url, b64: Buffer.from('img').toString('base64') }), delay);
         return 'ok';
       }
-      // Before a navigation commits, nothing that runs in the page answers (Stop included).
-      if (tab.nav?.uncommitted) return new Promise(() => {});
       // Stop: a navigation still on its way ends with ERR_ABORTED.
       if (typeof fn === 'function' && String(fn).includes('window.stop')) {
         trace('stop ' + tab.targetId);
@@ -424,7 +427,7 @@ function newIsolate() {
       // `loaded` false: the new document is there and answers, DOMContentLoaded has not come yet.
       const commit = (loaded = true) => {
         entriesOf(tab);
-        Object.assign(tab, { url, history: { ...tab.history, length: tab.history.length + 1, index: tab.history.length }, dom: newDocument() });
+        Object.assign(tab, { url, history: { ...tab.history, length: tab.history.length + 1, index: tab.history.length }, dom: newDocument(), fetchJobs: null });
         entriesOf(tab);
         const pg = live.find((page) => page.targetId === this.targetId) ?? this;
         pg.emit('framenavigated', pg.mainFrame());

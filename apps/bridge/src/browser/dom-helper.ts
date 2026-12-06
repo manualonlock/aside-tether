@@ -1546,37 +1546,51 @@ export async function tetherPageFetch(arg: PageFetchArg): Promise<PageFetched> {
 }
 
 export type PageFetchJobArg =
-  | { op: 'start'; id: number; url: string; max: number; ms: number }
-  | { op: 'collect'; ids: number[]; drop: number[] };
-/** `start` answers 'ok' at once; `collect` answers the finished jobs of `ids` (and forgets them). */
+  | { op: 'start'; id: number; url: string; max: number; ms: number; owner?: string; keep?: number }
+  | { op: 'collect'; ids: number[]; drop: number[]; owner?: string };
+/**
+ * `start` answers 'ok' at once; `collect` answers the finished jobs of `ids` (and forgets them), and an
+ * error for each one the page does not know (it navigated or reloaded: a new window has no jobs).
+ */
 export type PageFetchJobOut = 'ok' | { id: number; res: PageFetched }[];
 
 /**
  * Runs in the page (injected with `toString()`), like `tetherPageFetch`, but without holding the REPL:
  * `start` begins the page's own fetch and returns at once (page script keeps running after the REPL
- * call ends, the REPL's own fetch does not), `collect` hands over the finished ones. Each job is
- * aborted by its own deadline, and a job nobody collects is forgotten a minute later. Self-contained.
+ * call ends, the REPL's own fetch does not), `collect` hands over the finished ones. Jobs are kept per
+ * bridge (`owner`: several bridges may mirror one tab, each counting its job ids from 1). Each job is
+ * aborted by its own deadline, and one nobody collects is forgotten by the page's own timer `keep` ms
+ * after it started (a minute), whether or not the helper is called again. Self-contained.
  */
 export function tetherPageFetchJob(arg: PageFetchJobArg): PageFetchJobOut {
-  type Job = { at: number; res?: PageFetched };
-  const w = window as unknown as { __tetherFetchJobs?: Map<number, Job> };
-  const jobs = (w.__tetherFetchJobs ??= new Map<number, Job>());
-  const now = Date.now();
-  for (const [id, job] of jobs) if (now - job.at > 60_000) jobs.delete(id);
+  type Job = { res?: PageFetched; gone: ReturnType<typeof setTimeout> };
+  const w = window as unknown as { __tetherFetchJobs?: Map<string, Job> };
+  const jobs = (w.__tetherFetchJobs ??= new Map<string, Job>());
+  const keyOf = (id: number) => (arg.owner ?? '') + '#' + id;
+  const forget = (k: string) => {
+    const job = jobs.get(k);
+    if (!job) return;
+    clearTimeout(job.gone);
+    jobs.delete(k);
+  };
   if (arg.op === 'collect') {
-    for (const id of arg.drop) jobs.delete(id);
+    for (const id of arg.drop) forget(keyOf(id));
     const out: { id: number; res: PageFetched }[] = [];
     for (const id of arg.ids) {
-      const job = jobs.get(id);
-      if (job?.res) {
+      const k = keyOf(id);
+      const job = jobs.get(k);
+      if (!job) out.push({ id, res: { err: 'page navigated' } });
+      else if (job.res) {
         out.push({ id, res: job.res });
-        jobs.delete(id);
+        forget(k);
       }
     }
     return out;
   }
-  const job: Job = { at: now };
-  jobs.set(arg.id, job);
+  const k = keyOf(arg.id);
+  forget(k);
+  const job: Job = { gone: setTimeout(() => { if (jobs.get(k) === job) jobs.delete(k); }, arg.keep ?? 60_000) };
+  jobs.set(k, job);
   const ctl = new AbortController();
   const timer = setTimeout(() => ctl.abort(), arg.ms);
   void (async (): Promise<PageFetched> => {
@@ -1598,8 +1612,8 @@ export function tetherPageFetchJob(arg: PageFetchJobArg): PageFetchJobOut {
       clearTimeout(timer);
     }
   })().then((res) => {
-    // Dropped (given up by the bridge) while it ran: nothing to keep.
-    if (jobs.get(arg.id) === job) job.res = res;
+    // Dropped (given up by the bridge) or expired while it ran: nothing to keep.
+    if (jobs.get(k) === job) job.res = res;
   });
   return 'ok';
 }

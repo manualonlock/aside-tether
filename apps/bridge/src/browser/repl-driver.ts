@@ -137,6 +137,13 @@ const RESOURCE_FETCH_MS = 3000;
  */
 const PAGE_FETCH_MS = 8000;
 const PAGE_JOB_CALL_MS = 1500;
+/**
+ * A collect is tiny: a page that does not answer it in this long is not answering (a hung script, a
+ * navigation the helper does not know of), and is not asked again for PAGE_JOB_SLOW_MS, so the lane
+ * the inputs share is never held long. The job still ends at the bridge's deadline.
+ */
+const PAGE_JOB_COLLECT_MS = 400;
+const PAGE_JOB_SLOW_MS = 1000;
 const PAGE_JOB_POLL_MS = 80;
 /** The bridge stops waiting this long after the page's own deadline (a page that went away, a lost REPL). */
 const PAGE_JOB_GRACE_MS = 2000;
@@ -675,6 +682,7 @@ __tether.domTakeFrames = async (pg, acks, snap, ms, pics, skip, refused, rest) =
 // pageJobs: job id -> the page it runs in (the stream may move to another tab meanwhile).
 __tether.pageJobFn = ${tetherPageFetchJob.toString()};
 __tether.pageJobs = new Map();
+__tether.pageJobSlow = new WeakMap();
 __tether.pageFetchStart = async (pg, arg, ms) => {
   if (__tether.hasDialog(pg) || __tether.navBusy(pg, ${NAV_PENDING_MS})) return { err: 'page busy' };
   const r = await __tether.domBounded(pg, __tether.pageJobFn, { op: 'start', ...arg }, ms, { err: 'timed out' });
@@ -699,10 +707,15 @@ __tether.pageFetchCollect = async (ids, drop, ms) => {
       for (const id of g.ids) { __tether.pageJobs.delete(id); out.push({ id, res: { err: 'page closed' } }); }
       return;
     }
-    // A dialog blocks evaluate: asked again next round (the bridge's deadline ends a job that never comes).
-    if (__tether.hasDialog(pg)) return;
+    // A dialog blocks evaluate, a navigation that has not committed answers nothing, and a page that did
+    // not answer the last collect is left alone a moment: asked again later (the bridge's deadline ends a
+    // job that never comes; a committed navigation answers 'page navigated').
+    if (__tether.hasDialog(pg) || __tether.navBusy(pg, ${NAV_PENDING_MS})) return;
+    if ((__tether.pageJobSlow.get(pg) ?? 0) > Date.now()) return;
     const r = await __tether.domBounded(pg, __tether.pageJobFn, { op: 'collect', ...g }, ms, null);
-    if (Array.isArray(r)) for (const it of r) { __tether.pageJobs.delete(it.id); out.push(it); }
+    if (!Array.isArray(r)) { __tether.pageJobSlow.set(pg, Date.now() + ${PAGE_JOB_SLOW_MS}); return; }
+    __tether.pageJobSlow.delete(pg);
+    for (const it of r) { __tether.pageJobs.delete(it.id); out.push(it); }
   }));
   return out;
 };
@@ -1292,7 +1305,9 @@ export class ReplDriver extends EventEmitter<DriverEvents> implements BrowserDri
     }
     return new Promise<BrowserResource | null>((resolve, reject) => {
       this.resBatch.push({ url, resolve, reject });
-      if (this.resBatch.length === 1) void this.queue.frame(() => this.runResourceBatch()).catch(() => {});
+      // Queued a microtask later: an idle queue runs a job at once, and the requests asked in the same
+      // turn (Promise.all) must all be waiting by then to go in that one call.
+      if (this.resBatch.length === 1) queueMicrotask(() => void this.queue.frame(() => this.runResourceBatch()).catch(() => {}));
     });
   }
 
@@ -1413,7 +1428,7 @@ export class ReplDriver extends EventEmitter<DriverEvents> implements BrowserDri
     const drop = JSON.stringify(this.pageJobDrop.splice(0));
     this.pageJobCollecting = true;
     try {
-      const done = await this.queue.frame(() => this.json<{ id: number; res: PageFetched }[]>(`console.log('${MARK}' + JSON.stringify(await __tether.pageFetchCollect(${ids}, ${drop}, ${PAGE_JOB_CALL_MS})))`, 'Collect fetches in page', PAGE_JOB_CALL_MS + 5000));
+      const done = await this.queue.frame(() => this.json<{ id: number; res: PageFetched }[]>(`console.log('${MARK}' + JSON.stringify(await __tether.pageFetchCollect(${ids}, ${drop}, ${PAGE_JOB_COLLECT_MS})))`, 'Collect fetches in page', PAGE_JOB_COLLECT_MS + 5000));
       for (const { id, res } of done) {
         const job = this.pageJobs.get(id);
         if (!job) continue;
