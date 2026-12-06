@@ -910,8 +910,13 @@ export class Hub {
       if (!/ timed out$/.test((e as Error)?.message ?? '')) this.uploads.rollback(copies);
       throw e;
     }
-    this.uploads.consume(staged);
+    this.retireUploads(staged);
     return out;
+  }
+
+  /** The send these staged files were for was taken: their ids are spent; failing to remove them is only logged. */
+  private retireUploads(staged: Staged[]): void {
+    for (const e of this.uploads.consume(staged)) this.log(`uploads: could not remove a staged file: ${e.message}`);
   }
 
   /**
@@ -936,10 +941,11 @@ export class Hub {
     if (!dir) return this.lateUploadsFailed(runId, late, sessionId ? 'the session folder did not appear' : 'Aside did not start a session');
     this.lateUploads.delete(runId);
     try {
-      this.uploads.deliver(late.files, late.planned, dir);
+      this.uploads.copy(late.files, late.planned, dir);
     } catch (e) {
-      this.lateUploadsFailed(runId, late, `copy failed: ${(e as Error).message}`);
+      return this.lateUploadsFailed(runId, late, `copy failed: ${(e as Error).message}`);
     }
+    this.retireUploads(late.files);
   }
 
   /**
@@ -959,10 +965,11 @@ export class Hub {
       }
       this.lateUploads.delete(runId);
       try {
-        this.uploads.deliver(late.files, late.planned, dir);
+        this.uploads.copy(late.files, late.planned, dir);
       } catch (e) {
-        this.lateUploadsFailed(runId, late, `copy failed: ${(e as Error).message}`);
+        return this.lateUploadsFailed(runId, late, `copy failed: ${(e as Error).message}`);
       }
+      this.retireUploads(late.files);
     };
     attempt();
   }

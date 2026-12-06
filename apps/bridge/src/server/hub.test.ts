@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { Readable } from 'node:stream';
 import { test, type TestContext } from 'node:test';
 import { inspect } from 'node:util';
@@ -184,6 +184,33 @@ for (const mode of ['steer', 'queue'] as const) {
   });
 }
 
+/** Runs `body` while the staging folder refuses removals, as a filesystem error while dropping staged files would. */
+async function withStagingLocked<T>(stagedPath: string, body: () => T | Promise<T>): Promise<T> {
+  const root = dirname(dirname(stagedPath));
+  chmodSync(root, 0o555);
+  try {
+    return await body();
+  } finally {
+    chmodSync(root, 0o755);
+  }
+}
+
+for (const mode of ['steer', 'queue'] as const) {
+  test(`a ${mode} Aside took stays a success when dropping its staged files fails; the ids are spent`, async (t) => {
+    const hub = testHub(t);
+    const dir = join(hub.cfg.asideHome, 'sessions', `2026-12-06_${sessionId}`);
+    mkdirSync(dir, { recursive: true });
+    const info = await hub.uploads.put('a.txt', 'text/plain', Readable.from([Buffer.from('a')]));
+    const staged = hub.uploads.resolve([info.id])[0]!.path;
+    t.mock.method(hub.agent, 'isSessionRunning', async () => true);
+    const call = t.mock.method(hub.agent, mode, async () => '');
+    await withStagingLocked(staged, () => hub.handlers[`agent.${mode}`](client, { sessionId, prompt: 'Read it', uploads: [info.id] }));
+    assert.equal(call.mock.callCount(), 1);
+    assert.equal(readFileSync(join(dir, 'attachments', 'a.txt'), 'utf8'), 'a', 'the copy Aside reads stays');
+    assert.throws(() => hub.uploads.resolve([info.id]), { status: 410 }, 'the accepted id is retired');
+  });
+}
+
 test('a resume Aside refuses at launch keeps its staged files and removes its copies (B-009)', async (t) => {
   const hub = testHub(t);
   const dir = join(hub.cfg.asideHome, 'sessions', `2026-12-06_${sessionId}`);
@@ -278,4 +305,23 @@ test("a new session's folder that appears in time gets the files and no warning 
   assert.equal(warnings().length, 0);
   assert.throws(() => hub.uploads.resolve([info.id]), { status: 410 });
   assert.ok(existsSync(dir));
+});
+
+test("a new session's files delivered in time give no warning even when dropping the staged copies fails", async (t) => {
+  const { hub, info, warnings, session, done, dir } = await lateRun(t);
+  const staged = hub.uploads.resolve([info.id])[0]!.path;
+  await withStagingLocked(staged, async () => {
+    session();
+    t.mock.timers.tick(150);
+    mkdirSync(dir, { recursive: true });
+    t.mock.timers.tick(100);
+    await flush();
+  });
+  assert.equal(readFileSync(join(dir, 'attachments', 'photo.jpg'), 'utf8'), 'jpeg');
+  done();
+  await flush();
+  t.mock.timers.tick(20_000);
+  await flush();
+  assert.equal(warnings().length, 0, 'no false "Files not attached"');
+  assert.throws(() => hub.uploads.resolve([info.id]), { status: 410 });
 });

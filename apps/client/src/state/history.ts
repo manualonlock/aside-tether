@@ -88,7 +88,8 @@ export function failLoad(h: HistoryState | null, req: HistoryRequest): HistorySt
   return current(h, req) ? { ...h, loading: false, failed: true } : h;
 }
 
-export type TranscriptItem = { kind: 'turn'; turn: HistoryTurn } | { kind: 'run'; run: Run };
+/** A turn's `warnings` come from the run it replaced (e.g. files that were not attached), so they stay visible. */
+export type TranscriptItem = { kind: 'turn'; turn: HistoryTurn; warnings?: string[] } | { kind: 'run'; run: Run };
 
 /**
  * The transcript turns a run produced, among the unclaimed ones. The bridge stamps `started` right
@@ -123,6 +124,7 @@ export function reconcile(hist: HistoryState | null, runs: Run[], slack = RUN_SL
   const hidden = new Set<number>();
   const shownRuns: Run[] = [];
   const claimed = new Set<number>();
+  const warnings = new Map<number, string[]>();
   const sorted = [...runs].sort((a, b) => a.startedAt - b.startedAt);
   sorted.forEach((run, i) => {
     const own = ownTurns(turns, claimed, run, sorted[i + 1]?.startedAt ?? Infinity, slack);
@@ -131,11 +133,16 @@ export function reconcile(hist: HistoryState | null, runs: Run[], slack = RUN_SL
     const t = own[own.length - 1];
     const doneBy = hist?.doneBy[run.runId];
     const fresh = !!t && doneBy !== undefined && (hist!.fetched[t.index] ?? 0) >= doneBy;
-    if (t && run.done && !run.failed && !run.stopped && t.answer !== null && fresh) return;
+    if (t && run.done && !run.failed && !run.stopped && t.answer !== null && fresh) {
+      if (run.warnings?.length) warnings.set(t.index, [...(warnings.get(t.index) ?? []), ...run.warnings]);
+      return;
+    }
     for (const o of own) hidden.add(o.index);
     shownRuns.push(run);
   });
-  const items: TranscriptItem[] = turns.filter((t) => !hidden.has(t.index)).map((turn) => ({ kind: 'turn', turn }));
+  const items: TranscriptItem[] = turns
+    .filter((t) => !hidden.has(t.index))
+    .map((turn) => (warnings.has(turn.index) ? { kind: 'turn', turn, warnings: warnings.get(turn.index)! } : { kind: 'turn', turn }));
   for (const run of shownRuns) {
     // Before the first turn that started after it (turns and runs share the laptop clock).
     const at = items.findIndex((i) => i.kind === 'turn' && i.turn.startedAt > run.startedAt);

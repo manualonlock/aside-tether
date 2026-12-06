@@ -146,12 +146,24 @@ export class UploadStore {
     for (const c of copies) if (c.abs) rmSync(c.abs, { force: true });
   }
 
-  /** The message these files were for was taken: forget them here. */
-  consume(files: Staged[]): void {
-    for (const f of files) this.drop(f.id);
+  /**
+   * The message these files were for was taken: forget them here. Every id is retired first; a
+   * filesystem error while removing the staged copies is only a cleanup problem and is returned.
+   */
+  consume(files: Staged[]): Error[] {
+    for (const f of files) this.items.delete(f.id);
+    const errors: Error[] = [];
+    for (const f of files) {
+      try {
+        rmSync(join(this.root(), f.id), { recursive: true, force: true });
+      } catch (e) {
+        errors.push(e as Error);
+      }
+    }
+    return errors;
   }
 
-  /** Copies the planned files into `<sessionDir>/attachments/` and forgets them here. */
+  /** Copies the planned files into `<sessionDir>/attachments/` and forgets them here (cleanup errors are ignored; the hub uses `copy` + `consume` to log them). */
   deliver(files: Staged[], planned: Delivered[], sessionDir: string): Delivered[] {
     const out = this.copy(files, planned, sessionDir);
     this.consume(files);

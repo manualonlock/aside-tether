@@ -349,3 +349,25 @@ test('a failed load is marked failed for Retry; the next load clears it, and an 
   h = applyPage(h, req2, { turns: [], hasMore: false });
   assert.deepEqual({ failed: h?.failed, loading: h?.loading, turns: h?.turns.length }, { failed: false, loading: false, turns: 0 });
 });
+
+test('B-012: a run warning stays visible once the fresh transcript turn replaces the run (completion reload and reconnect)', () => {
+  const runs = groupRuns([
+    ev('started', T, { text: 'p' }),
+    ev('answer', T + 2900, { text: 'the answer' }),
+    ev('done', T + 3000, { exitCode: 0 }),
+    ev('warning', T + 3001, { text: 'Files not attached: photo.jpg.' }),
+  ]);
+  assert.equal(runs[0]!.failed, false);
+  const visible = (items: TranscriptItem[]) => items.flatMap((i) => (i.kind === 'turn' ? (i.warnings ?? []) : (i.run.warnings ?? [])));
+  const page = { turns: [turn(0, T - 10 * MIN), turn(1, T + 100, { user: 'p', answer: 'the answer' })], hasMore: false };
+  const c = chat();
+  // Post-run reload, then the reload after a reconnect.
+  for (const at of [T + 3800, T + 60_000]) {
+    atPhoneClock(at, () => c.load(false, page, runs));
+    const items = reconcile(c.state, runs);
+    assert.deepEqual(kinds(items), ['turn:0', 'turn:1'], 'the transcript turn still replaces the run');
+    assert.deepEqual(visible(items), ['Files not attached: photo.jpg.'], 'exactly one visible warning');
+    const t1 = items[1]!;
+    assert.ok(t1.kind === 'turn' && t1.turn.answer === 'the answer' && !(items[0] as { warnings?: string[] }).warnings);
+  }
+});

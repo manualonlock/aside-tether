@@ -1,4 +1,5 @@
 import type { AgentEvent, AgentOptions, AgentSessionSummary, HistoryImage, SessionMeta, TabInfo } from '@aside-tether/protocol';
+import { Fragment } from 'preact';
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'preact/hooks';
 import type { BridgeConnection } from '../net/connection.ts';
 import type { RunState } from '../state/agent-events.ts';
@@ -641,7 +642,17 @@ export function ChatSheet({ conn, events, runState, online, opts, prefs, onPrefs
           )}
           {hist && !hist.loading && !hist.failed && !hist.turns.length && !sessionRuns.length && <p class="muted small center">No messages in this session.</p>}
           {items.map((item) => {
-            if (item.kind === 'turn') return <HistoryTurns key={`turn-${item.turn.index}`} conn={conn} turns={[item.turn]} tabs={tabs} opts={opts} sessionMeta={sessionMeta} onImage={setViewing} />;
+            if (item.kind === 'turn')
+              return (
+                <Fragment key={`turn-${item.turn.index}`}>
+                  <HistoryTurns conn={conn} turns={[item.turn]} tabs={tabs} opts={opts} sessionMeta={sessionMeta} onImage={setViewing} />
+                  {item.warnings?.map((w, i) => (
+                    <p key={`warn-${i}`} class="bubble agent err">
+                      {w}
+                    </p>
+                  ))}
+                </Fragment>
+              );
             const r = item.run;
             return (
               <article key={`run-${r.runId}`}>
