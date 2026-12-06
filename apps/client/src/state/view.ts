@@ -17,8 +17,10 @@ export interface ViewIntent {
   profile: string | null;
   /** `want` came from opening a session, not from the picker: if it is gone, do not pop the picker. */
   soft: boolean;
-  /** `want` came from a `?tab=` deep link on page load: if it is gone, fall back to the active tab once. */
+  /** `want` came from a `?tab=` deep link or the remembered tab on page load: if it is gone, fall back to the active tab once. */
   deepLink: boolean;
+  /** With `deepLink`: `want` is the tab streamed before the app was closed, not a `?tab=` link. Means nothing once `deepLink` is false. */
+  restored: boolean;
   /** The wanted tab is gone: nothing is streamed until the user picks a tab. */
   needsPick: boolean;
   /** Tab the bridge streams to this phone right now. */
@@ -31,7 +33,22 @@ export interface ViewIntent {
   asked: boolean;
 }
 
-export const initialView = (want: string | null): ViewIntent => ({ want, profile: null, soft: false, deepLink: want !== null, needsPick: false, streaming: null, gen: 0, pending: false, asked: false });
+/**
+ * The intent on page load. `want`: a `?tab=` deep link, or (`restored`) the tab this phone streamed
+ * before the app was closed, with its `profile`. Either one falls back to the active tab when gone.
+ */
+export const initialView = (want: string | null, profile: string | null = null, restored = false): ViewIntent => ({
+  want,
+  profile: want === null ? null : profile,
+  soft: false,
+  deepLink: want !== null,
+  restored: want !== null && restored,
+  needsPick: false,
+  streaming: null,
+  gen: 0,
+  pending: false,
+  asked: false,
+});
 
 /** The user chose a tab (picker, session anchor) or, with null, a profile whose active tab is wanted. */
 export function choose(v: ViewIntent, tabId: string | null, profile: string | null, soft = false): ViewIntent {
@@ -102,10 +119,14 @@ export function retryAfterClose(v: ViewIntent, genAtStop: number, profile: strin
  * the bridge came back on another profile (restart): that is recovery, the user picks a tab.
  * A change reported later was made by somebody on purpose while this phone was connected (tab
  * sheet, agent run, another phone): the old profile's tab is forgotten and the new profile starts
- * on its active tab. A profile this phone chose itself (`choose`) already matches.
+ * on its active tab. A profile this phone chose itself (`choose`) already matches. A tab restored
+ * from the last time the app was open is dropped for the active tab instead of asking for a pick.
  */
 export function profileSeen(v: ViewIntent, was: string | null, now: string | null, first: boolean): { view: ViewIntent; effect: 'pick' | 'wait' | 'none' } {
   if (v.want === null || sameProfile(v, now)) return { view: v, effect: 'none' };
+  // The tab remembered from the last time the app was open belongs to another profile: the app
+  // opens on the active tab of the profile the bridge is on, as it did before tabs were remembered.
+  if (first && v.deepLink && v.restored) return { view: { ...v, want: null, profile: now, deepLink: false, restored: false, pending: false }, effect: 'none' };
   if (first) return v.needsPick ? { view: v, effect: 'none' } : { view: { ...v, needsPick: true }, effect: v.soft ? 'wait' : 'pick' };
   if (was === now) return { view: v, effect: 'none' }; // a status report, not a switch
   return { view: { ...v, want: null, profile: now, soft: false, needsPick: false, pending: false }, effect: 'none' };

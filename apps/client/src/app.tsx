@@ -9,6 +9,7 @@ import { agentTab, openTab } from './state/tab-sheet.ts';
 import { TRYING_LINK_NOTICE, pairWithLink, rejected, storedPairing, tokenFromHash, unpaired, welcomed, type Pairing } from './state/token.ts';
 import { adoptStream, effectiveChoice, fpsOverlay, htmlBlockedFor, retryHtmlAt, toastBlockedOnce, isOwnChoice, leaveStream, loadDisplay, loadSharpness, loadShowFps, loadView, saveDisplay, saveSharpness, saveShowFps, saveView, streamDpr, streamStats, tapChoice, videoSetting, viewMode, viewSetting, type Display, type Sharpness, type ViewChoice, type ViewPref } from './state/settings.ts';
 import { chooseCodec, chooseTransport, deviceDecodesH264, deviceDoesRtc, effectiveCodec, h264Offered, loadVideoPref, noStats, rtcOffered, saveVideoPref, startCodec, statsLine, type Transport, type VideoPref, type VideoStats } from './state/video.ts';
+import { loadLastTab, saveLastTab, startTab } from './state/last-tab.ts';
 import { afterActivate, applied, asking, autoStart, bump, choose, failed, initialView, profileSeen, reduceDialogs, retryAfterClose, sessionAnchor, startFor, started, stopped, switchRefused, unasked, type StartKind, type ViewIntent } from './state/view.ts';
 import { ChatSheet } from './ui/ChatSheet.tsx';
 import { DialogModal } from './ui/DialogModal.tsx';
@@ -122,15 +123,19 @@ function Remote({ token, notice, trying, onWelcome, onUnauthorized, onUnpair }: 
   });
   const [tabs, setTabs] = useState<TabInfo[]>([]);
   const [page, setPage] = useState<PageState | null>(null);
-  // ?tab=<targetId> deep-links to a specific tab instead of the active one.
-  const [streamTab, setStreamTab] = useState<string | null>(() => new URLSearchParams(location.search).get('tab'));
+  // ?tab=<targetId> deep-links to a specific tab; without one the app reopens on the tab it streamed
+  // last. Either falls back to the active tab when it is gone.
+  const [boot] = useState(() => startTab(location.search, loadLastTab()));
+  const [streamTab, setStreamTab] = useState<string | null>(boot.tabId);
   // The tab the user *wants* to stream; restarts (reconnect, wake, tab closed) ask for exactly that
   // tab. When it is gone the user picks another one: no other tab is ever shown in its place.
-  const view = useRef<ViewIntent>(initialView(streamTab));
+  const view = useRef<ViewIntent>(initialView(boot.tabId, boot.profile, boot.restored));
   const [needPick, setNeedPick] = useState(false);
   const setView = (v: ViewIntent) => {
     view.current = v;
     setNeedPick(v.needsPick);
+    // The tab on screen is the one the app reopens on.
+    if (v.want !== null && v.streaming === v.want) saveLastTab({ tabId: v.want, profile: v.profile });
   };
   const profileRef = useRef<string | null>(null);
   /** This phone's own profile switches: the profile it last asked for, and which reply still counts. */
@@ -333,6 +338,7 @@ function Remote({ token, notice, trying, onWelcome, onUnauthorized, onUnpair }: 
   // a missing `?tab=` deep link falls back to the active tab with a friendly notice.
   const startFailed = useCallback(
     (e: unknown, gen: number, tabId: string | undefined) => {
+      const wasRestored = view.current.deepLink && view.current.restored;
       const f = failed(view.current, gen, (e as { code?: string }).code, tabId, profileRef.current);
       setView(f.view);
       setSwitching((w) => (w && w.tabId === tabId ? null : w));
@@ -345,7 +351,7 @@ function Remote({ token, notice, trying, onWelcome, onUnauthorized, onUnpair }: 
           history.replaceState(null, '', u.pathname + u.search + u.hash);
         });
         setStreamTab(null);
-        notify('That linked tab is no longer open. Showing the active tab.');
+        notify(wasRestored ? 'The tab you had open is closed. Showing the active tab.' : 'That linked tab is no longer open. Showing the active tab.');
         void startView(undefined, f.view.gen, 'auto');
       }
     },
