@@ -1695,7 +1695,8 @@ export class ReplDriver extends EventEmitter<DriverEvents> implements BrowserDri
                const [dom, domf] = ${domArg ? `await Promise.all([__tether.domTake(pg, ${JSON.stringify(domArg)}, ${this.domTakeMs}), __tether.domTakeFrames(pg, ${JSON.stringify(this.domFrames.acks())}, ${!!domArg.snap}, ${Math.min(this.domTakeMs, FRAME_TAKE_MS)}, ${this.domPics}, ${JSON.stringify(this.domFrames.backedOff())}, ${JSON.stringify(refused?.frames ?? {})}, ${JSON.stringify(this.domFrames.resting())})])` : '[undefined, undefined]'};
                // One full-viewport picture, cropped on the phone (clipped screenshots are wrong in Aside).
                let doms;
-               if (${domShot} && typeof dom === 'string' && dom.endsWith(',"ws":1}') && !__tether.hasDialog(pg)) {
+               // Asked for by the page's take, or by a mirrored frame's (an unreadable canvas in it: the bridge moves its box by the frame's offset).
+               if (${domShot} && typeof dom === 'string' && (dom.endsWith(',"ws":1}') || (domf ?? []).some((x) => typeof x?.r === 'string' && x.r.endsWith(',"ws":1}'))) && !__tether.hasDialog(pg)) {
                  try { doms = await __tether.shot(pg, { type: 'jpeg', quality: 50, timeout: ${SHOT_TIMEOUT_MS}, dpr: 1, maxScale: 1, backoff: ${this.captureBackoffMs} }); } catch {}
                  // Over what the bridge keeps (a big desktop viewport): once more, smaller and rougher (the phone crops by CSS px, so any scale does).
                  if (doms && doms.length > ${MAX_SHOT_BYTES}) {
@@ -1896,9 +1897,9 @@ export class ReplDriver extends EventEmitter<DriverEvents> implements BrowserDri
         this.shotBigWarned = true;
         this.log?.(`html: the viewport shot is ${Math.round(shotB64.length / 1365)} KB, over ${MAX_SHOT_BYTES >> 10} KB even smaller; unreadable canvases stay placeholders (tried again in a while)`);
       }
-    } else if (shotB64) shotNew = this.shots.taken(ts, shotB64, JSON.stringify((r.px ?? []).filter((p) => p.r)));
+    } else if (shotB64) shotNew = this.shots.taken(ts, shotB64, JSON.stringify((r.px ?? []).filter((p) => p.r)) + this.domFrames.cropKey());
     else if (sline) this.shots.attempted(ts);
-    const pics = [...rawPics(r.px, shotNew ? sv : null), ...this.domFrames.pics];
+    const pics = [...rawPics(r.px, shotNew ? sv : null), ...this.domFrames.pics, ...this.domFrames.frameShots(shotNew ? sv : null)];
     const shot = shotNew && pics.some((p) => p.shot) ? Buffer.from(shotB64, 'base64') : undefined;
     const withPics = pics.length ? { pics, ...(shot ? { shot } : {}) } : {};
     if (r.k === 'none') {

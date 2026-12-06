@@ -46,6 +46,8 @@ export interface HelperTake {
   fh?: Record<string, number>;
   /** Window paths of those placeholders the laptop does not display (no box): their frames rest. */
   fz?: string[];
+  /** Where the frames named in `fh` show their documents: host id -> content box [x, y, w, h] in this helper's viewport. */
+  fr?: Record<string, number[]>;
   /** Child takes: the frame's own window path and the id of its document. */
   path?: string | null;
   di?: number;
@@ -178,6 +180,10 @@ export class FrameMerger {
   private now: () => number;
   /** F2: the read-back pictures of the frames placed by the last merge, in global ids (no shots: their viewport is not the page's). */
   pics: RawPic[] = [];
+  /** Frame boxes per helper (key 0: the page), global host id -> content box in that helper's viewport. */
+  private rects = new Map<number, Map<number, [number, number, number, number]>>();
+  /** P-html-framecanvas: unreadable boxes of the placed frames from the last merge (global id, box in its frame's viewport). */
+  private crops: { key: number; i: number; r: [number, number, number, number] }[] = [];
 
   constructor(opts: { now?: () => number } = {}) {
     this.now = opts.now ?? Date.now;
@@ -280,6 +286,7 @@ export class FrameMerger {
   merge(main: HelperTake, frames: { f: string; r: string }[]): { kind: 'snap'; take: HelperTake } | { kind: 'patch'; ops: DomOp[] } | null {
     const snap = main.k === 'snap';
     this.pics = [];
+    this.crops = [];
     if (snap) {
       this.hosts.clear();
       for (const k of this.kids.values()) {
@@ -288,6 +295,7 @@ export class FrameMerger {
       }
     }
     this.hosts.set(0, main.fh ?? {});
+    this.rects.set(0, rectsOf(main.fr, (id) => id));
     this.hidden.set(0, Array.isArray(main.fz) ? main.fz.filter((p) => typeof p === 'string') : []);
     const seen = new Set<string>();
     const takes: { f: string; kid: Kid; t: HelperTake; mine: Set<number>; depth: number }[] = [];
@@ -341,6 +349,7 @@ export class FrameMerger {
       this.byKey.delete(kid.key);
       this.hosts.delete(kid.key);
       this.hidden.delete(kid.key);
+      this.rects.delete(kid.key);
     }
     for (const [p, f] of this.owners) if (!this.kids.has(f)) this.owners.delete(p);
     // A window path belongs to one frame (the first to claim it): a take that names another's is not trusted.
@@ -360,6 +369,7 @@ export class FrameMerger {
       const fh: Record<string, number> = {};
       for (const [p, id] of Object.entries(t.fh ?? {})) fh[p] = base + id;
       this.hosts.set(kid.key, fh);
+      this.rects.set(kid.key, rectsOf(t.fr, (id) => base + id));
       this.hidden.set(kid.key, Array.isArray(t.fz) ? t.fz.filter((p) => typeof p === 'string') : []);
       claimed.push(take);
     }
@@ -379,7 +389,18 @@ export class FrameMerger {
       const host = ref.id;
       const base = kid.key * FRAME_ID_BASE;
       const g = (id: number) => base + id;
-      const pics = rawPics(Array.isArray(t.px) ? t.px.filter((p) => !!p && (mine.has(p.i) || (t.k !== 'snap' && kid.owned.has(p.i)))) : t.px, null, g);
+      const px = Array.isArray(t.px) ? t.px.filter((p) => !!p && (mine.has(p.i) || (t.k !== 'snap' && kid.owned.has(p.i)))) : t.px;
+      const pics = rawPics(px, null, g);
+      // Its unreadable boxes, in its own viewport: cropped from the page's viewport shot (frameShots).
+      const crops: typeof this.crops = [];
+      for (const p of Array.isArray(px) ? px.slice(0, 64) : []) {
+        const r = box(p?.r);
+        if (r && Number.isSafeInteger(p.i) && p.i > 0 && p.i < FRAME_ID_BASE) crops.push({ key: kid.key, i: g(p.i), r });
+      }
+      const keep = () => {
+        this.pics.push(...pics);
+        if (this.crops.length < 64) this.crops.push(...crops.slice(0, 64 - this.crops.length));
+      };
       if (t.k === 'snap') {
         const di = g(t.di ?? 0);
         const doc: DomNode = { i: di, n: '#doc', ...(t.url ? { u: t.url } : {}), ...(t.base ? { b: t.base } : {}) };
@@ -408,7 +429,7 @@ export class FrameMerger {
         kid.owned = mine;
         kid.placed = true;
         kid.ack = t.rev ?? -1;
-        this.pics.push(...pics);
+        keep();
       } else if (t.k === 'patch') {
         if (snap || t.doc !== kid.doc) {
           kid.ack = -1;
@@ -417,12 +438,12 @@ export class FrameMerger {
         for (const op of t.ops ?? []) ops.push(remapOp(op, base, g(kid.di)));
         for (const i of mine) kid.owned.add(i);
         kid.ack = t.rev ?? -1;
-        this.pics.push(...pics);
+        keep();
       } else if (t.k === 'none') {
         if (snap || t.doc !== kid.doc) kid.ack = -1;
         else {
           kid.ack = t.rev ?? -1;
-          this.pics.push(...pics);
+          keep();
         }
       }
     }
@@ -466,6 +487,54 @@ export class FrameMerger {
     const out: number[] = [];
     for (const [p, id] of Object.entries(this.hosts.get(0) ?? {})) if (!placed.has(p) && id < FRAME_ID_BASE) out.push(id);
     return out.slice(0, 64);
+  }
+
+  /**
+   * P-html-framecanvas: the unreadable canvases of mirrored frames as crops of the page's viewport
+   * shot (`sv`: its size; null: no shot, nothing). A frame's box is moved by where its frame shows
+   * its document (`fr` of the helper that sent the frame's placeholder, up to the page) and kept
+   * while at least as much of it shows through every frame up the chain and the viewport as the
+   * helper asks of a page canvas (30%).
+   */
+  frameShots(sv: { vw: number; vh: number } | null): RawPic[] {
+    if (!sv || !(sv.vw > 0) || !(sv.vh > 0)) return [];
+    const out: RawPic[] = [];
+    for (const c of this.crops) {
+      const f = this.byKey.get(c.key);
+      let kid = f !== undefined ? this.kids.get(f) : undefined;
+      if (!kid?.placed) continue;
+      let [x, y] = c.r;
+      const [, , w, h] = c.r;
+      // The part of the frame's viewport that shows, in the current helper's coordinates.
+      let clip: [number, number, number, number] = [-Infinity, -Infinity, Infinity, Infinity];
+      let ok = false;
+      for (let k = 0; k < 8 && kid?.path; k++) {
+        const ref = this.hostOf(kid.path);
+        const fr = ref && this.rects.get(ref.owner)?.get(ref.id);
+        if (!ref || !fr) break;
+        x += fr[0];
+        y += fr[1];
+        clip = [Math.max(clip[0] + fr[0], fr[0]), Math.max(clip[1] + fr[1], fr[1]), Math.min(clip[2] + fr[0], fr[0] + fr[2]), Math.min(clip[3] + fr[1], fr[1] + fr[3])];
+        if (ref.owner === 0) {
+          ok = true;
+          break;
+        }
+        const of = this.byKey.get(ref.owner);
+        kid = of !== undefined ? this.kids.get(of) : undefined;
+        if (!kid?.placed) break;
+      }
+      if (!ok) continue;
+      const iw = Math.min(x + w, clip[2], sv.vw) - Math.max(x, clip[0], 0);
+      const ih = Math.min(y + h, clip[3], sv.vh) - Math.max(y, clip[1], 0);
+      if (!(iw > 0 && ih > 0 && iw * ih >= 0.3 * Math.min(w * h, sv.vw * sv.vh))) continue;
+      out.push({ i: c.i, shot: true, w, h, crop: [x, y, sv.vw, sv.vh] });
+    }
+    return out;
+  }
+
+  /** What the frame crops of the last merge name (for the shot pacer's "same picture" key). */
+  cropKey(): string {
+    return this.crops.length ? JSON.stringify(this.crops) : '';
   }
 
   /** The global id of the host a frame's take goes under (its `<iframe>` placeholder). */
@@ -513,4 +582,23 @@ function findNode(n: DomNode, id: number): DomNode | undefined {
     if (x.c) stack.push(...x.c);
   }
   return undefined;
+}
+
+/** A box [x, y, w, h] a helper sent: finite numbers in a sane range, rounded to 0.1 px, or null. */
+function box(v: unknown): [number, number, number, number] | null {
+  if (!Array.isArray(v) || v.length !== 4) return null;
+  const r = v.map((n, k) => (typeof n === 'number' && Number.isFinite(n) && n >= (k < 2 ? -1e6 : 0) && n <= (k < 2 ? 1e6 : 100_000) ? Math.round(n * 10) / 10 : null));
+  return r.every((n) => n !== null) ? (r as [number, number, number, number]) : null;
+}
+
+/** A helper's `fr` with its host ids made global (`g`); junk is dropped. */
+function rectsOf(fr: unknown, g: (id: number) => number): Map<number, [number, number, number, number]> {
+  const out = new Map<number, [number, number, number, number]>();
+  if (!fr || typeof fr !== 'object') return out;
+  for (const [k, v] of Object.entries(fr as Record<string, unknown>).slice(0, 64)) {
+    const id = Number(k);
+    const r = box(v);
+    if (r && Number.isSafeInteger(id) && id > 0 && id < FRAME_ID_BASE) out.set(g(id), r);
+  }
+  return out;
 }

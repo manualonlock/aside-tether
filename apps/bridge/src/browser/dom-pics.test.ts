@@ -285,3 +285,69 @@ test('H4 merger: the page placeholders of frames whose document is not placed ar
   for (let k = 0; k < 3; k++) m.merge({ k: 'none', doc: 1, rev: 1, fh: { '0': 20, '1': 21 } } as never, [{ f: 'F0', r: '{"k":"err","why":"refused"}' }]);
   assert.deepEqual(m.unplacedHosts().sort(), [20, 21]);
 });
+
+test('P-html-framecanvas helper: an unreadable canvas in a mirrored frame (child helper) names its box in the frame viewport and asks for the shot; a readable one is still read back', () => {
+  const p = page('<canvas id=gl></canvas><canvas id=ok></canvas>');
+  try {
+    p.el('gl', [10, 20, 200, 100], { width: 200, height: 100, __px: 9, __taint: true });
+    p.el('ok', [10, 200, 200, 100], { width: 200, height: 100, __px: 7 });
+    const r = JSON.parse(tetherDomTake({ ack: -1, child: true }));
+    const find = (x: any, n: string): any => (x.a?.id === n ? x : (x.c ?? []).map((c: any) => find(c, n)).find(Boolean));
+    const px = Object.fromEntries((r.px ?? []).map((x: any) => [x.i, x]));
+    assert.deepEqual(px[find(r.root, 'gl').i], { i: find(r.root, 'gl').i, r: [10, 20, 200, 100] }, 'in the frame viewport: the bridge moves it by the frame offset');
+    assert.match(px[find(r.root, 'ok').i].d, /^data:image\/jpeg/);
+    assert.equal(r.ws, 1);
+    assert.deepEqual(r.sv, [400, 800]);
+  } finally {
+    p.restore();
+  }
+});
+
+test('P-html-framecanvas helper: every take names the content box of the frame placeholders it sent (fr), in its viewport; none with pictures off', () => {
+  const p = page('<iframe id=map src="https://maps.test/embed"></iframe><iframe id=gone src="https://x.test/"></iframe>');
+  try {
+    // Their windows, as the page sees them: frames 0 and 1 of the top window.
+    const win = (globalThis as any).window;
+    win.top = win;
+    const fw = [{ top: win, parent: win }, { top: win, parent: win }];
+    Object.assign(win, { 0: fw[0], 1: fw[1], length: 2 });
+    p.el('map', [8, 300, 374, 240], { contentWindow: fw[0] });
+    p.el('gone', [0, 0, 0, 0], { contentWindow: fw[1], getClientRects: () => [] });
+    const s = p.take();
+    const find = (x: any, n: string): any => (x.a?.id === n ? x : (x.c ?? []).map((c: any) => find(c, n)).find(Boolean));
+    const map = find(s.root, 'map').i;
+    assert.deepEqual(s.fr, { [map]: [8, 300, 374, 240] }, 'a frame with no box is left out');
+    p.el('map', [8, 100, 374, 240], {});
+    assert.deepEqual(p.take().fr, { [map]: [8, 100, 374, 240] }, 'a take with no change still says where the frame is now');
+    assert.equal(p.take({ pics: false }).fr, undefined);
+  } finally {
+    p.restore();
+  }
+});
+
+test('P-html-framecanvas merger: an unreadable canvas of a mirrored frame is a crop of the viewport shot at the frame offset, only while it shows through the frame and the viewport', () => {
+  const m = new FrameMerger({ now: () => 0 });
+  const VP = { vw: 400, vh: 800 };
+  const snap = { k: 'snap', doc: 1, rev: 1, root: { i: 1, n: 'html', c: [{ i: 2, n: 'body', c: [{ i: 20, n: 'iframe', box: [374, 240] }] }] }, fh: { '0': 20 }, fr: { '20': [8, 300, 374, 240] } };
+  const kid = (k: string, extra: Record<string, unknown>) =>
+    JSON.stringify({ k, doc: 7, rev: 1, di: 100, path: '0', ...(k === 'snap' ? { url: 'https://maps.site.test/', root: { i: 101, n: 'html', c: [{ i: 102, n: 'body', c: [{ i: 103, n: 'canvas', box: [374, 240] }] }] } } : {}), ...extra });
+  m.merge(structuredClone(snap) as never, [{ f: 'F0', r: kid('snap', { px: [{ i: 103, r: [0, 0, 374, 240] }, { i: 999, r: [0, 0, 10, 10] }], sv: [374, 240], ws: 1 }) }]);
+  const shots = m.frameShots(VP);
+  assert.equal(shots.length, 1, 'a node the frame never sent is not cropped');
+  assert.ok(shots[0]!.i > FRAME_ID_BASE && shots[0]!.i % FRAME_ID_BASE === 103, 'the canvas global id');
+  assert.deepEqual(shots[0], { i: shots[0]!.i, shot: true, w: 374, h: 240, crop: [8, 300, 400, 800] });
+  assert.deepEqual(m.pics, [], 'no read-back still: the crop waits for the shot');
+  const none = (fr: [number, number, number, number] | undefined, r: [number, number, number, number]) =>
+    m.merge({ k: 'none', doc: 1, rev: 1, fh: { '0': 20 }, ...(fr ? { fr: { '20': fr } } : {}) } as never, [{ f: 'F0', r: kid('none', { px: [{ i: 103, r }], sv: [374, 240], ws: 1 }) }]);
+  none([8, 100, 374, 240], [0, 0, 374, 240]);
+  assert.deepEqual(m.frameShots(VP)[0]?.crop, [8, 100, 400, 800], 'the frame moved: the crop follows');
+  none([8, 900, 374, 240], [0, 0, 374, 240]);
+  assert.deepEqual(m.frameShots(VP), [], 'the frame is below the viewport');
+  none([8, 300, 374, 240], [0, -200, 374, 240]);
+  assert.deepEqual(m.frameShots(VP), [], 'only 40 px of the canvas show through the frame');
+  none(undefined, [0, 0, 374, 240]);
+  assert.deepEqual(m.frameShots(VP), [], 'where the frame is is not known');
+  none([8, 300, 374, 240], [0, 0, 374, 240]);
+  assert.equal(m.frameShots(VP).length, 1);
+  assert.deepEqual(m.frameShots(null as never), [], 'no shot: nothing to crop');
+});

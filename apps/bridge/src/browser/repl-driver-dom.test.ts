@@ -450,3 +450,26 @@ test('F1 a frame of another origin: one REPL call per tick, its snapshot goes in
   driver.domScroll({ tabId: 'a', doc: snap.doc, node: K + 9, x: 0, y: 40 });
   await waitFor(t, () => fake.lines().includes('frame scroll a 0:0,40'), 'the frame window scrolls in its frame', 1000);
 });
+
+test('P-html-framecanvas an unreadable canvas in a mirrored frame: its take asks for the viewport shot and the canvas is a crop of it at the frame offset', { timeout: 6000 }, async (t) => {
+  const { fake, driver, doms } = setup(t);
+  await driver.connect();
+  await driver.startStream(stream);
+  fake.command('dom-frame-canvas');
+  driver.setDomDemand(true);
+  await waitFor(t, () => doms.some((d) => d.pics?.some((p) => p.shot)), 'a crop of the viewport shot', 3000);
+  const d = doms.find((x) => x.pics?.some((p) => p.shot))!;
+  assert.deepEqual(d.pics!.filter((p) => p.shot), [{ i: FRAME_ID_BASE + 2, shot: true, w: 300, h: 150, crop: [10, 40, viewport.width, viewport.height] }]);
+  assert.ok(d.shot && d.shot.length > 0, 'the shot goes with it');
+});
+
+test('P-html-framecanvas a mirrored frame without unreadable boxes takes no viewport shot', { timeout: 6000 }, async (t) => {
+  const { fake, driver, doms } = setup(t);
+  await driver.connect();
+  await driver.startStream(stream);
+  fake.command('dom-frame');
+  driver.setDomDemand(true);
+  await waitFor(t, () => doms.length >= 1, 'first snapshot', 2000);
+  await sleep(300);
+  assert.ok(!doms.some((d) => d.shot || d.pics?.length), 'no pictures, no shot');
+});

@@ -54,6 +54,9 @@
  * cannot (tainted: SecurityError; WebGL without preserve or blank: all transparent) is
  * `{i, r: [x, y, w, h]}`, its box in the top viewport while visible, and the take ends with `ws: 1`
  * (`sv`: the viewport size): the driver may then take one viewport screenshot for all of them.
+ * In a child helper that box is in the frame's own viewport; every helper names where the frames
+ * it sent as placeholders show their documents (`fr`: host id -> content box in its viewport), and
+ * the bridge moves a frame's boxes by that (dom-frames.ts `frameShots`).
  */
 
 // The helper runs in a browser page; the bridge only type-checks against Node's globals.
@@ -761,8 +764,10 @@ export function tetherDomTake(arg: DomTakeArg): string {
       if (!st) S.pics.set(el, (st = { mode: null, taint: false, hash: null, at: 0, hashAt: 0, changedAt: now, probeAt: 0, t: -1, gen: -1, w: 0, h: 0, big: 0, bg: null }));
       const resend = st.gen !== S.picGen || Math.round(r.w) !== st.w || Math.round(r.h) !== st.h;
       const shot = () => {
-        // The bridge crops a viewport screenshot (Aside's clip screenshots are wrong); a frame helper's viewport is not the top one.
-        if (!arg.child && visible(r)) {
+        // The bridge crops a viewport screenshot (Aside's clip screenshots are wrong). A frame helper
+        // names the box in its own viewport: the bridge moves it by the frame's offset (`fr` of the
+        // helper that sent the frame's placeholder) and keeps it only while it shows in the top one.
+        if (visible(r)) {
           px.push({ i: idOf(el), r: [Math.round(r.x), Math.round(r.y), Math.round(r.w), Math.round(r.h)] });
           shots = true;
         }
@@ -856,12 +861,14 @@ export function tetherDomTake(arg: DomTakeArg): string {
     const fh: Record<string, number> = {};
     let any = false;
     const fz: string[] = [];
+    const shown: any[] = [];
     for (const h of S.xhosts) {
       if (!h.isConnected) S.xhosts.delete(h);
       else if (known(h) && connected(h)) {
         const p = pathOf(h.contentWindow);
         if (p) {
           fh[p] = idOf(h);
+          shown.push(h);
           any = true;
           // Not displayed on the laptop (a display:none ancestor, or no size): nothing of it shows
           // on the phone either, so the driver leaves that frame alone until it is displayed. A
@@ -869,13 +876,41 @@ export function tetherDomTake(arg: DomTakeArg): string {
           // redraws its "now" line at each take (2026-12-06).
           try {
             const r = h.getBoundingClientRect();
-            if (!h.getClientRects().length || (r.width < 1 && r.height < 1)) fz.push(p);
+            if (!h.getClientRects().length || (r.width < 1 && r.height < 1)) {
+              fz.push(p);
+              shown.pop();
+            }
           } catch {}
         }
       }
     }
     if (any) out.fh = fh;
     if (fz.length) out.fz = fz;
+    // P-html-framecanvas: where those frames show their documents (content box, this viewport), so
+    // the bridge can place a crop of the viewport shot for an unreadable canvas inside one.
+    if (any && arg.pics !== false) {
+      const fr: Record<number, number[]> = {};
+      let n = 0;
+      for (const h of shown) {
+        if (n >= 64) break;
+        let r: any = null;
+        try {
+          r = topRect(h);
+        } catch {}
+        if (!r || r.w < 2 || r.h < 2) continue;
+        let bl = 0, bt = 0, br = 0, bb = 0;
+        try {
+          const cs = viewOf(h).getComputedStyle(h);
+          bl = (parseFloat(cs.borderLeftWidth) || 0) + (parseFloat(cs.paddingLeft) || 0);
+          bt = (parseFloat(cs.borderTopWidth) || 0) + (parseFloat(cs.paddingTop) || 0);
+          br = (parseFloat(cs.borderRightWidth) || 0) + (parseFloat(cs.paddingRight) || 0);
+          bb = (parseFloat(cs.borderBottomWidth) || 0) + (parseFloat(cs.paddingBottom) || 0);
+        } catch {}
+        fr[idOf(h)] = [Math.round(r.x + bl), Math.round(r.y + bt), Math.round(Math.max(0, r.w - bl - br)), Math.round(Math.max(0, r.h - bt - bb))];
+        n++;
+      }
+      if (n) out.fr = fr;
+    }
     if (rival) out.rv = 1;
     if (arg.child) {
       out.path = pathOf(W);
