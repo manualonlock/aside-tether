@@ -638,6 +638,68 @@ test('B-023 canvas and frame placeholders follow the page hiding and showing the
   assert.doesNotMatch(hiddenOne.getAttribute('style')!, /display/);
 });
 
+/** Whether the mirror's own stylesheet hides `el` outright (a `display:none!important` rule matches it). */
+function cssHides(doc: Document, el: Element): boolean {
+  const css = doc.documentElement.lastElementChild!.textContent!;
+  const sels = [...css.matchAll(/([^{}]+)\{display:none!important\}/g)].flatMap((r) => r[1]!.split(','));
+  return sels.some((sel) => el.matches(sel.trim()));
+}
+
+test('B-023 R1 the native hidden attribute alone hides canvas and frame placeholders, and a frame keeps it when its document comes', () => {
+  const { m, doc } = mirror();
+  m.load(snapshot([
+    { i: 270, n: 'canvas', a: { hidden: '', style: 'margin:4px' }, box: [200, 100] },
+    { i: 271, n: 'iframe', a: { hidden: '', class: 'xo' }, box: [300, 150] },
+    { i: 272, n: 'canvas', box: [50, 50] },
+  ]));
+  const canvas = m.node(270) as Element;
+  const frame = m.node(271) as Element;
+  const shown = m.node(272) as Element;
+  for (const el of [canvas, frame]) {
+    assert.doesNotMatch(el.getAttribute('style')!, /display/, 'no inline display:none masks the attribute');
+    assert.equal(cssHides(doc, el), true, `${el.getAttribute('data-tether-box')} built hidden`);
+  }
+  assert.equal(cssHides(doc, shown), false, 'a shown placeholder stays shown');
+  m.apply({ doc: 1, ops: [{ o: 'attr', i: 270, k: 'hidden', v: null }, { o: 'attr', i: 271, k: 'hidden', v: null }, { o: 'attr', i: 272, k: 'hidden', v: '' }] });
+  assert.equal(cssHides(doc, canvas), false, 'canvas revealed');
+  assert.equal(cssHides(doc, frame), false, 'frame revealed');
+  assert.equal(cssHides(doc, shown), true, 'hidden by an attr patch');
+  assert.match(canvas.getAttribute('style')!, /margin:4px/, 'its page style is back on reveal');
+  m.apply({ doc: 1, ops: [{ o: 'pic', i: 272, pic: { src: '/res/k/1', w: 50, h: 50 } }] });
+  assert.equal(cssHides(doc, shown), true, 'a new picture keeps it hidden');
+  m.apply({ doc: 1, ops: [{ o: 'attr', i: 271, k: 'hidden', v: '' }] });
+  assert.equal(cssHides(doc, frame), true);
+  m.apply({ doc: 1, ops: [{ o: 'kids', i: 271, ids: [275], add: [frameDoc(275, [{ i: 280, n: 'p' }])] }] });
+  const host = m.node(271) as Element;
+  assert.equal(host.localName, 'iframe');
+  assert.equal(host.hasAttribute('hidden'), true, 'the frame keeps hidden when its document comes');
+});
+
+test('B-024 R2 a case variant of svg:/math: is an inert span, never an SVG link', () => {
+  const { m } = mirror();
+  m.load(snapshot([
+    { i: 290, n: 'p', c: [
+      { i: 291, n: 'SVG:a', a: { href: 'javascript:alert(1)', 'xlink:href': 'javascript:alert(2)' }, c: [{ i: 292, n: '#t', v: 'x' }] },
+      { i: 293, n: 'Math:foo', a: { href: 'javascript:alert(3)' } },
+    ] },
+  ]));
+  for (const i of [291, 293]) {
+    const el = m.node(i) as Element;
+    assert.equal(el.localName, 'span');
+    assert.equal(el.namespaceURI, 'http://www.w3.org/1999/xhtml');
+    assert.equal(el.attributes.length, 0, 'no href of any kind');
+  }
+});
+
+test('B-021 R3 a button-type input keeps the label the browser gives it (no empty value applied)', () => {
+  const { m } = mirror();
+  m.load(snapshot([{ i: 296, n: 'input', a: { type: 'submit' }, p: { value: '' } }, { i: 297, n: 'input', a: { type: 'reset' } }]));
+  const sub = m.node(296) as HTMLInputElement;
+  assert.equal(sub.hasAttribute('value'), false);
+  m.apply({ doc: 1, ops: [{ o: 'prop', i: 297, p: { value: '' } }] });
+  assert.equal((m.node(297) as Element).hasAttribute('value'), false);
+});
+
 test('B-024 Word/Outlook prefixed elements keep their text and ids, so the text key matches the laptop', () => {
   const { m } = mirror();
   m.load(snapshot([

@@ -410,7 +410,10 @@ export function tetherDomTake(arg: DomTakeArg): string {
     const type = String(el.type).toLowerCase();
     if (ln === 'input' && (type === 'checkbox' || type === 'radio')) return { checked: !!el.checked };
     if (secret(el)) return {};
-    return { value: String(el.value ?? '') };
+    // A button-type input's empty value is the browser's own label ("Submit"): an empty value would blank it.
+    const value = String(el.value ?? '');
+    if (ln === 'input' && !value && (type === 'submit' || type === 'reset' || type === 'button')) return {};
+    return { value };
   };
   const SCROLL_SKIP = (el: any) => el === (el.ownerDocument ?? document).documentElement || el === (el.ownerDocument ?? document).scrollingElement;
   /** Element scroll positions found while serialising (a snapshot's `scrolls`, or ops after a patch's kids). */

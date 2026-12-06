@@ -631,6 +631,35 @@ test('B-021 helper: a cleared field and an empty select go as empty in a snapsho
   }
 });
 
+test('B-021 R3 helper: a button-type input without a value attribute sends no value (its label is the browser\'s)', () => {
+  const p = page('<!doctype html><html><head></head><body><input id="s" type="submit"><input id="r" type="reset"><input id="b" type="button"><input id="v" type="submit" value="Go"></body></html>');
+  try {
+    const s = p.take({ ack: -1 });
+    const byId = (id: string) => all(s.root).find((n) => n.a?.id === id)!;
+    for (const id of ['s', 'r', 'b']) assert.equal(byId(id).p, undefined, `${id}: no value prop`);
+    assert.deepEqual(byId('v').p, { value: 'Go' });
+  } finally {
+    p.restore();
+  }
+});
+
+test('B-024 R2 a parent tap with the mirrored Word/Outlook text key is accepted', () => {
+  const p = page('<!doctype html><html><head></head><body><p id="w">Hi<o:p></o:p> <st1:city>Oslo</st1:city></p></body></html>');
+  try {
+    const d = p.doc as unknown as { getElementById(id: string): El };
+    const w = d.getElementById('w');
+    w.getBoundingClientRect = () => ({ left: 0, top: 0, width: 100, height: 20 });
+    (globalThis as any).document.elementFromPoint = () => w;
+    Object.assign(p.win, { innerWidth: 390, innerHeight: 700 });
+    const s = p.take({ ack: -1 });
+    const id = all(s.root).find((n) => n.a?.id === 'w')!.i;
+    assert.equal(tetherDomTap({ doc: s.doc, node: id, fx: 0.5, fy: 0.5, text: 'Hi Oslo' }).ok, true);
+  } finally {
+    delete (globalThis as any).document?.elementFromPoint;
+    p.restore();
+  }
+});
+
 test('B-022 helper: focus on a field built in this take goes with it; the old field gets focus false', () => {
   const p = page('<!doctype html><html><head></head><body><input id="q" type="text"><iframe id="f"></iframe></body></html>');
   const doc = (globalThis as any).document;

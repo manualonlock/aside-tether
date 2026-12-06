@@ -40,7 +40,8 @@ export interface Tag {
 export function parseTag(n: string): Tag | null {
   const m = /^(?:([A-Za-z][A-Za-z0-9._-]*):)?([A-Za-z][A-Za-z0-9._-]*)$/.exec(n);
   if (!m) return null;
-  const prefix = m[1]?.toLowerCase();
+  // The reserved prefixes only in their canonical case (as before B-024); `SVG:a` is another prefix.
+  const prefix = m[1];
   const ns = prefix === 'svg' ? SVG_NS : prefix === 'math' ? MATH_NS : null;
   if (DROP_TAGS.has(m[2]!.toLowerCase())) return null;
   if (prefix && !ns) return { ns: null, local: 'span', name: 'span' };
@@ -162,7 +163,7 @@ export function safeAttr(tag: string, name: string, value: string): SafeAttr | n
 }
 
 /** F1: what a mirrored frame host may carry besides the mirror's own `sandbox` (no src, srcdoc, allow, name…). */
-const FRAME_HOST_ATTRS = new Set(['class', 'id', 'style', 'width', 'height', 'title', 'frameborder', 'data-tether-hidden']);
+const FRAME_HOST_ATTRS = new Set(['class', 'id', 'style', 'width', 'height', 'title', 'frameborder', 'hidden', 'data-tether-hidden']);
 
 /** Whether a frame host may carry this attribute at all (so that removing or invalidating it takes it off). */
 export function isFrameHostAttr(name: string): boolean {

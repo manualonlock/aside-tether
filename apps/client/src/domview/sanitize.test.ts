@@ -66,5 +66,8 @@ test('B-024 a Word/Outlook prefixed element (o:p, st1:city) is an inert span; sv
   assert.deepEqual(parseTag('st1:City'), { ns: null, local: 'span', name: 'span' });
   assert.deepEqual(parseTag('x:div'), { ns: null, local: 'span', name: 'span' });
   assert.equal(parseTag('svg:path')?.ns, SVG_NS);
-  assert.equal(parseTag('math:mi')?.local, 'mi');
+  assert.equal(parseTag('math:mi')?.local, 'mi');  // R2: the reserved prefixes only in their canonical case; any other case is an inert span.
+  assert.deepEqual(parseTag('SVG:a'), { ns: null, local: 'span', name: 'span' });
+  assert.deepEqual(parseTag('Math:foo'), { ns: null, local: 'span', name: 'span' });
+  assert.deepEqual(parseTag('svg:a'), { ns: SVG_NS, local: 'a', name: 'svg:a' });
 });

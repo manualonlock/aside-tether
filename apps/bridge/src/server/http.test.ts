@@ -161,7 +161,7 @@ const PNG = Buffer.concat([Buffer.from('\x89PNG\r\n\x1a\n', 'latin1'), Buffer.al
 const WOFF2 = Buffer.concat([Buffer.from('wOF2'), Buffer.alloc(16)]);
 
 /** An upstream site on 127.0.0.1 that tests reach as allowed.test (public) or evil.test (private). */
-async function resourceRig(t: TestContext, opts: { maxEntries?: number; browser?: boolean | 'refused' | 'html' | 'throws'; page?: boolean | 'html'; allowedTailscaleUsers?: string[] } = {}) {
+async function resourceRig(t: TestContext, opts: { maxEntries?: number; browser?: boolean | 'refused' | 'html' | 'throws' | 'oversize'; page?: boolean | 'html'; allowedTailscaleUsers?: string[] } = {}) {
   const upstream = createServer((req, res) => {
     const url = req.url ?? '/';
     if (url === '/a.png') return void res.writeHead(200, { 'Content-Type': 'image/png' }).end(PNG);
@@ -193,6 +193,8 @@ async function resourceRig(t: TestContext, opts: { maxEntries?: number; browser?
           browserCalls.push(url);
           // 'throws': the REPL transport fails (a timeout, a dropped connection).
           if (opts.browser === 'throws') throw new Error('repl timed out');
+          // 'oversize': the REPL refused the body over its own size limit (repl-driver.ts).
+          if (opts.browser === 'oversize') throw new Error('REPL exec failed: resource too large');
           // 'refused': the REPL's cookies are not what the server wants (a service worker adds a token).
           if (opts.browser === 'html') return { status: 200, type: 'text/html', body: Buffer.from('<html>wall</html>'), url };
           return opts.browser === 'refused' ? { status: 401, type: '', body: Buffer.alloc(0), url } : { status: 200, type: 'image/png', body: PNG, url };
@@ -256,6 +258,14 @@ test('B-025 /res asks the page when the REPL fetch throws, and stays 502 without
   assert.deepEqual(browserCalls, [up('/avatar?1')], 'the host now goes to the page first');
   const none = await resourceRig(t, { browser: 'throws' });
   assert.equal((await none.get(none.store.register(none.up('/avatar?1'), 'asset'))).status, 502);
+});
+
+test('B-025 R4 a REPL "resource too large" stays final: the page is not asked', async (t) => {
+  const { store, get, up, browserCalls, pageCalls } = await resourceRig(t, { browser: 'oversize', page: true });
+  const a = await get(store.register(up('/avatar?1'), 'asset'));
+  assert.equal(a.status, 502);
+  assert.deepEqual(browserCalls, [up('/avatar?1')]);
+  assert.deepEqual(pageCalls, [], 'the page tier receives zero calls');
 });
 
 test('M16 /res without a page to ask keeps answering 502 for a 401', async (t) => {

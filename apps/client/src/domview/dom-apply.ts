@@ -23,10 +23,10 @@ import { BOX_TAGS, allowElement, frameHostAttr, isFrameHostAttr, mirrorAttrName,
 
 /** Marks the mirror's own nodes (adopted styles, placeholders): never part of the page. */
 export const OWN = 'data-tether';
-/** Placeholder look for canvas, video, iframe…, images the bridge could not offer, and what the laptop does not display. */
-export /** B-023: what a placeholder takes over to show or hide as its element does on the laptop. */
+/** B-023: what a placeholder takes over to show or hide as its element does on the laptop. */
 const BOX_VISIBILITY = new Set(['hidden', 'data-tether-hidden']);
-const BASE_CSS = `
+/** Placeholder look for canvas, video, iframe…, images the bridge could not offer, and what the laptop does not display. */
+export const BASE_CSS = `
 [data-tether-box]{display:inline-flex;align-items:center;justify-content:center;box-sizing:border-box;max-width:100%;
   background:repeating-linear-gradient(135deg,#eef0f3 0 10px,#e3e6eb 10px 20px);color:#5b6472;font:12px/1.3 system-ui,sans-serif;
   border-radius:6px;overflow:hidden;vertical-align:middle;cursor:pointer}
@@ -38,6 +38,7 @@ const BASE_CSS = `
 [data-tether-box=iframe][data-tether-pic]::after,[data-tether-box=frame][data-tether-pic]::after{content:"Show picture";position:absolute;right:4px;top:4px;height:22px;padding:0 9px;border-radius:11px;background:rgba(0,0,0,.55);color:#fff;font:11px/22px system-ui,sans-serif;pointer-events:none}
 img[data-tether-placeholder]{background:#e3e6eb}
 [data-tether-hidden]{display:none!important}
+[data-tether-box][hidden]{display:none!important}
 textarea[data-tether-focus],input[data-tether-focus]:not([type=checkbox],[type=radio],[type=button],[type=submit],[type=reset],[type=range],[type=color],[type=file],[type=image]),
 [data-tether-editable][data-tether-focus]:not([data-tether-editable=false]){outline:2px solid #1a73e8!important;outline-offset:1px!important}
 select{pointer-events:none!important}
@@ -48,6 +49,8 @@ select{pointer-events:none!important}
  * that never ended.
  */
 export const FOCUS_ATTR = 'data-tether-focus';
+/** Input types whose shown label is their value (the browser's own label when it has none). */
+const BUTTON_INPUTS = new Set(['submit', 'reset', 'button']);
 /** F2: on a canvas or video placeholder that shows a still. */
 export const PIC_ATTR = 'data-tether-pic';
 
@@ -758,7 +761,8 @@ export class DomMirror {
       if (p.checked) el.setAttribute('checked', '');
       else el.removeAttribute('checked');
     }
-    if (p.value !== undefined && local !== 'select') {
+    // B-021: an empty value never blanks a button-type input (its label is then the browser's).
+    if (p.value !== undefined && local !== 'select' && !(p.value === '' && local === 'input' && BUTTON_INPUTS.has(String(el.getAttribute('type')).toLowerCase()))) {
       f.value = p.value;
       if (local === 'input') el.setAttribute('value', p.value);
     }

@@ -465,6 +465,8 @@ export class ResourceStore {
       return r;
     } catch (err) {
       if (err instanceof ResourceError) throw err;
+      // The REPL's own size limit (repl-driver.ts) is as final as ours: no other tier is asked.
+      if (/resource too large/i.test(String((err as Error)?.message ?? err))) throw new ResourceError(502, 'resource too large');
       const failed = new ResourceError(502, `browser fetch failed: ${(err as Error).message.split('\n')[0]}`);
       failed.transport = true;
       throw failed;
