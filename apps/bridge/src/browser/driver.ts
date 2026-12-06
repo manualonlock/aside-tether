@@ -245,7 +245,7 @@ export interface BrowserDriver extends EventEmitter<DriverEvents> {
 function isLocalAddress(address: string): boolean {
   let host: string;
   try {
-    host = new URL(`http://${address}`).hostname.replace(/\.$/, '');
+    host = new URL(`http://${withoutZone(address)}`).hostname.replace(/\.$/, '');
   } catch {
     return false;
   }
@@ -266,10 +266,28 @@ function withScheme(address: string): string {
   return `${isLocalAddress(address) ? 'http' : 'https'}://${address}`;
 }
 
+/** An IPv6 literal's zone id (`[fe80::1%25en0]`), which the URL parser does not take. */
+const ZONE_ID = /(\[[0-9a-f:.]+)%(?:25)?[0-9a-z._~-]+\]/i;
+
+function withoutZone(address: string): string {
+  return address.replace(ZONE_ID, '$1]');
+}
+
+/** A bracketed IPv6 literal the URL parser accepts, a zone id allowed (B-068). */
+function isIpv6Literal(host: string): boolean {
+  try {
+    return new URL(`http://${withoutZone(host)}`).hostname.startsWith('[');
+  } catch {
+    return false;
+  }
+}
+
 /** `host:port` as typed: a host name (a root dot allowed) or a bracketed IPv6 literal, a port of digits only. */
-const HOST_PORT = /^([a-z0-9-]+(?:\.[a-z0-9-]+)*\.?|\[[0-9a-f:.]+\]):(\d+)(?:[/?#].*)?$/i;
+const HOST_PORT = /^([a-z0-9-]+(?:\.[a-z0-9-]+)*\.?|\[[0-9a-f:.]+(?:%(?:25)?[0-9a-z._~-]+)?\]):(\d+)(?:[/?#].*)?$/i;
 /** A bracketed IPv6 literal without a port. */
-const IPV6_HOST = /^(\[[0-9a-f:.]+\])(?:[/?#].*)?$/i;
+const IPV6_HOST = /^(\[[0-9a-f:.]+(?:%(?:25)?[0-9a-z._~-]+)?\])(?:[/?#].*)?$/i;
+/** `userinfo@host[:port]`, then a path, all without spaces: the user name (and password) of an address. */
+const USERINFO = /^([^\s/?#]+)@([^\s/?#@]+)(?:[/?#]\S*)?$/;
 /** A host name of one label with a letter in it (`macbook`, `pi4`; not `12`), a root dot allowed. */
 const ONE_LABEL = /^(?=[0-9-]*[a-z])[a-z0-9][a-z0-9-]*\.?$/i;
 /** URL schemes that can be followed by digits only (`tel:12345`, `javascript:1`): not a host with a port. */
@@ -278,12 +296,37 @@ const DIGIT_SCHEMES = /^(about|blob|callto|data|facetime|fax|file|ftp|geo|https?
 /** Turn what the user typed in the URL bar into a navigable URL. */
 export function normalizeUrl(input: string): string {
   const s = input.trim();
-  // `host:port` is an address, not a URL scheme: a dotted host name, a local IPv6 literal, or a
+  // `user:pass@host`, `user@host:22`, `admin@192.168.0.1`: an address with a user name, as in
+  // Chrome's address bar. A colon before the @ always makes it one (unless it is a real scheme's,
+  // `mailto:a@b`), so a password is never sent to a search engine; otherwise the host must be
+  // dotted, localhost, an IP literal or have a port. What cannot be opened is left as typed (B-064).
+  const auth = USERINFO.exec(s);
+  if (auth) {
+    const userinfo = auth[1]!;
+    const prefix = /^([a-z][a-z0-9+.-]*):/i.exec(userinfo);
+    if (!prefix || !(DIGIT_SCHEMES.test(prefix[1]!) || /^chrome$/i.test(prefix[1]!))) {
+      const hostPort = /^(\[[^\]]*\]|[^:]*)(?::(\d*))?$/.exec(auth[2]!);
+      const host = hostPort?.[1] ?? '';
+      const port = hostPort?.[2];
+      const named = host.replace(/\.$/, '');
+      const address = userinfo.includes(':') || port !== undefined || named.includes('.') || /^localhost$/i.test(named) || (host.startsWith('[') && isIpv6Literal(host));
+      if (address) {
+        let valid = !!hostPort && host !== '' && (port === undefined || (port !== '' && Number(port) <= 65535));
+        try {
+          new URL(`http://${withoutZone(s)}`);
+        } catch {
+          valid = false;
+        }
+        return valid ? withScheme(s) : s;
+      }
+    }
+  }
+  // `host:port` is an address, not a URL scheme: a dotted host name, an IPv6 literal, or a
   // single label (`macbook:8787`, a LAN or MagicDNS short name) that is not a scheme's name.
   const hostPort = HOST_PORT.exec(s);
   if (hostPort) {
     const host = hostPort[1]!;
-    const address = host.startsWith('[') ? isLocalAddress(host) : host.replace(/\.$/, '').includes('.') || (ONE_LABEL.test(host) && !DIGIT_SCHEMES.test(host));
+    const address = host.startsWith('[') ? isIpv6Literal(host) : host.replace(/\.$/, '').includes('.') || (ONE_LABEL.test(host) && !DIGIT_SCHEMES.test(host));
     // A port over 65535 is no address: left as typed, like other input that cannot be opened.
     if (address) return Number(hostPort[2]) > 65535 ? s : withScheme(s);
   }
@@ -298,10 +341,10 @@ export function normalizeUrl(input: string): string {
     if (!scheme[3] && (DIGIT_SCHEMES.test(name) || /^chrome$/i.test(name) || scheme[2] || badPortHost)) return s;
     return `https://www.google.com/search?q=${encodeURIComponent(s)}`;
   }
-  // Without a port: localhost, a local IPv6 literal, or a single label with a closing slash
+  // Without a port: localhost, an IPv6 literal, or a single label with a closing slash
   // (`myhost/` is a host, as in Chrome's address bar; `and/or` stays a search).
   const ipv6 = IPV6_HOST.exec(s);
-  const bareHost = /^localhost\.?([/?#].*)?$/i.test(s) || (ipv6 !== null && isLocalAddress(ipv6[1]!)) || (s.endsWith('/') && ONE_LABEL.test(s.slice(0, -1)));
+  const bareHost = /^localhost\.?([/?#].*)?$/i.test(s) || (ipv6 !== null && isIpv6Literal(ipv6[1]!)) || (s.endsWith('/') && ONE_LABEL.test(s.slice(0, -1)));
   if (/^[^\s]+\.[^\s]{2,}(\/.*)?$/.test(s) || bareHost) return withScheme(s);
   return `https://www.google.com/search?q=${encodeURIComponent(s)}`;
 }

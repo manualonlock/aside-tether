@@ -67,7 +67,7 @@ const RTC_CONNECT_MS = 6_000;
 const RTC_DISCONNECTED_MS = 2_000;
 
 const AGENT_STATE_POLL_MS = 2_000;
-/** How long an agent.run key answers resends (B-034), and how many keys are kept. */
+/** How long an agent.run / routines.save key answers resends (B-034, B-063), and how many keys are kept. */
 const RUN_KEY_TTL_MS = 10 * 60_000;
 const RUN_KEY_MAX = 500;
 /** A cached running set younger than this may go into a snapshot; older ones wait for a fresh read. */
@@ -175,7 +175,7 @@ export class Hub {
   private frameViewport = { width: 0, height: 0 };
   /** Sub-pixel scroll left over from earlier input.scroll messages (CSS px). */
   private scrollRest = { x: 0, y: 0 };
-  /** agent.run / agent.steer / agent.queue idempotency keys (see `runOnce`), oldest first. */
+  /** agent.run / agent.steer / agent.queue / routines.save idempotency keys (see `runOnce`), oldest first. */
   private runKeys = new Map<string, { at: number; result: Promise<unknown> }>();
   private freshStream = false;
   private inputTransitions = 0;
@@ -828,14 +828,18 @@ export class Hub {
       if (!r) throw new RequestError('not_found', 'no such routine');
       return { routine: this.routines.summary(r), runs: this.routines.runs(p.routineId) };
     },
-    'routines.save': async (_s, p) => {
+    'routines.save': async (s, p) => {
       if (p?.routineId !== undefined) validateRoutineId(p.routineId);
       if (p?.updatedAt !== undefined && typeof p.updatedAt !== 'string') throw new RequestError('bad_request', 'updatedAt must be a string');
-      const draft = routineCall(() => validateDraft(p, new Date(), p.routineId !== undefined ? this.routines.get(p.routineId)?.schedule : undefined));
-      // A profile that is gone now would fail every run: say so while the editor is open.
-      if (draft.profileId) await this.validateProfile(draft.profileId);
-      const r = routineCall(() => this.routines.save(draft, p.routineId, p.updatedAt));
-      return { routine: this.routines.summary(r) };
+      // A resend after a lost reply (same key) gets the first save's routine: no second copy of a new
+      // routine, no "changed on another device" for an edit that was saved (B-063).
+      return this.runOnce(s, `routines.save:${p.routineId ?? ''}`, p.idempotencyKey, async () => {
+        const draft = routineCall(() => validateDraft(p, new Date(), p.routineId !== undefined ? this.routines.get(p.routineId)?.schedule : undefined));
+        // A profile that is gone now would fail every run: say so while the editor is open.
+        if (draft.profileId) await this.validateProfile(draft.profileId);
+        const r = routineCall(() => this.routines.save(draft, p.routineId, p.updatedAt));
+        return { routine: this.routines.summary(r) };
+      });
     },
     'routines.delete': async (_s, p) => {
       validateRoutineId(p.routineId);
@@ -922,7 +926,7 @@ export class Hub {
    * again. A timeout leaves it unknown whether Aside took the message: the copies stay, so do the ids.
    */
   /**
-   * A request with an idempotency key (B-034: agent.run; B-048: agent.steer / agent.queue, `scope`
+   * A request with an idempotency key (B-034: agent.run; B-048: agent.steer / agent.queue; B-063: routines.save, `scope`
    * names the kind and session): a resend after a lost reply (same key, same user, same scope) gets the
    * first request's outcome, in flight or done, instead of a second `aside exec` / message. A request
    * that failed is forgotten so a retry can send it, unless it timed out (Aside may have taken it).

@@ -52,22 +52,28 @@ export function barLabel(url: string): string {
 // Autocomplete
 // ---------------------------------------------------------------------------
 
+/** Address without scheme and leading `www.`, in its own letter case. */
+function stripUrl(url: string): string {
+  return url.trim().replace(/^[a-z][a-z0-9+.-]*:\/\//i, '').replace(/^www\./i, '');
+}
+
 /** Address without scheme and leading `www.`, lowercased: what people type. */
 export function bareUrl(url: string): string {
-  return url.trim().replace(/^[a-z][a-z0-9+.-]*:\/\//i, '').replace(/^www\./i, '').toLowerCase();
+  return stripUrl(url).toLowerCase();
 }
 
 /**
  * The text to complete inline after what was typed: the suggestion's host while no `/` was typed
  * (like Safari: "git" → "hub.com"), else its whole address. Null when the suggestion does not
- * continue what was typed (case aside) or the typing is a search phrase.
+ * continue what was typed (case aside) or the typing is a search phrase. The completed part keeps the
+ * suggestion's letter case: paths and queries are case-sensitive (`watch?v=dQw4w9WgXcQ`, B-065).
  */
 export function inlineCompletion(typed: string, url: string): string | null {
   if (!typed || /\s/.test(typed) || /^[a-z][a-z0-9+.-]*:\/?\/?$/i.test(typed)) return null;
-  const t = bareUrl(typed);
-  const bare = bareUrl(url);
+  const t = stripUrl(typed);
+  const bare = stripUrl(url);
   const target = t.includes('/') ? bare.replace(/\/$/, '') : bare.split('/')[0]!;
-  if (!t || !target.startsWith(t) || target.length <= t.length) return null;
+  if (!t || target.length <= t.length || target.slice(0, t.length).toLowerCase() !== t.toLowerCase()) return null;
   return target.slice(t.length);
 }
 

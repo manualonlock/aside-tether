@@ -137,3 +137,23 @@ test('agent.sessions tags sessions that a Tether or an Aside routine started', a
   const { items } = await hub.handlers['agent.sessions'](client, {});
   assert.deepEqual(items.map((s) => s.routine), [{ id: routine.id, name: 'Morning check', source: 'tether' }, { id: 'as1', name: 'Aside digest', source: 'aside' }, undefined]);
 });
+
+test('B-063 a save resent with the same key after a lost reply is taken once: one routine, and an edit is not a conflict', async (t) => {
+  const { hub } = testHub(t);
+  const first = await hub.handlers['routines.save'](client, { ...draft, idempotencyKey: 'save-key-0001' } as never);
+  const again = await hub.handlers['routines.save'](client, { ...draft, idempotencyKey: 'save-key-0001' } as never);
+  assert.equal(again.routine.id, first.routine.id, 'the resend gets the first save\'s routine');
+  assert.equal((await hub.handlers['routines.list'](client, {})).tether.length, 1, 'exactly one routine');
+
+  const edit = { ...draft, name: 'Renamed', routineId: first.routine.id, updatedAt: first.routine.updatedAt, idempotencyKey: 'save-key-0002' };
+  const edited = await hub.handlers['routines.save'](client, edit as never);
+  const resent = await hub.handlers['routines.save'](client, edit as never);
+  assert.equal(resent.routine.updatedAt, edited.routine.updatedAt, 'the resent edit is the first one, not a conflict');
+  assert.equal(resent.routine.name, 'Renamed');
+
+  // Without a key, the old behaviour: a second create is a second routine, a stale edit a conflict.
+  await hub.handlers['routines.save'](client, draft as never);
+  assert.equal((await hub.handlers['routines.list'](client, {})).tether.length, 2);
+  await assert.rejects(hub.handlers['routines.save'](client, { ...edit, idempotencyKey: undefined } as never), { code: 'conflict' });
+  await assert.rejects(hub.handlers['routines.save'](client, { ...draft, idempotencyKey: 'bad key' } as never), { code: 'bad_request' });
+});

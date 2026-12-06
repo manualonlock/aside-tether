@@ -16,6 +16,7 @@ import {
   runNote,
   runSession,
   runStart,
+  saveKey,
   scheduleLine,
   seedPrefs,
   unpinDefault,
@@ -401,6 +402,8 @@ function RoutineEditor({ conn, opts, prefs: sessionPrefs, routine, copyOf, seed,
   const [saveError, setSaveError] = useState<string | null>(null);
   const formEl = useRef<HTMLFormElement>(null);
   const promptRef = useRef<HTMLTextAreaElement>(null);
+  /** The last save's draft and key: a retry of the same draft after a lost reply reuses the key (B-063). */
+  const lastSave = useRef<{ body: string; key: string } | null>(null);
   const set = (patch: Partial<RoutineForm>) => setForm((f) => ({ ...f, ...patch }));
   const errors = formErrors(form, now, routine?.schedule, zone);
   const shown = tried ? errors : {};
@@ -421,7 +424,9 @@ function RoutineEditor({ conn, opts, prefs: sessionPrefs, routine, copyOf, seed,
     const fastOk = routineFastOk(opts, prefs);
     setSaving(true);
     try {
-      const { routine: saved } = await conn.request('routines.save', { ...formDraft(form, prefs, fastOk), ...(routine ? { routineId: routine.id, updatedAt: routine.updatedAt } : {}) });
+      const payload = { ...formDraft(form, prefs, fastOk), ...(routine ? { routineId: routine.id, updatedAt: routine.updatedAt } : {}) };
+      lastSave.current = saveKey(lastSave.current, payload);
+      const { routine: saved } = await conn.request('routines.save', { ...payload, idempotencyKey: lastSave.current.key });
       onNav({ kind: 'detail', id: saved.id, source: 'tether', name: saved.name });
     } catch (err) {
       if (routine && (err as { code?: string }).code === 'conflict') {

@@ -665,7 +665,11 @@ export interface RequestMap {
    * the routine's `updatedAt` as the editor loaded it; when the routine has changed since, the save is
    * refused with `conflict` instead of overwriting the other device's edit.
    */
-  'routines.save': [RoutineDraft & { routineId?: string; updatedAt?: string }, { routine: RoutineSummary }];
+  /**
+   * Create (no routineId) or replace. `idempotencyKey`: optional, 8-128 of `[A-Za-z0-9_-]`, the same for
+   * a resend of the same draft: a resend after a lost reply gets the first save's reply for ~10 min (B-063).
+   */
+  'routines.save': [RoutineDraft & { routineId?: string; updatedAt?: string; idempotencyKey?: string }, { routine: RoutineSummary }];
   'routines.delete': [{ routineId: string }, {}];
   'routines.toggle': [{ routineId: string; enabled: boolean }, { routine: RoutineSummary }];
   /** Run a Tether routine now (outside its schedule). Fails with `agent_failed` while it runs. */

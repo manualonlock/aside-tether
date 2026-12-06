@@ -64,3 +64,12 @@ test('row addresses drop scheme, www. and the trailing slash', () => {
   assert.equal(rowLabel('https://www.github.com/'), 'github.com');
   assert.equal(rowLabel('http://example.com/a/'), 'example.com/a');
 });
+
+test('B-065 inline completion keeps the suggestion\'s letter case, only the comparison ignores it', () => {
+  assert.equal(inlineCompletion('youtube.com/w', 'https://www.youtube.com/watch?v=dQw4w9WgXcQ'), 'atch?v=dQw4w9WgXcQ');
+  assert.equal(inlineCompletion('docs.example.org/G', 'https://docs.example.org/Guide/GettingStarted'), 'uide/GettingStarted');
+  assert.equal(inlineCompletion('bit.ly/', 'https://bit.ly/3XyZAbC'), '3XyZAbC');
+  assert.equal(inlineCompletion('GITHUB.com/micro', 'https://github.com/Microsoft/TypeScript'), 'soft/TypeScript', 'a typed prefix in another case still matches');
+  assert.equal(inlineCompletion('git', 'https://GitHub.com/'), 'Hub.com', 'the host keeps its case too');
+  assert.equal(inlineCompletion('github.com/x', 'https://github.com/Y'), null);
+});

@@ -394,7 +394,7 @@ export type SendResult =
   | { status: 'sent'; kind: Sendable['kind']; runId: string | undefined };
 
 /** A fresh idempotency key (randomUUID needs a secure context; a LAN http page has none). */
-function newRunKey(): string {
+export function newRunKey(): string {
   const uuid = globalThis.crypto?.randomUUID?.();
   return uuid ?? `${Date.now().toString(36)}-${Math.random().toString(36).slice(2)}-${Math.random().toString(36).slice(2)}`;
 }

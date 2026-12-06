@@ -143,3 +143,11 @@ test('B-036 a late suggestion does not complete while a keyboard composition is 
   assert.equal(input.value, 'b', 'nothing is added in the middle of a composition');
   await fire('compositionend');
 });
+
+test('B-065 a completion keeps the suggestion\'s capitals, Enter opens exactly that address', async (t) => {
+  const { input, type, submit, goto } = await mount(t, [{ url: 'https://www.youtube.com/watch?v=dQw4w9WgXcQ', title: 'Video', source: 'history' } as UrlSuggestion]);
+  await type('youtube.com/w');
+  assert.equal(input.value, 'youtube.com/watch?v=dQw4w9WgXcQ');
+  await submit();
+  assert.deepEqual(goto, ['youtube.com/watch?v=dQw4w9WgXcQ']);
+});

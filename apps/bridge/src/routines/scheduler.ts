@@ -89,6 +89,11 @@ export function errorReason(line: string | undefined): string | undefined {
   return m ? excerpt(m[1]) : undefined;
 }
 
+/** A failure that says the resumed session is not there any more (not found, deleted, archived). */
+export function sessionGone(text: string): boolean {
+  return /\bsession\b[^\n]*\b(not found|does(?: not|n't) exist|no longer exists|unknown|deleted|archived|gone)\b|\b(no such|unknown) session\b/i.test(text);
+}
+
 /** First 200 characters of an answer, whitespace collapsed. */
 export function excerpt(text: string | undefined): string | undefined {
   const t = text?.replace(/\s+/g, ' ').trim();
@@ -100,7 +105,7 @@ export function excerpt(text: string | undefined): string | undefined {
  * routine whose last run still goes gets a `skipped` row (consecutive skips share one row); a run that
  * outlives `runMaxMs` is stopped and recorded `failed`; a run found due long after its time (the Mac
  * slept) is one `missed` row, not run late. On start, a run that fell due while the
- * bridge was off gets one `missed` row (never caught up). A `once` routine switches itself off after
+ * bridge was off runs at once if it is within that same lateness, else gets one `missed` row. A `once` routine switches itself off after
  * its run. Emits `changed` whenever a routine or run changes.
  */
 export class RoutineScheduler extends EventEmitter<{ changed: [] }> {
@@ -143,7 +148,10 @@ export class RoutineScheduler extends EventEmitter<{ changed: [] }> {
       }
       if (!r.enabled) continue;
       const due = r.nextRunAt ? Date.parse(r.nextRunAt) : NaN;
+      // A run due within the lateness tick() allows (a short restart) is left for the first tick,
+      // which starts it at once; only an older one is missed (B-066).
       if (Number.isFinite(due) && due <= now) {
+        if (now - due <= this.lateMs(r, due)) continue;
         this.store.addRun(r, { id: randomUUID(), startedAt: r.nextRunAt!, status: 'missed' });
         this.advance(r, now);
         changed = true;
@@ -330,8 +338,9 @@ export class RoutineScheduler extends EventEmitter<{ changed: [] }> {
         if (row.status === 'failed') row.summary = ref.reason ?? row.summary ?? `The run ended with exit code ${ev.exitCode ?? '?'}.`;
         this.outcome(r, row.status, ref.manual, row.summary);
         if (ev.sessionId && !row.sessionId) row.sessionId = ev.sessionId;
-        // The session could not be resumed (gone, archived): next time starts a new one instead of failing forever.
-        if (row.status === 'failed' && ref.resumed) delete r.lastSessionId;
+        // The session could not be resumed (gone, archived): next time starts a new one instead of failing
+        // forever. Any other failure (a turn error, a time-out) keeps it for the next run (B-067).
+        if (row.status === 'failed' && ref.resumed && sessionGone(`${ref.reason ?? ''}\n${row.summary ?? ''}`)) delete r.lastSessionId;
         delete row.runId;
         this.commit();
         return;

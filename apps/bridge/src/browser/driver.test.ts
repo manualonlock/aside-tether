@@ -118,7 +118,7 @@ test('normalizeUrl keeps the bare host and search rules', () => {
   assert.equal(normalizeUrl('localhost'), 'http://localhost');
   assert.equal(normalizeUrl('192.168.1.5:8080'), 'http://192.168.1.5:8080');
   assert.equal(normalizeUrl('127.0.0.1:47102/x'), 'http://127.0.0.1:47102/x');
-  assert.equal(normalizeUrl('[::2]:3000'), 'https://www.google.com/search?q=%5B%3A%3A2%5D%3A3000');
+  assert.equal(normalizeUrl('[::2]:3000'), 'https://[::2]:3000');
   assert.equal(normalizeUrl('weather tomorrow'), 'https://www.google.com/search?q=weather%20tomorrow');
   assert.equal(normalizeUrl('cats'), 'https://www.google.com/search?q=cats');
 });
@@ -199,17 +199,17 @@ test('normalizeUrl keeps http to the local ranges only (B-103)', () => {
     ['10.0.0.5.:8080', 'http://10.0.0.5.:8080'],
     ['example.com.', 'https://example.com.'],
     ['example.com.:8080/a', 'https://example.com.:8080/a'],
-    // IPv6: fc00::/7 and fe80::/10 are local, any other literal is a search as before.
+    // IPv6: fc00::/7 and fe80::/10 are local, any other valid literal is a public address (B-068).
     ['[fc00::1]', 'http://[fc00::1]'],
     ['[fd00::1]/a?b=1', 'http://[fd00::1]/a?b=1'],
     ['[FD7A:115C:A1E0::1]:8080', 'http://[FD7A:115C:A1E0::1]:8080'],
     ['[fe80::1]:3000/x', 'http://[fe80::1]:3000/x'],
     ['[febf::1]:3000', 'http://[febf::1]:3000'],
     ['[::1]', 'http://[::1]'],
-    ['[fec0::1]', search('[fec0::1]')],
-    ['[fb00::1]:80', search('[fb00::1]:80')],
-    ['[2001:db8::1]:8080', search('[2001:db8::1]:8080')],
-    ['[::2]:3000', search('[::2]:3000')],
+    ['[fec0::1]', 'https://[fec0::1]'],
+    ['[fb00::1]:80', 'https://[fb00::1]:80'],
+    ['[2001:db8::1]:8080', 'https://[2001:db8::1]:8080'],
+    ['[::2]:3000', 'https://[::2]:3000'],
     ['[fe80::zz]', search('[fe80::zz]')],
     // localhost in any case, with a path.
     ['Localhost/a', 'http://Localhost/a'],
@@ -302,4 +302,37 @@ test('normalizeUrl: an unknown scheme with a dot after it, or a known one follow
     ['example.com', 'https://example.com'],
     ['reddit.com/r/node', 'https://reddit.com/r/node'],
   ] as const) assert.equal(normalizeUrl(typed), url, typed);
+});
+
+test('normalizeUrl: a user name (and password) before a host is an address, never a search (B-064)', () => {
+  for (const [typed, url] of [
+    ['user:pass@host.com', 'https://user:pass@host.com'],
+    ['admin:s3cret@192.168.1.1/setup', 'http://admin:s3cret@192.168.1.1/setup'],
+    ['user@host:22', 'http://user@host:22'],
+    ['admin@192.168.0.1', 'http://admin@192.168.0.1'],
+    ['user:pass@localhost:3000/x', 'http://user:pass@localhost:3000/x'],
+    ['bob@localhost', 'http://bob@localhost'],
+    ['user:pass@[2001:db8::1]:8080', 'https://user:pass@[2001:db8::1]:8080'],
+    ['user@example.com', 'https://user@example.com'],
+    ['deploy@build.example.com:2222/repo', 'https://deploy@build.example.com:2222/repo'],
+    // A colon before the @ always makes it an address, whatever the host.
+    ['user:pass@host', 'http://user:pass@host'],
+  ] as const) assert.equal(normalizeUrl(typed), url, typed);
+  // A password never goes to a search engine: what cannot be opened is left as typed.
+  for (const typed of ['user:pass@host.com:99999', 'user:pass@[zz]', 'user:pass@host.com:']) assert.ok(!normalizeUrl(typed).includes('google.com'), typed);
+  // Real schemes with an @ stay as they are; a user name before a one-label host without a port is a search.
+  for (const url of ['mailto:a@b.c', 'mailto:a@b', 'http://user:pass@host.com/', 'sms:+1@x']) assert.equal(normalizeUrl(url), url, url);
+  for (const typed of ['user@host', 'meet me @ noon', 'hi @bob']) assert.equal(normalizeUrl(typed), search(typed), typed);
+});
+
+test('normalizeUrl: any bracketed IPv6 literal is an address, with a port or a zone id (B-068)', () => {
+  for (const [typed, url] of [
+    ['[2001:db8::1]:8080', 'https://[2001:db8::1]:8080'],
+    ['[2001:db8::1]', 'https://[2001:db8::1]'],
+    ['[2001:db8::1]/a?b=1', 'https://[2001:db8::1]/a?b=1'],
+    ['[fe80::1%25en0]', 'http://[fe80::1%25en0]'],
+    ['[fe80::1%25en0]:3000/x', 'http://[fe80::1%25en0]:3000/x'],
+    ['[::1]', 'http://[::1]'],
+  ] as const) assert.equal(normalizeUrl(typed), url, typed);
+  for (const typed of ['[fe80::zz]', '[not an address]', '[1]']) assert.equal(normalizeUrl(typed), search(typed), typed);
 });

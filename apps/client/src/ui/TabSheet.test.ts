@@ -95,3 +95,11 @@ test('B-043 typing on over a completion that arrived between keys keeps it selec
   await submit();
   assert.deepEqual(opened, ['bravo.example']);
 });
+
+test('B-065 the tab panel\'s completion keeps the suggestion\'s capitals and what was typed', async (t) => {
+  const { input, type, submit, opened } = await mount(t, [{ url: 'https://github.com/Microsoft/TypeScript', title: 'TypeScript', source: 'history' } as UrlSuggestion]);
+  await type('GITHUB.com/Micro');
+  assert.equal(input.value, 'GITHUB.com/Microsoft/TypeScript');
+  await submit();
+  assert.deepEqual(opened, ['GITHUB.com/Microsoft/TypeScript']);
+});

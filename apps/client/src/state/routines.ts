@@ -17,6 +17,7 @@ import {
   type RoutineSchedule,
   type RoutineSummary,
 } from '@aside-tether/protocol';
+import { newRunKey } from './chat.ts';
 import type { RunPrefs } from './options.ts';
 import { shownModel } from './run-pickers.ts';
 
@@ -325,4 +326,13 @@ export function unpinDefault(p: RunPrefs, defaultModel: AgentOptions['defaultMod
 /** Options a chat's session was run with, for the editor (an unknown profile falls back to the new-session one). */
 export function seedPrefs(meta: RunMeta | undefined, fallback: RunPrefs, defaultModel: AgentOptions['defaultModel'] | undefined): RunPrefs {
   return unpinDefault({ profileId: meta?.profileId ?? fallback.profileId, model: meta?.model ?? null, effort: meta?.effort ?? null, fast: meta?.speed === 'fast', skills: [] }, defaultModel);
+}
+
+/**
+ * The idempotency key of a routine save (B-063): the last one while the same draft is sent again (a
+ * resend after a lost reply is then taken once by the bridge), a new one once the draft changed.
+ */
+export function saveKey(last: { body: string; key: string } | null, payload: unknown): { body: string; key: string } {
+  const body = JSON.stringify(payload);
+  return last && last.body === body ? last : { body, key: newRunKey() };
 }

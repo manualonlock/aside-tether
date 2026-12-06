@@ -3,7 +3,7 @@ process.env.TZ = 'Europe/Warsaw';
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { nextRun, type AgentOptions, type AsideRoutineSummary, type RoutineSummary } from '@aside-tether/protocol';
-import { blankForm, duration, formDraft, formErrors, formFromRoutine, nextRunLine, relIn, routineFastOk, routinePrefs, routineSeed, runDot, runNote, runStart, scheduleLine, seedPrefs, unpinDefault, visibleAside } from './routines.ts';
+import { blankForm, duration, formDraft, formErrors, formFromRoutine, nextRunLine, relIn, routineFastOk, routinePrefs, routineSeed, runDot, runNote, saveKey, runStart, scheduleLine, seedPrefs, unpinDefault, visibleAside } from './routines.ts';
 
 const now = new Date(2026, 11, 5, 10, 0).getTime(); // Sat 5 Dec 2026 10:00
 const prefsNone = { profileId: 'p1', model: null, effort: null, fast: false, skills: [] };
@@ -169,4 +169,12 @@ test('the editor opens on the Mac\'s calendar: blank defaults and a stored one-o
       assert.deepEqual(formErrors(f, now, schedule, bridge), {});
     }
   }
+});
+
+test('B-063 a routine save keeps its key while the same draft is resent, a changed draft gets a new one', () => {
+  const draftA = { name: 'A', prompt: 'p', schedule: { kind: 'every', minutes: 60 } };
+  const first = saveKey(null, draftA);
+  assert.match(first.key, /^[\w-]{8,128}$/);
+  assert.equal(saveKey(first, { ...draftA }).key, first.key, 'a resend after a lost reply reuses the key');
+  assert.notEqual(saveKey(first, { ...draftA, name: 'B' }).key, first.key, 'an edited draft is a new save');
 });

@@ -282,6 +282,7 @@ test('continueSession: a busy session skips; a resumed run shows its session at 
   assert.equal(s.runs(r.id)[0]!.status, 'running');
   assert.equal(s.runs(r.id)[0]!.sessionId, 'sess-A');
   runId = s.summary(s.get(r.id)!).runningRunId!;
+  s.onAgentEvent(ev(runId, 'log', { text: 'Error: Session not found' }));
   s.onAgentEvent(ev(runId, 'done', { exitCode: 1 }));
   assert.equal(s.get(r.id)!.lastSessionId, undefined);
 });
@@ -427,4 +428,69 @@ test('a save that lands between the due time and the timer keeps the due run: it
       s.stop();
     }
   }
+});
+
+test('B-067 continueSession: a failed turn keeps the session; only a session that cannot be resumed is dropped', (t) => {
+  const { c, s } = setup(t);
+  s.start();
+  const r = s.save({ ...every5, continueSession: true });
+  c.advance(5 * 60_000);
+  let runId = s.summary(s.get(r.id)!).runningRunId!;
+  s.onAgentEvent(ev(runId, 'session', { sessionId: 'sess-A' }));
+  s.onAgentEvent(ev(runId, 'done', { exitCode: 0 }));
+  // A turn error, a stop, a run over its time: the session is still there.
+  for (const end of [
+    () => {
+      s.onAgentEvent(ev(runId, 'log', { text: 'Error: Simulated Aside failure ([[fail]]).' }));
+      s.onAgentEvent(ev(runId, 'done', { exitCode: 1 }));
+    },
+    () => s.onAgentEvent(ev(runId, 'done', { exitCode: 1 })),
+    () => s.onAgentEvent(ev(runId, 'done', { exitCode: 1, stopped: true })),
+  ]) {
+    c.advance(5 * 60_000);
+    runId = s.summary(s.get(r.id)!).runningRunId!;
+    assert.equal(s.runs(r.id)[0]!.sessionId, 'sess-A', 'the run resumed sess-A');
+    end();
+    assert.equal(s.get(r.id)!.lastSessionId, 'sess-A', 'kept after a failure that is not about the session');
+  }
+  // The session is gone: the next run starts a new one.
+  c.advance(5 * 60_000);
+  runId = s.summary(s.get(r.id)!).runningRunId!;
+  s.onAgentEvent(ev(runId, 'log', { text: 'Error: Session not found' }));
+  s.onAgentEvent(ev(runId, 'done', { exitCode: 1 }));
+  assert.equal(s.get(r.id)!.lastSessionId, undefined);
+});
+
+test('B-066 on start, a run due within the lateness allowance runs; an older one is missed', (t) => {
+  const due = Date.parse('2026-12-05T08:00:00Z');
+  const store = new RoutineStore(null);
+  const mk = (id: string, schedule: RoutineDraft['schedule'], nextRunAt: string): Routine => ({
+    ...every5,
+    id,
+    name: id,
+    schedule,
+    enabled: true,
+    anchorAt: '2026-12-01T08:00:00.000Z',
+    nextRunAt,
+    createdAt: '2026-12-01T08:00:00.000Z',
+    updatedAt: '2026-12-01T08:00:00.000Z',
+    runs: [],
+  });
+  store.put(mk('once', { kind: 'once', at: '2026-12-05T09:00' }, new Date(due).toISOString()));
+  store.put(mk('daily', { kind: 'daily', time: '09:00' }, new Date(due).toISOString()));
+  store.put(mk('hourly', { kind: 'every', minutes: 60 }, new Date(due - 3 * 60 * 60_000).toISOString()));
+  const c = clock(due + 2_000); // the bridge comes back 2 s after the due time
+  const started: string[] = [];
+  const s = new RoutineScheduler(store, { start: (r) => (started.push(r.id), `run-${r.id}`), now: () => c.now, setTimer: c.setTimer, clearTimer: c.clearTimer });
+  t.after(() => s.stop());
+  s.start();
+  c.advance(0);
+  assert.deepEqual(started.sort(), ['daily', 'once'], 'the runs due 2 s ago start');
+  assert.deepEqual(s.runs('once').map((x) => x.status), ['running']);
+  assert.deepEqual(s.runs('daily').map((x) => x.status), ['running']);
+  assert.equal(s.get('once')!.enabled, false, 'a one-off runs once and switches off');
+  assert.ok(Date.parse(s.get('daily')!.nextRunAt!) > c.now);
+  // Due 3 h ago, beyond the 30 min allowance of an hourly routine: missed, as before.
+  assert.deepEqual(s.runs('hourly').map((x) => x.status), ['missed']);
+  assert.ok(Date.parse(s.get('hourly')!.nextRunAt!) > c.now);
 });
