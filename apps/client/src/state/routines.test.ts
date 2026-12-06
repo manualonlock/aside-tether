@@ -146,3 +146,27 @@ test('a finished one-off opened for a rename says No run left, not Pick a time i
   assert.equal(formErrors(moved, now, stored).schedule, 'Pick a time in the future');
   assert.equal(nextRunLine(moved, now, stored), 'Pick a time in the future');
 });
+
+test('the editor opens on the Mac\'s calendar: blank defaults and a stored one-off do not follow the phone\'s clock', (t) => {
+  t.after(() => (process.env.TZ = 'Europe/Warsaw'));
+  const bridge = 'Europe/Warsaw';
+  // 01:30 in Warsaw, 20:30 the evening before in New York; the phone's 02:00 does not exist that night (spring forward).
+  process.env.TZ = 'America/New_York';
+  const springNow = Date.parse('2027-03-14T00:30:00Z');
+  const blank = blankForm(springNow, bridge);
+  assert.equal(blank.time, '02:00'); // the Mac's next full hour
+  assert.equal(blank.date, '2027-03-15'); // the Mac's tomorrow
+  // An existing one-off opened and saved with only a new name keeps its instant.
+  const now = Date.parse('2027-03-20T12:00:00Z');
+  for (const phone of ['America/New_York', 'America/Nuuk']) {
+    process.env.TZ = phone; // Nuuk springs forward over its midnight: 23:30 on 27 Mar does not exist there
+    for (const at of ['2027-03-28T23:30', '2027-03-27T23:30']) {
+      const schedule = { kind: 'once' as const, at };
+      const f = { ...formFromRoutine({ name: 'Old', prompt: 'p', schedule, continueSession: false }, now, bridge), name: 'New' };
+      const saved = formDraft(f, prefsNone, false).schedule;
+      assert.deepEqual(saved, schedule, `${phone} ${at}`);
+      assert.equal(nextRun(saved, new Date(now), undefined, bridge)!.toISOString(), nextRun(schedule, new Date(now), undefined, bridge)!.toISOString());
+      assert.deepEqual(formErrors(f, now, schedule, bridge), {});
+    }
+  }
+});

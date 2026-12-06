@@ -253,7 +253,8 @@ function icalDate(value: string): { y: number; mo: number; d: number; h: number;
 /**
  * Words for an iCalendar RRULE as Aside stores it (`DTSTART;TZID=…:20261102T113500\nRRULE:FREQ=…`), or
  * null when it uses something this does not fully read (the raw rule is shown then): unknown or list
- * parts, other properties, a start in UTC or in another zone than this one, malformed values. The clock
+ * parts, other properties, a start in UTC, date-only or in another zone than this one, malformed values.
+ * A UTC UNTIL is shown as its date in this zone. The clock
  * time is DTSTART's wall time (BYHOUR / BYMINUTE win when present).
  */
 export function describeRrule(rrule: string): string | null {
@@ -274,11 +275,11 @@ export function describeRrule(rrule: string): string | null {
         // A start in another zone would be shown as if it were this zone's wall time.
         if (k?.toUpperCase() === 'TZID') {
           if (v !== localTimeZone()) return null;
-        } else if (k?.toUpperCase() !== 'VALUE') return null;
+        } else if (k?.toUpperCase() !== 'VALUE' || v?.toUpperCase() !== 'DATE-TIME') return null; // VALUE=DATE: no clock time
       }
       const at = icalDate(value);
-      // A UTC start would be shown as if it were local wall time: let the raw rule speak.
-      if (!at || at.utc) return null;
+      // A UTC start would be shown as if it were local wall time, a date-only one as midnight: let the raw rule speak.
+      if (!at || at.utc || !/T/i.test(value)) return null;
       start = at;
     } else if (name === 'RRULE' || (colon === -1 && line.startsWith('FREQ='))) {
       if (rule) return null;
@@ -303,8 +304,10 @@ export function describeRrule(rrule: string): string | null {
   if (rule.BYHOUR !== undefined && !(/^\d{1,2}$/.test(rule.BYHOUR) && Number(rule.BYHOUR) <= 23)) return null;
   if (rule.BYMINUTE !== undefined && !(/^\d{1,2}$/.test(rule.BYMINUTE) && Number(rule.BYMINUTE) <= 59)) return null;
   if (rule.COUNT !== undefined && !/^\d+$/.test(rule.COUNT)) return null;
-  const until = rule.UNTIL !== undefined ? icalDate(rule.UNTIL) : null;
-  if (rule.UNTIL !== undefined && !until) return null;
+  const untilAt = rule.UNTIL !== undefined ? icalDate(rule.UNTIL) : null;
+  if (rule.UNTIL !== undefined && !untilAt) return null;
+  // A UTC cutoff is a date in the schedule's zone (this one: a start in another zone is not read).
+  const until = untilAt?.utc ? wall(new Date(Date.UTC(untilAt.y, untilAt.mo - 1, untilAt.d, untilAt.h, untilAt.mi))) : untilAt;
   const hour = rule.BYHOUR !== undefined ? Number(rule.BYHOUR) : start?.h;
   const minute = rule.BYMINUTE !== undefined ? Number(rule.BYMINUTE) : (start?.mi ?? 0);
   const clock = hour !== undefined ? `${pad(hour)}:${pad(minute)}` : null;

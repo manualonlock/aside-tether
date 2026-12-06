@@ -194,16 +194,15 @@ export interface RoutineForm {
  * wall clock a routine's times are (the phone's own when not given).
  */
 export function blankForm(now: number, timeZone?: string): RoutineForm {
-  // The bridge's wall clock now, as fields of a plain Date (only its fields are used).
+  // The bridge's wall clock now; calendar math in UTC fields, so no DST day of the phone's zone moves it.
   const [y, mo, dd, hh] = toLocalInput(new Date(now), timeZone).split(/[-T:]/).map(Number) as [number, number, number, number];
-  const nextHour = new Date(y, mo - 1, dd, hh + 1, 0);
-  const tomorrow = new Date(y, mo - 1, dd + 1, 9, 0);
+  const tomorrow = new Date(Date.UTC(y, mo - 1, dd + 1));
   return {
     name: '',
     prompt: '',
     kind: 'daily',
-    date: toLocalInput(tomorrow).slice(0, 10),
-    time: `${pad(nextHour.getHours())}:00`,
+    date: tomorrow.toISOString().slice(0, 10),
+    time: `${pad((hh + 1) % 24)}:00`,
     every: '30',
     unit: 'min',
     days: [1, 2, 3, 4, 5],
@@ -216,7 +215,7 @@ export function formFromRoutine(r: Pick<RoutineSummary, 'name' | 'prompt' | 'sch
   const s = r.schedule;
   switch (s.kind) {
     case 'once': {
-      const at = parseLocal(s.at);
+      const at = parseLocal(s.at, timeZone);
       return { ...f, kind: 'once', ...(at ? { date: s.at.slice(0, 10), time: s.at.slice(11, 16) } : {}) };
     }
     case 'every':

@@ -112,3 +112,14 @@ test('describeRrule gives up on rules it only half reads instead of naming anoth
   assert.equal(describeRrule('DTSTART;TZID=Europe/Warsaw:20261102T090000\nRRULE:FREQ=DAILY;INTERVAL=2;COUNT=3'), 'Every 2 days · 09:00 · 3 times');
   assert.equal(describeRrule('DTSTART:20261102T090000\nRRULE:FREQ=WEEKLY;INTERVAL=2;BYDAY=MO,WE'), 'Every 2 weeks · Mon, Wed · 09:00');
 });
+
+test('describeRrule: a date-only start is not shown at midnight, and a UTC UNTIL is the schedule zone\'s date', () => {
+  assert.equal(describeRrule('DTSTART;VALUE=DATE:20261102\nRRULE:FREQ=DAILY'), null);
+  assert.equal(describeRrule('DTSTART:20261102\nRRULE:FREQ=DAILY'), null);
+  assert.equal(describeRrule('DTSTART;VALUE=DATE:20261102'), null);
+  assert.equal(describeRrule('DTSTART;VALUE=PERIOD:20261102T090000\nRRULE:FREQ=DAILY'), null);
+  // 23:30Z on 31 Dec is 00:30 on 1 Jan in Warsaw: the 00:15 run that day is still in.
+  assert.equal(describeRrule('DTSTART;TZID=Europe/Warsaw:20261102T001500\nRRULE:FREQ=DAILY;UNTIL=20261231T233000Z'), 'Daily · 00:15 · until 1 Jan');
+  // Still read: an explicit DATE-TIME start, a floating UNTIL.
+  assert.equal(describeRrule('DTSTART;VALUE=DATE-TIME:20261102T090000\nRRULE:FREQ=DAILY;UNTIL=20261231T090000'), 'Daily · 09:00 · until 31 Dec');
+});
