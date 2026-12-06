@@ -160,6 +160,19 @@ test('B-007 a fence indented 4 spaces under a list item renders as a code block 
   assert.match(renderMarkdown('- a\n  - b\n    ```\n    x\n    ```'), /<li>b<div class="code-block"><div class="code-head">[^]*<pre><code>x<\/code><\/pre><\/div><\/li>/);
 });
 
+test('B-007 a closing fence at a different allowed indent closes the nested block; the next item stays an item', () => {
+  const html = renderMarkdown('1. step\n    ```sh\n    echo hi\n     ```\n2. next');
+  assert.match(html, /<pre><code>echo hi<\/code><\/pre>/);
+  assert.doesNotMatch(html, /```/);
+  assert.match(html, /<\/div><\/li><li>next<\/li><\/ol>$/);
+});
+
+test('B-007 an unclosed nested fence ends at the next dedented list item', () => {
+  const html = renderMarkdown('1. step\n    ```sh\n    echo hi\n2. next\n3. last');
+  assert.match(html, /<pre><code>echo hi<\/code><\/pre>/);
+  assert.match(html, /<\/div><\/li><li>next<\/li><li>last<\/li><\/ol>$/);
+});
+
 test('B-007 outside a list a 4-space fence line is not a code block', () => {
   assert.doesNotMatch(renderMarkdown('text\n    ```sh\n    echo hi\n    ```'), /code-block/);
 });

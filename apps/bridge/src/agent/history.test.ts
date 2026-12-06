@@ -384,3 +384,34 @@ test('B-003 an unreadable bayside_events table fails the history request instead
   // A session without a log is still simply empty.
   assert.deepEqual(h.page('unknownSess02', {}), { turns: [], hasMore: false });
 });
+
+test('B-003 a failing session lookup (bayside_sessions unreadable) fails the history request; once the db recovers it loads', (t) => {
+  const home = mkdtempSync(join(tmpdir(), 'tether-bayside-'));
+  t.after(() => rmSync(home, { recursive: true, force: true }));
+  const id = 'baysideVer001';
+  mkdirSync(join(home, 'sessions', `2026-12-06_${id}`), { recursive: true });
+  seedBayside(home, id, twoTurns);
+  const path = join(home, 'bayside.sqlite');
+  const db = new DatabaseSync(path);
+  db.exec('ALTER TABLE bayside_sessions RENAME TO bayside_sessions_moved');
+  db.close();
+  const logged: string[] = [];
+  const h = new SessionHistory(home, (m) => logged.push(m));
+  t.after(() => h.close());
+  assert.throws(() => h.page(id, {}), /transcript/i);
+  assert.throws(() => h.page(id, {}), /transcript/i);
+  assert.equal(logged.length, 1, 'the read error is logged once');
+  assert.match(logged[0]!, /bayside_sessions/);
+  // Retry after the db is back: the handle was closed, so the fixed file is read.
+  const fix = new DatabaseSync(path);
+  fix.exec('ALTER TABLE bayside_sessions_moved RENAME TO bayside_sessions');
+  fix.close();
+  assert.deepEqual(h.page(id, {}).turns.map((x) => `${x.user} -> ${x.answer}`), ['q1 -> a1', 'q2 -> a2']);
+  // A session the db does not know is still simply empty, and so is a home without a db.
+  assert.deepEqual(h.page('unknownSess03', {}), { turns: [], hasMore: false });
+  const empty = mkdtempSync(join(tmpdir(), 'tether-bayside-'));
+  t.after(() => rmSync(empty, { recursive: true, force: true }));
+  const h2 = new SessionHistory(empty);
+  t.after(() => h2.close());
+  assert.deepEqual(h2.page(id, {}), { turns: [], hasMore: false });
+});

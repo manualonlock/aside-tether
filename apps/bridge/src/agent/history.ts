@@ -93,6 +93,7 @@ export class SessionHistory {
     if (cached && cached.key === key) return cached.turns;
     // A read error (schema drift, a locked db) fails the request, so the phone offers Retry instead of
     // showing an empty session; a failing side table only loses tab cards (see BaysideLog.rows).
+    // The version lookup above throws the same way.
     const turns = groupTurns(this.bayside.rows(sessionId));
     if (dir) attachImages(turns, this.listImages(sessionId, dir));
     this.remember(sessionId, key, turns);
@@ -192,15 +193,20 @@ class BaysideLog {
     this.log(m);
   }
 
-  /** Changes whenever the session's log grows; null when the session has no log. */
+  /**
+   * Changes whenever the session's log grows; null when there is no db or the session has no log.
+   * Throws when the db cannot be opened or queried (locked, corrupt, drifted), so the phone offers Retry.
+   */
   version(sessionId: string): string | null {
     if (this.closed || !existsSync(this.path)) return null;
     try {
       const r = this.open().prepare('SELECT last_seq FROM bayside_sessions WHERE session = ?').get(sessionId) as { last_seq: number } | undefined;
       return r ? String(r.last_seq) : null;
-    } catch {
-      this.close(false);
-      return null;
+    } catch (e) {
+      const msg = `history: bayside.sqlite bayside_sessions: ${(e as Error).message}`;
+      this.logOnce(msg);
+      this.close(false); // reopen next time (a lock or a replaced file)
+      throw new Error(`could not read the transcript (${msg})`);
     }
   }
 

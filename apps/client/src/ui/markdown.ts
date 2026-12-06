@@ -89,18 +89,25 @@ function blocks(lines: string[]): string {
       const mark = fence[1]!;
       const body: string[] = [];
       let j = i + 1;
-      const close = new RegExp(`^\\s{0,${Math.max(3, pad)}}${mark[0] === '`' ? '`' : '~'}{${mark.length},}\\s*$`);
-      while (j < lines.length && !close.test(lines[j]!)) body.push(lines[j++]!);
+      // Under a list item the closer may sit anywhere up to the item's content column + 3, and an unclosed
+      // fence ends where the item does: at a non-blank line indented less than the item's text.
+      const nested = pad > 3;
+      const close = new RegExp(`^\\s{0,${nested ? item!.content + 3 : 3}}${mark[0] === '`' ? '`' : '~'}{${mark.length},}\\s*$`);
+      while (j < lines.length && !close.test(lines[j]!)) {
+        if (nested && lines[j]!.trim() && /^\s*/.exec(lines[j]!)![0].length < item!.content) break;
+        body.push(lines[j++]!);
+      }
       // Strip the fence's own indent from the code (a fence nested in a list item).
       const code = codeBlock(fence[2]!, body.map((l) => l.replace(new RegExp(`^ {0,${pad}}`), '')).join('\n'));
-      if (pad > 3) {
+      if (nested) {
         flushPara();
         item!.html = (item!.html ?? '') + code;
       } else {
         flush();
         out.push(code);
       }
-      i = j;
+      // A closed fence skips its closer; an unclosed nested one hands the dedented line back.
+      i = j < lines.length && close.test(lines[j]!) ? j : j - 1;
       continue;
     }
     if (line.includes('|') && i + 1 < lines.length && TABLE_SEP.test(lines[i + 1]!) && lines[i + 1]!.includes('-')) {
