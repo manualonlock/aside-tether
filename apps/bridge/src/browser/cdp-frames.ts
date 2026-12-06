@@ -159,6 +159,30 @@ export class CdpFrames {
     });
   }
 
+  /** The browser connection is up right now (the user allowed it). */
+  get connected(): boolean {
+    return this.link !== null;
+  }
+
+  /**
+   * Close any tab with `Target.closeTarget`, a sleeping one or one another session opened included:
+   * the REPL can close only its own tabs and asks the others to `window.close()`, which Chrome
+   * ignores for a tab with back history. Like closing it on the laptop, without beforeunload.
+   * False when the connection is not up (never opens one: that may wait for Allow) or Chromium
+   * refused; the caller then tries the REPL.
+   */
+  async closeTarget(targetId: string): Promise<boolean> {
+    const link = this.link;
+    if (!link) return false;
+    try {
+      const r = await link.send<{ success?: boolean }>('Target.closeTarget', { targetId });
+      return r?.success !== false;
+    } catch (e) {
+      this.log(`cdp frames: close ${targetId}: ${(e as Error).message}`);
+      return false;
+    }
+  }
+
   /** Open the connection now (bridge start), so the user allows it at the laptop, not mid-stream. */
   warmUp(): Promise<void> {
     return this.enqueue(async () => {

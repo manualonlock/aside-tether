@@ -879,8 +879,10 @@ export class ReplDriver extends EventEmitter<DriverEvents> implements BrowserDri
       'List tabs',
     );
     // Any other tab closes only through window.close() in the page (closeTab), which needs an attach:
-    // a sleeping tab cannot be attached, so it cannot be closed from here.
-    return tabs.map((t) => ({ id: t.targetId, title: t.title, url: t.url, active: t.active, faviconUrl: t.faviconUrl, asleep: t.asleep || undefined, closeable: t.own || !t.asleep ? undefined : false }));
+    // a sleeping tab cannot be attached, so it cannot be closed from here. With CDP frames connected
+    // every tab closes over CDP (Target.closeTarget needs no attach).
+    const cdp = this.frames?.connected ?? false;
+    return tabs.map((t) => ({ id: t.targetId, title: t.title, url: t.url, active: t.active, faviconUrl: t.faviconUrl, asleep: t.asleep || undefined, closeable: cdp || t.own || !t.asleep ? undefined : false }));
   }
 
   async createTab(url?: string): Promise<TabInfo> {
@@ -904,13 +906,21 @@ export class ReplDriver extends EventEmitter<DriverEvents> implements BrowserDri
     // closeTab() closes only the tabs this REPL session opened and chrome.tabs.remove is blocked, so
     // any other tab is asked to close itself with window.close(). Chrome honours that only for a tab
     // with one history entry (or one a script opened); the others stay open and are reported.
+    // With CDP frames connected, Target.closeTarget closes any tab first (sleeping, back history,
+    // another session's); the REPL then only waits for it to leave the list and forgets it.
+    const cdp = await this.queue.input(() => this.frames?.closeTarget(tabId) ?? Promise.resolve(false));
     const { left } = await this.queue.input(() =>
       this.json<{ left: boolean }>(
         `{ const id = ${id};
            const isOpen = async () => (await listBrowserTabs()).some((t) => t.targetId === id);
            const own = __tether.open.get(id);
+           if (${cdp}) for (let i = 0; i < 20 && await isOpen(); i++) await sleep(100);
+           if (${cdp} && !await isOpen()) {
+             __tether.open.delete(id);
+             __tether.dialogs = __tether.dialogs.filter((x) => x.pg?.targetId !== id);
+           }
            // An own tab that is already gone (closed outside this session) counts as closed.
-           if (own) { try { await closeTab(own); } catch (e) { if (await isOpen()) throw e; } __tether.open.delete(id); }
+           else if (own) { try { await closeTab(own); } catch (e) { if (await isOpen()) throw e; } __tether.open.delete(id); }
            else {
              const t = (await __tether.tabs()).find((t) => t.targetId === id);
              if (t && !t.asleep) {
