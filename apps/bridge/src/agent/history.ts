@@ -29,9 +29,10 @@ export class SessionHistory {
   private cache = new Map<string, { key: string; turns: HistoryTurn[] }>();
   private bayside: BaysideLog;
 
-  constructor(asideHome: string) {
+  /** `log` gets each distinct bayside.sqlite read error once. */
+  constructor(asideHome: string, log: (m: string) => void = () => {}) {
     this.root = join(asideHome, 'sessions');
-    this.bayside = new BaysideLog(asideHome);
+    this.bayside = new BaysideLog(asideHome, log);
   }
 
   close(): void {
@@ -90,12 +91,9 @@ export class SessionHistory {
     const key = `db:${version}:${dir ? this.mediaKey(dir) : ''}`;
     const cached = this.cache.get(sessionId);
     if (cached && cached.key === key) return cached.turns;
-    let turns: HistoryTurn[];
-    try {
-      turns = groupTurns(this.bayside.rows(sessionId));
-    } catch {
-      return []; // schema drift or a locked db: an empty transcript, never a failed request
-    }
+    // A read error (schema drift, a locked db) fails the request, so the phone offers Retry instead of
+    // showing an empty session; a failing side table only loses tab cards (see BaysideLog.rows).
+    const turns = groupTurns(this.bayside.rows(sessionId));
     if (dir) attachImages(turns, this.listImages(sessionId, dir));
     this.remember(sessionId, key, turns);
     return turns;
@@ -180,9 +178,18 @@ class BaysideLog {
   private path: string;
   private db: DatabaseSync | null = null;
   private closed = false;
+  private logged = new Set<string>();
+  private log: (m: string) => void;
 
-  constructor(asideHome: string) {
+  constructor(asideHome: string, log: (m: string) => void) {
     this.path = join(asideHome, 'bayside.sqlite');
+    this.log = log;
+  }
+
+  private logOnce(m: string): void {
+    if (this.logged.has(m)) return;
+    this.logged.add(m);
+    this.log(m);
   }
 
   /** Changes whenever the session's log grows; null when the session has no log. */
@@ -197,11 +204,26 @@ class BaysideLog {
     }
   }
 
+  /** The session's transcript rows; throws when its events cannot be read. */
   rows(sessionId: string): Row[] {
-    const db = this.open();
-    const events = db.prepare('SELECT seq, at, kind, body FROM bayside_events WHERE session = ? ORDER BY seq').all(sessionId) as unknown as BaysideEvent[];
+    let events: BaysideEvent[];
+    try {
+      events = this.open().prepare('SELECT seq, at, kind, body FROM bayside_events WHERE session = ? ORDER BY seq').all(sessionId) as unknown as BaysideEvent[];
+    } catch (e) {
+      const msg = `history: bayside.sqlite bayside_events: ${(e as Error).message}`;
+      this.logOnce(msg);
+      this.close(false); // reopen next time (a lock or a replaced file)
+      throw new Error(`could not read the transcript (${msg})`);
+    }
     const meta = new Map<string, Row[]>();
-    for (const t of db.prepare('SELECT turn_id, view FROM bayside_turns WHERE session = ?').all(sessionId) as unknown as { turn_id: string; view: string | null }[]) {
+    let views: { turn_id: string; view: string | null }[] = [];
+    try {
+      views = this.open().prepare('SELECT turn_id, view FROM bayside_turns WHERE session = ?').all(sessionId) as unknown as typeof views;
+    } catch (e) {
+      // Metadata only: without it the transcript loses its tab cards, not its turns.
+      this.logOnce(`history: bayside.sqlite bayside_turns: ${(e as Error).message}`);
+    }
+    for (const t of views) {
       try {
         const view = JSON.parse(t.view ?? 'null') as { turns?: { id?: string; input?: Row[] }[] } | null;
         for (const v of view?.turns ?? []) {

@@ -333,3 +333,54 @@ test('trail: steps carry the tool call title (string or object arguments), else 
   assert.equal(stepTitle({ name: 'repl', arguments: '{not json' }), 'repl');
   assert.equal(stepTitle({ arguments: { title: 'x'.repeat(400) } }).length, 160);
 });
+
+const twoTurns: [string, object][] = [
+  ['input', { mode: 'prompt', message: { role: 'user', content: 'q1' } }],
+  ['turnStart', { turnId: 't1' }],
+  ['message', { turnId: 't1', message: { role: 'assistant', content: [{ type: 'text', text: 'a1' }] } }],
+  ['turnEnd', { turnId: 't1', status: 'done' }],
+  ['input', { mode: 'prompt', message: { role: 'user', content: 'q2' } }],
+  ['turnStart', { turnId: 't2' }],
+  ['message', { turnId: 't2', message: { role: 'assistant', content: [{ type: 'text', text: 'a2' }] } }],
+  ['turnEnd', { turnId: 't2', status: 'done' }],
+];
+
+test('B-003 a missing or changed bayside_turns table only loses tab cards: the transcript still loads, logged once', (t) => {
+  for (const drop of ['DROP TABLE bayside_turns', 'ALTER TABLE bayside_turns DROP COLUMN view']) {
+    const home = mkdtempSync(join(tmpdir(), 'tether-bayside-'));
+    t.after(() => rmSync(home, { recursive: true, force: true }));
+    const id = 'baysideMeta01';
+    mkdirSync(join(home, 'sessions', `2026-12-06_${id}`), { recursive: true });
+    seedBayside(home, id, twoTurns);
+    const db = new DatabaseSync(join(home, 'bayside.sqlite'));
+    db.exec(drop);
+    db.close();
+    const logged: string[] = [];
+    const h = new SessionHistory(home, (m) => logged.push(m));
+    t.after(() => h.close());
+    assert.deepEqual(h.page(id, {}).turns.map((x) => `${x.user} -> ${x.answer}`), ['q1 -> a1', 'q2 -> a2'], drop);
+    h.page(id, { before: 1 });
+    assert.equal(logged.length, 1, `one log line for: ${drop}`);
+    assert.match(logged[0]!, /bayside_turns/);
+  }
+});
+
+test('B-003 an unreadable bayside_events table fails the history request instead of showing an empty session', (t) => {
+  const home = mkdtempSync(join(tmpdir(), 'tether-bayside-'));
+  t.after(() => rmSync(home, { recursive: true, force: true }));
+  const id = 'baysideBad001';
+  mkdirSync(join(home, 'sessions', `2026-12-06_${id}`), { recursive: true });
+  seedBayside(home, id, twoTurns);
+  const db = new DatabaseSync(join(home, 'bayside.sqlite'));
+  db.exec('DROP TABLE bayside_events');
+  db.close();
+  const logged: string[] = [];
+  const h = new SessionHistory(home, (m) => logged.push(m));
+  t.after(() => h.close());
+  assert.throws(() => h.page(id, {}), /transcript/i);
+  assert.throws(() => h.page(id, {}), /transcript/i);
+  assert.equal(logged.length, 1, 'the read error is logged once');
+  assert.match(logged[0]!, /bayside_events/);
+  // A session without a log is still simply empty.
+  assert.deepEqual(h.page('unknownSess02', {}), { turns: [], hasMore: false });
+});

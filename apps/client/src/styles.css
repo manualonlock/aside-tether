@@ -635,7 +635,7 @@ pre.code-lines code { padding: 0; background: none; font: inherit; display: bloc
 .thumbs { display: flex; gap: 6px; overflow-x: auto; padding: 4px 0; scrollbar-width: none; }
 .thumb { flex: none; width: 96px; height: 72px; border-radius: 12px; overflow: hidden; background: var(--panel-2); border: 1px solid var(--line); display: grid; place-items: center; padding: 0; }
 .thumb img { width: 100%; height: 100%; object-fit: cover; }
-.viewer { position: fixed; inset: 0; z-index: 40; background: rgb(12 14 20 / 0.94); display: grid; grid-template-rows: 1fr auto; padding-top: env(safe-area-inset-top); }
+.viewer { position: fixed; inset: 0; z-index: 46; background: rgb(12 14 20 / 0.94); display: grid; grid-template-rows: 1fr auto; padding-top: env(safe-area-inset-top); }
 .viewer img { width: 100%; height: 100%; object-fit: contain; min-height: 0; }
 .viewer-bar { display: flex; align-items: center; gap: 8px; padding: 10px 12px calc(10px + env(safe-area-inset-bottom)); color: #fff; }
 .viewer-bar span { flex: 1; font-size: 13px; }

@@ -235,7 +235,7 @@ export class Hub {
     this.profiles = new ProfileCatalog(cfg.asideBin);
     this.models = new ModelCatalog(cfg.asideHome);
     this.skills = new SkillWatcher(cfg.asideHome);
-    this.history = new SessionHistory(cfg.asideHome);
+    this.history = new SessionHistory(cfg.asideHome, (m) => this.log(m));
     this.suggester = new UrlSuggester(cfg.asideUserData);
     this.resources = new ResourceStore({
       browserFetch: (url) => this.driver?.fetchResource?.(url) ?? Promise.resolve(null),

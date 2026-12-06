@@ -3,8 +3,9 @@ import type { ComponentChildren } from 'preact';
 import { useEffect, useRef, useState } from 'preact/hooks';
 import type { BridgeConnection } from '../net/connection.ts';
 import { formatRunCaption } from '../state/options.ts';
-import { ICON_COPY, ICON_EXPAND, inlineImageNames, renderMarkdown } from './markdown.ts';
+import { ICON_COPY, ICON_EXPAND, inlineImageNames, renderMarkdown, stripCitations } from './markdown.ts';
 import { copyText, Reader, tableText, type ReaderDoc } from './Reader.tsx';
+import { Portal } from './RunOptions.tsx';
 import { FileCards, parseTetherContext, TabCards, type FileRef, type TabRef } from './tabs.tsx';
 
 /** Past turns of a session from Aside's transcript: prompt, steps, images, answer. */
@@ -33,7 +34,11 @@ export function HistoryTurns({
               <Steps
                 summary={`${t.steps} step${t.steps === 1 ? '' : 's'}${t.notes.length ? ` · ${t.notes.length} note${t.notes.length === 1 ? '' : 's'}` : ''}`}
               >
-                {t.trail?.length ? <Trail items={t.trail} /> : t.notes.map((n, i) => <div key={i} class="note md" dangerouslySetInnerHTML={{ __html: renderMarkdown(n) }} />)}
+                {t.trail?.length ? (
+                  <Trail conn={conn} items={t.trail} onImage={onImage} />
+                ) : (
+                  t.notes.map((n, i) => <Markdown key={i} conn={conn} text={n} class="note md" onImage={onImage} />)
+                )}
               </Steps>
             ) : (
               // An older bridge sends only the count: nothing to unfold.
@@ -79,8 +84,8 @@ export function Steps({ summary, defaultOpen = false, children }: { summary: Com
   );
 }
 
-/** Notes and tool steps in order: consecutive steps become one numbered list. */
-function Trail({ items }: { items: TrailItem[] }) {
+/** Notes and tool steps in order: consecutive steps become one numbered list. Notes are Markdown like answers. */
+function Trail({ conn, items, onImage }: { conn: BridgeConnection; items: TrailItem[]; onImage: (img: HistoryImage) => void }) {
   const groups: { note?: string; steps?: { n: number; text: string }[] }[] = [];
   let n = 0;
   for (const it of items) {
@@ -96,7 +101,7 @@ function Trail({ items }: { items: TrailItem[] }) {
     <>
       {groups.map((g, i) =>
         g.note !== undefined ? (
-          <div key={i} class="note md" dangerouslySetInnerHTML={{ __html: renderMarkdown(g.note) }} />
+          <Markdown key={i} conn={conn} text={g.note} class="note md" onImage={onImage} />
         ) : (
           <ol key={i} class="trail-steps" start={g.steps![0]!.n}>
             {g.steps!.map((s) => (
@@ -230,8 +235,8 @@ export function Markdown({
   );
 }
 
-/** The answer as Markdown text, without Aside's citation tags. */
-const plainAnswer = (text: string) => text.replace(/<citation\b[^>]*>([\s\S]*?)<\/citation>/g, '$1');
+/** The answer as Markdown text, without Aside's citation tags (code keeps its own). */
+const plainAnswer = stripCitations;
 
 /** A tapped copy / reader button of a code block or table. */
 async function blockAction(btn: HTMLElement, open: (doc: ReaderDoc) => void): Promise<void> {
@@ -259,21 +264,24 @@ export function MediaThumb({ conn, img, onOpen }: { conn: BridgeConnection; img:
 
 export function ImageViewer({ conn, img, onClose }: { conn: BridgeConnection; img: HistoryImage; onClose: () => void }) {
   const src = useMedia(conn, img.path);
+  // On <body> like the reader (and above it): an image tapped in the Answer reader opens on top of it.
   return (
-    <div class="viewer" role="dialog" aria-label={img.name} onClick={onClose}>
-      {src && <img src={src} alt={img.name} />}
-      <div class="viewer-bar" onClick={(e) => e.stopPropagation()}>
-        <span class="ellipsis">{img.name}</span>
-        {src && (
-          <a class="pill small ghost" href={src} download={img.name}>
-            Save
-          </a>
-        )}
-        <button class="pill small" onClick={onClose}>
-          Close
-        </button>
+    <Portal>
+      <div class="viewer" role="dialog" aria-label={img.name} onClick={onClose}>
+        {src && <img src={src} alt={img.name} />}
+        <div class="viewer-bar" onClick={(e) => e.stopPropagation()}>
+          <span class="ellipsis">{img.name}</span>
+          {src && (
+            <a class="pill small ghost" href={src} download={img.name}>
+              Save
+            </a>
+          )}
+          <button class="pill small" onClick={onClose}>
+            Close
+          </button>
+        </div>
       </div>
-    </div>
+    </Portal>
   );
 }
 

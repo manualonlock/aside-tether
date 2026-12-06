@@ -8,19 +8,53 @@
 export function renderMarkdown(src: string): string {
   // Reserve NUL delimiters for placeholders created by the renderer.
   src = src.replace(/\u0000/g, '');
-  // Aside wraps cited text in <citation refs="…">…</citation>; keep the text, drop the tag.
-  src = src.replace(/<citation\b[^>]*>([\s\S]*?)<\/citation>/g, '$1');
-  return blocks(escapeHtml(src).split('\n'));
+  return blocks(escapeHtml(stripCitations(src)).split('\n'));
+}
+
+/**
+ * Aside wraps cited text in <citation refs="…">…</citation>; keep the text, drop the tag. Fenced code
+ * and `code` spans keep the tags literally: they are the code's own text.
+ */
+export function stripCitations(src: string): string {
+  const out: string[] = [];
+  let prose: string[] = [];
+  let close: RegExp | null = null;
+  const flush = () => {
+    if (prose.length) out.push(prose.join('\n').replace(/`[^`\n]+`|<citation\b[^>]*>([\s\S]*?)<\/citation>/g, (all, text?: string) => text ?? all));
+    prose = [];
+  };
+  for (const line of src.split('\n')) {
+    if (close) {
+      out.push(line);
+      if (close.test(line)) close = null;
+      continue;
+    }
+    const fence = /^\s*(`{3,}|~{3,})/.exec(line);
+    if (fence) {
+      flush();
+      out.push(line);
+      close = new RegExp(`^\\s*${fence[1]![0] === '`' ? '`' : '~'}{${fence[1]!.length},}\\s*$`);
+      continue;
+    }
+    prose.push(line);
+  }
+  flush();
+  return out.join('\n');
 }
 
 interface ListItem {
   tag: 'ul' | 'ol';
   indent: number;
   start: number;
+  /** Column where the item's text starts (`1. x` at indent 0 -> 3). */
+  content: number;
   text: string;
+  /** Blocks nested in the item after its text (a fenced code block indented under it). */
+  html?: string;
 }
 
 const FENCE = /^\s{0,3}(`{3,}|~{3,})\s*([^\s`]*)/;
+const LIST_FENCE = /^\s{4,}(`{3,}|~{3,})\s*([^\s`]*)/;
 const HEADING = /^\s{0,3}(#{1,6})\s+(.*?)(?:\s+#+)?\s*$/;
 const RULE = /^\s{0,3}([-*_])(?:\s*\1){2,}\s*$/;
 const QUOTE = /^\s{0,3}&gt;\s?(.*)$/;
@@ -47,17 +81,25 @@ function blocks(lines: string[]): string {
   };
   for (let i = 0; i < lines.length; i++) {
     const line = lines[i]!;
-    const fence = FENCE.exec(line);
-    if (fence) {
-      flush();
+    // A fence indented 4+ spaces is still a fence under a list item, up to the item's content column + 3.
+    const item = list[list.length - 1];
+    const fence = FENCE.exec(line) ?? (item ? LIST_FENCE.exec(line) : null);
+    const pad = fence ? /^\s*/.exec(line)![0].length : 0;
+    if (fence && (pad <= 3 || pad <= item!.content + 3)) {
       const mark = fence[1]!;
       const body: string[] = [];
       let j = i + 1;
-      const close = new RegExp(`^\\s{0,3}${mark[0] === '`' ? '`' : '~'}{${mark.length},}\\s*$`);
+      const close = new RegExp(`^\\s{0,${Math.max(3, pad)}}${mark[0] === '`' ? '`' : '~'}{${mark.length},}\\s*$`);
       while (j < lines.length && !close.test(lines[j]!)) body.push(lines[j++]!);
       // Strip the fence's own indent from the code (a fence nested in a list item).
-      const pad = /^\s*/.exec(line)![0].length;
-      out.push(codeBlock(fence[2]!, body.map((l) => l.replace(new RegExp(`^ {0,${pad}}`), '')).join('\n')));
+      const code = codeBlock(fence[2]!, body.map((l) => l.replace(new RegExp(`^ {0,${pad}}`), '')).join('\n'));
+      if (pad > 3) {
+        flushPara();
+        item!.html = (item!.html ?? '') + code;
+      } else {
+        flush();
+        out.push(code);
+      }
       i = j;
       continue;
     }
@@ -100,15 +142,17 @@ function blocks(lines: string[]): string {
       flushPara();
       list.push(
         bullet
-          ? { tag: 'ul', indent: indentOf(bullet[1]!), start: 1, text: bullet[2]! }
-          : { tag: 'ol', indent: indentOf(numbered![1]!), start: Number(numbered![2]), text: numbered![3]! },
+          ? { tag: 'ul', indent: indentOf(bullet[1]!), start: 1, content: line.length - bullet[2]!.length, text: bullet[2]! }
+          : { tag: 'ol', indent: indentOf(numbered![1]!), start: Number(numbered![2]), content: line.length - numbered![3]!.length, text: numbered![3]! },
       );
     } else if (!line.trim()) {
       // A blank line ends a paragraph, not a list: items of a loose list stay in one list.
       flushPara();
     } else if (list.length && /^\s{2,}\S/.test(line)) {
-      // An indented line under a list item continues that item.
-      list[list.length - 1]!.text += `\n${line.trim()}`;
+      // An indented line under a list item continues that item (after a nested block, as its own paragraph).
+      const last = list[list.length - 1]!;
+      if (last.html) last.html += `<p>${inline(line.trim())}</p>`;
+      else last.text += `\n${line.trim()}`;
     } else {
       flushList();
       para.push(line);
@@ -133,7 +177,7 @@ function renderList(items: ListItem[]): string {
         continue;
       }
       if (it.tag !== tag) break;
-      html += `<li>${it.text.split('\n').map(inline).join('<br>')}</li>`;
+      html += `<li>${it.text.split('\n').map(inline).join('<br>')}${it.html ?? ''}</li>`;
       i++;
     }
     return `${html}</${tag}>`;
@@ -221,14 +265,20 @@ function inline(s: string): string {
       const escapedAlt = alt.replace(placeholder, (token, i: string) => codeSources[Number(i)] ?? token);
       return park(`<button type="button" class="inline-img" data-media="${escapeHtml(media)}" aria-label="Open image ${escapedAlt}"><span class="muted small">${escapedAlt || 'image'}</span></button>`);
     })
-    .replace(/\[([^\]]+)\]\((https?:\/\/[^\s)]+)\)/g, (_, text: string, href: string) => {
+    // A URL may hold balanced parentheses: [Foo](https://en.wikipedia.org/wiki/Foo_(bar)).
+    .replace(/\[([^\]]+)\]\((https?:\/\/(?:[^\s()]|\([^\s()]*\))+)\)/g, (_, text: string, href: string) => {
       const label = text.replace(placeholder, (token, i: string) => parked[Number(i)] ?? token);
       return park(link(href, label));
     })
     // Bare URLs become short links (host + path) and stop at parked fragments.
     .replace(/https?:\/\/(?:(?!&(?:quot|#39|lt|gt);)[^\s<\u0000])+/g, (url: string) => {
-      const trail = /[.,;:!?)\]]+$/.exec(url)?.[0] ?? '';
-      const href = url.slice(0, url.length - trail.length);
+      // Trailing punctuation is not part of the URL; a `)` is, while it closes a `(` of the URL.
+      let href = url;
+      for (let m = /[.,;:!?)\]]$/.exec(href); m; m = /[.,;:!?)\]]$/.exec(href)) {
+        if (m[0] === ')' && href.split('(').length >= href.split(')').length) break;
+        href = href.slice(0, -1);
+      }
+      const trail = url.slice(href.length);
       return park(link(href, shortUrl(href))) + trail;
     })
     .replace(/\*\*([^*]+)\*\*/g, '<strong>$1</strong>')

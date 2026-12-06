@@ -117,3 +117,49 @@ test('nested lists and indented continuation lines', () => {
   assert.equal(renderMarkdown('- a\n  - b\n    more\n- c'), '<ul><li>a<ul><li>b<br>more</li></ul></li><li>c</li></ul>');
   assert.equal(renderMarkdown('3. three\n4. four'), '<ol start="3"><li>three</li><li>four</li></ol>');
 });
+
+test('B-005 a link whose URL holds balanced parentheses keeps the whole URL', () => {
+  const href = 'https://en.wikipedia.org/wiki/Foo_(bar)';
+  assert.equal(renderMarkdown(`See [Foo](${href}) now`), `<p>See <a href="${href}" target="_blank" rel="noopener noreferrer">Foo</a> now</p>`);
+  assert.equal(renderMarkdown(`See ${href} now`), `<p>See <a href="${href}" target="_blank" rel="noopener noreferrer">en.wikipedia.org/wiki/Foo_(bar)</a> now</p>`);
+  const ms = 'https://learn.microsoft.com/en-us/previous-versions/ms123(v=vs.85)';
+  assert.match(renderMarkdown(`[doc](${ms})`), new RegExp(`href="${ms.replace(/[()?.]/g, '\\$&')}"`));
+});
+
+test('B-005 an unbalanced trailing parenthesis is still not part of the URL', () => {
+  assert.equal(
+    renderMarkdown('(see https://example.com/a/b)'),
+    '<p>(see <a href="https://example.com/a/b" target="_blank" rel="noopener noreferrer">example.com/a/b</a>)</p>',
+  );
+  assert.equal(
+    renderMarkdown('([x](https://example.com/a?b=1))'),
+    '<p>(<a href="https://example.com/a?b=1" target="_blank" rel="noopener noreferrer">x</a>)</p>',
+  );
+  assert.equal(
+    renderMarkdown('(see https://en.wikipedia.org/wiki/Foo_(bar))'),
+    '<p>(see <a href="https://en.wikipedia.org/wiki/Foo_(bar)" target="_blank" rel="noopener noreferrer">en.wikipedia.org/wiki/Foo_(bar)</a>)</p>',
+  );
+});
+
+test('B-006 citation tags inside fenced and inline code stay literal; in prose they are still stripped', () => {
+  const fenced = renderMarkdown('```xml\n<citation refs="1">hello</citation>\n```');
+  assert.match(fenced, /<pre><code>&lt;citation refs=&quot;1&quot;&gt;hello&lt;\/citation&gt;<\/code><\/pre>/);
+  assert.equal(renderMarkdown('Use `<citation refs="1">x</citation>` here'), '<p>Use <code>&lt;citation refs=&quot;1&quot;&gt;x&lt;/citation&gt;</code> here</p>');
+  assert.equal(renderMarkdown('Prices <citation refs="2">went up</citation>.'), '<p>Prices went up.</p>');
+});
+
+test('B-007 a fence indented 4 spaces under a list item renders as a code block inside the list', () => {
+  const html = renderMarkdown('1. step\n    ```sh\n    echo hi\n    ```\n2. next');
+  assert.match(html, /<pre><code>echo hi<\/code><\/pre>/);
+  assert.doesNotMatch(html, /```/);
+  assert.match(html, /data-act="copy"/);
+  assert.match(html, /^<ol><li>step<div class="code-block" data-lang="sh">/);
+  assert.match(html, /<\/div><\/li><li>next<\/li><\/ol>$/);
+  // With a blank line before the fence, and under a nested bullet.
+  assert.match(renderMarkdown('1. step one\n\n    ```sh\n    npm ci\n    ```\n2. step two'), /<li>step one<div class="code-block"[^]*<pre><code>npm ci<\/code><\/pre>[^]*<li>step two<\/li>/);
+  assert.match(renderMarkdown('- a\n  - b\n    ```\n    x\n    ```'), /<li>b<div class="code-block"><div class="code-head">[^]*<pre><code>x<\/code><\/pre><\/div><\/li>/);
+});
+
+test('B-007 outside a list a 4-space fence line is not a code block', () => {
+  assert.doesNotMatch(renderMarkdown('text\n    ```sh\n    echo hi\n    ```'), /code-block/);
+});
