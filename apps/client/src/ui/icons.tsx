@@ -197,3 +197,80 @@ export const IconDownload = (p: P) => (
     <path d="M5 18.5h14" />
   </Svg>
 );
+
+export const IconSun = (p: P) => (
+  <Svg {...p}>
+    <circle cx="12" cy="12" r="4" />
+    <path d="M12 2.75v2M12 19.25v2M2.75 12h2M19.25 12h2M5.46 5.46l1.41 1.41M17.13 17.13l1.41 1.41M5.46 18.54l1.41-1.41M17.13 6.87l1.41-1.41" />
+  </Svg>
+);
+
+export const IconMoon = (p: P) => (
+  <Svg {...p}>
+    <path d="M19.5 14.6A8 8 0 0 1 9.4 4.5a8 8 0 1 0 10.1 10.1z" />
+  </Svg>
+);
+
+/** Half-filled circle: "follow the phone's setting". */
+export const IconAuto = (p: P) => (
+  <Svg {...p}>
+    <circle cx="12" cy="12" r="8.25" />
+    <path d="M12 3.75a8.25 8.25 0 0 1 0 16.5z" fill="currentColor" stroke="none" />
+  </Svg>
+);
+
+/** Effort. */
+export const IconGauge = (p: P) => (
+  <Svg {...p}>
+    <path d="M4.5 17.5a8.25 8.25 0 1 1 15 0" />
+    <path d="M12 13.5l3.75-4.25" />
+    <circle cx="12" cy="13.75" r="1.1" fill="currentColor" stroke="none" />
+  </Svg>
+);
+
+/** Ultrabrowse. */
+export const IconCompass = (p: P) => (
+  <Svg {...p}>
+    <circle cx="12" cy="12" r="8.25" />
+    <path d="M15.25 8.75l-1.9 4.6-4.6 1.9 1.9-4.6z" />
+  </Svg>
+);
+
+/** Fast mode. */
+export const IconBolt = ({ size = 20, filled = false }: P & { filled?: boolean }) => (
+  <svg width={size} height={size} viewBox="0 0 24 24" fill={filled ? 'currentColor' : 'none'} stroke="currentColor" stroke-width="1.5" stroke-linejoin="round" aria-hidden="true">
+    <path d="M13.25 2.75L5.5 13.25h6l-1 8 7.75-10.5h-6z" />
+  </svg>
+);
+
+/** Skills. */
+export const IconWand = (p: P) => (
+  <Svg {...p}>
+    <path d="M4.5 19.5l10-10M13 8l3 3" />
+    <path d="M17.5 3.5v3M16 5h3M20 9.5v2M19 10.5h2M10 3.75v1.5M9.25 4.5h1.5" />
+  </Svg>
+);
+
+/** Browser profile. */
+export const IconUser = (p: P) => (
+  <Svg {...p}>
+    <circle cx="12" cy="8.5" r="3.75" />
+    <path d="M4.75 20a7.25 7.25 0 0 1 14.5 0" />
+  </Svg>
+);
+
+/** Prompt suggestions. */
+export const IconSparkle = (p: P) => (
+  <Svg {...p}>
+    <path d="M12 3.5l1.7 5.1 5.1 1.7-5.1 1.7L12 17.1l-1.7-5.1-5.1-1.7 5.1-1.7z" />
+    <path d="M18.5 15.5l.6 1.9 1.9.6-1.9.6-.6 1.9-.6-1.9-1.9-.6 1.9-.6z" />
+  </Svg>
+);
+
+/** All bookmarks. */
+export const IconBookmarks = (p: P) => (
+  <Svg {...p}>
+    <path d="M7 3.75h8.5a1.75 1.75 0 0 1 1.75 1.75V20l-6-3.75L5.25 20V5.5A1.75 1.75 0 0 1 7 3.75z" />
+    <path d="M19.75 7v12.5" />
+  </Svg>
+);

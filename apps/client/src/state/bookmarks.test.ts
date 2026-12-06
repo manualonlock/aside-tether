@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import type { BookmarkNode } from '@aside-tether/protocol';
-import { BookmarkMemory, bookmarksProfile, linkCount, openFolder } from './bookmarks.ts';
+import { BookmarkMemory, bookmarkShortcuts, bookmarksProfile, linkCount, openFolder } from './bookmarks.ts';
 
 const jira = { id: '5', title: 'Jira', url: 'https://jira.example.com/' };
 const docs = { id: '7', title: 'Docs', url: 'https://docs.example.com/' };
@@ -53,4 +53,15 @@ test('bookmarks follow the profile being switched to, else the streamed one', ()
   assert.equal(bookmarksProfile('home', null), 'home');
   assert.equal(bookmarksProfile('home', 'work'), 'work');
   assert.equal(bookmarksProfile(null, null), null);
+});
+
+test('tab panel: the shortcut strip lists the bookmarks bar, and a folder in it opens by its path', () => {
+  const bar = { id: 'bar', title: 'Bookmarks bar', children: [{ id: 'l', title: 'Mail', url: 'https://mail.example/' }, { id: 'f', title: 'Travel', children: [] }] };
+  const other = { id: 'o', title: 'Other bookmarks', children: [{ id: 'x', title: 'X', url: 'https://x.example/' }] };
+  const two = bookmarkShortcuts([other, bar]);
+  assert.deepEqual(two.items.map((n) => n.id), ['l', 'f']);
+  assert.deepEqual(openFolder([other, bar], two.pathTo(bar.children[1]!)).nodes, []);
+  assert.deepEqual(two.pathTo(bar.children[1]!), ['bar', 'f']);
+  assert.deepEqual(bookmarkShortcuts([bar]).pathTo(bar.children[1]!), ['f'], 'a single root is skipped by openFolder');
+  assert.deepEqual(bookmarkShortcuts([]).items, []);
 });
