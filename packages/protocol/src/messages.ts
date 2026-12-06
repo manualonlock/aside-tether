@@ -144,12 +144,15 @@ export interface DomNode {
  * `crop` the still is the element's own pixels (stretched to the box; a video's are fitted). With
  * `crop` it is a screenshot of the laptop's whole viewport (`vw` x `vh` CSS px) in which the
  * element's box started at `x`, `y`: shown as the box's background at -x, -y, sized vw x vh.
+ * `clip` (with `crop` only): the part of the box that shows the shot, in the box; the rest is the
+ * plain placeholder (a canvas in a frame: what the frame hid is the page around it, not the canvas).
  */
 export interface DomPic {
   src: string;
   w: number;
   h: number;
   crop?: [x: number, y: number, vw: number, vh: number];
+  clip?: [x: number, y: number, w: number, h: number];
 }
 
 /**

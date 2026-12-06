@@ -697,7 +697,7 @@ export class DomMirror {
       const url = `url("${p.src}")`;
       const r = (v: number) => Math.round(v * 10) / 10;
       bg = p.crop
-        ? `;background:#eef0f3 ${url} ${r(-p.crop[0])}px ${r(-p.crop[1])}px/${r(p.crop[2])}px ${r(p.crop[3])}px no-repeat border-box`
+        ? `;background:${p.clip ? clipCovers(p.clip, box.w, box.h) : ''}#eef0f3 ${url} ${r(-p.crop[0])}px ${r(-p.crop[1])}px/${r(p.crop[2])}px ${r(p.crop[3])}px no-repeat border-box`
         : kind === 'video'
           ? `;background:#000 ${url} center/contain no-repeat border-box`
           : `;background:${url} 0 0/100% 100% no-repeat border-box`;
@@ -795,4 +795,25 @@ export class DomMirror {
     if (el.namespaceURI === 'http://www.w3.org/1998/Math/MathML') return 'math:' + local;
     return local.toLowerCase();
   }
+}
+
+/**
+ * P-html-framecanvas: placeholder-coloured layers over the shot outside `clip` (in the box): a canvas a
+ * frame clips shows only what the frame showed, never the page around the frame. Numbers only.
+ */
+function clipCovers(clip: [number, number, number, number], w: number, h: number): string {
+  const r = (v: number) => Math.round(v * 10) / 10;
+  const x0 = Math.min(Math.max(0, clip[0]), w);
+  const y0 = Math.min(Math.max(0, clip[1]), h);
+  const x1 = Math.min(Math.max(x0, clip[0] + clip[2]), w);
+  const y1 = Math.min(Math.max(y0, clip[1] + clip[3]), h);
+  const out: string[] = [];
+  const band = (x: number, y: number, bw: number, bh: number) => {
+    if (bw > 0 && bh > 0) out.push(`linear-gradient(#eef0f3,#eef0f3) ${r(x)}px ${r(y)}px/${r(bw)}px ${r(bh)}px no-repeat border-box`);
+  };
+  band(0, 0, w, y0);
+  band(0, y1, w, h - y1);
+  band(0, y0, x0, y1 - y0);
+  band(x1, y0, w - x1, y1 - y0);
+  return out.length ? out.join(',') + ',' : '';
 }

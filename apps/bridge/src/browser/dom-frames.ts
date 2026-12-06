@@ -494,7 +494,9 @@ export class FrameMerger {
    * shot (`sv`: its size; null: no shot, nothing). A frame's box is moved by where its frame shows
    * its document (`fr` of the helper that sent the frame's placeholder, up to the page) and kept
    * while at least as much of it shows through every frame up the chain and the viewport as the
-   * helper asks of a page canvas (30%).
+   * helper asks of a page canvas (30% of the box, or of that frame's effective viewport when the box
+   * is bigger). `clip` (in the box) is the part that shows: the phone paints the shot only there, so
+   * no pixel of the page around the frame ends up in the canvas (the mirrored frame may scroll).
    */
   frameShots(sv: { vw: number; vh: number } | null): RawPic[] {
     if (!sv || !(sv.vw > 0) || !(sv.vh > 0)) return [];
@@ -524,17 +526,23 @@ export class FrameMerger {
         if (!kid?.placed) break;
       }
       if (!ok) continue;
-      const iw = Math.min(x + w, clip[2], sv.vw) - Math.max(x, clip[0], 0);
-      const ih = Math.min(y + h, clip[3], sv.vh) - Math.max(y, clip[1], 0);
-      if (!(iw > 0 && ih > 0 && iw * ih >= 0.3 * Math.min(w * h, sv.vw * sv.vh))) continue;
-      out.push({ i: c.i, shot: true, w, h, crop: [x, y, sv.vw, sv.vh] });
+      // The frame's effective viewport: what of it shows through every frame up the chain and the page's.
+      const vx0 = Math.max(clip[0], 0);
+      const vy0 = Math.max(clip[1], 0);
+      const vx1 = Math.min(clip[2], sv.vw);
+      const vy1 = Math.min(clip[3], sv.vh);
+      const ev = Math.max(0, vx1 - vx0) * Math.max(0, vy1 - vy0);
+      const x0 = Math.max(x, vx0);
+      const y0 = Math.max(y, vy0);
+      const iw = Math.min(x + w, vx1) - x0;
+      const ih = Math.min(y + h, vy1) - y0;
+      if (!(ev > 0 && iw > 0 && ih > 0 && iw * ih >= 0.3 * Math.min(w * h, ev))) continue;
+      const r1 = (v: number) => Math.round(v * 10) / 10;
+      const cl: [number, number, number, number] = [r1(x0 - x), r1(y0 - y), r1(iw), r1(ih)];
+      const whole = cl[0] <= 0 && cl[1] <= 0 && cl[2] >= w && cl[3] >= h;
+      out.push({ i: c.i, shot: true, w, h, crop: [x, y, sv.vw, sv.vh], ...(whole ? {} : { clip: cl }) });
     }
     return out;
-  }
-
-  /** What the frame crops of the last merge name (for the shot pacer's "same picture" key). */
-  cropKey(): string {
-    return this.crops.length ? JSON.stringify(this.crops) : '';
   }
 
   /** The global id of the host a frame's take goes under (its `<iframe>` placeholder). */

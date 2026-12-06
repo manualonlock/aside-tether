@@ -459,8 +459,25 @@ test('P-html-framecanvas an unreadable canvas in a mirrored frame: its take asks
   driver.setDomDemand(true);
   await waitFor(t, () => doms.some((d) => d.pics?.some((p) => p.shot)), 'a crop of the viewport shot', 3000);
   const d = doms.find((x) => x.pics?.some((p) => p.shot))!;
-  assert.deepEqual(d.pics!.filter((p) => p.shot), [{ i: FRAME_ID_BASE + 2, shot: true, w: 300, h: 150, crop: [10, 40, viewport.width, viewport.height] }]);
+  assert.deepEqual(d.pics!.filter((p) => p.shot), [{ i: FRAME_ID_BASE + 4, shot: true, w: 300, h: 150, crop: [10, 40, viewport.width, viewport.height] }], 'the canvas placeholder of the frame, not its body');
+  const sent = JSON.stringify(doms.map((x) => (x.kind === 'snap' ? x.root : x.ops)));
+  assert.ok(sent.includes(`{"i":${FRAME_ID_BASE + 4},"n":"canvas"`), 'the crop targets a canvas placeholder the phone has');
   assert.ok(d.shot && d.shot.length > 0, 'the shot goes with it');
+});
+
+test('P-html-framecanvas the same shot bytes go out again once a frame canvas comes into view (the pacer keys on the crops as sent)', { timeout: 9000 }, async (t) => {
+  const { fake, driver, doms } = setup(t);
+  await driver.connect();
+  await driver.startStream(stream);
+  fake.command('dom-frame-canvas-off');
+  driver.setDomDemand(true);
+  await waitFor(t, () => fake.count('picture a') >= 1, 'a viewport shot while the frame is out of view', 3000);
+  await sleep(300);
+  assert.ok(!doms.some((d) => d.pics?.some((p) => p.shot)), 'no crop: the frame is below the viewport');
+  fake.command('dom-frame-move');
+  await waitFor(t, () => doms.some((d) => d.pics?.some((p) => p.shot)), 'the crop with the next (identical) shot', 6000);
+  const d = doms.find((x) => x.pics?.some((p) => p.shot))!;
+  assert.deepEqual(d.pics!.filter((p) => p.shot)[0]?.crop, [10, 40, viewport.width, viewport.height]);
 });
 
 test('P-html-framecanvas a mirrored frame without unreadable boxes takes no viewport shot', { timeout: 6000 }, async (t) => {

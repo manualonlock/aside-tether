@@ -46,8 +46,11 @@ function newDocument(big = false) {
 /** F1: what the helper in the frame of another origin answers (`dom-frame-mutate` changes its text). */
 function childTake(tab, fr, arg) {
   const t = JSON.parse(childTakeOf(tab, fr, arg));
-  // The canvas box in the frame's viewport, then (last, as the helper does) the shot request.
-  return fr.canvas ? JSON.stringify({ ...t, px: [{ i: 2, r: [0, 0, 300, 150] }], sv: [300, 150], ws: 1 }) : JSON.stringify(t);
+  if (!fr.canvas) return JSON.stringify(t);
+  // A canvas placeholder of its own (id 4) in the frame's body; its box in the frame's viewport, then
+  // (last, as the helper does) the shot request.
+  if (t.k === 'snap') t.root.c[0].c.push({ i: 4, n: 'canvas', box: [300, 150] });
+  return JSON.stringify({ ...t, px: [{ i: 4, r: [0, 0, 300, 150] }], sv: [300, 150], ws: 1 });
 }
 
 function childTakeOf(tab, fr, arg) {
@@ -75,7 +78,7 @@ function domTake(tab, arg) {
   if (r.k === 'snap') r.root.c[1].c.push({ i: 8, n: 'iframe', box: [300, 150] });
   r.fh = { 0: 8 };
   // Where the frame shows its document (content box in the page viewport).
-  if (arg?.pics !== false) r.fr = { 8: [10, 40, 300, 150] };
+  if (arg?.pics !== false) r.fr = { 8: [10, tab.frame.off ? 5000 : 40, 300, 150] };
   return JSON.stringify(r);
 }
 
@@ -544,6 +547,9 @@ for await (const line of createInterface({ input: process.stdin })) {
       if (command === 'dom-frame') current.frame = { rev: 0, pending: 0 };
       // P-html-framecanvas: that frame's body is an unreadable canvas (its box asks for the viewport shot).
       if (command === 'dom-frame-canvas') current.frame = { rev: 0, pending: 0, canvas: true };
+      // The same, its frame scrolled out of the page's viewport; `dom-frame-move` brings it back in.
+      if (command === 'dom-frame-canvas-off') current.frame = { rev: 0, pending: 0, canvas: true, off: true };
+      if (command === 'dom-frame-move') current.frame.off = false;
       if (command === 'dom-frame-mutate') current.frame.pending++;
       // HTML mode taps: the body shows another row than the phone has (a virtual list reused it), the
       // img left the page, or an overlay covers the page; none of them reported to the phone yet.

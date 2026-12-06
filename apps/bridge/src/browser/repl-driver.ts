@@ -5,7 +5,7 @@ import { ChurnGuard } from './dom-churn.ts';
 import { tetherDomRelease, tetherDomScroll, tetherDomTake, tetherDomTap, tetherPageFetch, type DomTapPlace, type PageFetched } from './dom-helper.ts';
 import { FrameMerger, type FrameNode, type HelperTake } from './dom-frames.ts';
 import { MAX_SHOT_BYTES, PIC_TAKE_MS, ShotPacer, rawPics } from './dom-pics.ts';
-import { KEY_CODES, clipToCssRect, navFailure, normalizeUrl, pngDimensions, shotTruncation, type BrowserDriver, type BrowserResource, type CapturedScreenshot, type DomScroll, type DomTap, type DomTapResult, type DriverEvents, type DriverInput, type RawDom, type ScreenshotOptions, type StreamOptions } from './driver.ts';
+import { KEY_CODES, clipToCssRect, navFailure, normalizeUrl, pngDimensions, shotTruncation, type BrowserDriver, type BrowserResource, type CapturedScreenshot, type DomScroll, type DomTap, type DomTapResult, type DriverEvents, type DriverInput, type RawDom, type RawPic, type ScreenshotOptions, type StreamOptions } from './driver.ts';
 import { McpStdioClient } from './mcp-stdio.ts';
 import { needsMobileUa } from './mobile-ua.ts';
 import { loadSitePatches, matchSitePatch } from './site-patches.ts';
@@ -1890,6 +1890,7 @@ export class ReplDriver extends EventEmitter<DriverEvents> implements BrowserDri
     const shotB64 = sline ? sline.slice(DOMS_MARK.length).trim() : '';
     const sv = Array.isArray(r.sv) && r.sv.length === 2 ? { vw: Number(r.sv[0]) || viewport.width, vh: Number(r.sv[1]) || viewport.height } : { vw: viewport.width, vh: viewport.height };
     let shotNew = false;
+    let frameShots: RawPic[] = [];
     if (shotB64 && Math.floor((shotB64.length * 3) / 4) > MAX_SHOT_BYTES) {
       // Still too big after the retake: not tried again every few seconds for nothing.
       this.shots.backoff(ts);
@@ -1897,9 +1898,13 @@ export class ReplDriver extends EventEmitter<DriverEvents> implements BrowserDri
         this.shotBigWarned = true;
         this.log?.(`html: the viewport shot is ${Math.round(shotB64.length / 1365)} KB, over ${MAX_SHOT_BYTES >> 10} KB even smaller; unreadable canvases stay placeholders (tried again in a while)`);
       }
-    } else if (shotB64) shotNew = this.shots.taken(ts, shotB64, JSON.stringify((r.px ?? []).filter((p) => p.r)) + this.domFrames.cropKey());
-    else if (sline) this.shots.attempted(ts);
-    const pics = [...rawPics(r.px, shotNew ? sv : null), ...this.domFrames.pics, ...this.domFrames.frameShots(shotNew ? sv : null)];
+    } else if (shotB64) {
+      // The frames' crops as they go out (moved, clipped, only the ones that show): a frame that comes
+      // into view or moves over the same shot is a new picture.
+      frameShots = this.domFrames.frameShots(sv);
+      shotNew = this.shots.taken(ts, shotB64, JSON.stringify((r.px ?? []).filter((p) => p.r)) + (frameShots.length ? JSON.stringify(frameShots) : ''));
+    } else if (sline) this.shots.attempted(ts);
+    const pics = [...rawPics(r.px, shotNew ? sv : null), ...this.domFrames.pics, ...(shotNew ? frameShots : [])];
     const shot = shotNew && pics.some((p) => p.shot) ? Buffer.from(shotB64, 'base64') : undefined;
     const withPics = pics.length ? { pics, ...(shot ? { shot } : {}) } : {};
     if (r.k === 'none') {

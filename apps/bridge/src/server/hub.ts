@@ -1909,7 +1909,7 @@ export class Hub {
         else this.log(`html: a still of node ${p.i} was refused (not a JPEG/PNG, or over ${MAX_STILL >> 10} KB)`);
       }
       if (!src) continue;
-      ops.push({ o: 'pic', i: p.i, pic: { src, w: p.w, h: p.h, ...(p.crop ? { crop: p.crop } : {}) } });
+      ops.push({ o: 'pic', i: p.i, pic: { src, w: p.w, h: p.h, ...(p.crop ? { crop: p.crop, ...(p.clip ? { clip: p.clip } : {}) } : {}) } });
     }
     if (later.length || shotRefused) this.driver?.refusePics?.(later, shotRefused);
     return ops;

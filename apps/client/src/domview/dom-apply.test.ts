@@ -416,6 +416,22 @@ test('F2 a pic op paints a canvas still into its placeholder; a crop is a backgr
   assert.ok(!doc.documentElement.outerHTML.includes('<img'), 'no image element: the placeholder itself shows it');
 });
 
+test('P-html-framecanvas a crop with a clip shows the shot only inside the clip; the rest of the box is the placeholder colour', () => {
+  const { m } = mirror();
+  m.load(snapshot([{ i: 30, n: 'canvas', box: [374, 240] }]));
+  const c = m.node(30) as Element;
+  m.apply({ doc: 1, ops: [{ o: 'pic', i: 30, pic: { src: SRC, w: 374, h: 240, crop: [8, 240, 400, 800], clip: [0, 60, 374, 180] } as never }] });
+  const g = 'linear-gradient(#eef0f3,#eef0f3)';
+  assert.equal(
+    c.getAttribute('style'),
+    `width:374px;height:240px;background:${g} 0px 0px/374px 60px no-repeat border-box,#eef0f3 url("${SRC}") -8px -240px/400px 800px no-repeat border-box`,
+    'the 60 px above the frame (the page around it) are covered; size and alignment as without a clip',
+  );
+  m.apply({ doc: 1, ops: [{ o: 'pic', i: 30, pic: { src: SRC, w: 374, h: 240, crop: [8, 240, 400, 800], clip: [10, 20, 300, 200] } as never }] });
+  const bands = c.getAttribute('style')!.match(/linear-gradient\([^)]*\) [^,]*/g);
+  assert.deepEqual(bands, [`${g} 0px 0px/374px 20px no-repeat border-box`, `${g} 0px 220px/374px 20px no-repeat border-box`, `${g} 0px 20px/10px 200px no-repeat border-box`, `${g} 310px 20px/64px 200px no-repeat border-box`]);
+});
+
 test('F2 pic injection: only /res URLs and numbers reach the style; pics on anything but a canvas/video placeholder (or a frame\'s crop) do nothing', () => {
   const { doc, m } = mirror();
   m.load(snapshot([
@@ -438,6 +454,8 @@ test('F2 pic injection: only /res URLs and numbers reach the style; pics on anyt
     { src: SRC, w: 1, h: 1, crop: ['0px;behavior:url(x)', 0, 1, 1] },
     { src: SRC, w: 1, h: 1, crop: [0, 0, 1] },
     { src: SRC, w: 1, h: 1, crop: 'x' },
+    { src: SRC, w: 1, h: 1, crop: [0, 0, 1, 1], clip: [0, 0, 1] },
+    { src: SRC, w: 1, h: 1, crop: [0, 0, 1, 1], clip: ['0;background:url(x)', 0, 1, 1] },
     { src: SRC, w: NaN, h: 1 },
     'string',
     42,

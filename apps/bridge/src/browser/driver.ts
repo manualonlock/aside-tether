@@ -45,6 +45,8 @@ export interface RawPic {
   data?: string;
   shot?: true;
   crop?: [number, number, number, number];
+  /** With `crop`: the part of the box [x, y, w, h] that shows the shot (a canvas a frame clips); the rest stays the placeholder. */
+  clip?: [number, number, number, number];
 }
 
 /** HTML mode: a phone tap on mirrored node `node` of document `doc` in tab `tabId` (see `dom.tap`). */

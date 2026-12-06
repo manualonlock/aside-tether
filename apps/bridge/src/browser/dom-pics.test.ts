@@ -35,7 +35,8 @@ function page(body: string) {
     };
     c.getContext = () => ctx;
     c.toDataURL = (type: string) => {
-      if (c.tainted) throw new Error('SecurityError');
+      // `__encodeFail`: readable for the hash probe, but its encode throws (a canvas that fails late).
+      if (c.tainted || c.src?.__encodeFail) throw new Error('SecurityError');
       return `data:${type};base64,` + Buffer.from([0xff, 0xd8, 0xff, c.src.__px ?? 0]).toString('base64');
     };
     return c;
@@ -303,6 +304,20 @@ test('P-html-framecanvas helper: an unreadable canvas in a mirrored frame (child
   }
 });
 
+test('P-html-framecanvas helper: a frame canvas whose hash probe reads but whose toDataURL throws asks for the shot with its frame-viewport box', () => {
+  const p = page('<canvas id=late></canvas>');
+  try {
+    p.el('late', [5, 30, 200, 100], { width: 200, height: 100, __px: 9, __encodeFail: true });
+    const r = JSON.parse(tetherDomTake({ ack: -1, child: true }));
+    const find = (x: any, n: string): any => (x.a?.id === n ? x : (x.c ?? []).map((c: any) => find(c, n)).find(Boolean));
+    const id = find(r.root, 'late').i;
+    assert.deepEqual(r.px, [{ i: id, r: [5, 30, 200, 100] }], 'no still (the encode threw), a crop request instead');
+    assert.equal(r.ws, 1);
+  } finally {
+    p.restore();
+  }
+});
+
 test('P-html-framecanvas helper: every take names the content box of the frame placeholders it sent (fr), in its viewport; none with pictures off', () => {
   const p = page('<iframe id=map src="https://maps.test/embed"></iframe><iframe id=gone src="https://x.test/"></iframe>');
   try {
@@ -349,5 +364,23 @@ test('P-html-framecanvas merger: an unreadable canvas of a mirrored frame is a c
   assert.deepEqual(m.frameShots(VP), [], 'where the frame is is not known');
   none([8, 300, 374, 240], [0, 0, 374, 240]);
   assert.equal(m.frameShots(VP).length, 1);
+  assert.equal(m.frameShots(VP)[0]!.clip, undefined, 'all of it shows: nothing to clip');
   assert.deepEqual(m.frameShots(null as never), [], 'no shot: nothing to crop');
+  // Partly scrolled out of the frame: kept (75% shows), the shot painted only where the frame shows it.
+  none([8, 300, 374, 240], [0, -60, 374, 240]);
+  assert.deepEqual(m.frameShots(VP)[0], { i: shots[0]!.i, shot: true, w: 374, h: 240, crop: [8, 240, 400, 800], clip: [0, 60, 374, 180] }, 'no pixel of the page above the frame (y 240..300) in the canvas');
+  // The frame half below the viewport: clipped by the page's viewport too.
+  none([8, 680, 374, 240], [0, 0, 374, 240]);
+  assert.deepEqual(m.frameShots(VP)[0]?.clip, [0, 0, 374, 120]);
+});
+
+test('P-html-framecanvas merger: the visibility rule is measured against the frame viewport (a canvas far bigger than its frame)', () => {
+  const m = new FrameMerger({ now: () => 0 });
+  const snap = { k: 'snap', doc: 1, rev: 1, root: { i: 1, n: 'html', c: [{ i: 2, n: 'body', c: [{ i: 20, n: 'iframe', box: [300, 150] }] }] }, fh: { '0': 20 }, fr: { '20': [50, 100, 300, 150] } };
+  const child = { k: 'snap', doc: 7, rev: 1, di: 100, path: '0', url: 'https://maps.site.test/', root: { i: 101, n: 'html', c: [{ i: 102, n: 'body', c: [{ i: 103, n: 'canvas', box: [2000, 2000] }] }] }, px: [{ i: 103, r: [0, 0, 2000, 2000] }], sv: [300, 150], ws: 1 };
+  m.merge(structuredClone(snap) as never, [{ f: 'F0', r: JSON.stringify(child) }]);
+  const s = m.frameShots({ vw: 400, vh: 800 });
+  assert.equal(s.length, 1, 'it fills the whole (fully visible) frame: it shows');
+  assert.deepEqual(s[0]!.crop, [50, 100, 400, 800]);
+  assert.deepEqual(s[0]!.clip, [0, 0, 300, 150], 'only the frame viewport shows the shot');
 });
