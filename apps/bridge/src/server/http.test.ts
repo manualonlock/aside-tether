@@ -166,6 +166,7 @@ async function resourceRig(t: TestContext, opts: { maxEntries?: number; browser?
   const upstream = createServer((req, res) => {
     const url = req.url ?? '/';
     if (url === '/a.png') return void res.writeHead(200, { 'Content-Type': 'image/png' }).end(PNG);
+    if (url === '/nostore.png') return void res.writeHead(200, { 'Content-Type': 'image/png', 'Cache-Control': 'no-store' }).end(PNG);
     if (url === '/mislabelled-font') return void res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' }).end(WOFF2);
     if (url === '/svg-page') return void res.writeHead(200, { 'Content-Type': 'text/html' }).end('<svg onload="alert(1)"></svg>');
     if (url.split('?')[0] === '/page.html') return void res.writeHead(200, { 'Content-Type': 'text/html' }).end('<script>alert(1)</script>');
@@ -650,4 +651,74 @@ test('P-cache-static M2 the shell, sw.js, manifest and icons carry ETag/Last-Mod
   assert.equal(after.status, 200);
   assert.notEqual(after.headers.etag, before.headers.etag);
   assert.equal(after.body.toString(), '<!doctype html>v2 rebuilt');
+});
+
+// ---------------------------------------------------------------- P-cache-res M2/M3 phone headers, compression, validators
+
+/** A raw GET (fetch() would decode the body and hide Content-Encoding). */
+function rawGet(url: string, headers: Record<string, string> = {}, method = 'GET'): Promise<{ status: number; headers: Record<string, string | string[] | undefined>; body: Buffer }> {
+  return new Promise((resolve, reject) => {
+    const req = httpRequest(url, { method, headers }, (res) => {
+      const chunks: Buffer[] = [];
+      res.on('data', (c: Buffer) => chunks.push(c));
+      res.on('end', () => resolve({ status: res.statusCode ?? 0, headers: res.headers, body: Buffer.concat(chunks) }));
+      res.on('error', reject);
+    });
+    req.on('error', reject);
+    req.end();
+  });
+}
+
+test('P-cache-res M3 /res compresses stylesheets (gzip, br) but never images; Content-Length and HEAD agree', async (t) => {
+  const { store, get, up } = await resourceRig(t);
+  const path = store.register(up('/s.css'), 'css')!;
+  const plain = await get(path);
+  const css = Buffer.from(await plain.arrayBuffer());
+  const base = plain.url.slice(0, -path.length);
+  const gz = await rawGet(base + path, { 'Accept-Encoding': 'gzip, deflate' });
+  assert.equal(gz.status, 200);
+  assert.equal(gz.headers['content-encoding'], 'gzip');
+  assert.match(String(gz.headers.vary), /Accept-Encoding/i);
+  assert.equal(gz.headers['content-length'], String(gz.body.length));
+  assert.deepEqual(gunzipSync(gz.body), css);
+  const br = await rawGet(base + path, { 'Accept-Encoding': 'gzip, br' });
+  assert.equal(br.headers['content-encoding'], 'br');
+  assert.deepEqual(brotliDecompressSync(br.body), css);
+  const head = await rawGet(base + path, { 'Accept-Encoding': 'gzip' }, 'HEAD');
+  assert.equal(head.headers['content-encoding'], 'gzip');
+  assert.equal(head.headers['content-length'], gz.headers['content-length']);
+  assert.equal(head.body.length, 0);
+  const id = await rawGet(base + path);
+  assert.equal(id.headers['content-encoding'], undefined);
+  assert.deepEqual(id.body, css);
+  const png = await rawGet(base + store.register(up('/a.png'), 'asset')!, { 'Accept-Encoding': 'gzip, br' });
+  assert.equal(png.headers['content-encoding'], undefined, 'images are not compressed');
+  assert.deepEqual(png.body, PNG);
+});
+
+test('P-cache-res M3 /res answers 304 to a matching If-None-Match, after the key check', async (t) => {
+  const { store, get, up } = await resourceRig(t);
+  const path = store.register(up('/a.png'), 'asset')!;
+  const first = await get(path);
+  const etag = first.headers.get('etag');
+  assert.match(etag ?? '', /^"[^"]+"$/, 'a strong ETag');
+  const again = await get(path, { headers: { 'If-None-Match': etag! } });
+  assert.equal(again.status, 304);
+  assert.equal((await again.arrayBuffer()).byteLength, 0);
+  assert.equal((await get(path, { headers: { 'If-None-Match': '"other"' } })).status, 200);
+  assert.equal((await get(`/res/wrong-key/${path.split('/')[3]}`, { headers: { 'If-None-Match': etag! } })).status, 404);
+  const cssPath = store.register(up('/s.css'), 'css')!;
+  const base = first.url.slice(0, -path.length);
+  const gz = await rawGet(base + cssPath, { 'Accept-Encoding': 'gzip' });
+  assert.notEqual(gz.headers.etag, (await rawGet(base + cssPath)).headers.etag, 'each encoding has its own ETag');
+  assert.equal((await rawGet(base + cssPath, { 'Accept-Encoding': 'gzip', 'If-None-Match': String(gz.headers.etag) })).status, 304);
+});
+
+test('P-cache-res M2 /res tells the phone how long it may keep a resource; no-store when the bridge does not keep it', async (t) => {
+  const { store, get, up } = await resourceRig(t);
+  const r = await get(store.register(up('/a.png'), 'asset')!);
+  assert.equal(r.headers.get('cache-control'), 'private, max-age=600');
+  const nostore = await get(store.register(up('/nostore.png'), 'asset')!);
+  assert.equal(nostore.status, 200);
+  assert.equal(nostore.headers.get('cache-control'), 'private, no-store');
 });

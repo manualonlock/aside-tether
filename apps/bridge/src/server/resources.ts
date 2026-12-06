@@ -17,8 +17,15 @@
  * (3) the same way; when no tier has the asset, it is refused (415). A font or image whose bytes say
  * so (a binary signature) is served as what it is whatever type it was labelled with. `blob:` images exist
  * only in the page, so they go to (3) directly. Responses are limited to images, fonts and CSS
- * (sniffed when the server says octet-stream), CSS is rewritten against its own URL, and everything
- * is kept in an LRU per run.
+ * (sniffed when the server says octet-stream), CSS is rewritten against its own URL, and what may be
+ * kept is kept in an LRU per run.
+ *
+ * P-cache-res: what Node fetched (anonymous) is kept as long as the server says, at most an hour
+ * (10 minutes when it says nothing; never for no-store, private or a Set-Cookie); what the browser or
+ * the page fetched (cookies) 5 minutes at most. A failure is remembered for 30 s per id. A new
+ * browser profile (`resetProfile`) drops everything of the old one and rotates the run key. A
+ * `<link rel=stylesheet>` or `@import` is fetched (by Node only) as soon as it is registered, a few at
+ * a time; the phone's GET joins that fetch.
  *
  * F2: canvas and video stills are not fetched: the bridge got their bytes from the page (a JPEG/PNG
  * data URL) or from a viewport screenshot. `putStill` checks the type and the magic bytes and gives
@@ -43,6 +50,8 @@ export interface Fetched {
   body: Buffer;
   /** Final URL after redirects. */
   url: string;
+  /** P-cache-res: the freshness headers of an anonymous (Node) answer; absent for the browser's and the page's. */
+  cache?: { cacheControl: string; expires: string; age: string; date: string; setCookie: boolean };
 }
 
 /** The REPL's fetch(): cookies of the browser profile. null when there is no browser to ask. */
@@ -54,6 +63,12 @@ export type PageFetch = BrowserFetch;
 export interface Served {
   mime: string;
   body: Buffer;
+  /** P-cache-res: kept until then (the store's clock); 0: not kept. Absent for stills. */
+  until?: number;
+  /** P-cache-res: memoized by http.ts (strong ETag, compressed variants). */
+  etag?: string;
+  gzip?: Buffer;
+  br?: Buffer;
 }
 
 export class ResourceError extends Error {
@@ -62,6 +77,8 @@ export class ResourceError extends Error {
   privateHost?: string;
   /** B-025: the browser fetch itself failed (REPL timeout, a dropped connection), not a refusal of the resource. */
   transport?: boolean;
+  /** P-cache-res M4: a warm stopped where only the browser could go on (the phone's GET does that). */
+  warmStop?: boolean;
   constructor(status: number, message: string, privateHost?: string) {
     super(message);
     this.status = status;
@@ -96,6 +113,8 @@ export interface ResourceStoreOptions {
   /** Node fetches in flight per host (a burst of 60 images makes some CDNs answer 429). */
   hostConcurrency?: number;
   userAgent?: string;
+  /** Clock (tests). */
+  now?: () => number;
 }
 
 type Entry = { id: string; url: string; kind: ResourceKind | 'still'; referer: string | null };
@@ -106,6 +125,13 @@ export const STILL_KEYS = 96;
 const STILL_DATA_URL = /^data:image\/(jpeg|png);base64,([A-Za-z0-9+/]*={0,2})$/;
 
 const MAX_REDIRECTS = 5;
+/** P-cache-res M2: retention of an anonymous answer (cap, and when the server says nothing), a credentialed one, a failure. */
+const MAX_RETAIN_MS = 60 * 60_000;
+const DEFAULT_RETAIN_MS = 10 * 60_000;
+const BROWSER_RETAIN_MS = 5 * 60_000;
+const NEGATIVE_MS = 30_000;
+/** P-cache-res M4: stylesheet warms in flight per store. */
+const MAX_WARMS = 6;
 const DEFAULT_UA = 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/141.0.0.0 Safari/537.36';
 const LOGIN = /(^|[/.?=&_-])(login|log-in|signin|sign-in|sso|oauth2?|saml|auth|authorize)([/.?=&_-]|$)/i;
 
@@ -162,14 +188,14 @@ export function sniffAsset(b: Buffer): string | null {
 }
 
 export class ResourceStore {
-  readonly runKey: string;
+  private key: string;
   private byId = new Map<string, Entry>();
   private byUrl = new Map<string, Entry>();
   private cache = new Map<string, Served>();
   private cacheBytes = 0;
   private inflight = new Map<string, Promise<Served>>();
   private nextId = 1;
-  private opts: Required<Omit<ResourceStoreOptions, 'runKey' | 'browserFetch' | 'pageFetch'>>;
+  private opts: Required<Omit<ResourceStoreOptions, 'runKey' | 'browserFetch' | 'pageFetch' | 'now'>>;
   private browserFetch: BrowserFetch | null;
   private pageFetch: PageFetch | null;
   /** Hosts whose images only the page could load (Node and the REPL's cookies got 401/403). */
@@ -181,9 +207,16 @@ export class ResourceStore {
   private stills = new Map<string, Served>();
   private stillKeys = new Map<string, string[]>();
   private nextStill = 1;
+  /** P-cache-res M2: id -> the failure and until when it is answered without asking anybody. */
+  private failed = new Map<string, { err: unknown; until: number }>();
+  /** P-cache-res M1: bumped by resetProfile; a load of an older generation is neither kept nor served. */
+  private generation = 0;
+  private warms = 0;
+  private now: () => number;
 
   constructor(opts: ResourceStoreOptions = {}) {
-    this.runKey = opts.runKey ?? randomBytes(16).toString('base64url');
+    this.key = opts.runKey ?? randomBytes(16).toString('base64url');
+    this.now = opts.now ?? Date.now;
     this.browserFetch = opts.browserFetch ?? null;
     this.pageFetch = opts.pageFetch ?? null;
     this.opts = {
@@ -199,6 +232,35 @@ export class ResourceStore {
     };
   }
 
+  /** The capability key of `/res/<runKey>/<id>` (a new one after resetProfile). */
+  get runKey(): string {
+    return this.key;
+  }
+
+  /**
+   * P-cache-res M1: another browser profile. Everything of the old one goes (ids, bodies, fetches in
+   * flight, page-first hosts, failures, stills) and the run key rotates, so old paths answer 404 and
+   * the phone's HTTP cache cannot reuse them. A fetch still on its way is neither kept nor served.
+   */
+  resetProfile(): void {
+    this.generation++;
+    this.key = randomBytes(16).toString('base64url');
+    this.byId.clear();
+    this.byUrl.clear();
+    this.cache.clear();
+    this.cacheBytes = 0;
+    this.inflight.clear();
+    this.pageHosts.clear();
+    this.failed.clear();
+    this.clearStills();
+  }
+
+  /** P-cache-res M2: seconds the phone may keep this answer (0: not at all). */
+  freshFor(s: Served): number {
+    if (s.until === undefined) return 3600;
+    return Math.max(0, Math.floor((s.until - this.now()) / 1000));
+  }
+
   setBrowserFetch(fn: BrowserFetch | null): void {
     this.browserFetch = fn;
   }
@@ -208,7 +270,7 @@ export class ResourceStore {
   }
 
   /** Capability path for an absolute http(s) URL (or a `blob:` image); the same URL keeps its id for this run. */
-  register(url: string, kind: ResourceKind, referer: string | null = null): string | null {
+  register(url: string, kind: ResourceKind, referer: string | null = null, warm = false): string | null {
     const blob = /^blob:https?:\/\//i.test(url);
     if ((!blob && !/^https?:\/\//i.test(url)) || (blob && kind !== 'asset') || url.length > 8192) return null;
     const key = kind + ' ' + url;
@@ -228,9 +290,25 @@ export class ResourceStore {
         this.byUrl.delete(oldKey);
         this.byId.delete(old.id);
         this.dropCached(old.id);
+        this.failed.delete(old.id);
       }
     }
+    if (warm && kind === 'css' && !blob) this.warm(e);
     return `/res/${this.runKey}/${e.id}`;
+  }
+
+  /**
+   * P-cache-res M4: a stylesheet starts on its way when it is registered, not when the phone (after
+   * mounting the DOM) asks. Node only, never the browser; a few at a time (skipped when over); errors
+   * end in the failure cache; the phone's GET joins the same fetch.
+   */
+  private warm(e: Entry): void {
+    if (this.warms >= MAX_WARMS || this.inflight.has(e.id) || this.fresh(e.id) || this.failedFor(e.id)) return;
+    if (this.pageHosts.has(new URL(e.url).host)) return;
+    this.warms++;
+    void this.start(e, true)
+      .catch(() => {})
+      .finally(() => this.warms--);
   }
 
   /**
@@ -301,21 +379,62 @@ export class ResourceStore {
       if (!still) throw new ResourceError(404, 'still replaced');
       return still;
     }
-    const hit = this.cache.get(e.id);
+    // M1: an entry of a profile that is gone (or an id forgotten meanwhile) is never fetched again.
+    if (this.byId.get(e.id) !== e) throw new ResourceError(404, 'not registered');
+    const hit = this.fresh(e.id);
     if (hit) {
       this.cache.delete(e.id);
       this.cache.set(e.id, hit);
       return hit;
     }
-    let p = this.inflight.get(e.id);
-    if (!p) {
-      p = this.load(e).finally(() => this.inflight.delete(e.id));
-      this.inflight.set(e.id, p);
+    const failed = this.failedFor(e.id);
+    if (failed) throw failed.err;
+    try {
+      return await (this.inflight.get(e.id) ?? this.start(e, false));
+    } catch (err) {
+      // A warm (Node only) that stopped where the browser could go on: this GET goes on.
+      if (err instanceof ResourceError && err.warmStop) return this.serve(e);
+      throw err;
     }
+  }
+
+  /** A retained answer still fresh, or undefined (an expired one is dropped). */
+  private fresh(id: string): Served | undefined {
+    const hit = this.cache.get(id);
+    if (hit && (hit.until ?? 0) <= this.now()) {
+      this.dropCached(id);
+      return undefined;
+    }
+    return hit;
+  }
+
+  private failedFor(id: string): { err: unknown } | undefined {
+    const f = this.failed.get(id);
+    if (f && f.until <= this.now()) {
+      this.failed.delete(id);
+      return undefined;
+    }
+    return f;
+  }
+
+  /** One load of an entry, shared by everyone who asks meanwhile; failures are remembered for 30 s. */
+  private start(e: Entry, warm: boolean): Promise<Served> {
+    const generation = this.generation;
+    const p: Promise<Served> = this.load(e, warm, generation)
+      .catch((err: unknown) => {
+        // The queue for the browser being full says nothing about the resource.
+        const remember = !(err instanceof ResourceError && (err.warmStop || err.status === 503));
+        if (remember && generation === this.generation && this.byId.get(e.id) === e) this.failed.set(e.id, { err, until: this.now() + NEGATIVE_MS });
+        throw err;
+      })
+      .finally(() => {
+        if (this.inflight.get(e.id) === p) this.inflight.delete(e.id);
+      });
+    this.inflight.set(e.id, p);
     return p;
   }
 
-  private async load(e: Entry): Promise<Served> {
+  private async load(e: Entry, warm = false, generation = this.generation): Promise<Served> {
     let got: Fetched | null = null;
     let needsCookies = false;
     /** Node's answer of the wrong type, kept for the refusal when no tier does better. */
@@ -323,7 +442,7 @@ export class ResourceStore {
     const blob = e.url.startsWith('blob:');
     const host = blob ? '' : new URL(e.url).host;
     // blob: only exists in the page; a host that refused Node and the REPL's cookies before is asked in the page first.
-    if (blob || this.pageHosts.has(host)) {
+    if (!warm && (blob || this.pageHosts.has(host))) {
       const r = await this.viaPage(e.url).catch((err: unknown) => {
         if (blob) throw err;
         return null;
@@ -351,6 +470,11 @@ export class ResourceStore {
         else throw new ResourceError(502, `fetch failed: ${(err as Error).message}`);
       }
     }
+    if (needsCookies && warm) {
+      const stop = new ResourceError(502, 'only the browser can fetch it');
+      stop.warmStop = true;
+      throw stop;
+    }
     if (needsCookies) {
       const ok = (r: Fetched | null): r is Fetched => !!r && r.status >= 200 && r.status <= 299 && this.acceptable(e, r);
       // B-025: a REPL fetch that throws falls through to the page like one that failed; the queue
@@ -367,7 +491,7 @@ export class ResourceStore {
         const inPage = await this.viaPage(e.url);
         if (ok(inPage)) {
           got = inPage;
-          this.pageHosts.add(host);
+          if (generation === this.generation) this.pageHosts.add(host);
         } else got ??= inPage;
       }
       // No tier had the asset after Node's wrong answer: that answer is refused below (415).
@@ -376,8 +500,12 @@ export class ResourceStore {
       if (!got) throw new ResourceError(502, 'the server wants a login and the browser could not fetch it');
     }
     if (!got || got.status < 200 || got.status > 299) throw new ResourceError(502, `upstream answered ${got?.status ?? 'nothing'}`);
+    // M1: fetched for a profile that is gone (accept would also register a stylesheet's URLs in the new one).
+    if (generation !== this.generation) throw new ResourceError(404, 'the browser profile changed');
     const served = this.accept(e, got);
-    if (served.body.length <= this.opts.maxCacheBytes / 4) {
+    const keep = this.retainMs(got);
+    served.until = keep > 0 ? this.now() + keep : 0;
+    if (keep > 0 && served.body.length <= this.opts.maxCacheBytes / 4) {
       this.cache.set(e.id, served);
       this.cacheBytes += served.body.length;
       while (this.cacheBytes > this.opts.maxCacheBytes) {
@@ -387,6 +515,27 @@ export class ResourceStore {
       }
     }
     return served;
+  }
+
+  /**
+   * P-cache-res M2: how long an answer may be kept. The browser's and the page's (cookies): 5 minutes.
+   * Node's: never for no-store, private (or no-cache) or a Set-Cookie; else its max-age less its Age,
+   * or its Expires against its Date; 10 minutes when it says nothing; at most an hour.
+   */
+  private retainMs(got: Fetched): number {
+    const c = got.cache;
+    if (!c) return BROWSER_RETAIN_MS;
+    const cc = c.cacheControl.toLowerCase();
+    if (c.setCookie || /(^|[\s,])(no-store|private|no-cache)([\s,=]|$)/.test(cc)) return 0;
+    const maxAge = /(^|[\s,])max-age\s*=\s*"?(\d+)/.exec(cc);
+    let ms: number;
+    if (maxAge) ms = (Number(maxAge[2]) - (Number(c.age) || 0)) * 1000;
+    else if (c.expires) {
+      const exp = Date.parse(c.expires);
+      const date = Date.parse(c.date);
+      ms = Number.isNaN(exp) ? 0 : exp - (Number.isNaN(date) ? this.now() : date) - (Number(c.age) || 0) * 1000;
+    } else ms = DEFAULT_RETAIN_MS;
+    return Math.max(0, Math.min(ms, MAX_RETAIN_MS));
   }
 
   private dropCached(id: string): void {
@@ -424,7 +573,7 @@ export class ResourceStore {
     if (e.kind === 'css') {
       const head = got.body.toString('utf8', 0, Math.min(got.body.length, 256)).replace(/^﻿/, '').trimStart();
       if (type !== 'text/css' && !(GENERIC.has(type) && !head.startsWith('<'))) throw new ResourceError(415, `not a stylesheet (${type || 'no type'})`);
-      const css = rewriteCss(got.body.toString('utf8').replace(/^﻿/, ''), got.url, { register: (u, k) => this.register(u, k, e.referer) });
+      const css = rewriteCss(got.body.toString('utf8').replace(/^﻿/, ''), got.url, { register: (u, k, w) => this.register(u, k, e.referer, w) });
       return { mime: 'text/css; charset=utf-8', body: Buffer.from(css) };
     }
     const mime = this.assetType(type, got.body);
@@ -454,12 +603,15 @@ export class ResourceStore {
 
   private async viaBrowser(url: string, fetchFn: BrowserFetch | null = this.browserFetch): Promise<Fetched | null> {
     if (!fetchFn) return null;
+    const generation = this.generation;
     if (this.browserBusy >= this.opts.browserConcurrency) {
       if (this.browserWaiting.length >= 64) throw new ResourceError(503, 'too many resources waiting for the browser');
       await new Promise<void>((resolve) => this.browserWaiting.push(resolve));
     }
     this.browserBusy++;
     try {
+      // M1: never ask the new profile's browser for what the old one's page named.
+      if (generation !== this.generation) throw new ResourceError(404, 'the browser profile changed');
       const r = await fetchFn(url);
       if (r && r.body.length > this.opts.maxBodyBytes) throw new ResourceError(502, 'resource too large');
       return r;
@@ -495,7 +647,9 @@ export class ResourceStore {
         return { status, type: '', body: Buffer.alloc(0), url: current.href };
       }
       const body = await this.readBody(res);
-      return { status, type: String(res.headers['content-type'] ?? ''), body, url: current.href };
+      const h = res.headers;
+      const cache = { cacheControl: String(h['cache-control'] ?? ''), expires: String(h.expires ?? ''), age: String(h.age ?? ''), date: String(h.date ?? ''), setCookie: !!h['set-cookie'] };
+      return { status, type: String(res.headers['content-type'] ?? ''), body, url: current.href, cache };
     }
     throw new ResourceError(502, 'too many redirects');
   }

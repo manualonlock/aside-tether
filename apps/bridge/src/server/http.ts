@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import { createReadStream, existsSync, statSync, type Stats } from 'node:fs';
 import { readFile } from 'node:fs/promises';
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
@@ -10,6 +11,10 @@ import { ClientSession } from './client-session.ts';
 import type { Hub } from './hub.ts';
 import { ResourceError } from './resources.ts';
 import { UploadError } from '../agent/uploads.ts';
+import { promisify } from 'node:util';
+
+const gzipAsync = promisify(gzip);
+const brotliAsync = promisify(brotliCompress);
 
 const MIME: Record<string, string> = {
   '.html': 'text/html; charset=utf-8',
@@ -136,17 +141,42 @@ async function serveResource(hub: Hub, req: IncomingMessage, res: ServerResponse
     return;
   }
   const font = served.mime.startsWith('font/') || served.mime.includes('font');
-  res.writeHead(200, {
+  // P-cache-res M2: the phone keeps it as long as the bridge does (not at all when the bridge does not).
+  const maxAge = hub.resources.freshFor(served);
+  // P-cache-res M3: text (CSS, SVG) is compressed for a phone that accepts it, never fonts or raster images.
+  const text = /^(text\/css|image\/svg\+xml)\b/i.test(served.mime);
+  const encoding = text ? pickEncoding(req.headers['accept-encoding']) : null;
+  served.etag ??= createHash('sha256').update(served.body).digest('base64url').slice(0, 27);
+  const etag = `"${served.etag}${encoding ? '-' + encoding : ''}"`;
+  const headers: Record<string, string> = {
     'Content-Type': served.mime,
-    'Content-Length': String(served.body.length),
     'Content-Security-Policy': 'sandbox',
     'X-Content-Type-Options': 'nosniff',
-    'Cache-Control': 'private, max-age=3600',
+    'Cache-Control': maxAge > 0 ? `private, max-age=${maxAge}` : 'private, no-store',
     'Referrer-Policy': 'no-referrer',
+    ETag: etag,
+    ...(text ? { Vary: 'Accept-Encoding' } : {}),
     ...(font ? { 'Access-Control-Allow-Origin': '*' } : {}),
-  });
+  };
+  if (noneMatch(req.headers['if-none-match'], etag)) {
+    res.writeHead(304, headers);
+    return void res.end();
+  }
+  let body = served.body;
+  if (encoding === 'br') body = served.br ??= await brotliAsync(served.body, { params: { [zlibConstants.BROTLI_PARAM_QUALITY]: 5 } });
+  else if (encoding === 'gzip') body = served.gzip ??= await gzipAsync(served.body);
+  res.writeHead(200, { ...headers, 'Content-Length': String(body.length), ...(encoding ? { 'Content-Encoding': encoding } : {}) });
   if (req.method === 'HEAD') return void res.end();
-  res.end(served.body);
+  res.end(body);
+}
+
+/** If-None-Match names this ETag (or `*`); weak validators compare equal (RFC 9110 weak comparison). */
+function noneMatch(header: string | undefined, etag: string): boolean {
+  if (!header) return false;
+  return header.split(',').some((t) => {
+    const v = t.trim().replace(/^W\//, '');
+    return v === '*' || v === etag;
+  });
 }
 
 /**

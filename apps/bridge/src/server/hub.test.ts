@@ -493,3 +493,22 @@ test("a new session's files delivered in time give no warning even when dropping
   assert.equal(warnings().length, 0, 'no false "Files not attached"');
   assert.throws(() => hub.uploads.resolve([info.id]), { status: 410 });
 });
+
+test('P-cache-res M1 switching to another browser profile drops the resource store of the old one', async (t) => {
+  const hub = testHub(t);
+  const store = hub.resources;
+  const oldKey = store.runKey;
+  const path = store.register('https://cdn.test/me.png', 'asset')!;
+  const internals = hub as unknown as { switchProfile: (p: { profileId: string; order: number }) => Promise<void>; settleProfileWaiters: (e?: unknown) => void };
+  const switching = internals.switchProfile.call(hub, { profileId: 'other', order: 1 });
+  assert.notEqual(store.runKey, oldKey);
+  assert.equal(store.lookup(oldKey, path.split('/')[3]!), null);
+  internals.settleProfileWaiters.call(hub);
+  await switching;
+  // The same profile again (a reconnect) keeps the store.
+  const key = store.runKey;
+  const again = internals.switchProfile.call(hub, { profileId: 'other', order: 2 });
+  assert.equal(store.runKey, key);
+  internals.settleProfileWaiters.call(hub);
+  await again.catch(() => {});
+});

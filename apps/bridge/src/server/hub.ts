@@ -1080,6 +1080,8 @@ export class Hub {
     const changed = profileId !== this.browserProfileId;
     if (changed) {
       this.profileGeneration++;
+      // P-cache-res M1: nothing the old profile fetched (cookies, page tokens) is served for the new one.
+      this.resources.resetProfile();
       this.browserProfileId = profileId;
       this.settleProfileWaiters(new RequestError('driver_unavailable', 'profile switch superseded'));
       this.log(`switching browser profile -> ${profileId}`);
@@ -1792,7 +1794,7 @@ export class Hub {
     }
     const ctx: RewriteCtx = {
       base: doc.base,
-      register: (url, kind) => this.resources.register(url, kind, doc.url),
+      register: (url, kind, warm) => this.resources.register(url, kind, doc.url, warm),
       tagOf: (id) => doc.tags.get(id),
       noteTag: (id, tag) => void doc.tags.set(id, tag),
       baseOf: (id) => doc.bases.get(id),

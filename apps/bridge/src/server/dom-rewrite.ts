@@ -20,8 +20,11 @@ export type ResourceKind = 'css' | 'asset';
 export interface RewriteCtx {
   /** Base URL of the document (`document.baseURI`). */
   base: string;
-  /** Register an absolute http(s) or `blob:` URL; returns its capability path, or null when it cannot be served. */
-  register: (url: string, kind: ResourceKind) => string | null;
+  /**
+   * Register an absolute http(s) or `blob:` URL; returns its capability path, or null when it cannot be served.
+   * `warm`: a stylesheet the page loads (`<link rel=stylesheet>`, `@import`), worth fetching before the phone asks.
+   */
+  register: (url: string, kind: ResourceKind, warm?: boolean) => string | null;
   /** Tag of a node the phone already has (patches name nodes by id only). */
   tagOf: (id: number) => string | undefined;
   /** Remember the tag of a node that is being sent. */
@@ -44,7 +47,7 @@ const FRAME_DROP = new Set(['src', 'srcdoc', 'sandbox', 'allow', 'name', 'allowf
 type Url = { ok: true; value: string } | { ok: false; placeholder: boolean };
 
 /** One URL as the mirror may use it. */
-export function rewriteUrl(raw: string, ctx: Pick<RewriteCtx, 'base' | 'register' | 'maxDataUrl'>, kind: ResourceKind = 'asset'): Url {
+export function rewriteUrl(raw: string, ctx: Pick<RewriteCtx, 'base' | 'register' | 'maxDataUrl'>, kind: ResourceKind = 'asset', warm = false): Url {
   const s = raw.trim();
   if (!s) return { ok: false, placeholder: false };
   if (s.startsWith('#')) return { ok: true, value: s };
@@ -63,7 +66,7 @@ export function rewriteUrl(raw: string, ctx: Pick<RewriteCtx, 'base' | 'register
   if (u.protocol !== 'http:' && u.protocol !== 'https:') return { ok: false, placeholder: false };
   const hash = u.hash;
   u.hash = '';
-  const path = ctx.register(u.href, kind);
+  const path = ctx.register(u.href, kind, warm);
   return path ? { ok: true, value: path + hash } : { ok: false, placeholder: true };
 }
 
@@ -118,7 +121,7 @@ export function rewriteCss(css: string, base: string, ctx: Pick<RewriteCtx, 'reg
 }
 
 function cssTarget(raw: string, ctx: Pick<RewriteCtx, 'base' | 'register' | 'maxDataUrl'>, kind: ResourceKind): string {
-  const r = rewriteUrl(raw, ctx, kind);
+  const r = rewriteUrl(raw, ctx, kind, kind === 'css');
   // An empty data: URL keeps the declaration valid and loads nothing.
   return r.ok ? r.value : 'data:,';
 }
@@ -136,7 +139,9 @@ function rewriteAttr(tag: string, name: string, value: string, ctx: RewriteCtx, 
   const isLink = tag === 'a' || tag === 'area' || tag === 'svg:a';
   if (k === 'href' || k === 'xlink:href') {
     if (isLink || tag === 'base') return null; // links are inert in the mirror (a tap goes to the laptop)
-    const r = rewriteUrl(value, ctx, tag === 'link' ? 'css' : 'asset');
+    // P-cache-res M4: only a stylesheet is warmed (not a preconnect, icon or manifest <link>).
+    const rel = tag === 'link' && owner ? Object.entries(owner).find(([n]) => n.toLowerCase() === 'rel')?.[1] : undefined;
+    const r = rewriteUrl(value, ctx, tag === 'link' ? 'css' : 'asset', !!rel && /(^|\s)stylesheet(\s|$)/i.test(rel));
     return r.ok ? r.value : null;
   }
   if (k === 'src' || k === 'poster' || k === 'background' || k === 'data') {

@@ -122,3 +122,38 @@ test('F1 rewrite: a #doc subtree resolves against the frame base, and so do late
   rewriteNode(srcdoc, c);
   assert.equal(registered.at(-1)![0], 'https://site.test/top/x.png');
 });
+
+test('P-cache-res M4 only <link rel=stylesheet> and @import ask for a warm fetch', () => {
+  const warmed: [string, boolean][] = [];
+  const tags = new Map<number, string>();
+  const c: RewriteCtx = {
+    base: 'https://site.test/',
+    register: (url, _kind, warm) => (warmed.push([url, !!warm]), `/res/K/${warmed.length}`),
+    tagOf: (id) => tags.get(id),
+    noteTag: (id, tag) => void tags.set(id, tag),
+  };
+  rewriteNode({
+    i: 1,
+    n: 'head',
+    c: [
+      { i: 2, n: 'link', a: { rel: 'stylesheet', href: '/main.css' } },
+      { i: 3, n: 'link', a: { rel: 'preconnect', href: 'https://fonts.test/' } },
+      { i: 4, n: 'link', a: { rel: 'icon', href: '/favicon.ico' } },
+      { i: 5, n: 'link', a: { rel: 'manifest', href: '/app.webmanifest' } },
+      { i: 6, n: 'link', a: { REL: 'Alternate StyleSheet', href: '/alt.css' } },
+      { i: 7, n: 'style', v: '@import "imp.css"; @import url(imp2.css); p{background:url(bg.png)}' },
+      { i: 8, n: 'img', a: { src: '/a.png' } },
+    ],
+  }, c);
+  assert.deepEqual(warmed, [
+    ['https://site.test/main.css', true],
+    ['https://fonts.test/', false],
+    ['https://site.test/favicon.ico', false],
+    ['https://site.test/app.webmanifest', false],
+    ['https://site.test/alt.css', true],
+    ['https://site.test/imp2.css', true],
+    ['https://site.test/bg.png', false],
+    ['https://site.test/imp.css', true],
+    ['https://site.test/a.png', false],
+  ]);
+});
