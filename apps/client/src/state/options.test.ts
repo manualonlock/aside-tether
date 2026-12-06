@@ -245,3 +245,36 @@ test('B-073 after a reconnect, a chosen model is sent only once this connection 
   assert.equal(sent, 'p/m', 'the new connection lists it: sent');
   await act(async () => render(null, root));
 });
+
+test('B-073 Aside default model is sent only while this connection lists it (reconnect, unlisted default)', async () => {
+  const { h, render } = await import('preact');
+  const { act } = await import('preact/test-utils');
+  const { useAgentOptions, useRunPrefs, newRunParams } = await import('./options.ts');
+  const { root } = await domWithSaved({ model: null, effort: null, fast: false, skills: [] });
+  const replies: ((o: AgentOptions) => void)[] = [];
+  const conn = {
+    request: (t: string) => (t === 'agent.options' ? new Promise<AgentOptions>((r) => replies.push(r)) : Promise.reject(new Error(t))),
+    on: () => () => {},
+  } as unknown as BridgeConnection;
+  const sol = { ref: 'openai-codex/fixture-sol', provider: 'openai-codex', id: 'fixture-sol', name: 'Fixture Sol', thinkingLevels: [], fastMode: false };
+  const opus = { ref: 'claude-code/opus', provider: 'claude-code', id: 'opus', name: 'Opus', thinkingLevels: [], fastMode: false };
+  const withModels = (models: (typeof sol)[]) =>
+    ({ ...(optsWith([]) as object), models, defaultModel: { provider: 'openai-codex', modelId: 'fixture-sol', thinkingLevel: 'medium', fastMode: false } }) as unknown as AgentOptions;
+  let sent: string | undefined;
+  function Probe({ state }: { state: ConnState }) {
+    const o = useAgentOptions(conn, state);
+    const [prefs] = useRunPrefs(o);
+    sent = newRunParams(prefs, o).model;
+    return null;
+  }
+  const show = (state: ConnState) => act(async () => render(h(Probe, { state }), root));
+  await show('open');
+  await act(async () => replies.shift()!(withModels([opus, sol])));
+  assert.equal(sent, 'openai-codex/fixture-sol', 'listed default: sent');
+  await show('reconnecting');
+  await show('open');
+  assert.equal(sent, undefined, 'reconnected, models not listed yet: no model is sent');
+  await act(async () => replies.shift()!(withModels([opus])));
+  assert.equal(sent, undefined, 'the default model is not in this connection\'s list: no model is sent');
+  await act(async () => render(null, root));
+});

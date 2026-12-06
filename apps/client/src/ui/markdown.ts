@@ -321,10 +321,9 @@ function inline(s: string): string {
     // Bare URLs become short links (host + path) and stop at parked fragments.
     .replace(/https?:\/\/(?:(?!&(?:quot|#39|lt|gt);)[^\s<\u0000])+/g, (url: string, at: number, all: string) => {
       // Trailing punctuation is not part of the URL; a `)` is, while it closes a `(` of the URL. Nor is a
-      // closing emphasis run (`**https://x**`, `_https://x_`, `~~https://x~~`, `**see https://x**`) when the
-      // same run opened earlier in the text and is still open (B-072); other marker characters stay in the
-      // link (`~https://x/~`, `_https://x/Foo__` -> `Foo_`, `word_ https://x/k_`).
-      const prefix = all.slice(0, at);
+      // closing emphasis run (`**https://x**`, `_https://x_`, `~~https://x~~`) when the same run opened right
+      // before the URL; other marker characters stay in the link (`~https://x/~`, `_https://x/Foo__` -> `Foo_`).
+      const opener = /(\*{1,2}|_{1,2}|~~)$/.exec(all.slice(0, at))?.[0];
       let href = url;
       let closed = false;
       for (;;) {
@@ -333,9 +332,8 @@ function inline(s: string): string {
           href = href.slice(0, -1);
           continue;
         }
-        const closer = closed ? 0 : openEmphasisRun(prefix, href);
-        if (closer) {
-          href = href.slice(0, -closer);
+        if (!closed && opener && href.length > opener.length && href.endsWith(opener) && all[at - opener.length - 1] !== opener[0]) {
+          href = href.slice(0, -opener.length);
           closed = true;
           continue;
         }
@@ -350,31 +348,6 @@ function inline(s: string): string {
     .replace(/(^|[^\w])_(?![\s_])([^_]+?)_(?![\w])/g, (all, pre: string, t: string) => (/\s$/.test(t) ? all : `${pre}<em>${t}</em>`))
     .replace(/~~(?!\s)([^~]+?)~~/g, '<del>$1</del>')
     .replace(placeholder, (_, i: string) => parked[Number(i)]!);
-}
-
-/**
- * Length of the emphasis run at the end of a bare URL that closes a run still open in the text before
- * it, or 0. The opener is the same run (`*`, `**`, `***`, `_`, `__`, `~~`), not part of a longer one,
- * followed by a non-space (the URL itself counts); a single `*` or `_` also needs no word character before it. An odd count of
- * that run before the URL means the last one is still open.
- */
-function openEmphasisRun(prefix: string, href: string): number {
-  const tail = /([*_~])\1*$/.exec(href);
-  if (!tail) return 0;
-  const ch = tail[1]!;
-  const max = ch === '~' ? 2 : Math.min(3, tail[0].length);
-  for (let n = Math.min(tail[0].length, max); n >= (ch === '~' ? 2 : 1); n--) {
-    if (href.length - n <= 'https://'.length) continue;
-    const c = `\\${ch}`;
-    const runs = [...prefix.matchAll(new RegExp(`(?<!${c})${c}{${n}}(?!${c})`, 'g'))];
-    if (runs.length % 2 === 0) continue;
-    const at = runs[runs.length - 1]!.index!;
-    // Nothing after it in `prefix`: the URL follows right away.
-    if (/\s/.test(prefix[at + n] ?? 'h')) continue;
-    if (n === 1 && at > 0 && /\w/.test(prefix[at - 1]!)) continue;
-    return n;
-  }
-  return 0;
 }
 
 const link = (href: string, text: string) => `<a href="${href}" target="_blank" rel="noopener noreferrer">${text}</a>`;

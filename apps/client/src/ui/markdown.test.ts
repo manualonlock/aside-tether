@@ -242,15 +242,6 @@ test('B-052 a bare URL wrapped in emphasis links to the URL without the markers,
     '<p><em><a href="https://example.com/Foo_" target="_blank" rel="noopener noreferrer">example.com/Foo_</a></em></p>',
   );
   assert.match(renderMarkdown('plain https://example.com/a_b_'), /href="https:\/\/example\.com\/a_b_"/);
-  // B-072: emphasis opened earlier in the line, with words before the URL, is closed after the URL too.
-  const x = (href: string) => `<a href="${href}" target="_blank" rel="noopener noreferrer">${href.replace('https://', '')}</a>`;
-  assert.equal(renderMarkdown('**see https://x.example/g**'), `<p><strong>see ${x('https://x.example/g')}</strong></p>`);
-  assert.equal(renderMarkdown('*go to https://x.example/h*'), `<p><em>go to ${x('https://x.example/h')}</em></p>`);
-  assert.equal(renderMarkdown('***https://x.example/d***'), `<p><em><strong>${x('https://x.example/d')}</strong></em></p>`);
-  assert.equal(renderMarkdown('**a** and **see https://x.example/g**.'), `<p><strong>a</strong> and <strong>see ${x('https://x.example/g')}</strong>.</p>`);
-  // An emphasis already closed before the URL does not take the URL's own characters.
-  assert.match(renderMarkdown('**a** then https://x.example/k**'), /href="https:\/\/x\.example\/k\*\*"/);
-  assert.match(renderMarkdown('word_ then https://x.example/k_'), /href="https:\/\/x\.example\/k_"/);
 });
 
 test('B-053 an image path quoted only inside code is not counted as shown inline', () => {

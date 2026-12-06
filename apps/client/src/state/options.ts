@@ -96,12 +96,13 @@ export function useRunPrefs(opts: AgentOptions | null): [RunPrefs, (patch: Parti
   // brief empty or partial one while Aside updates its folders (B-039).
   const listed = new Set(opts?.skills.map((k) => k.name) ?? []);
   const defaultRef = opts?.defaultModel ? `${opts.defaultModel.provider}/${opts.defaultModel.modelId}` : null;
-  // A chosen model counts only while this connection lists it (its provider can be disconnected); else the run
-  // follows Aside's default and sends no model. The saved choice is kept for when it is listed again (B-073).
-  const chosen = per?.model ?? null;
+  // A chosen model, or Aside's default model, counts only while this connection lists it (its provider can be
+  // disconnected); else the run sends no model and Aside picks. The saved choice is kept for when it is listed
+  // again (B-073).
+  const ref = per?.model ?? defaultRef;
   const prefs: RunPrefs = {
     profileId,
-    model: chosen ? (opts?.models.some((m) => m.ref === chosen) ? chosen : null) : defaultRef,
+    model: ref && opts?.models.some((m) => m.ref === ref) ? ref : null,
     effort: per?.effort ?? opts?.defaultModel?.thinkingLevel ?? null,
     fast: per?.fast ?? opts?.defaultModel?.fastMode ?? false,
     // Only skills the Mac lists on this connection: none until its list has arrived (count, runs; B-039).
