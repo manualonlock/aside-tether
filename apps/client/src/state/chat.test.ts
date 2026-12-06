@@ -711,6 +711,49 @@ test('B-046 a send that fails while its chat is left keeps the key with the put-
   assert.equal(p.keys[1], p.keys[0], 'same key');
 });
 
+test('B-046 another chat\'s send succeeding while the lost chat is reopened leaves its key: the resend is one run', async () => {
+  const p = phone({ kind: 'new' });
+  p.events.push(ev('a', 'started', 'S'), ev('a', 'done', 'S')); // S is idle
+  p.type('my task');
+  p.reply = async () => {
+    throw lost();
+  };
+  assert.equal((await p.submit()).status, 'failed');
+  p.open({ kind: 'session', id: 'S' });
+  p.type('to S');
+  p.reply = async () => {
+    p.open({ kind: 'new' }); // back to New session while S's send is in flight
+    return { runId: 'r2' };
+  };
+  assert.equal((await p.submit()).status, 'sent');
+  assert.equal(p.c.sel.kind, 'new');
+  assert.equal(p.c.draft, 'my task');
+  assert.equal(p.c.retry?.key, p.keys[0], 'the open chat keeps its retry');
+  p.reply = async () => ({ runId: 'r1' });
+  assert.equal((await p.submit()).status, 'sent');
+  assert.deepEqual(p.requests.map((r) => r.kind), ['new', 'resume', 'new']);
+  assert.ok(p.keys[0]);
+  assert.equal(p.keys[2], p.keys[0], 'the resend carries the first key: the bridge answers with the first run');
+});
+
+test('B-046 another chat\'s send succeeding leaves the retry of a chat put aside', async () => {
+  const p = phone({ kind: 'new' });
+  p.events.push(ev('a', 'started', 'S'), ev('a', 'done', 'S'));
+  p.type('my task');
+  p.reply = async () => {
+    throw lost();
+  };
+  await p.submit();
+  p.open({ kind: 'session', id: 'S' });
+  p.type('to S');
+  p.reply = async () => ({ runId: 'r2' });
+  assert.equal((await p.submit()).status, 'sent');
+  p.open({ kind: 'new' });
+  p.reply = async () => ({ runId: 'r1' });
+  await p.submit();
+  assert.equal(p.keys[2], p.keys[0], 'same key');
+});
+
 for (const mode of ['queue', 'steer'] as const) {
   test(`B-047 after the bridge refused agent.run ("session is already running"), ${mode} on the unchanged draft sends agent.${mode} once`, async () => {
     const p = phone({ kind: 'session', id: 'S' });

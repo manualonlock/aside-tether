@@ -495,6 +495,8 @@ export function settleSend(cur: Composer, sent: Composer, res: SendResult, runs:
     draft: here && cur.draft === sent.draft ? '' : cur.draft,
     refs: here && cur.refs === sent.refs ? [] : cur.refs,
     ...(left?.length ? { files: left } : {}),
+    // Another chat's send leaves the open chat's lost-reply key alone (B-046).
+    ...(!here && cur.retry ? { retry: cur.retry } : {}),
     stash,
   };
 }
