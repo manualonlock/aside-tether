@@ -252,6 +252,14 @@ export function ChatSheet({ conn, events, runState, online, opts, prefs, onPrefs
     if (sessionId && history?.sessionId !== sessionId) void loadHistory(sessionId, false);
   }, [sessionId]);
 
+  // Back online: reload the shown session, so a load that failed while the link was down is not left blank.
+  const wasOnline = useRef(online);
+  useEffect(() => {
+    const back = online && !wasOnline.current;
+    wasOnline.current = online;
+    if (back && sessionId) void loadHistory(sessionId, false);
+  }, [online]);
+
   // When a run of this session finishes, reload so its steps and images come from the transcript.
   const lastDone = Math.max(0, ...sessionRuns.map((r) => r.doneAt ?? 0));
   useEffect(() => {
@@ -623,6 +631,15 @@ export function ChatSheet({ conn, events, runState, online, opts, prefs, onPrefs
             </button>
           )}
           {hist?.loading && !hist.turns.length && <p class="muted small center">Loading conversation…</p>}
+          {hist && !hist.loading && hist.failed && !hist.turns.length && (
+            <p class="muted small center">
+              Couldn't load this conversation.{' '}
+              <button class="pill small ghost" disabled={!online} onClick={() => loadHistory(sessionId!, false)}>
+                {online ? 'Retry' : 'Offline'}
+              </button>
+            </p>
+          )}
+          {hist && !hist.loading && !hist.failed && !hist.turns.length && !sessionRuns.length && <p class="muted small center">No messages in this session.</p>}
           {items.map((item) => {
             if (item.kind === 'turn') return <HistoryTurns key={`turn-${item.turn.index}`} conn={conn} turns={[item.turn]} tabs={tabs} opts={opts} sessionMeta={sessionMeta} onImage={setViewing} />;
             const r = item.run;

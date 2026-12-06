@@ -312,6 +312,7 @@ export class Hub {
     this.asideRoutines.close();
     this.screenshots.clear();
     this.uploads.clear();
+    this.history.close();
     for (const s of this.sessions) {
       this.closeRtc(s, 'shutdown');
       s.close('shutdown');
