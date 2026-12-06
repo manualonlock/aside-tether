@@ -28,6 +28,29 @@ export function saveShowFps(on: boolean): void {
   }
 }
 
+const HOLD_KEY = 'tether.tabsHold.v1';
+
+/** "Hold Tabs for bookmarks": off unless turned on (a hold on the tab count then opens the bookmarks). */
+export function parseTabsHold(raw: string | null): boolean {
+  return raw === '1';
+}
+
+export function loadTabsHold(): boolean {
+  try {
+    return parseTabsHold(localStorage.getItem(HOLD_KEY));
+  } catch {
+    return false;
+  }
+}
+
+export function saveTabsHold(on: boolean): void {
+  try {
+    localStorage.setItem(HOLD_KEY, on ? '1' : '0');
+  } catch {
+    /* private mode: the choice lasts for this page only */
+  }
+}
+
 const DISPLAY_KEY = 'tether.display.v1';
 
 /**

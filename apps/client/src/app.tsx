@@ -7,7 +7,8 @@ import { caughtUp, noSwitch, passingThrough, sessionProfilePlan, switchTo, type 
 import { BookmarkMemory, type TabSheetMode } from './state/bookmarks.ts';
 import { agentTab, openTab } from './state/tab-sheet.ts';
 import { TRYING_LINK_NOTICE, pairWithLink, rejected, storedPairing, tokenFromHash, unpaired, welcomed, type Pairing } from './state/token.ts';
-import { adoptStream, effectiveChoice, fpsOverlay, htmlBlockedFor, retryHtmlAt, toastBlockedOnce, isOwnChoice, leaveStream, loadDisplay, loadSharpness, loadShowFps, loadView, saveDisplay, saveSharpness, saveShowFps, saveView, streamDpr, streamStats, tapChoice, videoSetting, viewMode, viewSetting, type Display, type Sharpness, type ViewChoice, type ViewPref } from './state/settings.ts';
+import { adoptStream, effectiveChoice, fpsOverlay, htmlBlockedFor, retryHtmlAt, toastBlockedOnce, isOwnChoice, leaveStream, loadDisplay, loadSharpness, loadShowFps, loadTabsHold, loadView, saveDisplay, saveSharpness, saveShowFps, saveTabsHold, saveView, streamDpr, streamStats, tapChoice, videoSetting, viewMode, viewSetting, type Display, type Sharpness, type ViewChoice, type ViewPref } from './state/settings.ts';
+import { applyTheme, loadTheme, saveTheme, type ThemePref } from './state/theme.ts';
 import { chooseCodec, chooseTransport, deviceDecodesH264, deviceDoesRtc, effectiveCodec, h264Offered, loadVideoPref, noStats, rtcOffered, saveVideoPref, startCodec, statsLine, type Transport, type VideoPref, type VideoStats } from './state/video.ts';
 import { afterActivate, applied, asking, autoStart, bump, choose, failed, initialView, profileSeen, reduceDialogs, retryAfterClose, sessionAnchor, startFor, started, stopped, switchRefused, unasked, type StartKind, type ViewIntent } from './state/view.ts';
 import { ChatSheet } from './ui/ChatSheet.tsx';
@@ -174,6 +175,17 @@ function Remote({ token, notice, trying, onWelcome, onUnauthorized, onUnpair }: 
   const [showSettings, setShowSettings] = useState(false);
   const [screenshotVp, setScreenshotVp] = useState<ScreenshotViewport | null>(null);
   const [showFps, setShowFps] = useState(loadShowFps);
+  const [tabsHold, setTabsHold] = useState(loadTabsHold);
+  const chooseTabsHold = (on: boolean) => {
+    setTabsHold(on);
+    saveTabsHold(on);
+  };
+  const [theme, setTheme] = useState<ThemePref>(loadTheme);
+  const chooseTheme = (v: ThemePref) => {
+    setTheme(v);
+    saveTheme(v);
+    applyTheme(document, v);
+  };
   // Display and Sharp as shown and reported: this phone's saved choice, or the shared stream's while it views one.
   const [sharpness, setSharpness] = useState(loadSharpness);
   const sharpRef = useRef(sharpness);
@@ -325,6 +337,7 @@ function Remote({ token, notice, trying, onWelcome, onUnauthorized, onUnpair }: 
     setStreamTab(null);
     setSwitching(null);
     if (effect === 'wait') return; // a session's closed tab: do not cover the chat with the sheet
+    setTabSheetMode('tabs');
     setShowTabs(true);
     void conn.request('tabs.list', {}).then(setTabs, () => {});
   };
@@ -660,9 +673,18 @@ function Remote({ token, notice, trying, onWelcome, onUnauthorized, onUnpair }: 
         onKeyboard={() => setKbd((k) => !k)}
         onSettings={() => setShowSettings(true)}
         onTabs={() => {
+          setTabSheetMode('tabs');
           setShowTabs(true);
           void conn.request('tabs.list', {}).then(setTabs, () => {});
         }}
+        onTabsHold={
+          tabsHold
+            ? () => {
+                setTabSheetMode('bookmarks');
+                setShowTabs(true);
+              }
+            : undefined
+        }
         onNav={(action, url) => conn.request('nav', { action, url }).catch((e) => notify(e.message))}
         tabs={tabs}
         onSuggest={suggestUrls}
@@ -772,7 +794,7 @@ function Remote({ token, notice, trying, onWelcome, onUnauthorized, onUnpair }: 
           loadBookmarks={(profileId) => conn.request('bookmarks.list', profileId ? { profileId } : {}).then((r) => r.roots)}
           onSuggest={suggestUrls}
           onOpenUrl={(url) => openNewTab(url)}
-          onNew={() => openNewTab()}
+          showShortcuts={!tabsHold}
         />
       )}
       {showSettings && (
@@ -784,6 +806,10 @@ function Remote({ token, notice, trying, onWelcome, onUnauthorized, onUnpair }: 
           }}
           video={videoSetting(driver.codecs, deviceH264, codec, driver.rtc, deviceDoesRtc(), videoPref.transport)}
           stats={streamStats(conState === 'open', streamTab, stats)}
+          theme={theme}
+          tabsHold={tabsHold}
+          onTabsHold={chooseTabsHold}
+          onTheme={chooseTheme}
           showFps={showFps}
           onVideoCodec={chooseVideoCodec}
           onVideoTransport={chooseVideoTransport}
