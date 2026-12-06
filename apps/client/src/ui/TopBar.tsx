@@ -81,6 +81,9 @@ export function TopBar({ page, tabCount, status, keyboardOpen, onNav, onTabs, on
   const seq = useRef(0);
   const timer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
   const selection = useRef<[number, number] | null>(null);
+  // Bumped with each completion: one that ends equal to the previous text (typing `b.` over the
+  // completion `b.test`) does not change `url`, yet its selection must still be drawn (B-036).
+  const [completed, setCompleted] = useState(0);
   const rowsFor = (q: string, items: UrlSuggestion[]) => suggestRows(q, items, tabs, page?.tabId ?? null);
   const rows = editing ? rowsFor(typed, pages) : [];
 
@@ -89,7 +92,7 @@ export function TopBar({ page, tabCount, status, keyboardOpen, onNav, onTabs, on
     selection.current = null;
     const el = inputRef.current;
     if (r && el && document.activeElement === el) el.setSelectionRange(r[0], r[1]);
-  }, [url]);
+  }, [url, completed]);
 
   /** Show `value` followed by the rest of the best row's address, selected. */
   const completeInline = (value: string, best: SuggestRow | undefined) => {
@@ -97,6 +100,7 @@ export function TopBar({ page, tabCount, status, keyboardOpen, onNav, onTabs, on
     if (!rest || inputRef.current?.value === value + rest) return; // nothing new: the selection is already there
     selection.current = [value.length, value.length + rest.length];
     setUrl(value + rest);
+    setCompleted((n) => n + 1);
   };
 
   const resetSuggest = () => {

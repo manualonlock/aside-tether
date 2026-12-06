@@ -132,9 +132,10 @@ test('T4 an early net::ERR_* failure reaches the phone as a plain message', { ti
 test('T4 a Page.navigate error that is not a timeout reaches the phone as a failure', { timeout: 5000 }, async (t) => {
   const { driver, arm } = await setup(t);
   await arm('nav-invalid');
-  const err = await driver.navigate('goto', 'foo:bar').then(() => null, (e: Error) => e);
-  assert.equal(err?.message ?? 'no error', "NAV_FAILED: Couldn't open foo:bar");
-  assert.equal(toRequestError(err).message, "Couldn't open foo:bar");
+  // An unknown scheme with `//` stays a URL (`foo:bar` alone is a search since B-037).
+  const err = await driver.navigate('goto', 'foo://bar').then(() => null, (e: Error) => e);
+  assert.equal(err?.message ?? 'no error', "NAV_FAILED: Couldn't open bar");
+  assert.equal(toRequestError(err).message, "Couldn't open bar");
   // Aside's wording names the CDP method in every goto error, not only in the timeout.
   assert.equal(navFailure('page.goto: Protocol error (Page.navigate): Cannot navigate to invalid URL', 'foo:bar'), "Couldn't open foo:bar");
   assert.equal(navFailure('Protocol error (Page.navigate): Target closed', 'https://gone.test/x'), "Couldn't open gone.test");

@@ -274,3 +274,20 @@ test('normalizeUrl: `name:digits` of a real scheme stays a URL, words and ratios
     'my host:3000',
   ]) assert.equal(normalizeUrl(typed), search(typed), typed);
 });
+
+test('normalizeUrl: `word:` phrases are a search, only schemes the address bar loads (or `://`) stay a URL (B-037)', () => {
+  for (const typed of [
+    'site:reddit.com tether review',
+    'Re: hello',
+    'Re: meeting notes',
+    'define:word',
+    'define: serendipity',
+    'error: cannot find module',
+    'zoom: meeting link',
+    'note:todo',
+  ]) assert.equal(normalizeUrl(typed), search(typed), typed);
+  for (const url of ['http://x', 'https://x', 'about:blank', 'file:///tmp/a.html', 'chrome://version', 'data:text/html,1', 'view-source:https://x.test/', 'myapp://open/x', 'chrome:version']) assert.equal(normalizeUrl(url), url, url);
+  assert.equal(normalizeUrl('localhost:3000'), 'http://localhost:3000');
+  assert.equal(normalizeUrl('100.64.0.1:8080'), 'http://100.64.0.1:8080');
+  assert.equal(normalizeUrl('example.com:8080'), 'https://example.com:8080');
+});

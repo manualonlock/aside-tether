@@ -425,6 +425,8 @@ textarea.field { height: auto; min-height: 88px; max-height: 40dvh; padding: 10p
 /* Sheets & modals */
 .scrim { position: fixed; inset: 0; background: var(--scrim); z-index: 20; display: flex; align-items: flex-end; animation: scrim-in 240ms ease; }
 .scrim.center { align-items: center; justify-content: center; padding: 16px; }
+/* A page dialog blocks the page until answered: above the Screenshot overlay (35), which waits on it (B-038). */
+.scrim.page-dialog { z-index: 40; }
 /* Bottom sheets float too: inset from the edges, rounded all round. */
 .sheet {
   width: calc(100% - 2 * var(--float)); max-height: 78dvh; overflow-y: auto; overscroll-behavior: contain;

@@ -53,3 +53,33 @@ test('M7: formatRunCaption renders profile, model, effort, fast and skills for l
   assert.equal(formatRunCaption(undefined, opts, []), null);
   assert.equal(sessionToRunMeta(null), undefined);
 });
+
+test('B-039 a chosen skill the Mac no longer lists is dropped from the selection and not sent', async () => {
+  const { parseHTML } = await import('linkedom');
+  const { h, render } = await import('preact');
+  const { act } = await import('preact/test-utils');
+  const { useRunPrefs } = await import('./options.ts');
+  const { document } = parseHTML('<html><body><div id="app"></div></body></html>');
+  const stored = JSON.stringify({ lastProfileId: 'p1', byProfile: { p1: { model: null, effort: null, fast: false, skills: ['a', 'gone'] } } });
+  const saved: string[] = [];
+  Object.assign(globalThis, { document, localStorage: { getItem: () => stored, setItem: (_k: string, v: string) => void saved.push(v), removeItem() {} } });
+  const skill = (name: string) => ({ name, description: '', source: 'user' as const });
+  const opts = (skills: string[]) =>
+    ({ profiles: [{ id: 'p1', label: 'P', connected: true }], browserProfileId: 'p1', defaultProfileId: 'p1', models: [], defaultModel: null, skills: skills.map(skill) }) as unknown as AgentOptions;
+  let seen: string[] = [];
+  let change: ((p: { skills: string[] }) => void) | null = null;
+  function Probe({ o }: { o: AgentOptions | null }) {
+    const [prefs, update] = useRunPrefs(o);
+    seen = prefs.skills;
+    change = update;
+    return null;
+  }
+  const root = document.getElementById('app')!;
+  await act(async () => render(h(Probe, { o: null }), root));
+  assert.deepEqual(seen, ['a', 'gone'], 'before the options load, the stored choice is kept as is');
+  await act(async () => render(h(Probe, { o: opts(['a', 'b']) }), root));
+  assert.deepEqual(seen, ['a'], 'once the Mac lists its skills, only existing ones stay chosen (and are sent)');
+  await act(async () => change!({ skills: [...seen, 'b'] }));
+  assert.deepEqual(JSON.parse(saved.at(-1)!).byProfile.p1.skills, ['a', 'b'], 'choosing another skill saves without the gone one');
+  await act(async () => render(null, root));
+});

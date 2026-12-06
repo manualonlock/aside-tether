@@ -4,7 +4,7 @@ import { useState } from 'preact/hooks';
 export function DialogModal({ dialog, onRespond }: { dialog: DialogInfo; onRespond: (accept: boolean, text?: string) => void }) {
   const [text, setText] = useState(dialog.defaultPrompt ?? '');
   return (
-    <div class="scrim center">
+    <div class="scrim center page-dialog">
       <section class="modal" role="alertdialog" aria-label="Page dialog">
         <small>{new URL(dialog.url || 'about:blank').host || 'This page'} says</small>
         <p>{dialog.message}</p>

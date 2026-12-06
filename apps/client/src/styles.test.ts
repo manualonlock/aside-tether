@@ -39,3 +39,20 @@ test('B-099 the open-panel offset needs a tall enough landscape screen: with the
   assert.ok(Number(min[1]) <= 280, `a phone on its side without the keyboard (280 px and up) keeps the offset, gate is ${min[1]}`);
   assert.equal(css.indexOf('.approval-banner ~ .chat.open {', at + 1), -1, 'no second, ungated copy of the rule');
 });
+
+test('B-038 a page dialog stacks above the Screenshot overlay, so OK/Cancel stay tappable while it is open', () => {
+  const modal = readFileSync(new URL('./ui/DialogModal.tsx', import.meta.url), 'utf8');
+  const scrim = /<div class="(scrim[^"]*)">/.exec(modal);
+  assert.ok(scrim, 'the page dialog sits on a scrim');
+  const classes = new Set(scrim[1]!.split(/\s+/));
+  // The z-index the dialog scrim gets: the most specific rule made only of its classes (later wins a tie).
+  let dialog = { n: 0, z: -1 };
+  for (const m of css.matchAll(/^\s*((?:\.[a-z-]+)+) \{[^}]*z-index: (\d+)/gm)) {
+    const sel = m[1]!.split('.').filter(Boolean);
+    if (sel.every((c) => classes.has(c)) && sel.length >= dialog.n) dialog = { n: sel.length, z: Number(m[2]) };
+  }
+  assert.ok(dialog.z >= 0, 'the dialog scrim has a z-index');
+  const overlay = [...css.matchAll(/\.shot-overlay \{[^}]*z-index: (\d+)/g)].map((m) => Number(m[1]));
+  assert.ok(overlay.length > 0, 'the screenshot overlay has a z-index');
+  for (const z of overlay) assert.ok(dialog.z > z, `dialog z-index ${dialog.z} must be above the screenshot overlay's ${z}`);
+});

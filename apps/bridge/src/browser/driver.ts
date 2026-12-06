@@ -287,7 +287,15 @@ export function normalizeUrl(input: string): string {
     // A port over 65535 is no address: left as typed, like other input that cannot be opened.
     if (address) return Number(hostPort[2]) > 65535 ? s : withScheme(s);
   }
-  if (/^[a-z][a-z0-9+.-]*:/i.test(s)) return s;
+  // `word:` is a URL only for a scheme the address bar opens, with `//` after it, or a host whose
+  // port is not a number (left as typed). `site:reddit.com tether review`, `Re: hello` and
+  // `define:word` are searches (B-037).
+  const scheme = /^([a-z][a-z0-9+.-]*):(\/\/)?/i.exec(s);
+  if (scheme) {
+    const name = scheme[1]!;
+    const badPortHost = !/\s/.test(s) && (/^localhost$/i.test(name) || name.includes('.'));
+    if (DIGIT_SCHEMES.test(name) || /^chrome$/i.test(name) || scheme[2] || badPortHost) return s;
+  }
   // Without a port: localhost, a local IPv6 literal, or a single label with a closing slash
   // (`myhost/` is a host, as in Chrome's address bar; `and/or` stays a search).
   const ipv6 = IPV6_HOST.exec(s);

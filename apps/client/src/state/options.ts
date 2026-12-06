@@ -93,7 +93,8 @@ export function useRunPrefs(opts: AgentOptions | null): [RunPrefs, (patch: Parti
     model: per?.model ?? defaultRef,
     effort: per?.effort ?? opts?.defaultModel?.thinkingLevel ?? null,
     fast: per?.fast ?? opts?.defaultModel?.fastMode ?? false,
-    skills: per?.skills ?? [],
+    // A skill removed on the Mac is no longer chosen (count, runs); kept as is until the list loads (B-039).
+    skills: (per?.skills ?? []).filter((name) => !opts || opts.skills.some((k) => k.name === name)),
   };
   const update = (patch: Partial<RunPrefs>) => {
     setStored((s) => {
