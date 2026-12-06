@@ -521,7 +521,7 @@ function RoutineEditor({ conn, opts, prefs: sessionPrefs, routine, copyOf, seed,
         {nextLine}
       </p>
 
-      <RunOptions opts={opts} prefs={prefs} skills={false} onChange={(patch) => setPrefs((p) => ({ ...p, ...patch }))} />
+      <RunOptions opts={opts} prefs={prefs} onChange={(patch) => setPrefs((p) => ({ ...p, ...patch }))} />
 
       <button type="button" class="routine-toggle" role="switch" aria-checked={form.continueSession} onClick={() => set({ continueSession: !form.continueSession })}>
         <span>Continue one session</span>

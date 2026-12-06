@@ -58,3 +58,14 @@ export function linkCount(node: BookmarkNode): number {
 export function bookmarksProfile(reported: string | null, pending: string | null): string | null {
   return pending ?? reported;
 }
+
+/**
+ * The tab panel's shortcut strip: the bookmarks bar's own items (links and folders, in order), and
+ * the folder path that opens one of its folders in the bookmark list (`openFolder` skips a single
+ * root). The bar is the root named like it, else the first root.
+ */
+export function bookmarkShortcuts(roots: readonly BookmarkNode[]): { items: readonly BookmarkNode[]; pathTo: (folder: BookmarkNode) => string[] } {
+  const bar = roots.find((r) => /bar/i.test(r.title)) ?? roots[0];
+  const items = bar?.children ?? [];
+  return { items, pathTo: (folder) => (roots.length === 1 || !bar ? [folder.id] : [bar.id, folder.id]) };
+}

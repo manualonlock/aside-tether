@@ -15,6 +15,7 @@ import {
   type PendingNav,
   type SuggestRow,
 } from '../state/url-bar.ts';
+import { longPress } from '../state/long-press.ts';
 import { preserveKeyboardFocus } from '../viewport/keyboard-toggle.ts';
 import { IconBack, IconClock, IconForward, IconKeyboard, IconMore, IconReload, IconSearch, IconStar, IconTab } from './icons.tsx';
 
@@ -29,6 +30,8 @@ interface Props {
   /** Settles (never rejects) once the navigation completed or failed. */
   onNav: (action: 'back' | 'forward' | 'reload' | 'goto', url?: string) => Promise<unknown> | void;
   onTabs: () => void;
+  /** Press and hold the tab count (Settings → Hold Tabs for bookmarks); undefined: a hold is a tap. */
+  onTabsHold?: () => void;
   onSettings: () => void;
   onKeyboard: () => void;
   /** Open tabs, offered as "switch to tab" rows while typing. */
@@ -38,7 +41,7 @@ interface Props {
   onSwitchTab: (tabId: string) => void;
 }
 
-export function TopBar({ page, tabCount, status, keyboardOpen, onNav, onTabs, onSettings, onKeyboard, tabs, onSuggest, onSwitchTab }: Props) {
+export function TopBar({ page, tabCount, status, keyboardOpen, onNav, onTabs, onTabsHold, onSettings, onKeyboard, tabs, onSuggest, onSwitchTab }: Props) {
   const [url, setUrl] = useState(page?.url ?? '');
   const [editing, setEditing] = useState(false);
   const inputRef = useRef<HTMLInputElement>(null);
@@ -48,6 +51,15 @@ export function TopBar({ page, tabCount, status, keyboardOpen, onNav, onTabs, on
     if (!editing) setUrl(shownUrl(page?.url ?? '', pending));
   }, [page?.url, editing, pending]);
   const can = navButtons(page);
+  // Tap = tabs, hold = bookmarks (when turned on). The latest onTabsHold is read at fire time.
+  const holdRef = useRef(onTabsHold);
+  holdRef.current = onTabsHold;
+  const press = useRef(
+    longPress(() => {
+      navigator.vibrate?.(12);
+      holdRef.current?.();
+    }),
+  ).current;
   // Navigation requests not settled yet: the thin bar under the top bar shows the page is on its way.
   const [inFlight, setInFlight] = useState(0);
   const nav = (action: 'back' | 'forward' | 'reload' | 'goto', target?: string): Promise<unknown> => {
@@ -210,7 +222,18 @@ export function TopBar({ page, tabCount, status, keyboardOpen, onNav, onTabs, on
       >
         <IconKeyboard />
       </button>
-      <button class="icon tabs" aria-label={`${tabCount} tabs`} onClick={onTabs}>
+      <button
+        class="icon tabs"
+        aria-label={`${tabCount} tabs`}
+        title={onTabsHold ? 'Tabs (hold for bookmarks)' : undefined}
+        onPointerDown={(e) => onTabsHold && press.down(e.clientX, e.clientY)}
+        onPointerMove={(e) => press.move(e.clientX, e.clientY)}
+        onPointerUp={press.cancel}
+        onPointerCancel={press.cancel}
+        onPointerLeave={press.cancel}
+        onContextMenu={(e) => onTabsHold && e.preventDefault()}
+        onClick={() => press.click() && onTabs()}
+      >
         <span>{tabCount}</span>
       </button>
       <button class="icon" aria-label="Menu" onClick={onSettings}>

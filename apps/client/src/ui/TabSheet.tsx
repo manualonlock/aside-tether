@@ -1,12 +1,12 @@
 import type { AgentOptions, BookmarkNode, TabInfo, UrlSuggestion } from '@aside-tether/protocol';
 import { useEffect, useLayoutEffect, useRef, useState } from 'preact/hooks';
-import { bookmarksProfile, type BookmarkMemory, type TabSheetMode } from '../state/bookmarks.ts';
+import { bookmarkShortcuts, bookmarksProfile, type BookmarkMemory, type TabSheetMode } from '../state/bookmarks.ts';
 import { profileLabel } from '../state/options.ts';
 import { CLOSE_HINT, closeAction, newTabTarget, profileButton } from '../state/tab-sheet.ts';
 import { inlineCompletion, rowLabel, suggestRows, type SuggestRow } from '../state/url-bar.ts';
 import { BookmarkList } from './BookmarkList.tsx';
-import { IconArrowUp, IconClock, IconClose, IconHome, IconPlus, IconStar, IconTab } from './icons.tsx';
-import { Favicon } from './tabs.tsx';
+import { IconArrowUp, IconBookmarks, IconClock, IconClose, IconFolder, IconSearch, IconStar, IconTab } from './icons.tsx';
+import { Favicon, hostOf, withFavicon } from './tabs.tsx';
 
 /** Wait this long after a keystroke before asking the bridge, so fast typing sends one request. */
 const SUGGEST_DEBOUNCE_MS = 90;
@@ -37,13 +37,33 @@ interface Props {
   onClose: (id: string) => void;
   /** Explain something without a request (✕ on a tab the bridge cannot close). */
   onHint: (msg: string) => void;
-  /** Open the browser's default New Tab / home page in the streamed profile. */
-  onNew: () => void;
   onDismiss: () => void;
+  /** The bookmarks-bar strip under the search; off when a hold on the tab button opens the bookmarks instead. */
+  showShortcuts?: boolean;
 }
 
-export function TabSheet({ tabs, currentTabId, opts, profileId, pendingProfileId, agentTabId, busy, mode, onMode, loadBookmarks, bookmarkMemory, onSuggest, onOpenUrl, onProfile, onActivate, onClose, onHint, onNew, onDismiss }: Props) {
-  const [newTabOpen, setNewTabOpen] = useState(false);
+export function TabSheet({
+  tabs,
+  currentTabId,
+  opts,
+  profileId,
+  pendingProfileId,
+  agentTabId,
+  busy,
+  mode,
+  onMode,
+  loadBookmarks,
+  bookmarkMemory,
+  onSuggest,
+  onOpenUrl,
+  onProfile,
+  onActivate,
+  onClose,
+  onHint,
+  onDismiss,
+  showShortcuts = true,
+}: Props) {
+  const [focused, setFocused] = useState(false);
   const [draft, setDraft] = useState('');
   const [typed, setTyped] = useState('');
   const [pages, setPages] = useState<UrlSuggestion[]>([]);
@@ -53,9 +73,14 @@ export function TabSheet({ tabs, currentTabId, opts, profileId, pendingProfileId
   const seq = useRef(0);
   const timer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
   const selection = useRef<[number, number] | null>(null);
+  const bmAsked = useRef(0);
+  const bmProfile = bookmarksProfile(profileId, pendingProfileId);
+  // The shortcut strip: the bookmarks bar of the profile listed, from the shared memory, refreshed on open.
+  const [roots, setRoots] = useState<BookmarkNode[] | null>(() => bookmarkMemory.get(bmProfile).roots);
 
   const rowsFor = (q: string, items: UrlSuggestion[]) => suggestRows(q, items, tabs, currentTabId);
-  const rows = newTabOpen ? rowsFor(typed, pages) : [];
+  const searching = typed.trim().length > 0;
+  const rows = searching ? rowsFor(typed, pages) : [];
 
   const resetSuggest = () => {
     clearTimeout(timer.current);
@@ -65,20 +90,28 @@ export function TabSheet({ tabs, currentTabId, opts, profileId, pendingProfileId
     setPages([]);
   };
 
-  const closeNewTab = () => {
-    setNewTabOpen(false);
+  /** Cancel: clear the field, drop the keyboard, the tabs come back. */
+  const endSearch = () => {
+    setFocused(false);
     setDraft('');
     resetSuggest();
+    inputRef.current?.blur();
   };
 
   useEffect(() => {
-    if (!newTabOpen) return;
-    requestAnimationFrame(() => inputRef.current?.focus());
-  }, [newTabOpen]);
-
-  useEffect(() => {
     resetSuggest();
-  }, [profileId]);
+    setDraft('');
+    const n = ++bmAsked.current;
+    setRoots(bookmarkMemory.get(bmProfile).roots);
+    loadBookmarks(bmProfile).then(
+      (r) => {
+        if (n !== bmAsked.current) return; // answers a profile no longer listed
+        bookmarkMemory.setRoots(bmProfile, r);
+        setRoots(r);
+      },
+      () => {},
+    );
+  }, [bmProfile]);
 
   useEffect(() => () => clearTimeout(timer.current), []);
 
@@ -124,155 +157,190 @@ export function TabSheet({ tabs, currentTabId, opts, profileId, pendingProfileId
     else onOpenUrl(row.url);
   };
 
+  const shortcuts = roots ? bookmarkShortcuts(roots) : null;
+  const openShortcut = (b: BookmarkNode) => {
+    if (b.url) return busy === null && onOpenUrl(b.url);
+    bookmarkMemory.setPath(bmProfile, shortcuts!.pathTo(b));
+    setFocused(false);
+    onMode('bookmarks');
+  };
+  const openAllBookmarks = () => {
+    bookmarkMemory.setPath(bmProfile, []);
+    setFocused(false);
+    onMode('bookmarks');
+  };
+  const inBookmarks = mode === 'bookmarks';
+  // Hidden while the search is in use (focused or holding text), so suggestions get the height.
+  const showProfiles = !!profileId && !!opts && opts.profiles.length > 1 && (inBookmarks || !(focused || searching));
+
   return (
-    <div class="scrim" onClick={onDismiss}>
-      <section class="sheet tabsheet" role="dialog" aria-label={mode === 'tabs' ? 'Tabs' : 'Bookmarks'} onClick={(e) => e.stopPropagation()}>
-        <div class="sheet-head">
-          <div class="sheet-mode" role="tablist" aria-label="List">
-            {(['tabs', 'bookmarks'] as const).map((m) => (
-              <button key={m} role="tab" aria-selected={mode === m} class={mode === m ? 'on' : ''} onClick={() => onMode(m)}>
-                {m === 'tabs' ? 'Tabs' : 'Bookmarks'}
-              </button>
-            ))}
-          </div>
-          {busy === 'new-tab' ? (
-            <button class="pill" disabled aria-busy="true">
-              <span class="spinner" aria-hidden="true" /> Opening…
-            </button>
-          ) : newTabOpen ? (
-            <button type="button" class="pill ghost" onClick={closeNewTab}>
-              Cancel
-            </button>
-          ) : (
-            <button type="button" class="pill" onClick={() => setNewTabOpen(true)} disabled={busy !== null}>
-              <IconPlus size={16} /> New
-            </button>
-          )}
-        </div>
-        {newTabOpen && (
-          <>
-            <div class="new-tab-bar">
-              <form
-                class="url new-tab-form"
-                onSubmit={(e) => {
-                  e.preventDefault();
-                  const target = newTabTarget(draft);
-                  if (!target || busy !== null) return;
-                  onOpenUrl(target);
-                }}
-              >
-                <input
-                  ref={inputRef}
-                  name="new-tab-url"
-                  value={draft}
-                  inputMode="url"
-                  enterKeyHint="go"
-                  autocapitalize="off"
-                  autocomplete="off"
-                  spellcheck={false}
-                  disabled={busy !== null}
-                  placeholder="Search or enter URL"
-                  onInput={onType}
-                  onKeyDown={(e) => {
-                    if (e.key === 'Escape') {
-                      e.preventDefault();
-                      closeNewTab();
-                    }
-                  }}
-                />
-                {draft.trim() && (
-                  <button type="submit" class="new-tab-go" aria-label="Open in new tab" disabled={busy !== null}>
-                    <IconArrowUp size={16} />
-                  </button>
-                )}
-              </form>
-              <button
-                type="button"
-                class="pill ghost new-tab-home"
-                aria-label="Open Chrome home page"
-                title="Open Chrome home page"
+    <div class="scrim side" onClick={onDismiss}>
+      <section class="sheet tabsheet sidebar" role="dialog" aria-label={inBookmarks ? 'Bookmarks' : 'Tabs'} onClick={(e) => e.stopPropagation()}>
+        {inBookmarks ? null : (
+          <div class={`side-search-row${focused ? ' editing' : ''}`}>
+            <form
+              class="url side-search"
+              onSubmit={(e) => {
+                e.preventDefault();
+                const target = newTabTarget(draft);
+                if (!target || busy !== null) return;
+                onOpenUrl(target);
+              }}
+            >
+              {busy === 'new-tab' ? <span class="spinner" aria-hidden="true" /> : <IconSearch size={17} />}
+              <input
+                ref={inputRef}
+                name="new-tab-url"
+                value={draft}
+                inputMode="url"
+                enterKeyHint="go"
+                autocapitalize="off"
+                autocomplete="off"
+                spellcheck={false}
                 disabled={busy !== null}
-                onClick={onNew}
-              >
-                <IconHome size={18} />
-                <span>Home</span>
+                aria-label="Open in a new tab"
+                placeholder="Search or enter URL"
+                onInput={onType}
+                onFocus={() => setFocused(true)}
+                onBlur={() => setFocused(false)}
+                onKeyDown={(e) => {
+                  if (e.key === 'Escape') {
+                    e.preventDefault();
+                    endSearch();
+                  }
+                }}
+              />
+              {draft.trim() && (
+                <button type="submit" class="new-tab-go" aria-label="Open in new tab" disabled={busy !== null}>
+                  <IconArrowUp size={16} />
+                </button>
+              )}
+            </form>
+            {(focused || searching) && (
+              <button type="button" class="side-cancel" onPointerDown={(e) => e.preventDefault()} onMouseDown={(e) => e.preventDefault()} onClick={endSearch}>
+                Cancel
               </button>
-            </div>
-            {rows.length > 0 && (
-              <ul class="new-tab-suggest" role="listbox" aria-label="Suggestions">
-                {rows.map((row) => (
-                  <li key={row.kind === 'tab' ? `tab:${row.tabId}` : row.url} role="option" aria-selected={false}>
-                    <button type="button" onPointerDown={(e) => e.preventDefault()} onMouseDown={(e) => e.preventDefault()} onClick={() => pickSuggestion(row)}>
-                      <span class="suggest-icon">{row.kind === 'tab' ? <IconTab size={17} /> : row.source === 'bookmark' ? <IconStar size={17} /> : <IconClock size={17} />}</span>
-                      <span class="suggest-text">
-                        <span class="suggest-title">{row.title || rowLabel(row.url)}</span>
-                        <span class="suggest-url">{row.kind === 'tab' ? `Switch to tab · ${rowLabel(row.url)}` : rowLabel(row.url)}</span>
-                      </span>
+            )}
+          </div>
+        )}
+
+        {showShortcuts && !inBookmarks && !searching && busy !== 'profile' && (
+          <div class="fav-strip-wrap">
+            {(shortcuts?.items.length ?? 0) > 0 && (
+              <ul class="fav-strip" aria-label="Bookmarks bar">
+                {shortcuts!.items.map((b) => (
+                  <li key={b.id}>
+                    <button type="button" class="fav-tile" title={b.url ?? b.title} onClick={() => openShortcut(b)}>
+                      <span class="fav-circle">{b.url ? <Favicon src={withFavicon({ title: b.title, url: b.url }, tabs).faviconUrl} url={b.url} size={20} /> : <IconFolder size={19} />}</span>
+                      <span class="fav-label">{b.title || hostOf(b.url ?? '')}</span>
                     </button>
                   </li>
                 ))}
               </ul>
             )}
-          </>
-        )}
-        {profileId && opts && opts.profiles.length > 1 && (
-          <div class="segmented" role="radiogroup" aria-label="Browser profile">
-            {opts.profiles.map((p) => {
-              const b = profileButton(p, profileId, pendingProfileId, busy);
-              return (
-                <button
-                  key={p.id}
-                  role="radio"
-                  aria-checked={b.checked}
-                  class={b.checked ? 'on' : ''}
-                  disabled={b.disabled}
-                  onClick={() => b.sends && onProfile(p.id)}
-                >
-                  {profileLabel(opts, p.id)}
-                </button>
-              );
-            })}
+            <button type="button" class="fav-tile fav-all" onClick={openAllBookmarks}>
+              <span class="fav-circle">
+                <IconBookmarks size={19} />
+              </span>
+              <span class="fav-label">All</span>
+            </button>
           </div>
         )}
-        {mode === 'tabs' && busy !== 'profile' && agentTabId && agentTabId !== currentTabId && (
+
+        {!inBookmarks && !searching && busy !== 'profile' && agentTabId && agentTabId !== currentTabId && (
           <button class="pill small ghost agent-tab" onClick={() => onActivate(agentTabId)}>
             Show agent's tab
           </button>
         )}
-        {busy === 'profile' ? (
-          <p class="muted center">Switching profile…</p>
-        ) : mode === 'bookmarks' ? (
-          <BookmarkList profileId={bookmarksProfile(profileId, pendingProfileId)} memory={bookmarkMemory} load={loadBookmarks} onOpen={onOpenUrl} onError={onHint} />
+
+        {inBookmarks && busy !== 'profile' ? (
+          <BookmarkList profileId={bmProfile} memory={bookmarkMemory} load={loadBookmarks} onOpen={onOpenUrl} onError={onHint} onExit={() => onMode('tabs')} />
         ) : (
-          <ul>
-            {tabs.map((t) => (
-              <li key={t.id} class={t.id === currentTabId ? 'current' : ''}>
-                <button class="tab-main" onClick={() => onActivate(t.id)}>
-                  <Favicon src={t.faviconUrl} url={t.url} />
-                  <span class="tab-text">
-                    <strong>
-                      {t.asleep && (
-                        <span class="chip tiny" title="Unloaded by the browser to save memory. Opening it reloads the page in a new tab.">
-                          asleep
-                        </span>
-                      )}{' '}
-                      {t.title || 'Untitled'}
-                    </strong>
-                    <small>{t.url}</small>
-                  </span>
-                </button>
-                {closeAction(t) === 'close' ? (
-                  <button class="icon" aria-label={`Close ${t.title}`} onClick={() => onClose(t.id)}>
-                    <IconClose size={18} />
-                  </button>
-                ) : (
-                  <button class="icon" aria-label={`Close ${t.title}`} aria-disabled="true" title={CLOSE_HINT} onClick={() => onHint(CLOSE_HINT)}>
-                    <IconClose size={18} />
-                  </button>
+          <div class="side-body">
+            {busy === 'profile' ? (
+              <p class="muted center">Switching profile…</p>
+            ) : searching ? (
+              <ul class="side-suggest" role="listbox" aria-label="Suggestions">
+                {rows.map((row) => (
+                  <li key={row.kind === 'tab' ? `tab:${row.tabId}` : row.url} role="option" aria-selected={false}>
+                    <button type="button" class="tab-main" onPointerDown={(e) => e.preventDefault()} onMouseDown={(e) => e.preventDefault()} onClick={() => pickSuggestion(row)}>
+                      <span class="suggest-icon">{row.kind === 'tab' ? <IconTab size={18} /> : row.source === 'bookmark' ? <IconStar size={18} /> : <IconClock size={18} />}</span>
+                      <span class="tab-text">
+                        <strong>{row.title || rowLabel(row.url)}</strong>
+                        <small>{row.kind === 'tab' ? `Switch to tab · ${rowLabel(row.url)}` : `${row.source === 'bookmark' ? 'Bookmark' : 'History'} · ${rowLabel(row.url)}`}</small>
+                      </span>
+                    </button>
+                  </li>
+                ))}
+                {!rows.length && (
+                  <li>
+                    <button
+                      type="button"
+                      class="tab-main"
+                      onPointerDown={(e) => e.preventDefault()}
+                      onClick={() => {
+                        const t = newTabTarget(draft);
+                        if (t && busy === null) onOpenUrl(t);
+                      }}
+                    >
+                      <span class="suggest-icon">
+                        <IconSearch size={18} />
+                      </span>
+                      <span class="tab-text">
+                        <strong>Search “{typed.trim()}”</strong>
+                        <small>In a new tab</small>
+                      </span>
+                    </button>
+                  </li>
                 )}
-              </li>
-            ))}
-          </ul>
+              </ul>
+            ) : (
+              <ul>
+                {tabs.map((t) => (
+                  <li key={t.id} class={t.id === currentTabId ? 'current' : ''}>
+                    <button class="tab-main" onClick={() => onActivate(t.id)}>
+                      <Favicon src={t.faviconUrl} url={t.url} size={18} />
+                      <span class="tab-text">
+                        <strong>
+                          {t.asleep && (
+                            <span class="chip tiny" title="Unloaded by the browser to save memory. Opening it reloads the page in a new tab.">
+                              asleep
+                            </span>
+                          )}{' '}
+                          {t.title || 'Untitled'}
+                        </strong>
+                        <small>{hostOf(t.url) || t.url}</small>
+                      </span>
+                    </button>
+                    {closeAction(t) === 'close' ? (
+                      <button class="icon" aria-label={`Close ${t.title}`} onClick={() => onClose(t.id)}>
+                        <IconClose size={16} />
+                      </button>
+                    ) : (
+                      <button class="icon" aria-label={`Close ${t.title}`} aria-disabled="true" title={CLOSE_HINT} onClick={() => onHint(CLOSE_HINT)}>
+                        <IconClose size={16} />
+                      </button>
+                    )}
+                  </li>
+                ))}
+              </ul>
+            )}
+          </div>
+        )}
+
+        {showProfiles && (
+          <div class="side-dock">
+            <div class="segmented" role="radiogroup" aria-label="Browser profile">
+              {opts!.profiles.map((p) => {
+                const b = profileButton(p, profileId, pendingProfileId, busy);
+                return (
+                  <button key={p.id} role="radio" aria-checked={b.checked} class={b.checked ? 'on' : ''} disabled={b.disabled} onClick={() => b.sends && onProfile(p.id)}>
+                    {profileLabel(opts, p.id)}
+                  </button>
+                );
+              })}
+            </div>
+          </div>
         )}
       </section>
     </div>

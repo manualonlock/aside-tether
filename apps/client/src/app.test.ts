@@ -869,7 +869,7 @@ test('B-068 the approval banner is rendered before the chat sheet, which leaves 
   // The banner sits at top 58px, above the sheet (z-index 15 > 10): a full-height sheet must end below it.
   const css = readFileSync(new URL('./styles.css', import.meta.url), 'utf8');
   const landscapeAt = css.indexOf('@media (orientation: landscape)');
-  const rule = /\.approval-banner ~ \.chat \{[^}]*max-height: calc\(100dvh - (\d+)px - env\(safe-area-inset-top\)\)/.exec(css.slice(0, landscapeAt));
+  const rule = /\.approval-banner ~ \.chat \{[^}]*max-height: calc\(100dvh - (\d+)px - env\(safe-area-inset-top\)( - env\(safe-area-inset-bottom\))?\)/.exec(css.slice(0, landscapeAt));
   assert.ok(rule, 'with the banner shown the sheet has a smaller max-height');
   assert.ok(Number(rule[1]) >= 58 + 60, `the sheet must start below a two-line banner (58 + 60 px), got ${rule[1]}`);
   // Landscape: the sheet is a side panel and the banner sits beside it, so its height is not capped.
