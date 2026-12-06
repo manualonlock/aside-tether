@@ -8,7 +8,7 @@ import { HANDBACK_NOTE_MAX, handBackOffered, handBackParams, singleFlight } from
 import { beginStop, isStopping, nextStopExpiry, pruneStops, settleStop, trackUserStop, type PendingStops } from '../state/stopping.ts';
 import { findModel, profileLabel, sessionToRunMeta, type RunPrefs } from '../state/options.ts';
 import { addReceipt, liveReceipts, liveRunOf, receiptsFor, type Receipt } from '../state/receipts.ts';
-import { HistoryTurns, ImageViewer, Markdown, UserMessage } from './History.tsx';
+import { HistoryTurns, ImageViewer, Markdown, Steps, UserMessage } from './History.tsx';
 import { NewSessionIntro, Portal, RunControls, type Suggestion } from './RunOptions.tsx';
 import { SessionsList } from './SessionsList.tsx';
 import { RoutinesView } from './RoutinesView.tsx';
@@ -647,13 +647,12 @@ export function ChatSheet({ conn, events, runState, online, opts, prefs, onPrefs
               <article key={`run-${r.runId}`}>
                 <UserMessage text={r.prompt} refs={r.meta?.tabRefs ?? []} files={r.meta?.files} open={tabs} captionMeta={r.meta} opts={opts} />
                 {r.logs.length > 0 && (
-                  <details class="steps" open={!r.done}>
-                    <summary>{r.done ? `${r.logs.length} step${r.logs.length === 1 ? '' : 's'}` : r.logs[r.logs.length - 1]}</summary>
+                  <Steps defaultOpen={!r.done} summary={r.done ? `${r.logs.length} step${r.logs.length === 1 ? '' : 's'}` : r.logs[r.logs.length - 1]}>
                     <pre>{r.logs.slice(-80).join('\n')}</pre>
-                  </details>
+                  </Steps>
                 )}
                 <Receipts items={receiptsFor(shownReceipts, { runId: r.runId }, 'steered')} />
-                {r.answer && <Markdown conn={conn} text={r.answer} class="bubble agent md" onImage={setViewing} />}
+                {r.answer && <Markdown conn={conn} text={r.answer} class="bubble agent md" onImage={setViewing} actions={r.done} />}
                 {runOutcome(r, userStopped) === 'stopped' && !r.answer && <p class="bubble agent muted">Stopped.</p>}
                 {runOutcome(r, userStopped) === 'failed' && <p class="bubble agent err">Run failed. Check the steps above.</p>}
                 <Receipts items={receiptsFor(shownReceipts, { runId: r.runId }, 'queued')} />

@@ -4,7 +4,7 @@ import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { SessionHistory, groupTurns } from './history.ts';
+import { SessionHistory, groupTurns, stepTitle } from './history.ts';
 
 test('transcript rows group into turns with notes, steps and final answer', () => {
   const turns = groupTurns([
@@ -28,6 +28,11 @@ test('transcript rows group into turns with notes, steps and final answer', () =
     attachments: [{ title: 'Cart', url: 'https://shop' }],
     notes: ['Checking the cart'],
     steps: 2,
+    trail: [
+      { kind: 'note', text: 'Checking the cart' },
+      { kind: 'step', text: 'Step' },
+      { kind: 'step', text: 'Step' },
+    ],
     answer: 'Done **now**',
     images: [],
   });
@@ -304,4 +309,27 @@ test('transcripts are read from bayside.sqlite when the session has no messages.
     'a steer splits its turn, a failed turn keeps its note as a note, notices are not shown',
   );
   assert.deepEqual(new SessionHistory(home).page('unknownSess01', {}), { turns: [], hasMore: false });
+});
+
+test('trail: steps carry the tool call title (string or object arguments), else the tool name, in order with notes', () => {
+  const [t] = groupTurns([
+    { role: 'user', content: 'go' },
+    {
+      role: 'assistant',
+      content: [
+        { type: 'text', text: 'Looking' },
+        { type: 'toolCall', name: 'repl', arguments: JSON.stringify({ code: 'x', title: 'Verify sidebar checkmarks' }) },
+        { type: 'toolCall', name: 'write_todos', arguments: { merge: true } },
+      ],
+    },
+    { role: 'assistant', content: [{ type: 'text', text: 'All done' }] },
+  ]);
+  assert.equal(t!.answer, 'All done');
+  assert.deepEqual(t!.trail, [
+    { kind: 'note', text: 'Looking' },
+    { kind: 'step', text: 'Verify sidebar checkmarks' },
+    { kind: 'step', text: 'write_todos' },
+  ]);
+  assert.equal(stepTitle({ name: 'repl', arguments: '{not json' }), 'repl');
+  assert.equal(stepTitle({ arguments: { title: 'x'.repeat(400) } }).length, 160);
 });
