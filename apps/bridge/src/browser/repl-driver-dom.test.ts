@@ -69,6 +69,24 @@ test('M16 a new document and a REPL that lost its helper both start over with a 
   assert.equal(doms[2]!.doc, doms[1]!.doc, 'same document: only the REPL restarted');
 });
 
+test('B-110 a snapshot over Aside\'s 32 KB output cut reaches the phone whole (through a file of the REPL session)', { timeout: 5000 }, async (t) => {
+  const { fake, driver, doms } = setup(t);
+  await driver.connect();
+  await driver.startStream(stream);
+  fake.command('dom-large');
+  driver.setDomDemand(true);
+  await waitFor(t, () => doms.length === 1, 'the big page\'s snapshot arrives', 2000);
+  assert.equal(doms[0]!.kind, 'snap');
+  const text = doms[0]!.kind === 'snap' ? JSON.stringify(doms[0]!.root) : '';
+  assert.ok(text.length > 100_000, `the whole document (${text.length} chars)`);
+  assert.ok(text.includes('END'), 'its last text node is there');
+  assert.equal(fake.count('output capped Frame'), 0, 'no frame call output was cut');
+  // The take after it is small again, and printed as before.
+  fake.command('dom-mutate');
+  await waitFor(t, () => doms.length === 2, 'a patch follows', 2000);
+  assert.equal(doms[1]!.kind, 'patch');
+});
+
 test('M16 requestDomSnapshot makes the next take a snapshot of the same document', { timeout: 5000 }, async (t) => {
   const { driver, doms } = setup(t);
   await driver.connect();

@@ -1,6 +1,9 @@
 #!/usr/bin/env node
 import { EventEmitter } from 'node:events';
-import { appendFileSync, existsSync, readFileSync, unlinkSync, writeFileSync } from 'node:fs';
+import { appendFileSync, existsSync, mkdtempSync, readFileSync, unlinkSync, writeFileSync } from 'node:fs';
+import { writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { randomBytes } from 'node:crypto';
 import { createInterface } from 'node:readline';
 import { setTimeout as sleep } from 'node:timers/promises';
@@ -12,6 +15,11 @@ if (process.argv[2] === 'host') {
   process.exit(0);
 }
 let docSeq = 0;
+// The REPL session's own folder (Aside's `pwd`), where code may write files with `fs`.
+const sessionDir = mkdtempSync(join(tmpdir(), 'fake-repl-'));
+// Aside cuts a call's text output at 32 KB (since 2.26.1215).
+const OUTPUT_CAP = 32 * 1024;
+const capped = (text) => text.length > OUTPUT_CAP ? text.slice(0, OUTPUT_CAP) + '\n\n[Output truncated to 32KB. Filter, aggregate, or slice values inside the REPL before printing.]' : text;
 const profile = process.argv[4];
 if (profile) trace('mcp ' + profile);
 const control = new URL('./control', import.meta.url);
@@ -92,6 +100,8 @@ function domTakeMain(tab, arg) {
     const body = [{ i: 4, n: '#t', v: `hello ${tab.targetId}` }, { i: 5, n: 'img', a: { src: '/logo.png', srcset: 'logo-2x.png 2x' } }];
     // Incompressible text: far over the 512 KiB gzip cap for a snapshot.
     if (d.big) body.push({ i: 6, n: '#t', v: randomBytes(900 * 1024).toString('base64') });
+    // An ordinary big page (B-110): ~100 KB of JSON, over Aside's 32 KB output cut, well under the gzip cap.
+    if (d.large) body.push({ i: 6, n: '#t', v: 'Привет, мир. '.repeat(8000) + 'END' });
     const root = { i: 1, n: 'html', c: [{ i: 2, n: 'head', c: [{ i: 7, n: 'link', a: { rel: 'stylesheet', href: 'https://cdn.test/site.css' } }] }, { i: 3, n: 'body', c: body }] };
     return JSON.stringify({ k: 'snap', doc: d.doc, rev: d.rev, url: tab.url, base: tab.url + '/', root, styles: [], scroll: { x: 0, y: 0 } });
   }
@@ -454,6 +464,9 @@ function newIsolate() {
   return createContext({
     Buffer,
     console: { log: (line) => output.push(String(line)) },
+    pwd: sessionDir,
+    fs: { writeFile },
+    path: { join },
     setTimeout,
     clearTimeout,
     // matchSitePatch (site-patches.ts) parses the tab's URL.
@@ -585,6 +598,7 @@ for await (const line of createInterface({ input: process.stdin })) {
       // B-108: Back to the document before, from the back/forward cache: its window (and helper state) is the old one.
       if (command === 'dom-restore' && current.prevDom) [current.dom, current.prevDom] = [current.prevDom, current.dom];
       if (command === 'dom-big') current.dom = newDocument(true);
+      if (command === 'dom-large') current.dom = { ...newDocument(), large: true };
       if (command === 'dom-hang') current.domHang = true;
       if (command === 'dom-error') current.domError = true;
       // F1: Aside refuses every evaluate in the tab (a frame of another site); a frame of the same site appears or changes.
@@ -608,7 +622,9 @@ for await (const line of createInterface({ input: process.stdin })) {
       if (broken && title === 'Aside Tether bridge setup') throw new Error('setup failed');
       await runInContext(`(async () => { ${code}\n })()`, context);
       if (resetAfterSetup && title === 'Aside Tether bridge setup') context = newIsolate();
-      result = { content: [{ type: 'text', text: output.join('\n') }] };
+      const text = output.join('\n');
+      if (text.length > OUTPUT_CAP) trace('output capped ' + title);
+      result = { content: [{ type: 'text', text: capped(text) }] };
     } catch (err) {
       const error = err.name === 'ReferenceError' ? `ReferenceError: '${err.message.split(' ')[0]}' is not defined` : `Error: ${err.message}`;
       result = { isError: true, content: [{ type: 'text', text: error }] };

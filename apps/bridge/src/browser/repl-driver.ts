@@ -7,6 +7,7 @@ import { FrameMerger, type FrameNode, type HelperTake } from './dom-frames.ts';
 import { MAX_SHOT_BYTES, PIC_TAKE_MS, ShotPacer, rawPics } from './dom-pics.ts';
 import { KEY_CODES, clipToCssRect, navFailure, normalizeUrl, pngDimensions, shotTruncation, type BrowserDriver, type BrowserResource, type CapturedScreenshot, type DomScroll, type DomTap, type DomTapResult, type DriverEvents, type DriverInput, type RawDom, type RawPic, type ScreenshotOptions, type StreamOptions } from './driver.ts';
 import { McpStdioClient } from './mcp-stdio.ts';
+import { restoreSpilled, wrapForSpill } from './repl-output.ts';
 import { needsMobileUa } from './mobile-ua.ts';
 import { loadSitePatches, matchSitePatch } from './site-patches.ts';
 
@@ -2251,9 +2252,10 @@ export class ReplDriver extends EventEmitter<DriverEvents> implements BrowserDri
 
   private async rawExec(mcp: McpStdioClient, code: string, title: string, timeoutMs = 30_000): Promise<string> {
     if (this.mcp !== mcp) throw new Error('aside mcp not connected');
-    const r = await mcp.callTool('repl', { title, code }, timeoutMs);
+    // Output over Aside's 32 KB cut comes back through a file (repl-output.ts).
+    const r = await mcp.callTool('repl', { title, code: wrapForSpill(code) }, timeoutMs);
     if (this.mcp !== mcp) throw new Error('aside mcp not connected');
-    const text = r.content.filter((c) => c.type === 'text').map((c) => c.text ?? '').join('\n');
+    const text = await restoreSpilled(r.content.filter((c) => c.type === 'text').map((c) => c.text ?? '').join('\n'));
     if (r.isError || /^Error: /m.test(text) || HELPER_MISSING.test(text)) throw new Error(text.slice(0, 500));
     return text;
   }
