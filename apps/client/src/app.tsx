@@ -2,7 +2,7 @@ import type { AgentEvent, AgentSessionSummary, DialogInfo, DriverKind, PageState
 import { useCallback, useEffect, useMemo, useRef, useState } from 'preact/hooks';
 import { BridgeConnection, connMessage, unauthorizedMessage, type ConnState } from './net/connection.ts';
 import { appendAgentEvent, applyAgentState, approvalBanner, approvalKey, type RunState } from './state/agent-events.ts';
-import { useAgentOptions, useRunPrefs } from './state/options.ts';
+import { optionsForProfile, useAgentOptions, useRunPrefs } from './state/options.ts';
 import { caughtUp, noSwitch, passingThrough, sessionProfilePlan, switchTo, type ProfileSwitches } from './state/profile.ts';
 import { BookmarkMemory, type TabSheetMode } from './state/bookmarks.ts';
 import { agentTab, openTab } from './state/tab-sheet.ts';
@@ -592,6 +592,8 @@ function Remote({ token, notice, trying, onWelcome, onUnauthorized, onUnpair }: 
 
   const agentOpts = useAgentOptions(conn, conState);
   const [prefs, setPrefs] = useRunPrefs(agentOpts);
+  // The chat's models and skills are those of the chosen profile's Aside account.
+  const chatOpts = useMemo(() => optionsForProfile(agentOpts, prefs.profileId), [agentOpts, prefs.profileId]);
 
   /**
    * Move the bridge to another profile; `tabId` is the tab wanted there (null = its active tab:
@@ -795,7 +797,7 @@ function Remote({ token, notice, trying, onWelcome, onUnauthorized, onUnpair }: 
         events={events}
         runState={runState}
         online={conState === 'open'}
-        opts={agentOpts}
+        opts={chatOpts}
         prefs={prefs}
         onPrefs={setPrefs}
         tabs={tabs}

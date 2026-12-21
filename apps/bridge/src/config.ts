@@ -31,6 +31,11 @@ export interface Config {
   asideProfile: string | null;
   /** Aside account data dir (state.db, models cache, skills). Read-only. */
   asideHome: string;
+  /**
+   * `asideHome` is the default guess (`~/.aside/u/0`), not TETHER_ASIDE_HOME: the bridge then uses
+   * `~/.aside/u/<id>` of the account the browser profile belongs to (`aside account list`).
+   */
+  asideHomeDefault?: boolean;
   /** Aside's Chromium user data dir (Local State, profile History/Bookmarks). Read-only. */
   asideUserData: string;
   clientDist: string;
@@ -125,6 +130,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env, opts: LoadConfi
     asideBin: effectiveEnv.TETHER_ASIDE_BIN || 'aside',
     asideProfile: effectiveEnv.TETHER_ASIDE_PROFILE || null,
     asideHome: effectiveEnv.TETHER_ASIDE_HOME || join(home, '.aside', 'u', '0'),
+    asideHomeDefault: !effectiveEnv.TETHER_ASIDE_HOME,
     asideUserData,
     clientDist: resolveClientDist(here, effectiveEnv),
     jpegQuality: clamp(int(effectiveEnv.TETHER_JPEG_QUALITY, 60), 30, 90),

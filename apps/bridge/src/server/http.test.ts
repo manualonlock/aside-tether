@@ -92,7 +92,7 @@ test('file stream open errors close the response', { timeout: 1000 }, async (t) 
   t.after(() => rmSync(clientDist, { recursive: true, force: true }));
   const hub = {
     cfg: { clientDist, token: 'unit-test', allowedTailscaleUsers: [] },
-    history: { mediaPath: () => ({ path: join(clientDist, 'missing.png'), mime: 'image/png' }) },
+    mediaPath: () => ({ path: join(clientDist, 'missing.png'), mime: 'image/png' }),
   } as unknown as Hub;
   const fileServer = createBridgeServer(hub, () => {});
 

@@ -1,7 +1,7 @@
 import type { AgentOptions, AgentSessionSummary, AnyRoutine, AsideRoutineSummary, RoutineRun, RoutineSummary } from '@aside-tether/protocol';
 import { useEffect, useLayoutEffect, useRef, useState } from 'preact/hooks';
 import type { BridgeConnection } from '../net/connection.ts';
-import { findModel, profileLabel, type RunPrefs } from '../state/options.ts';
+import { findModel, optionsForProfile, profileLabel, type RunPrefs } from '../state/options.ts';
 import {
   blankForm,
   duration,
@@ -400,6 +400,8 @@ function RoutineEditor({ conn, opts, prefs: sessionPrefs, edit, routine, copyOf,
         ? seedPrefs(seed.meta, sessionPrefs, opts?.defaultModel)
         : unpinDefault({ ...sessionPrefs, ...(copyOf?.profileId ? { profileId: copyOf.profileId } : {}), skills: [] }, opts?.defaultModel),
   );
+  // Models and skills of the routine's profile's Aside account.
+  const runOpts = optionsForProfile(opts, prefs.profileId);
   const [tried, setTried] = useState(false);
   const [saving, setSaving] = useState(false);
   const [saveError, setSaveError] = useState<string | null>(null);
@@ -424,7 +426,7 @@ function RoutineEditor({ conn, opts, prefs: sessionPrefs, edit, routine, copyOf,
     setTried(true);
     setSaveError(null);
     if (Object.keys(formErrors(form, Date.now(), routine?.schedule, zone)).length) return;
-    const fastOk = routineFastOk(opts, prefs);
+    const fastOk = routineFastOk(runOpts, prefs);
     setSaving(true);
     try {
       const payload = { ...formDraft(form, prefs, fastOk), ...(routine ? { routineId: routine.id, updatedAt: routine.updatedAt } : {}) };
@@ -532,7 +534,7 @@ function RoutineEditor({ conn, opts, prefs: sessionPrefs, edit, routine, copyOf,
         {nextLine}
       </p>
 
-      <RunOptions opts={opts} prefs={prefs} onChange={(patch) => setPrefs((p) => ({ ...p, ...patch }))} />
+      <RunOptions opts={runOpts} prefs={prefs} onChange={(patch) => setPrefs((p) => ({ ...p, ...patch }))} />
 
       <button type="button" class="routine-toggle" role="switch" aria-checked={form.continueSession} onClick={() => set({ continueSession: !form.continueSession })}>
         <span>Continue one session</span>

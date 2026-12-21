@@ -11,7 +11,16 @@ import { createContext, runInContext, runInNewContext } from 'node:vm';
 
 const trace = (line) => appendFileSync(new URL('./trace', import.meta.url), line + '\n');
 if (process.argv[2] === 'host') {
-  writeFileSync(1, readFileSync(new URL('./profiles.json', import.meta.url)));
+  // `host profiles --account u1 --json`: that account's own file when the test wrote one.
+  const account = process.argv[3] === 'profiles' && process.argv[4] === '--account' ? process.argv[5] : null;
+  const own = account && new URL(`./profiles-${account}.json`, import.meta.url);
+  writeFileSync(1, readFileSync(own && existsSync(own) ? own : new URL('./profiles.json', import.meta.url)));
+  process.exit(0);
+}
+if (process.argv[2] === 'account') {
+  // `account list --json`: one account unless the test wrote accounts.json.
+  const file = new URL('./accounts.json', import.meta.url);
+  writeFileSync(1, existsSync(file) ? readFileSync(file) : '{}');
   process.exit(0);
 }
 let docSeq = 0;

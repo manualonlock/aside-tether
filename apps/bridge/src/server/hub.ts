@@ -23,8 +23,10 @@ import {
   type Viewport,
 } from '@aside-tether/protocol';
 import { promisify } from 'node:util';
-import { join } from 'node:path';
+import { homedir } from 'node:os';
+import { dirname, join } from 'node:path';
 import { gzip } from 'node:zlib';
+import { accountArg, accountHome, type ProfileListing } from '../agent/accounts.ts';
 import { AsideAgent } from '../agent/aside-agent.ts';
 import { AsideRoutines } from '../agent/aside-routines.ts';
 import { RoutineError, RoutineScheduler, RoutineSkipped, validateDraft } from '../routines/scheduler.ts';
@@ -127,14 +129,23 @@ const DOM_RESYNC_MS = 1000;
  * Each socket also picks its codec: JPEG frames go out as captured; H.264 sockets share one
  * encoder that runs only while at least one of them views, and get the same stream, seq and viewport.
  */
+/** One Aside account's data (`~/.aside/u/<id>`), read-only. `accountId` null: the account is not known (no account list). */
+interface AccountScope {
+  accountId: number | null;
+  home: string;
+  models: ModelCatalog;
+  skills: SkillWatcher;
+  history: SessionHistory;
+  asideRoutines: AsideRoutines;
+  started: boolean;
+}
+
 export class Hub {
   readonly cfg: Config;
   readonly agent: AsideAgent;
-  readonly history: SessionHistory;
   readonly suggester: UrlSuggester;
   /** Tether's own routines (M17) and Aside's, read-only. */
   readonly routines: RoutineScheduler;
-  readonly asideRoutines: AsideRoutines;
   readonly screenshots = new ScreenshotStore();
   /** Files the phone uploaded for its next message (`POST /upload`). */
   readonly uploads = new UploadStore();
@@ -161,8 +172,15 @@ export class Hub {
   private acceptedProfileOrder = 0;
   private profileWaiters = new Set<(error?: RequestError) => void>();
   private profiles: ProfileCatalog;
-  private models: ModelCatalog;
-  private skills: SkillWatcher;
+  /**
+   * Per Aside account (by data dir): its models, skills, session transcripts and Aside routines. The
+   * active one is the account of the browser profile (each account has its own profiles), so a Claude
+   * subscription in one account shows when one of its profiles is picked.
+   */
+  private scopes = new Map<string, AccountScope>();
+  private scope: AccountScope;
+  /** start() ran: scopes made from now on watch their skills at once. */
+  private started = false;
 
   private streamId = 0;
   private seq = 0;
@@ -231,6 +249,7 @@ export class Hub {
     this.makeEncoder = deps.h264Encoder ?? null;
     this.checkFfmpeg = deps.ffmpegHasH264 ?? ffmpegHasH264;
     if (cfg.rtc) this.rtcFactory = deps.rtc ?? null;
+    this.scope = this.scopeAt(null, cfg.asideHome);
     this.agent = new AsideAgent({ asideBin: cfg.asideBin, profile: cfg.asideProfile, asideHome: cfg.asideHome });
     this.routines = new RoutineScheduler(new RoutineStore(cfg.stateDir ? join(cfg.stateDir, 'routines.json') : null, log), {
       start: (r) => this.startRoutineRun(r),
@@ -238,7 +257,6 @@ export class Hub {
       log,
     });
     this.routines.on('changed', () => this.broadcast({ t: 'routines.changed' }));
-    this.asideRoutines = new AsideRoutines(cfg.asideHome);
     this.agent.on('event', (event) => {
       if (event.kind === 'session' && event.sessionId) this.deliverLateUploads(event.runId, event.sessionId);
       if (event.kind === 'done') this.finishLateUploads(event.runId, event.sessionId);
@@ -249,15 +267,112 @@ export class Hub {
     this.agent.on('state', () => this.triggerAgentStateRefresh());
     this.browserProfileId = cfg.asideProfile;
     this.profiles = new ProfileCatalog(cfg.asideBin);
-    this.models = new ModelCatalog(cfg.asideHome);
-    this.skills = new SkillWatcher(cfg.asideHome);
-    this.history = new SessionHistory(cfg.asideHome, (m) => this.log(m));
     this.suggester = new UrlSuggester(cfg.asideUserData);
     this.resources = new ResourceStore({
       browserFetch: (url) => this.driver?.fetchResource?.(url) ?? Promise.resolve(null),
       pageFetch: (url) => this.driver?.fetchInPage?.(url) ?? Promise.resolve(null),
     });
-    this.skills.on('change', (skills) => this.broadcast({ t: 'agent.skills', skills }));
+  }
+
+  /** Session transcripts of the active account; `historyFor` finds a session of another one. */
+  get history(): SessionHistory {
+    return this.scope.history;
+  }
+
+  /** Aside's own routines of the active account (read-only). */
+  get asideRoutines(): AsideRoutines {
+    return this.scope.asideRoutines;
+  }
+
+  private get models(): ModelCatalog {
+    return this.scope.models;
+  }
+
+  private get skills(): SkillWatcher {
+    return this.scope.skills;
+  }
+
+  /** The account scope over a data dir (made once per dir). Its skills are watched from the bridge's start. */
+  private scopeAt(accountId: number | null, home: string): AccountScope {
+    const known = this.scopes.get(home);
+    if (known) {
+      if (known.accountId === null && accountId !== null) known.accountId = accountId;
+      return known;
+    }
+    const scope: AccountScope = {
+      accountId,
+      home,
+      models: new ModelCatalog(home),
+      skills: new SkillWatcher(home),
+      history: new SessionHistory(home, (m) => this.log(m)),
+      asideRoutines: new AsideRoutines(home),
+      started: false,
+    };
+    scope.skills.on('change', (skills) => {
+      const accountId = scope.accountId ?? undefined;
+      // The browser's account also updates the top-level list (older phones read only that one).
+      if (scope === this.scope) this.broadcast({ t: 'agent.skills', skills, ...(accountId !== undefined ? { accountId } : {}) });
+      else if (accountId !== undefined) this.broadcast({ t: 'agent.skills', skills, accountId });
+    });
+    this.scopes.set(home, scope);
+    if (this.started) this.startScope(scope);
+    return scope;
+  }
+
+  private startScope(scope: AccountScope): void {
+    if (scope.started || this.closing) return;
+    scope.started = true;
+    scope.skills.start();
+  }
+
+  /**
+   * Data dir of an Aside account: `~/.aside/u/<id>`. TETHER_ASIDE_HOME (not the default guess) stays
+   * the current account's; an unknown account (no account list) is the configured dir.
+   */
+  private homeOf(accountId: number | null, currentId: number | null): string {
+    if (accountId === null) return this.cfg.asideHome;
+    if (this.cfg.asideHomeDefault) return accountHome(dirname(this.cfg.asideHome), accountId);
+    return accountId === currentId ? this.cfg.asideHome : accountHome(join(homedir(), '.aside', 'u'), accountId);
+  }
+
+  /** Account of a profile in a listing (the CLI's current one when the profile names none), its `--account` and data dir. */
+  private accountOf(listing: ProfileListing, profileId: string | null | undefined): { accountId: number | null; arg: string | null; home: string } {
+    const accountId = (profileId ? listing.profiles.find((p) => p.id === profileId)?.accountId : undefined) ?? listing.currentAccountId;
+    return { accountId, arg: accountArg(accountId, listing.currentAccountId), home: this.homeOf(accountId, listing.currentAccountId) };
+  }
+
+  /**
+   * Make a profile's account the active one: sessions, models, skills and Aside routines follow it.
+   * Unknown accounts (profile list unreadable) leave everything as it is.
+   */
+  private async followAccount(profileId: string | null | undefined): Promise<void> {
+    const listing = await this.profiles.listing().catch(() => null);
+    if (listing && !this.closing) this.useAccount(listing, profileId);
+  }
+
+  private useAccount(listing: ProfileListing, profileId: string | null | undefined): void {
+    const { accountId, arg, home } = this.accountOf(listing, profileId);
+    const scope = this.scopeAt(accountId, home);
+    if (scope === this.scope) return;
+    this.scope = scope;
+    this.startScope(scope);
+    this.agent.setAccount({ account: arg, asideHome: home });
+    this.log(`aside account -> ${accountId === null ? 'current' : `u${accountId}`} (${home})`);
+    // Phones load the new account's models, skills and sessions.
+    this.broadcast({ t: 'agent.account', accountId: accountId ?? null });
+    this.triggerAgentStateRefresh();
+  }
+
+  /** The account scope that has this session's folder (the active one first); the active one when none has. */
+  historyFor(sessionId: string): SessionHistory {
+    if (this.scope.history.sessionDir(sessionId)) return this.scope.history;
+    for (const scope of this.scopes.values()) if (scope !== this.scope && scope.history.sessionDir(sessionId)) return scope.history;
+    return this.scope.history;
+  }
+
+  /** A session image (`GET /media/...`), in whichever account the session is. */
+  mediaPath(sessionId: string, dir: string, name: string): { path: string; mime: string } | null {
+    return this.historyFor(sessionId).mediaPath(sessionId, dir, name);
   }
 
   start(): void {
@@ -269,7 +384,8 @@ export class Hub {
       } else this.log(`h264: ${this.cfg.ffmpegBin} with libx264 was not found; JPEG only`);
     }
     if (this.cfg.rtc && !this.rtcFactory) void this.initRtc();
-    this.skills.start();
+    this.started = true;
+    for (const scope of this.scopes.values()) this.startScope(scope);
     this.routines.start();
     void this.connectLoop();
     // What each phone actually got: the numbers for comparing codecs and networks (M4a phase 3).
@@ -323,12 +439,14 @@ export class Hub {
     this.settleProfileWaiters(new RequestError('driver_unavailable', 'bridge is shutting down'));
     this.refreshDemand();
     this.syncAgentPoll();
-    this.skills.stop();
     this.routines.stop();
-    this.asideRoutines.close();
+    for (const scope of this.scopes.values()) {
+      scope.skills.stop();
+      scope.asideRoutines.close();
+      scope.history.close();
+    }
     this.screenshots.clear();
     this.uploads.clear();
-    this.history.close();
     for (const s of this.sessions) {
       this.closeRtc(s, 'shutdown');
       s.close('shutdown');
@@ -707,14 +825,21 @@ export class Hub {
         const staged = this.resolveUploads(p.uploads);
         // A follow-up's files go into its folder now; a new session's once Aside has named it.
         const files = staged.length ? (isNew ? this.uploads.plan(staged) : this.copyUploads(p.sessionId!, staged)) : [];
-        const defModel = isNew && !p.model ? readDefaultModel(this.cfg.asideHome) : null;
         const metaProfile = isNew ? (p.profileId ?? this.cfg.asideProfile ?? undefined) : undefined;
+        // A new session runs in its profile's Aside account (validateProfile just listed the profiles).
+        const listing = isNew ? this.profiles.cached() : null;
+        const account = listing ? this.accountOf(listing, metaProfile) : null;
+        const defModel = isNew && !p.model ? readDefaultModel(account?.home ?? this.scope.home) : null;
         const metaModel = isNew ? (p.model ?? (defModel ? `${defModel.provider}/${defModel.modelId}` : undefined)) : undefined;
         const metaEffort = isNew ? (p.effort ?? defModel?.thinkingLevel) : undefined;
         const metaSpeed = isNew ? (p.speed ?? (defModel?.fastMode ? 'fast' : undefined)) : undefined;
+        // Its account's sessions, models and skills are what the phones see next (before the browser has
+        // switched, and also on the CDP driver, which does not switch).
+        if (listing) this.useAccount(listing, metaProfile);
         const runId = await this.sendWithUploads(isNew ? [] : staged, isNew ? [] : files, () =>
           this.agent.run({
             ...opts,
+            ...(account ? { account: account.arg } : {}),
             sessionId: p.sessionId,
             prompt: buildPrompt(p.prompt, { skills: p.skills, tabs, files }),
             display: p.prompt,
@@ -801,19 +926,30 @@ export class Hub {
       validateSessionId(p.sessionId);
       validatePageNumber('before', p.before);
       validatePageNumber('limit', p.limit);
-      const page = this.history.page(p.sessionId, { before: p.before, limit: p.limit });
+      const page = this.historyFor(p.sessionId).page(p.sessionId, { before: p.before, limit: p.limit });
       const session = this.agent.sessionMeta(p.sessionId);
       return session ? { ...page, session } : page;
     },
     'agent.options': async () => {
-      const profiles = await this.profiles.list().catch(() => []);
+      const listing = await this.profiles.listing().catch(() => null);
+      const profiles = listing?.profiles ?? [];
+      // Several accounts: each one's models and skills, for the profile a new session is in.
+      const accounts = listing && profiles.some((p) => p.accountId !== undefined)
+        ? listing.accounts.map((a) => {
+            const scope = this.scopeAt(a.id, this.homeOf(a.id, listing.currentAccountId));
+            this.startScope(scope);
+            return { accountId: a.id, name: a.name, models: scope.models.list(), defaultModel: readDefaultModel(scope.home), skills: scope.skills.list() };
+          })
+        : undefined;
       return {
         profiles,
         browserProfileId: this.driver?.kind === 'cdp' ? null : this.browserProfileId,
         defaultProfileId: this.cfg.asideProfile ?? profiles[0]?.id ?? null,
+        ...(this.scope.accountId !== null && accounts ? { accountId: this.scope.accountId } : {}),
         models: this.models.list(),
-        defaultModel: readDefaultModel(this.cfg.asideHome),
+        defaultModel: readDefaultModel(this.scope.home),
         skills: this.skills.list(),
+        ...(accounts ? { accounts } : {}),
       };
     },
     'browser.profile': async (_s, p) => {
@@ -888,13 +1024,17 @@ export class Hub {
     const resume = r.continueSession && r.lastSessionId ? r.lastSessionId : undefined;
     if (resume && this.agent.isRunning(resume)) throw new RoutineSkipped('its session is still running');
     const opts = resume ? {} : { profileId: r.profileId, model: r.model, effort: r.effort, speed: r.speed };
-    const defModel = !resume && !r.model ? readDefaultModel(this.cfg.asideHome) : null;
     const profile = resume ? undefined : (r.profileId ?? this.cfg.asideProfile ?? undefined);
+    // The routine's profile's Aside account (last profile list); the phones stay on the account they show.
+    const listing = resume ? null : this.profiles.cached();
+    const account = listing ? this.accountOf(listing, profile) : null;
+    const defModel = !resume && !r.model ? readDefaultModel(account?.home ?? this.scope.home) : null;
     const model = resume ? undefined : (r.model ?? (defModel ? `${defModel.provider}/${defModel.modelId}` : undefined));
     const effort = resume ? undefined : (r.effort ?? defModel?.thinkingLevel);
     const speed = resume ? undefined : (r.speed ?? (defModel?.fastMode ? 'fast' : undefined));
     const runId = this.agent.run({
       ...opts,
+      ...(account ? { account: account.arg } : {}),
       sessionId: resume,
       prompt: buildPrompt(r.prompt, {}),
       display: r.prompt,
@@ -916,7 +1056,7 @@ export class Hub {
 
   /** Copies staged files into an existing session's `attachments/` folder; they stay staged until the send is taken. */
   private copyUploads(sessionId: string, staged: Staged[]): Delivered[] {
-    const dir = this.history.sessionDir(sessionId);
+    const dir = this.historyFor(sessionId).sessionDir(sessionId);
     if (!dir) throw new RequestError('not_found', "this session's folder was not found, so files cannot be attached to it");
     try {
       return this.uploads.copy(staged, this.uploads.plan(staged, takenIn(dir)), dir);
@@ -996,7 +1136,7 @@ export class Hub {
   private finishLateUploads(runId: string, sessionId: string | undefined): void {
     const late = this.lateUploads.get(runId);
     if (!late) return;
-    const dir = sessionId ? this.history.sessionDir(sessionId) : null;
+    const dir = sessionId ? this.historyFor(sessionId).sessionDir(sessionId) : null;
     if (!dir) return this.lateUploadsFailed(runId, late, sessionId ? 'the session folder did not appear' : 'Aside did not start a session');
     this.lateUploads.delete(runId);
     this.copyLateUploads(runId, late, dir);
@@ -1029,7 +1169,7 @@ export class Hub {
     const deadline = Date.now() + LATE_UPLOAD_WAIT_MS;
     const attempt = () => {
       if (this.lateUploads.get(runId) !== late || this.closing) return;
-      const dir = this.history.sessionDir(sessionId);
+      const dir = this.historyFor(sessionId).sessionDir(sessionId);
       if (!dir) {
         if (Date.now() < deadline) return void setTimeout(attempt, 50).unref();
         return this.lateUploadsFailed(runId, late, 'the session folder did not appear');
@@ -1301,7 +1441,12 @@ export class Hub {
       const target = this.browserProfileId;
       this.setDriverState('connecting');
       try {
-        const d = await connectDriver(this.cfg, this.log, target);
+        // The profile's Aside account: the REPL reaches a profile of another account through it, and
+        // sessions, models and skills follow the account the browser is on.
+        const listing = await this.profiles.listing().catch(() => null);
+        if (this.closing) return;
+        if (listing && generation === this.profileGeneration) this.useAccount(listing, target);
+        const d = await connectDriver(this.cfg, this.log, target, listing ? this.accountOf(listing, target).arg : null);
         if (this.closing || generation !== this.profileGeneration) {
           await d.close().catch(() => {});
           delay = 1000;

@@ -89,7 +89,7 @@ function serveMedia(hub: Hub, req: IncomingMessage, res: ServerResponse): void {
   if (!auth.ok || !tokenMatches(bearer, hub.cfg.token)) return json(res, 401, { error: 'unauthorized' });
   const parts = new URL(req.url ?? '/', 'http://x').pathname.split('/').slice(2).map(decodeURIComponent);
   if (parts.length !== 3) return json(res, 404, { error: 'not found' });
-  const media = hub.history.mediaPath(parts[0]!, parts[1]!, parts[2]!);
+  const media = hub.mediaPath(parts[0]!, parts[1]!, parts[2]!);
   if (!media) return json(res, 404, { error: 'not found' });
   res.writeHead(200, { 'Content-Type': media.mime, 'Cache-Control': 'private, max-age=86400', 'X-Content-Type-Options': 'nosniff' });
   pipeFile(media.path, res);

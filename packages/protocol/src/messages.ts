@@ -294,6 +294,22 @@ export interface ProfileInfo {
   id: string;
   label: string;
   connected: boolean;
+  /**
+   * Aside account (`aside account list`) the profile belongs to. Set only when the Mac has more than
+   * one signed-in account: models, skills and sessions then depend on the profile's account.
+   */
+  accountId?: number;
+  /** That account's name, for telling same-named profiles of different accounts apart. */
+  accountName?: string;
+}
+
+/** Models, default model and skills of one Aside account (they are per account, like its subscription). */
+export interface AccountOptions {
+  accountId: number;
+  name: string;
+  models: ModelInfo[];
+  defaultModel: ModelRef | null;
+  skills: SkillInfo[];
 }
 
 /** One selectable model from Aside's own catalog, limited to connected providers. */
@@ -319,9 +335,17 @@ export interface AgentOptions {
   /** Profile the browser stream currently shows. */
   browserProfileId: string | null;
   defaultProfileId: string | null;
+  /** With `accounts`: the account the browser is on, whose models and skills are the top-level ones. */
+  accountId?: number;
+  /** Models, default model and skills of the account the browser is on (see `accounts`). */
   models: ModelInfo[];
   defaultModel: ModelRef | null;
   skills: SkillInfo[];
+  /**
+   * Only with more than one signed-in Aside account: each account's own models, default model and
+   * skills, keyed by `ProfileInfo.accountId`. A new session uses those of its profile's account.
+   */
+  accounts?: AccountOptions[];
 }
 
 /** An image the agent saved during a session; fetch it from `GET /media/<path>` with the token. */
@@ -780,7 +804,9 @@ export type ServerMessage =
       profileId: string | null;
     }
   /** Aside's skill folders changed. */
-  | { t: 'agent.skills'; skills: SkillInfo[] }
+  /** The bridge moved to another Aside account (the browser's profile is in it): load agent.options and sessions again. */
+  | { t: 'agent.account'; accountId: number | null }
+  | { t: 'agent.skills'; skills: SkillInfo[]; /** Account whose skills changed (multi-account Macs); absent: the browser's account. */ accountId?: number }
   /** A routine or one of its runs changed: refetch what is on screen (`routines.list` / `routines.get`). */
   | { t: 'routines.changed' }
   /**

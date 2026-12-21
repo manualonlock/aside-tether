@@ -4,29 +4,39 @@ import { existsSync, readFileSync, readdirSync, statSync, watch, type FSWatcher 
 import { join } from 'node:path';
 import { promisify } from 'node:util';
 import type { ModelInfo, ModelRef, ProfileInfo, SkillInfo } from '@aside-tether/protocol';
+import { listAllProfiles, type ExecFile, type ProfileListing } from './accounts.ts';
 
-const run = promisify(execFile);
-const CLI_ENV = { ...process.env, NO_COLOR: '1', NO_UPDATE_NOTIFIER: '1', CI: '1' };
+const run: ExecFile = promisify(execFile);
 
 // ---------------------------------------------------------------------------
-// Profiles: `aside host profiles --json`
+// Profiles: `aside host profiles --json` of every Aside account (see accounts.ts)
 // ---------------------------------------------------------------------------
 
 export class ProfileCatalog {
   private bin: string;
-  private cache: { at: number; profiles: ProfileInfo[] } | null = null;
+  private cache: { at: number; listing: ProfileListing } | null = null;
+  private exec: ExecFile;
 
-  constructor(bin: string) {
+  constructor(bin: string, exec: ExecFile = run) {
     this.bin = bin;
+    this.exec = exec;
   }
 
   async list({ fresh = false } = {}): Promise<ProfileInfo[]> {
-    if (!fresh && this.cache && Date.now() - this.cache.at < 60_000) return this.cache.profiles;
-    const { stdout } = await run(this.bin, ['host', 'profiles', '--json'], { timeout: 15_000, env: CLI_ENV });
-    const raw = JSON.parse(stdout) as { profiles?: { profileId: string; label: string; connected: boolean }[] };
-    const profiles = (raw.profiles ?? []).map((p) => ({ id: p.profileId, label: p.label, connected: !!p.connected }));
-    this.cache = { at: Date.now(), profiles };
-    return profiles;
+    return (await this.listing({ fresh })).profiles;
+  }
+
+  /** Profiles with the accounts they belong to; cached for a minute like `list`. */
+  async listing({ fresh = false } = {}): Promise<ProfileListing> {
+    if (!fresh && this.cache && Date.now() - this.cache.at < 60_000) return this.cache.listing;
+    const listing = await listAllProfiles(this.exec, this.bin);
+    this.cache = { at: Date.now(), listing };
+    return listing;
+  }
+
+  /** Last listing without asking the CLI (null before the first one). */
+  cached(): ProfileListing | null {
+    return this.cache?.listing ?? null;
   }
 }
 

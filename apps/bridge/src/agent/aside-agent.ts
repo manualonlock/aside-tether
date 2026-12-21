@@ -18,6 +18,8 @@ interface Run {
   stopConfirmed: boolean;
   /** Stopped before Aside announced its session id: the CLI child was killed; a late id is stopped at once. */
   cancelRequested: boolean;
+  /** `--account` the run was started with (null: the CLI's current account). */
+  account: string | null;
 }
 
 /** Upper bound for a running-set `session list --json` fallback; a stubborn child is SIGKILLed after a grace. */
@@ -44,6 +46,10 @@ const REPLAY_LIMIT = 500;
 export class AsideAgent extends EventEmitter<{ event: [AgentEvent]; state: [] }> {
   private bin: string;
   private profile: string | null;
+  /** `--account` for CLI calls (u<id>) while the bridge works in an Aside account other than the CLI's current one. */
+  private account: string | null;
+  /** Account of each session this bridge started or resumed, so Stop/steer/queue reach it after the bridge moved to another account. */
+  private sessionAccounts = new Map<string, string | null>();
   private runs = new Map<string, Run>();
   private history: AgentEvent[] = [];
   private store: SessionStore;
@@ -68,12 +74,35 @@ export class AsideAgent extends EventEmitter<{ event: [AgentEvent]; state: [] }>
   private closed = false;
   private cliTimeoutMs: number;
 
-  constructor(opts: { asideBin: string; profile: string | null; asideHome: string; cliTimeoutMs?: number }) {
+  constructor(opts: { asideBin: string; profile: string | null; asideHome: string; account?: string | null; cliTimeoutMs?: number }) {
     super();
     this.bin = opts.asideBin;
     this.profile = opts.profile;
+    this.account = opts.account ?? null;
     this.cliTimeoutMs = opts.cliTimeoutMs ?? CLI_TIMEOUT_MS;
     this.store = new SessionStore(opts.asideHome);
+  }
+
+  /**
+   * Work in another Aside account: its session list, running set and prompts come from its own
+   * `state.db`, and CLI calls carry its `--account`. Runs already going keep theirs. The running set
+   * read from the previous account is dropped (a read still in flight is discarded).
+   */
+  setAccount(opts: { account: string | null; asideHome: string }): void {
+    if (this.closed) return;
+    this.account = opts.account;
+    this.store.close();
+    this.store = new SessionStore(opts.asideHome);
+    this.externalAppliedTicket = ++this.externalTicket;
+    this.externalRunningIds = [];
+    this.pendingApprovals = [];
+    this.externalAt = 0;
+    this.emit('state');
+  }
+
+  /** The `--account` a session's CLI calls need: the one it ran in here, else the given or the current one. */
+  private accountOf(sessionId: string, account?: string | null): string | null {
+    return this.sessionAccounts.has(sessionId) ? this.sessionAccounts.get(sessionId)! : account !== undefined ? account : this.account;
   }
 
   /**
@@ -90,14 +119,19 @@ export class AsideAgent extends EventEmitter<{ event: [AgentEvent]; state: [] }>
     effort?: string;
     speed?: 'default' | 'fast';
     meta?: RunMeta;
+    /** `--account` (u<id>) of the profile's Aside account; undefined: the bridge's account (a resumed session: its own). */
+    account?: string | null;
   }): string {
     if (this.closed) throw new Error('bridge is shutting down');
     const args: string[] = [];
-    if (opts.sessionId) args.push('session', 'resume', opts.sessionId);
+    const account = opts.sessionId ? this.accountOf(opts.sessionId, opts.account) : opts.account !== undefined ? opts.account : this.account;
+    if (opts.sessionId) args.push('session', 'resume', ...(account ? ['--account', account] : []), opts.sessionId);
     else {
       args.push('exec');
       const profile = opts.profileId ?? this.profile;
-      if (profile) args.push('--profile', profile);
+      // A profile of another account is named through it (`--account u1:<profile>`).
+      if (account) args.push('--account', profile ? `${account}:${profile}` : account);
+      else if (profile) args.push('--profile', profile);
       if (opts.model) args.push('--model', opts.model);
       if (opts.effort) args.push('--effort', opts.effort);
       if (opts.speed) args.push('--speed', opts.speed);
@@ -106,7 +140,8 @@ export class AsideAgent extends EventEmitter<{ event: [AgentEvent]; state: [] }>
 
     const id = randomUUID();
     const child = spawn(this.bin, args, { stdio: ['ignore', 'pipe', 'pipe'], env: { ...process.env, NO_COLOR: '1', NO_UPDATE_NOTIFIER: '1', CI: '1' } });
-    const run: Run = { id, child, sessionId: opts.sessionId, seq: 0, stdout: '', alive: child.pid !== undefined, stopsPending: 0, stopConfirmed: false, cancelRequested: false };
+    const run: Run = { id, child, sessionId: opts.sessionId, seq: 0, stdout: '', alive: child.pid !== undefined, stopsPending: 0, stopConfirmed: false, cancelRequested: false, account };
+    if (opts.sessionId) this.sessionAccounts.set(opts.sessionId, account);
     this.runs.set(id, run);
     this.push(run, 'started', { text: opts.display ?? opts.prompt, meta: opts.meta });
 
@@ -118,6 +153,7 @@ export class AsideAgent extends EventEmitter<{ event: [AgentEvent]; state: [] }>
         const sid = extractSessionId(line);
         if (sid) {
           run.sessionId = sid;
+          this.sessionAccounts.set(sid, run.account);
           this.push(run, 'session');
           // Stop was pressed before the id: the session may still be going in Aside.
           if (run.cancelRequested) void this.stop(sid).catch(() => {});
@@ -183,7 +219,7 @@ export class AsideAgent extends EventEmitter<{ event: [AgentEvent]; state: [] }>
     const startEpoch = this.stopEpoch;
     const pending = (async () => {
       try {
-        const out = JSON.parse(await this.cli(['session', 'list', '--json'], FALLBACK_TIMEOUT_MS, opts.signal, true)) as { sessions?: { id?: unknown; status?: unknown }[] };
+        const out = JSON.parse(await this.cli(this.sessionCmd('list', this.account, '--json'), FALLBACK_TIMEOUT_MS, opts.signal, true)) as { sessions?: { id?: unknown; status?: unknown }[] };
         if (Array.isArray(out.sessions)) {
           this.applyExternal(
             ticket,
@@ -246,12 +282,17 @@ export class AsideAgent extends EventEmitter<{ event: [AgentEvent]; state: [] }>
 
   steer(sessionId: string, prompt: string): Promise<string> {
     if (this.closed) return Promise.reject(new Error('bridge is shutting down'));
-    return this.cli(['session', 'steer', sessionId, '--', prompt]);
+    return this.cli(this.sessionCmd('steer', this.accountOf(sessionId), sessionId, '--', prompt));
   }
 
   queue(sessionId: string, prompt: string): Promise<string> {
     if (this.closed) return Promise.reject(new Error('bridge is shutting down'));
-    return this.cli(['session', 'queue', sessionId, '--', prompt]);
+    return this.cli(this.sessionCmd('queue', this.accountOf(sessionId), sessionId, '--', prompt));
+  }
+
+  /** `session <cmd> [--account u<id>] ...rest`: the flag goes before the arguments and the `--` before a prompt. */
+  private sessionCmd(cmd: string, account: string | null, ...rest: string[]): string[] {
+    return ['session', cmd, ...(account ? ['--account', account] : []), ...rest];
   }
 
   async stop(sessionId: string): Promise<string> {
@@ -259,7 +300,7 @@ export class AsideAgent extends EventEmitter<{ event: [AgentEvent]; state: [] }>
     const affected = [...this.runs.values()].filter((r) => r.sessionId === sessionId);
     for (const r of affected) r.stopsPending++;
     try {
-      const out = await this.cli(['session', 'stop', sessionId]);
+      const out = await this.cli(this.sessionCmd('stop', this.accountOf(sessionId), sessionId));
       for (const r of affected) r.stopConfirmed = true;
       void this.enforceStop(sessionId, affected);
       return out;
@@ -305,7 +346,7 @@ export class AsideAgent extends EventEmitter<{ event: [AgentEvent]; state: [] }>
       if (!alive()) return;
       const running = await this.refreshExternalRunningIds().catch(() => [] as string[]);
       if (!alive() || !running.includes(sessionId)) continue;
-      await this.cli(['session', 'stop', sessionId]).catch(() => {});
+      await this.cli(this.sessionCmd('stop', this.accountOf(sessionId), sessionId)).catch(() => {});
     }
   }
 
@@ -338,13 +379,13 @@ export class AsideAgent extends EventEmitter<{ event: [AgentEvent]; state: [] }>
     }
     // `aside session list` has no profiles: a filtered list from it would show every profile under the filter.
     if (opts.profileId) throw new Error("Profile filter unavailable: Aside's session database could not be read. Choose All to list sessions.");
-    const out = JSON.parse(await this.cli(['session', 'list', '--json'])) as { sessions: AgentSessionSummary[] };
+    const out = JSON.parse(await this.cli(this.sessionCmd('list', this.account, '--json'))) as { sessions: AgentSessionSummary[] };
     const all = out.sessions.map(({ id, title, status, createdAt, updatedAt }) => ({ id, title, status, createdAt, updatedAt }));
     return { items: all.slice(offset, offset + limit), hasMore: all.length > offset + limit };
   }
 
   async inspect(sessionId: string): Promise<{ session: AgentSessionSummary; answer: string | null }> {
-    const out = JSON.parse(await this.cli(['session', 'inspect', sessionId, '--json'])) as any;
+    const out = JSON.parse(await this.cli(this.sessionCmd('inspect', this.accountOf(sessionId), sessionId, '--json'))) as any;
     const s = out.session ?? out;
     return {
       session: { id: s.id, title: s.title ?? '', status: s.status ?? 'idle', createdAt: s.createdAt ?? '', updatedAt: s.updatedAt ?? '' },

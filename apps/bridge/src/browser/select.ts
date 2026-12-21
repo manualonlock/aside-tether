@@ -40,7 +40,7 @@ export function framesFor(cfg: Config, log: (msg: string) => void): CdpFrames | 
  * auto: prefer raw CDP (screencast push, real touch, ~25-30 fps) and fall back to the
  * `aside mcp` REPL (screenshot pull, ~12 fps), which works with a stock Aside install.
  */
-export async function connectDriver(cfg: Config, log: (msg: string) => void, profile: string | null = cfg.asideProfile): Promise<BrowserDriver> {
+export async function connectDriver(cfg: Config, log: (msg: string) => void, profile: string | null = cfg.asideProfile, account: string | null = null): Promise<BrowserDriver> {
   const errors: string[] = [];
   if (cfg.driver !== 'repl') {
     const cdp = new CdpDriver({ cdpUrl: cfg.cdpUrl, maxFps: cfg.maxFps });
@@ -55,10 +55,10 @@ export async function connectDriver(cfg: Config, log: (msg: string) => void, pro
     }
   }
   const frames = framesFor(cfg, log);
-  const repl = new ReplDriver({ asideBin: cfg.asideBin, profile, maxFps: cfg.maxFps, frames, sitePatchesDir: cfg.sitePatchesDir, dom: cfg.dom, log });
+  const repl = new ReplDriver({ asideBin: cfg.asideBin, profile, account, maxFps: cfg.maxFps, frames, sitePatchesDir: cfg.sitePatchesDir, dom: cfg.dom, log });
   try {
     await repl.connect();
-    log(`driver: repl via \`${cfg.asideBin} mcp\`${profile ? ` (profile ${profile})` : ''}${frames ? ', frames from a CDP screencast' : ''}`);
+    log(`driver: repl via \`${cfg.asideBin} mcp\`${profile ? ` (profile ${profile}${account ? `, account ${account}` : ''})` : account ? ` (account ${account})` : ''}${frames ? ', frames from a CDP screencast' : ''}`);
     return repl;
   } catch (e) {
     errors.push(`repl: ${(e as Error).message}`);

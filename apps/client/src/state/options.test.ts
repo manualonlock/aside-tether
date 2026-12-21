@@ -2,7 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import type { AgentOptions, ModelInfo } from '@aside-tether/protocol';
 import type { BridgeConnection, ConnState } from '../net/connection.ts';
-import { effortForModel, formatRunCaption, parseRunPrefs, sessionToRunMeta } from './options.ts';
+import { effortForModel, formatRunCaption, optionsForProfile, parseRunPrefs, profileGroups, profileLabel, sessionToRunMeta, withSkills } from './options.ts';
 
 const model = (thinkingLevels: string[]): ModelInfo => ({ ref: 'p/m', provider: 'p', modelId: 'm', name: 'M', thinkingLevels, fastMode: false }) as unknown as ModelInfo;
 
@@ -277,4 +277,56 @@ test('B-073 Aside default model is sent only while this connection lists it (rec
   await act(async () => replies.shift()!(withModels([opus])));
   assert.equal(sent, undefined, 'the default model is not in this connection\'s list: no model is sent');
   await act(async () => render(null, root));
+});
+
+// Several Aside accounts on one Mac: each has its own profiles, model providers and skills.
+const codex = { ref: 'openai-codex/gpt-6.2-sol', provider: 'openai-codex', id: 'gpt-6.2-sol', name: 'GPT-6.2 Sol', thinkingLevels: ['high'], fastMode: false };
+const claude = { ref: 'claude-code/claude-opus-5-5', provider: 'claude-code', id: 'claude-opus-5-5', name: 'Claude Opus 5.5', thinkingLevels: ['high'], fastMode: true };
+const accSkill = (name: string) => ({ name, description: '', source: 'user' as const });
+const multi: AgentOptions = {
+  profiles: [
+    { id: 'w1', label: 'Alex Artsishevsky', connected: true, accountId: 1, accountName: 'Work' },
+    { id: 'w2', label: 'Gemini', connected: true, accountId: 1, accountName: 'Work' },
+    { id: 'h1', label: 'Personal', connected: true, accountId: 0, accountName: 'Personal' },
+    { id: 'h2', label: 'Gemini', connected: true, accountId: 0, accountName: 'Personal' },
+  ],
+  browserProfileId: 'w1',
+  defaultProfileId: 'w1',
+  accountId: 1,
+  models: [codex],
+  defaultModel: null,
+  skills: [accSkill('work')],
+  accounts: [
+    { accountId: 1, name: 'Work', models: [codex], defaultModel: null, skills: [accSkill('work')] },
+    { accountId: 0, name: 'Personal', models: [claude], defaultModel: { provider: 'claude-code', modelId: 'claude-opus-5-5' }, skills: [accSkill('home')] },
+  ],
+};
+
+test("accounts: a new session's models and skills are those of its profile's account", () => {
+  assert.equal(optionsForProfile(multi, 'w2'), multi, 'the browser account: unchanged');
+  const personal = optionsForProfile(multi, 'h1')!;
+  assert.deepEqual(personal.models, [claude]);
+  assert.deepEqual(personal.skills.map((s) => s.name), ['home']);
+  assert.equal(personal.defaultModel?.modelId, 'claude-opus-5-5');
+  assert.equal(personal.accountId, 0);
+  assert.equal(optionsForProfile(personal, 'w1')!.models[0], codex, 'scoped options can be scoped again');
+  const single = { ...multi, accounts: undefined };
+  assert.equal(optionsForProfile(single, 'h1'), single, 'one account: unchanged');
+});
+
+test('accounts: profiles group by account, current first; same names get the account', () => {
+  assert.deepEqual(profileGroups(multi.profiles).map((g) => [g.name, g.profiles.map((p) => p.id)]), [['Work', ['w1', 'w2']], ['Personal', ['h1', 'h2']]]);
+  assert.equal(profileGroups([{ id: 'a', label: 'A', connected: true }]).length, 1);
+  assert.equal(profileLabel(multi, 'w1'), 'Alex Artsishevsky');
+  assert.equal(profileLabel(multi, 'h2'), 'Gemini · Personal');
+  assert.equal(profileLabel(multi, 'w2'), 'Gemini · Work');
+});
+
+test("accounts: a skills update reaches its account, and the top level only for the browser's account", () => {
+  const other = withSkills(multi, [accSkill('new')], 0);
+  assert.deepEqual(other.skills.map((s) => s.name), ['work']);
+  assert.deepEqual(other.accounts?.[1]?.skills.map((s) => s.name), ['new']);
+  const own = withSkills(multi, [accSkill('w2')], 1);
+  assert.deepEqual(own.skills.map((s) => s.name), ['w2']);
+  assert.deepEqual(withSkills(multi, [accSkill('x')]).skills.map((s) => s.name), ['x'], 'no account: the top level, as before');
 });

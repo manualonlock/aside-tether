@@ -2,7 +2,7 @@ import type { AgentOptions } from '@aside-tether/protocol';
 import type { ComponentChildren } from 'preact';
 import { createPortal } from 'preact/compat';
 import { useEffect, useRef, useState } from 'preact/hooks';
-import { profileLabel, type RunPrefs } from '../state/options.ts';
+import { profileGroups, profileLabel, type RunPrefs } from '../state/options.ts';
 import { effortHint, effortLabel, effortLevels, followsDefault, defaultModel, modelsByProvider, pickModel, shortModelName, shownEffort, shownModel, skillRows } from '../state/run-pickers.ts';
 import { IconBolt, IconCheck, IconChevronDown, IconClose, IconCompass, IconGauge, IconSearch, IconSparkle, IconStar, IconTab, IconUser, IconWand } from './icons.tsx';
 import { ProviderLogo, providerLabel } from './provider-logos.tsx';
@@ -222,14 +222,29 @@ export function RunControls({ opts, prefs, onChange, skills: withSkills = true, 
   );
 }
 
-/** Browser profile: a glass segmented control (a disconnected profile stays visible, disabled). */
+/**
+ * Browser profile: a glass segmented control (a disconnected profile stays visible, disabled). With
+ * several Aside accounts, one control per account under its name: each has its own models and skills.
+ */
 function ProfilePicker({ opts, prefs, onChange }: { opts: AgentOptions; prefs: RunPrefs; onChange: Change }) {
-  return (
-    <div class="segmented profile-seg" role="radiogroup" aria-label="Browser profile">
-      {opts.profiles.map((p) => (
+  const groups = profileGroups(opts.profiles);
+  const seg = (profiles: AgentOptions['profiles'], label: string) => (
+    <div class="segmented profile-seg" role="radiogroup" aria-label={label}>
+      {profiles.map((p) => (
         <button type="button" key={p.id} role="radio" aria-checked={p.id === prefs.profileId} class={p.id === prefs.profileId ? 'on' : ''} disabled={!p.connected} onClick={() => onChange({ profileId: p.id })}>
           {profileLabel(opts, p.id)}
         </button>
+      ))}
+    </div>
+  );
+  if (groups.length < 2) return seg(opts.profiles, 'Browser profile');
+  return (
+    <div class="profile-groups">
+      {groups.map((g) => (
+        <div class="profile-group" key={g.accountId ?? 'none'}>
+          <span class="profile-account">{g.name || 'Account'}</span>
+          {seg(g.profiles, `Browser profile in ${g.name || 'this account'}`)}
+        </div>
       ))}
     </div>
   );

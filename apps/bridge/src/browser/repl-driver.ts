@@ -762,6 +762,8 @@ export class ReplDriver extends EventEmitter<DriverEvents> implements BrowserDri
   readonly capabilities: Capabilities;
   private bin: string;
   private profile: string | null;
+  /** `--account` of the profile (u<id>) when it is not in the CLI's current Aside account; null otherwise. */
+  private account: string | null;
   /** Directory of site patches (site-patches.ts); null = off. */
   private sitePatchesDir: string | null;
   private mcp: McpStdioClient | null = null;
@@ -865,7 +867,7 @@ export class ReplDriver extends EventEmitter<DriverEvents> implements BrowserDri
   /** Bridge log, for REPL calls slow enough to hold up input. */
   private log: ((m: string) => void) | null;
 
-  constructor(opts: { asideBin: string; profile: string | null; maxFps: number; frames?: CdpFrames | null; sitePatchesDir?: string | null; dom?: boolean; domTakeMs?: number; domPics?: boolean; closeCleanupMs?: number; captureBackoffMs?: number; log?: (m: string) => void }) {
+  constructor(opts: { asideBin: string; profile: string | null; account?: string | null; maxFps: number; frames?: CdpFrames | null; sitePatchesDir?: string | null; dom?: boolean; domTakeMs?: number; domPics?: boolean; closeCleanupMs?: number; captureBackoffMs?: number; log?: (m: string) => void }) {
     super();
     this.log = opts.log ?? null;
     this.churn = new ChurnGuard(this.log);
@@ -877,13 +879,15 @@ export class ReplDriver extends EventEmitter<DriverEvents> implements BrowserDri
     this.sitePatchesDir = opts.sitePatchesDir ?? null;
     this.bin = opts.asideBin;
     this.profile = opts.profile;
+    this.account = opts.account ?? null;
     this.frames = opts.frames ?? null;
     // Screenshots top out at ~15 fps; a screencast goes as fast as the page paints.
     this.capabilities = { driver: 'repl', touch: false, dialogs: false, mobileEmulation: false, maxFps: Math.min(opts.maxFps, this.frames ? 60 : 15), agent: true, ...(opts.dom ? { dom: true } : {}) };
   }
 
   async connect(): Promise<void> {
-    const args = ['mcp', ...(this.profile ? ['--profile', this.profile] : [])];
+    // A profile of another Aside account is reached through that account (`--account u1:<profile>`).
+    const args = ['mcp', ...(this.account ? ['--account', this.profile ? `${this.account}:${this.profile}` : this.account] : this.profile ? ['--profile', this.profile] : [])];
     const mcp = await McpStdioClient.start(this.bin, args);
     this.mcp = mcp;
     mcp.once('exit', (err) => this.disconnect(mcp, err));

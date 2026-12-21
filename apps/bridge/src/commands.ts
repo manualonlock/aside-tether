@@ -1,4 +1,5 @@
 import { execFile, spawn } from 'node:child_process';
+import { profileDisplayLabel } from './agent/accounts.ts';
 import { existsSync, rmSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { dirname, join } from 'node:path';
@@ -419,7 +420,7 @@ export async function runSetup(cmd: SetupCommand, deps: CommandDeps = {}): Promi
           defaultIndex: defIdx,
           options: sortedProfiles.map((p) => ({
             value: p.id,
-            label: `${p.label}${p.connected ? ' (connected)' : ''}`,
+            label: `${profileDisplayLabel(p)}${p.connected ? ' (connected)' : ''}`,
           })),
         });
       }
@@ -654,7 +655,7 @@ export async function runConfig(cmd: ConfigCommand, deps: CommandDeps = {}): Pro
         defaultIndex: defIdx,
         options: profiles.map((p) => ({
           value: p.id,
-          label: `${p.label}${p.connected ? ' (connected)' : ''}`,
+          label: `${profileDisplayLabel(p)}${p.connected ? ' (connected)' : ''}`,
         })),
       });
     } else if (aside.ok && profiles.length === 1) {

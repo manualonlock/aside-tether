@@ -843,6 +843,10 @@ a.pill { text-decoration: none; }
 .new-intro-profile { display: grid; gap: 8px; }
 .new-intro-label { display: inline-flex; align-items: center; gap: 6px; font-size: 13px; color: var(--muted); padding-left: 4px; }
 .profile-seg button { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+/* Several Aside accounts: one profile control per account, under the account's name. */
+.profile-groups { display: grid; gap: 10px; }
+.profile-group { display: grid; gap: 4px; }
+.profile-account { font-size: 12px; color: var(--muted); padding-left: 6px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .suggestions { list-style: none; margin: 0; padding: 0; display: grid; gap: 6px; }
 .suggestion { width: 100%; min-height: 48px; display: flex; align-items: center; gap: 12px; padding: 0 16px; border-radius: 18px; text-align: left; color: var(--text); background: var(--action); box-shadow: var(--action-shadow); transition: transform 160ms var(--spring); }
 .suggestion:active { transform: scale(0.98); }

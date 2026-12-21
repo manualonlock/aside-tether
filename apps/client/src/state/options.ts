@@ -1,4 +1,4 @@
-import type { AgentOptions, ModelInfo, RunMeta, SessionMeta } from '@aside-tether/protocol';
+import type { AgentOptions, ModelInfo, ProfileInfo, RunMeta, SessionMeta } from '@aside-tether/protocol';
 import { useEffect, useState } from 'preact/hooks';
 import type { BridgeConnection, ConnState } from '../net/connection.ts';
 import { resolveProfile } from './profile.ts';
@@ -9,19 +9,59 @@ export function useAgentOptions(conn: BridgeConnection, state: ConnState): Agent
   useEffect(() => {
     if (state !== 'open') return;
     let alive = true;
-    conn.request('agent.options', {}).then((o) => alive && setOpts(o), () => {});
-    const offSkills = conn.on('agent.skills', (m) => setOpts((o) => (o ? { ...o, skills: m.skills } : o)));
+    // Newest request wins: an account switch can ask again while the first answer is on its way.
+    let asked = 0;
+    const load = () => {
+      const n = ++asked;
+      conn.request('agent.options', {}).then((o) => alive && n === asked && setOpts(o), () => {});
+    };
+    load();
+    const offSkills = conn.on('agent.skills', (m) => setOpts((o) => (o ? withSkills(o, m.skills, m.accountId) : o)));
     const offDriver = conn.on('driver.state', (m) => setOpts((o) => (o ? { ...o, browserProfileId: m.profileId } : o)));
+    // The bridge moved to another Aside account: its models and skills are now the top-level ones.
+    const offAccount = conn.on('agent.account', load);
     return () => {
       alive = false;
       offSkills();
       offDriver();
+      offAccount();
       // This connection's skills and models lists no longer count: none is counted or sent until the next one
       // lists them (B-039, B-073).
       setOpts((o) => (o ? { ...o, skills: [], models: [] } : o));
     };
   }, [conn, state]);
   return opts;
+}
+
+/** A skills update: of one account (`accountId`, multi-account Macs) or of the browser's account (none). */
+export function withSkills(o: AgentOptions, skills: AgentOptions['skills'], accountId?: number): AgentOptions {
+  if (accountId === undefined) return { ...o, skills };
+  const accounts = o.accounts?.map((a) => (a.accountId === accountId ? { ...a, skills } : a));
+  return { ...o, ...(accounts ? { accounts } : {}), ...(o.accountId === accountId || o.accountId === undefined ? { skills } : {}) };
+}
+
+/**
+ * The options a new session in this profile gets: with several Aside accounts, the models, default
+ * model and skills of the profile's account (a Claude subscription may be in only one of them).
+ */
+export function optionsForProfile(opts: AgentOptions | null, profileId: string | null | undefined): AgentOptions | null {
+  if (!opts?.accounts || !profileId) return opts;
+  const accountId = opts.profiles.find((p) => p.id === profileId)?.accountId;
+  const account = accountId === undefined ? undefined : opts.accounts.find((a) => a.accountId === accountId);
+  if (!account || account.accountId === opts.accountId) return opts;
+  return { ...opts, accountId: account.accountId, models: account.models, defaultModel: account.defaultModel, skills: account.skills };
+}
+
+/** Profiles by Aside account, in the bridge's order (the current account first); one group without accounts. */
+export function profileGroups(profiles: ProfileInfo[]): { accountId: number | null; name: string; profiles: ProfileInfo[] }[] {
+  const groups: { accountId: number | null; name: string; profiles: ProfileInfo[] }[] = [];
+  for (const p of profiles) {
+    const accountId = p.accountId ?? null;
+    let g = groups.find((x) => x.accountId === accountId);
+    if (!g) groups.push((g = { accountId, name: p.accountName ?? '', profiles: [] }));
+    g.profiles.push(p);
+  }
+  return groups;
 }
 
 /** Choices for the next new session. Remembered per profile, so "Home" and "nShift" can differ. */
@@ -76,10 +116,12 @@ function save(s: Stored): void {
   }
 }
 
-export function useRunPrefs(opts: AgentOptions | null): [RunPrefs, (patch: Partial<RunPrefs>) => void] {
+export function useRunPrefs(all: AgentOptions | null): [RunPrefs, (patch: Partial<RunPrefs>) => void] {
   const [stored, setStored] = useState<Stored>(load);
   // A remembered profile counts only while the bridge lists it as connected (state/profile.ts).
-  const { profileId, forget } = resolveProfile(stored.lastProfileId, opts);
+  const { profileId, forget } = resolveProfile(stored.lastProfileId, all);
+  // Models and skills are those of the profile's Aside account.
+  const opts = optionsForProfile(all, profileId);
   useEffect(() => {
     if (!forget) return;
     // The profile was removed in Aside: drop its id, so it is never sent or saved again.
@@ -159,8 +201,16 @@ export function findModel(models: ModelInfo[], ref: string | null): ModelInfo | 
 export function profileLabel(opts: AgentOptions | null, id: string | undefined | null): string {
   if (!id) return '';
   const p = opts?.profiles.find((x) => x.id === id);
-  // "Egor Ena (nShift)" -> "nShift": the part in parentheses is what distinguishes profiles.
-  return p ? (/\(([^)]+)\)\s*$/.exec(p.label)?.[1] ?? p.label) : id.slice(0, 6);
+  if (!p) return id.slice(0, 6);
+  const label = shortLabel(p.label);
+  // Same name in another Aside account: the account tells them apart.
+  const clash = p.accountName && opts!.profiles.some((x) => x.id !== p.id && x.accountId !== p.accountId && shortLabel(x.label) === label);
+  return clash ? `${label} · ${p.accountName}` : label;
+}
+
+/** "Egor Ena (nShift)" -> "nShift": the part in parentheses is what distinguishes profiles. */
+function shortLabel(label: string): string {
+  return /\(([^)]+)\)\s*$/.exec(label)?.[1] ?? label;
 }
 
 /** Convert a session's stored profile/model into the RunMeta shape used for the first-turn caption. */

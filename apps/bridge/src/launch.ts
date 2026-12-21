@@ -5,6 +5,7 @@
  * command line is printed so the same launch can be repeated without -i.
  */
 import type { ProfileInfo } from '@aside-tether/protocol';
+import { profileDisplayLabel } from './agent/accounts.ts';
 import type { Cli } from './cli.ts';
 import { loadConfig } from './config.ts';
 import { checkAside, checkFfmpeg, checkTailscale, type PreflightDeps } from './preflight.ts';
@@ -52,7 +53,7 @@ export async function runLaunchWizard(cli: Cli, deps: LaunchDeps = {}): Promise<
     out.env.TETHER_ASIDE_PROFILE = await ui.select({
       message: 'Aside profile',
       defaultIndex: Math.max(0, cur),
-      options: profiles.map((p) => ({ value: p.id, label: `${p.label}${p.connected ? ' (connected)' : ''}` })),
+      options: profiles.map((p) => ({ value: p.id, label: `${profileDisplayLabel(p)}${p.connected ? ' (connected)' : ''}` })),
     });
   }
 

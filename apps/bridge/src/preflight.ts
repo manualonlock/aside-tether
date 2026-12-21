@@ -1,6 +1,7 @@
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import type { ProfileInfo } from '@aside-tether/protocol';
+import { listAllProfiles } from './agent/accounts.ts';
 import type { ExecFn } from './pairing.ts';
 import { ffmpegHasH264 } from './server/h264-encoder.ts';
 
@@ -70,13 +71,8 @@ export function checkNode(version: string = process.versions.node): NodeCheck {
 
 export async function checkAside(asideBin = 'aside', exec: ExecFn = defaultExec): Promise<AsideCheck> {
   try {
-    const { stdout } = await exec(asideBin, ['host', 'profiles', '--json'], { timeout: 15_000 });
-    const raw = JSON.parse(stdout) as { profiles?: { profileId: string; label: string; connected: boolean }[] };
-    const profiles: ProfileInfo[] = (raw.profiles ?? []).map((p) => ({
-      id: p.profileId,
-      label: p.label,
-      connected: !!p.connected,
-    }));
+    // Profiles of every signed-in Aside account, not only the current one.
+    const { profiles } = await listAllProfiles(exec, asideBin);
     return { ok: true, profiles };
   } catch (err) {
     const e = err as NodeJS.ErrnoException & { stderr?: string };
