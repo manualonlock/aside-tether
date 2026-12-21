@@ -16,6 +16,10 @@
   --on-sel-muted: var(--muted);
   --action: rgb(255 255 255 / 0.5);   /* buttons on glass: quieter than the selection */
   --action-shadow: inset 0 0 0 1px rgb(255 255 255 / 0.6), 0 1px 2px rgb(30 50 92 / 0.05);
+  --well: rgb(29 45 80 / 0.065);      /* recessed tray on glass (pinned tabs, empty-state badge) */
+  --well-shadow: inset 0 1px 3px rgb(29 45 80 / 0.1), inset 0 0 0 1px rgb(29 45 80 / 0.07), 0 1px 0 rgb(255 255 255 / 0.65);
+  --pin-tile: rgb(255 255 255 / 0.62);
+  --pin-tile-shadow: inset 0 1px 0 rgb(255 255 255 / 0.8), 0 1px 2px rgb(30 50 92 / 0.07);
   --chip: rgb(29 45 80 / 0.06);       /* chips inside the white composer card */
   --chip-on: rgb(70 105 163 / 0.14);
   --chip-on-ink: #2f5591;
@@ -65,6 +69,10 @@
   --on-sel-muted: #4a5874;
   --action: rgb(255 255 255 / 0.09);
   --action-shadow: inset 0 0 0 1px rgb(255 255 255 / 0.08);
+  --well: rgb(6 10 20 / 0.44);
+  --well-shadow: inset 0 1px 3px rgb(0 0 0 / 0.45), inset 0 0 0 1px rgb(255 255 255 / 0.06), 0 1px 0 rgb(255 255 255 / 0.05);
+  --pin-tile: rgb(255 255 255 / 0.09);
+  --pin-tile-shadow: inset 0 1px 0 rgb(255 255 255 / 0.09), 0 1px 2px rgb(0 0 0 / 0.25);
   --chip: rgb(255 255 255 / 0.07);
   --chip-on: rgb(166 192 238 / 0.22);
   --chip-on-ink: var(--accent);
@@ -105,6 +113,10 @@
   --on-sel-muted: #4a5874;
   --action: rgb(255 255 255 / 0.09);
   --action-shadow: inset 0 0 0 1px rgb(255 255 255 / 0.08);
+  --well: rgb(6 10 20 / 0.44);
+  --well-shadow: inset 0 1px 3px rgb(0 0 0 / 0.45), inset 0 0 0 1px rgb(255 255 255 / 0.06), 0 1px 0 rgb(255 255 255 / 0.05);
+  --pin-tile: rgb(255 255 255 / 0.09);
+  --pin-tile-shadow: inset 0 1px 0 rgb(255 255 255 / 0.09), 0 1px 2px rgb(0 0 0 / 0.25);
   --chip: rgb(255 255 255 / 0.07);
   --chip-on: rgb(166 192 238 / 0.22);
   --chip-on-ink: var(--accent);
@@ -840,15 +852,21 @@ a.pill { text-decoration: none; }
 .fav-all { margin-left: auto; }
 .fav-retry { align-self: center; }
 .fav-all .fav-circle { color: var(--accent); }
-/* Pinned tabs: Aside's sidebar tiles, one row that scrolls sideways so the short sheet keeps room for the list. */
-/* .tabsheet prefix: `.tabsheet ul` (margin/padding 0) would otherwise win and the row would touch the list. */
-.tabsheet .pin-row { flex: none; display: flex; gap: 6px; margin: 0 -4px 12px; padding: 4px 26px 6px 4px; list-style: none; overflow-x: auto; scrollbar-width: none; overscroll-behavior-x: contain; touch-action: pan-x; -webkit-mask-image: linear-gradient(to right, #000 calc(100% - 24px), transparent); mask-image: linear-gradient(to right, #000 calc(100% - 24px), transparent); }
+/* Pinned tabs: recessed tray like Arc/Aside, one sideways-scrolling row separated from the tab list below. */
+/* .tabsheet prefix: `.tabsheet ul` (margin/padding 0) would otherwise win over the row layout. */
+.pin-section { margin: 0 2px 10px; padding-bottom: 12px; border-bottom: 1px solid var(--line); }
+.pin-tray { border-radius: 18px; padding: 5px; background: var(--well); box-shadow: var(--well-shadow); overflow: hidden; }
+.tabsheet .pin-row { flex: none; display: flex; flex-wrap: nowrap; gap: 5px; margin: 0; padding: 0 14px 0 0; list-style: none; overflow-x: auto; scrollbar-width: none; overscroll-behavior-x: contain; touch-action: pan-x; -webkit-mask-image: linear-gradient(to right, #000 calc(100% - 14px), transparent); mask-image: linear-gradient(to right, #000 calc(100% - 14px), transparent); }
 .tabsheet .pin-row::-webkit-scrollbar { display: none; }
 .tabsheet .pin-row li { flex: none; display: block; margin: 0; border-radius: 0; background: none; box-shadow: none; }
-.pin-tile { width: 58px; height: 42px; display: grid; place-items: center; border-radius: 14px; background: var(--action); box-shadow: var(--action-shadow); transition: transform 160ms var(--spring), background 140ms; }
-.pin-tile:active { transform: scale(0.94); }
+.pin-tile { width: 56px; height: 42px; display: grid; place-items: center; border-radius: 13px; background: var(--pin-tile); box-shadow: var(--pin-tile-shadow); transition: transform 160ms var(--spring), background 140ms, box-shadow 140ms; }
+.pin-tile:active { transform: scale(0.93); }
 .pin-tile.current { background: var(--sel); box-shadow: var(--sel-shadow); }
-.pin-tile.asleep .favicon { opacity: 0.5; }
+.pin-tile.asleep .favicon { opacity: 0.48; }
+.tabs-empty { min-height: 100%; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 5px; padding: 24px 18px; text-align: center; }
+.tabs-empty-icon { width: 42px; height: 42px; border-radius: 50%; display: grid; place-items: center; margin-bottom: 4px; background: var(--well); box-shadow: var(--well-shadow); color: var(--faint); }
+.tabs-empty strong { font-size: 14px; font-weight: 500; color: var(--muted); }
+.tabs-empty small { font-size: 12.5px; color: var(--faint); max-width: 22ch; line-height: 1.35; }
 .bm-failed { display: grid; justify-items: center; gap: 4px; padding: 12px 0; }
 /* Suggestions while typing take the list's place. */
 .side-suggest { list-style: none; margin: 0; padding: 0; }

@@ -217,3 +217,46 @@ test('an unpin on the laptop leaves the row while the sheet stays open', async (
   });
   assert.deepEqual(titles(), ['Gmail']);
 });
+
+test('pinned tiles sit in a recessed tray and an empty tab list shows a calm empty state', async (t) => {
+  const { document } = parseHTML('<html><body><div id="app"></div></body></html>');
+  const root = document.getElementById('app')!;
+  Object.assign(globalThis, { document, requestAnimationFrame: () => 0 });
+  t.after(() => act(() => render(null, root)));
+  const renderWith = (profileId: string, pins: { title: string; url: string }[]) =>
+    act(async () =>
+      render(
+        h(TabSheet, {
+          tabs: [],
+          currentTabId: null,
+          opts: null,
+          profileId,
+          pendingProfileId: null,
+          agentTabId: null,
+          busy: null,
+          mode: 'tabs',
+          onMode() {},
+          loadBookmarks: async () => [],
+          loadPins: async () => pins,
+          bookmarkMemory: new BookmarkMemory(),
+          onSuggest: async () => [],
+          onOpenUrl() {},
+          onProfile() {},
+          onActivate() {},
+          onClose() {},
+          onHint() {},
+          onDismiss() {},
+          showShortcuts: false,
+        }),
+        root,
+      ),
+    );
+  await renderWith('p1', [{ title: 'Gmail', url: 'https://mail.google.com/' }]);
+  await act(() => Promise.resolve());
+  assert.ok(root.querySelector('.pin-section .pin-tray .pin-row .pin-tile'), 'pins render inside the recessed tray');
+  assert.equal(root.querySelector('.side-body .tabs-empty strong')?.textContent, 'No other open tabs');
+  await renderWith('p2', []);
+  await act(() => Promise.resolve());
+  assert.equal(root.querySelector('.pin-section'), null);
+  assert.equal(root.querySelector('.side-body .tabs-empty strong')?.textContent, 'No open tabs');
+});

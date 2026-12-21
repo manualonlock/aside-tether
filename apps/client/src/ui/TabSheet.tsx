@@ -296,26 +296,30 @@ export function TabSheet({
         )}
 
         {!inBookmarks && !searching && busy !== 'profile' && pinned.length > 0 && (
-          <ul class="pin-row" aria-label="Pinned tabs">
-            {pinned.map((p) => {
-              const current = !!p.tab && p.tab.id === currentTabId;
-              const name = p.title || hostOf(p.url) || 'Untitled';
-              return (
-                <li key={p.key}>
-                  <button
-                    type="button"
-                    class={`pin-tile${current ? ' current' : ''}${p.tab?.asleep ? ' asleep' : ''}`}
-                    title={name}
-                    aria-label={`${name}${p.tab?.asleep ? ' (asleep)' : ''}`}
-                    aria-current={current ? 'page' : undefined}
-                    onClick={() => openPin(p)}
-                  >
-                    <Favicon src={p.tab?.faviconUrl ?? p.iconUrl ?? withFavicon({ title: p.title, url: p.url }, tabs).faviconUrl} url={p.url} size={20} />
-                  </button>
-                </li>
-              );
-            })}
-          </ul>
+          <div class="pin-section">
+            <div class="pin-tray">
+              <ul class="pin-row" aria-label="Pinned tabs">
+                {pinned.map((p) => {
+                  const current = !!p.tab && p.tab.id === currentTabId;
+                  const name = p.title || hostOf(p.url) || 'Untitled';
+                  return (
+                    <li key={p.key}>
+                      <button
+                        type="button"
+                        class={`pin-tile${current ? ' current' : ''}${p.tab?.asleep ? ' asleep' : ''}`}
+                        title={name}
+                        aria-label={`${name}${p.tab?.asleep ? ' (asleep)' : ''}`}
+                        aria-current={current ? 'page' : undefined}
+                        onClick={() => openPin(p)}
+                      >
+                        <Favicon src={p.tab?.faviconUrl ?? p.iconUrl ?? withFavicon({ title: p.title, url: p.url }, tabs).faviconUrl} url={p.url} size={20} />
+                      </button>
+                    </li>
+                  );
+                })}
+              </ul>
+            </div>
+          </div>
         )}
 
         {!inBookmarks && !searching && busy !== 'profile' && agentTabId && agentTabId !== currentTabId && (
@@ -365,7 +369,7 @@ export function TabSheet({
                   </li>
                 )}
               </ul>
-            ) : (
+            ) : rest.length > 0 ? (
               <ul>
                 {rest.map((t) => (
                   <li key={t.id} class={t.id === currentTabId ? 'current' : ''}>
@@ -395,6 +399,14 @@ export function TabSheet({
                   </li>
                 ))}
               </ul>
+            ) : (
+              <div class="tabs-empty">
+                <span class="tabs-empty-icon" aria-hidden="true">
+                  <IconTab size={20} />
+                </span>
+                <strong>{pinned.length > 0 ? 'No other open tabs' : 'No open tabs'}</strong>
+                <small>{pinned.length > 0 ? 'Tap a pin above or search to open a page' : 'Search or enter a URL above'}</small>
+              </div>
             )}
           </div>
         )}
