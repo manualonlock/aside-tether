@@ -1,8 +1,8 @@
-import type { AgentOptions, BookmarkNode, TabInfo, UrlSuggestion } from '@aside-tether/protocol';
+import type { AgentOptions, BookmarkNode, PinnedTab, TabInfo, UrlSuggestion } from '@aside-tether/protocol';
 import { useEffect, useRef, useState } from 'preact/hooks';
 import { bookmarkShortcuts, bookmarksProfile, type BookmarkMemory, type TabSheetMode } from '../state/bookmarks.ts';
 import { profileGroups, profileLabel } from '../state/options.ts';
-import { CLOSE_HINT, closeAction, newTabTarget, profileButton } from '../state/tab-sheet.ts';
+import { CLOSE_HINT, closeAction, newTabTarget, pinTiles, profileButton, type PinTile } from '../state/tab-sheet.ts';
 import { rowLabel, suggestRows, type SuggestRow } from '../state/url-bar.ts';
 import { BookmarkList } from './BookmarkList.tsx';
 import { IconArrowUp, IconBookmarks, IconClock, IconClose, IconFolder, IconSearch, IconStar, IconTab } from './icons.tsx';
@@ -11,6 +11,8 @@ import { Favicon, hostOf, withFavicon } from './tabs.tsx';
 
 /** Wait this long after a keystroke before asking the bridge, so fast typing sends one request. */
 const SUGGEST_DEBOUNCE_MS = 90;
+/** Re-read the pins this often while the sheet is open: a pin or unpin on the laptop shows without reopening it. */
+const PINS_REFRESH_MS = 3000;
 
 interface Props {
   tabs: TabInfo[];
@@ -27,6 +29,8 @@ interface Props {
   mode: TabSheetMode;
   onMode: (mode: TabSheetMode) => void;
   loadBookmarks: (profileId: string | null) => Promise<BookmarkNode[]>;
+  /** Aside's pinned tiles of a profile (synced per account; a pin may have no open tab). */
+  loadPins: (profileId: string | null) => Promise<PinnedTab[]>;
   /** Open folder per profile, kept across Tabs/Bookmarks and closing the sheet. */
   bookmarkMemory: BookmarkMemory;
   /** Address-bar suggestions while typing into the new-tab input (never rejects; [] on failure). */
@@ -54,6 +58,7 @@ export function TabSheet({
   mode,
   onMode,
   loadBookmarks,
+  loadPins,
   bookmarkMemory,
   onSuggest,
   onOpenUrl,
@@ -129,6 +134,33 @@ export function TabSheet({
     );
   }, [bmProfile, stripShown, stripAttempt]);
 
+  // Pins: the cached row at once, then a fresh read on open, on a profile change and every few
+  // seconds while the sheet is open (Aside saves a pin change to disk a few seconds after it).
+  const [pins, setPins] = useState<PinnedTab[]>(() => bookmarkMemory.pins(bmProfile) ?? []);
+  const pinsAsked = useRef(0);
+  useEffect(() => {
+    setPins(bookmarkMemory.pins(bmProfile) ?? []);
+    let alive = true;
+    const read = () => {
+      const n = ++pinsAsked.current;
+      loadPins(bmProfile).then(
+        (p) => {
+          if (!alive || n !== pinsAsked.current) return;
+          const same = JSON.stringify(p) === JSON.stringify(bookmarkMemory.pins(bmProfile));
+          bookmarkMemory.setPins(bmProfile, p);
+          if (!same) setPins(p);
+        },
+        () => {},
+      );
+    };
+    read();
+    const every = setInterval(read, PINS_REFRESH_MS);
+    return () => {
+      alive = false;
+      clearInterval(every);
+    };
+  }, [bmProfile]);
+
   useEffect(() => () => clearTimeout(timer.current), []);
 
   // Shared with the top bar: a late reply completes only a field still as typed (B-043).
@@ -176,6 +208,11 @@ export function TabSheet({
     onMode('bookmarks');
   };
   const inBookmarks = mode === 'bookmarks';
+  const { tiles: pinned, rest } = pinTiles(pins, tabs);
+  const openPin = (p: PinTile<TabInfo>) => {
+    if (p.tab) return onActivate(p.tab.id);
+    if (busy === null) onOpenUrl(p.url);
+  };
   // Hidden while the search is in use (focused or holding text), so suggestions get the height.
   const showProfiles = !!profileId && !!opts && opts.profiles.length > 1 && (inBookmarks || !(focused || searching));
 
@@ -258,6 +295,29 @@ export function TabSheet({
           </div>
         )}
 
+        {!inBookmarks && !searching && busy !== 'profile' && pinned.length > 0 && (
+          <ul class="pin-row" aria-label="Pinned tabs">
+            {pinned.map((p) => {
+              const current = !!p.tab && p.tab.id === currentTabId;
+              const name = p.title || hostOf(p.url) || 'Untitled';
+              return (
+                <li key={p.key}>
+                  <button
+                    type="button"
+                    class={`pin-tile${current ? ' current' : ''}${p.tab?.asleep ? ' asleep' : ''}`}
+                    title={name}
+                    aria-label={`${name}${p.tab?.asleep ? ' (asleep)' : ''}`}
+                    aria-current={current ? 'page' : undefined}
+                    onClick={() => openPin(p)}
+                  >
+                    <Favicon src={p.tab?.faviconUrl ?? p.iconUrl ?? withFavicon({ title: p.title, url: p.url }, tabs).faviconUrl} url={p.url} size={20} />
+                  </button>
+                </li>
+              );
+            })}
+          </ul>
+        )}
+
         {!inBookmarks && !searching && busy !== 'profile' && agentTabId && agentTabId !== currentTabId && (
           <button class="pill small ghost agent-tab" onClick={() => onActivate(agentTabId)}>
             Show agent's tab
@@ -307,7 +367,7 @@ export function TabSheet({
               </ul>
             ) : (
               <ul>
-                {tabs.map((t) => (
+                {rest.map((t) => (
                   <li key={t.id} class={t.id === currentTabId ? 'current' : ''}>
                     <button class="tab-main" onClick={() => onActivate(t.id)}>
                       <Favicon src={t.faviconUrl} url={t.url} size={18} />

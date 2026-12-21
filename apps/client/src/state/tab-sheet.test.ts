@@ -127,3 +127,22 @@ test('B-019: the latest new-tab open always frees New, also after the user picke
   assert.equal(made.shown().busy, false, 'New is not stuck when the tab opens after the user left');
   assert.deepEqual(made.shown().started, [], 'and the stream stays on the tab the user picked');
 });
+
+test('pinTiles: every pin gets a tile, with its open pinned tab when there is one; unpinned tabs stay in the list', async () => {
+  const { pinTiles } = await import('./tab-sheet.ts');
+  const pins = [
+    { title: 'Gmail', url: 'https://mail.google.com/mail/u/0/#inbox', iconUrl: 'data:image/png;base64,AA' },
+    { title: 'Edux', url: 'https://gakko.pjwstk.edu.pl/edux/10124' },
+  ];
+  const tabs = [
+    { id: 'g', title: 'Inbox (3)', url: 'https://mail.google.com/mail/u/0/#label/x', pinned: true },
+    { id: 'n', title: 'New Tab', url: 'chrome://newtab/', pinned: true },
+    { id: 'x', title: 'Other', url: 'https://example.com/', pinned: true },
+    { id: 'm', title: 'Gmail too', url: 'https://mail.google.com/', pinned: false },
+  ];
+  const { tiles, rest } = pinTiles(pins, tabs);
+  assert.deepEqual(tiles.map((t) => [t.title, t.tab?.id ?? null]), [['Gmail', 'g'], ['Edux', null], ['Other', 'x']]);
+  assert.equal(tiles[0]!.iconUrl, 'data:image/png;base64,AA');
+  assert.deepEqual(rest.map((t) => t.id), ['n', 'm'], 'a pinned New Tab and an unpinned tab of a pinned site stay in the list');
+  assert.deepEqual(pinTiles([], [{ id: 'a', title: 'A', url: 'https://a.example/' }]).tiles, []);
+});

@@ -2,8 +2,20 @@ import { existsSync, readFileSync, statSync } from 'node:fs';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { pathToFileURL } from 'node:url';
-import type { BookmarkNode, UrlSuggestion } from '@aside-tether/protocol';
-import { flattenBookmarks, parseBookmarkTree } from './bookmarks.ts';
+import type { BookmarkNode, PinnedTab, UrlSuggestion } from '@aside-tether/protocol';
+import { flattenBookmarks, parseBookmarkTree, parsePinnedTabs } from './bookmarks.ts';
+
+/** A pinned tile's icon larger than this is left out (Chromium keeps them at 16-64 px, a few KB). */
+const MAX_ICON_BYTES = 64 * 1024;
+
+/** PNG almost always (Chromium re-encodes bitmaps); ICO/JPEG/GIF/WebP by their magic bytes. */
+function iconMime(b: Uint8Array): string {
+  if (b[0] === 0xff && b[1] === 0xd8) return 'image/jpeg';
+  if (b[0] === 0x47 && b[1] === 0x49) return 'image/gif';
+  if (b[0] === 0x00 && b[1] === 0x00 && b[2] === 0x01) return 'image/x-icon';
+  if (b[0] === 0x52 && b[1] === 0x49 && b[8] === 0x57) return 'image/webp';
+  return 'image/png';
+}
 
 /** One page the address bar could suggest, before ranking. */
 export interface Candidate {
@@ -197,6 +209,9 @@ function parseLocalState(raw: unknown): ProfileMap {
 export class UrlSuggester {
   private localState: JsonFile<ProfileMap> | null = null;
   private bookmarks = new Map<string, JsonFile<BookmarkNode[]>>();
+  private pins = new Map<string, JsonFile<PinnedTab[]>>();
+  /** Pins with their icons, per profile directory, for the list last read (the phone asks every few seconds). */
+  private pinIcons = new Map<string, { src: PinnedTab[]; out: PinnedTab[] }>();
   private userDataDir: string;
 
   constructor(userDataDir: string) {
@@ -270,6 +285,57 @@ export class UrlSuggester {
   bookmarkTree(profileId: string | null): BookmarkNode[] {
     const dir = this.profileDir(profileId);
     return dir ? this.bookmarkFile(dir) : [];
+  }
+
+  /**
+   * The profile's pinned tiles (see `parsePinnedTabs`); null id = the last used profile. Empty when
+   * the profile or its `Secure Preferences` is unknown or unreadable. Re-read when the file changes.
+   */
+  pinnedTabs(profileId: string | null): PinnedTab[] {
+    const dir = this.profileDir(profileId);
+    if (!dir) return [];
+    let f = this.pins.get(dir);
+    if (!f) this.pins.set(dir, (f = new JsonFile(join(dir, 'Secure Preferences'), parsePinnedTabs)));
+    const pins = f.get() ?? [];
+    if (!pins.length) return pins;
+    const hit = this.pinIcons.get(dir);
+    if (hit?.src === pins) return hit.out;
+    const out = this.withIcons(dir, pins);
+    this.pinIcons.set(dir, { src: pins, out });
+    return out;
+  }
+
+  /**
+   * Each pin's icon from the profile's `Favicons` store, as a `data:` URL: the page's own, else the
+   * newest one of its site (a pinned Gmail inbox is stored under many addresses). The phone cannot
+   * load a site's icon itself for a page that is not open. Pins without one keep none.
+   */
+  private withIcons(dir: string, pins: PinnedTab[]): PinnedTab[] {
+    const file = join(dir, 'Favicons');
+    if (!existsSync(file)) return pins;
+    let db: DatabaseSync | null = null;
+    try {
+      db = new DatabaseSync(`${pathToFileURL(file).href}?immutable=1`, { readOnly: true });
+      const pick = `SELECT b.image_data AS data FROM icon_mapping m JOIN favicon_bitmaps b ON b.icon_id = m.icon_id`;
+      const order = `ORDER BY (b.width BETWEEN 16 AND 64) DESC, b.width DESC, b.last_updated DESC LIMIT 1`;
+      const exact = db.prepare(`${pick} WHERE m.page_url = ? ${order}`);
+      const site = db.prepare(`${pick} WHERE substr(m.page_url, 1, ?) = ? ${order}`);
+      return pins.map((p) => {
+        let origin = '';
+        try {
+          origin = `${new URL(p.url).origin}/`;
+        } catch {
+          return p;
+        }
+        const row = (exact.get(p.url) ?? site.get(origin.length, origin)) as { data?: Uint8Array } | undefined;
+        if (!row?.data?.length || row.data.length > MAX_ICON_BYTES) return p;
+        return { ...p, iconUrl: `data:${iconMime(row.data)};base64,${Buffer.from(row.data).toString('base64')}` };
+      });
+    } catch {
+      return pins;
+    } finally {
+      db?.close();
+    }
   }
 
   private bookmarkFile(dir: string): BookmarkNode[] {

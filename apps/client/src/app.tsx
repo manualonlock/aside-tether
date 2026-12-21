@@ -835,6 +835,7 @@ function Remote({ token, notice, trying, onWelcome, onUnauthorized, onUnpair }: 
           onMode={setTabSheetMode}
           bookmarkMemory={bookmarkMemory}
           loadBookmarks={(profileId) => conn.request('bookmarks.list', profileId ? { profileId } : {}).then((r) => r.roots)}
+          loadPins={(profileId) => conn.request('pins.list', profileId ? { profileId } : {}).then((r) => r.pins)}
           onSuggest={suggestUrls}
           onOpenUrl={(url) => openNewTab(url)}
           showShortcuts={!tabsHold}

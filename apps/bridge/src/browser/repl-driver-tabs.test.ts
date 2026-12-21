@@ -24,6 +24,7 @@ const STALE = 'Session with given id not found.';
 class FakePage {
   closed = false;
   asleep = false;
+  pinned = false;
   /** Like a tab another session opened under the real REPL: closeTab() only detaches it. */
   foreign = false;
   /**
@@ -96,7 +97,7 @@ async function replDriver(t: TestContext, frames?: CdpFrames): Promise<{ driver:
     clearTimeout,
     sleep: (ms: number) => new Promise((r) => setTimeout(r, ms)),
     console: { log: (line: string) => out.push(line) },
-    chrome: { tabs: { query: async () => [...pages.values()].filter((p) => !p.closed && !p.ghost).map((p) => ({ url: p.url(), windowId: 1, status: p.asleep ? 'unloaded' : 'complete', discarded: p.asleep })) } },
+    chrome: { tabs: { query: async () => [...pages.values()].filter((p) => !p.closed && !p.ghost).map((p) => ({ url: p.url(), windowId: 1, status: p.asleep ? 'unloaded' : 'complete', discarded: p.asleep, pinned: p.pinned })) } },
     listBrowserTabs: async () =>
       [...pages.values()].filter((p) => !p.closed && !p.ghost).map((p) => ({ targetId: p.targetId, title: p.targetId, url: p.url(), active: p.targetId === 'A', windowId: 1 })),
     attachBrowserTab: async (id: string) => pages.get(id),
@@ -447,4 +448,12 @@ test('B-017 REPL: closing an own tab that is already gone succeeds, also on retr
   pages.get(w.id)!.closeError = 'closeTab: browser is busy';
   await assert.rejects(driver.closeTab(w.id), /browser is busy/);
   assert.equal(pages.get(w.id)!.closed, false);
+});
+
+test('REPL: pinned tabs (Aside sidebar tiles) are marked, the others are not', async (t) => {
+  const { driver, pages } = await replDriver(t);
+  pages.get('A')!.pinned = true;
+  const tabs = await driver.listTabs();
+  assert.equal(tabs.find((x) => x.id === 'A')?.pinned, true);
+  assert.equal(tabs.find((x) => x.id === 'B')?.pinned, undefined);
 });

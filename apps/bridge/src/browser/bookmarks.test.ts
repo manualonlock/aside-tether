@@ -1,9 +1,10 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { flattenBookmarks, parseBookmarkTree } from './bookmarks.ts';
+import { DatabaseSync } from 'node:sqlite';
+import { flattenBookmarks, parseBookmarkTree, parsePinnedTabs } from './bookmarks.ts';
 import { UrlSuggester } from './suggest.ts';
 
 const file = {
@@ -85,4 +86,49 @@ test('reads each profile’s own Bookmarks file through Local State', (t) => {
   assert.equal(s.bookmarkTree(null)[0]?.title, 'Other bookmarks', 'null = the last used profile');
   assert.deepEqual(s.bookmarkTree('nope'), []);
   assert.equal(s.profileDir('up'), null, 'a `..` directory from Local State is not followed');
+});
+
+test('parsePinnedTabs: the account-synced pins Aside shows, else the local ones; only web pages', () => {
+  const gmail = { title: 'Gmail', url: 'https://mail.google.com/mail/u/0/#inbox' };
+  const synced = [gmail, { title: 'New Tab', url: 'chrome://newtab/' }, { title: 'x' }, null];
+  assert.deepEqual(parsePinnedTabs({ account_values: { pinned_tabs: synced }, pinned_tabs: [{ title: 'Local', url: 'https://l.example/' }] }), [gmail], 'only web pages: no pinned New Tab');
+  assert.deepEqual(parsePinnedTabs({ pinned_tabs: [{ url: 'https://l.example/' }] }), [{ title: '', url: 'https://l.example/' }]);
+  assert.deepEqual(parsePinnedTabs({}), []);
+  assert.deepEqual(parsePinnedTabs(null), []);
+});
+
+test('UrlSuggester.pinnedTabs reads the profile\'s Secure Preferences and follows changes', (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'tether-pins-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  mkdirSync(join(dir, 'Default'));
+  writeFileSync(join(dir, 'Local State'), JSON.stringify({ profile: { last_used: 'Default' }, aside: { chromium_profiles: { Default: { chromiumProfileId: 'home' } } } }));
+  const prefs = join(dir, 'Default', 'Secure Preferences');
+  writeFileSync(prefs, JSON.stringify({ account_values: { pinned_tabs: [{ title: 'Gmail', url: 'https://mail.google.com/' }] } }));
+  const s = new UrlSuggester(dir);
+  assert.deepEqual(s.pinnedTabs('home'), [{ title: 'Gmail', url: 'https://mail.google.com/' }]);
+  assert.deepEqual(s.pinnedTabs('nobody'), []);
+  writeFileSync(prefs, JSON.stringify({ account_values: { pinned_tabs: [] } }));
+  utimesSync(prefs, new Date(), new Date(Date.now() + 5000));
+  assert.deepEqual(s.pinnedTabs('home'), []);
+});
+
+test('UrlSuggester.pinnedTabs: each pin carries its icon from the profile\'s Favicons store, the page\'s own else its site\'s', (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'tether-pin-icons-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  mkdirSync(join(dir, 'Default'));
+  writeFileSync(join(dir, 'Local State'), JSON.stringify({ profile: { last_used: 'Default' }, aside: { chromium_profiles: { Default: { chromiumProfileId: 'home' } } } }));
+  writeFileSync(
+    join(dir, 'Default', 'Secure Preferences'),
+    JSON.stringify({ account_values: { pinned_tabs: [{ title: 'Gmail', url: 'https://mail.google.com/mail/u/0/#inbox' }, { title: 'Docs', url: 'https://docs.example/a' }, { title: 'None', url: 'https://none.example/' }] } }),
+  );
+  const db = new DatabaseSync(join(dir, 'Default', 'Favicons'));
+  db.exec(`CREATE TABLE icon_mapping (page_url TEXT, icon_id INTEGER);
+    CREATE TABLE favicon_bitmaps (icon_id INTEGER, image_data BLOB, width INTEGER, last_updated INTEGER);
+    INSERT INTO icon_mapping VALUES ('https://mail.google.com/mail/u/1/#sent', 1), ('https://docs.example/a', 2), ('https://docs.example/b', 3);
+    INSERT INTO favicon_bitmaps VALUES (1, x'89504e47', 32, 5), (2, x'89504e4701', 16, 1), (2, x'89504e4702', 32, 2), (3, x'ffd8ff', 32, 9);`);
+  db.close();
+  const pins = new UrlSuggester(dir).pinnedTabs('home');
+  assert.equal(pins[0]!.iconUrl, `data:image/png;base64,${Buffer.from([0x89, 0x50, 0x4e, 0x47]).toString('base64')}`, 'another page of the site');
+  assert.equal(pins[1]!.iconUrl, `data:image/png;base64,${Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x02]).toString('base64')}`, 'the page\'s own, the larger size');
+  assert.equal(pins[2]!.iconUrl, undefined);
 });

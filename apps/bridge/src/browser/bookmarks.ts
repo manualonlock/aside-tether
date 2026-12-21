@@ -1,4 +1,4 @@
-import type { BookmarkNode } from '@aside-tether/protocol';
+import type { BookmarkNode, PinnedTab } from '@aside-tether/protocol';
 
 /**
  * Chromium's `Bookmarks` file (JSON, one per profile directory), read-only. Aside writes it together
@@ -49,6 +49,26 @@ export function parseBookmarkTree(raw: unknown): BookmarkNode[] {
   for (const [key, title] of ROOTS) {
     const node = roots[key] && walk({ ...roots[key], type: 'folder' }, 0);
     if (node) out.push({ ...node, id: node.id || key, title });
+  }
+  return out;
+}
+
+const MAX_PINS = 100;
+
+/**
+ * Aside's pinned tiles from a profile's `Secure Preferences`: the account-synced list
+ * (`account_values.pinned_tabs`, what the sidebar shows), else the local `pinned_tabs`. Only web
+ * pages: a pinned New Tab (`chrome://newtab/`) and other browser pages are left out.
+ */
+export function parsePinnedTabs(raw: unknown): PinnedTab[] {
+  const r = raw as { account_values?: { pinned_tabs?: unknown }; pinned_tabs?: unknown } | null;
+  const list = Array.isArray(r?.account_values?.pinned_tabs) ? r!.account_values!.pinned_tabs : r?.pinned_tabs;
+  if (!Array.isArray(list)) return [];
+  const out: PinnedTab[] = [];
+  for (const p of list as { url?: unknown; title?: unknown }[]) {
+    if (out.length >= MAX_PINS) break;
+    if (!p || typeof p.url !== 'string' || !/^https?:\/\//i.test(p.url)) continue;
+    out.push({ url: p.url, title: typeof p.title === 'string' ? p.title : '' });
   }
   return out;
 }

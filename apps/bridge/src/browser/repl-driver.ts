@@ -477,8 +477,9 @@ __tether.desktopSize = async (pg, tid) => {
   return { width: 1440, height: 900 };
 };
 // Tabs Chrome unloaded to save memory ("discarded") hang attachBrowserTab() on Page.enable for
-// 30 s+ and can stall the whole REPL. chrome.tabs.query() (allowed) tells which ones are asleep;
-// listBrowserTabs() ids differ, so match on url + windowId.
+// 30 s+ and can stall the whole REPL. chrome.tabs.query() (allowed) tells which ones are asleep
+// and which are pinned (Aside's sidebar tiles, not its bookmarks); listBrowserTabs() ids differ,
+// so match on url + windowId.
 __tether.tabs = async () => {
   const bt = await listBrowserTabs();
   let ct = [];
@@ -486,7 +487,7 @@ __tether.tabs = async () => {
   return bt.map((t) => {
     const c = ct.find((c) => c.url === t.url && c.windowId === t.windowId);
     return { targetId: t.targetId, title: (c?.title || t.title || '').trim(), url: t.url, active: !!t.active,
-      faviconUrl: t.faviconUrl, asleep: !!c && (c.status === 'unloaded' || !!c.discarded), own: __tether.open.has(t.targetId) };
+      faviconUrl: t.faviconUrl, asleep: !!c && (c.status === 'unloaded' || !!c.discarded), pinned: !!c?.pinned, own: __tether.open.has(t.targetId) };
   });
 };
 // The cached page of a tab Aside Tether opened, only while the tab is still open. A tab closed
@@ -947,7 +948,7 @@ export class ReplDriver extends EventEmitter<DriverEvents> implements BrowserDri
 
   /** Unqueued: only call from inside a queue job. */
   private async readTabs(): Promise<TabInfo[]> {
-    const tabs = await this.json<{ targetId: string; title: string; url: string; active: boolean; faviconUrl?: string; asleep: boolean; own: boolean }[]>(
+    const tabs = await this.json<{ targetId: string; title: string; url: string; active: boolean; faviconUrl?: string; asleep: boolean; pinned?: boolean; own: boolean }[]>(
       `console.log('${MARK}' + JSON.stringify(await __tether.tabs()))`,
       'List tabs',
     );
@@ -955,7 +956,7 @@ export class ReplDriver extends EventEmitter<DriverEvents> implements BrowserDri
     // a sleeping tab cannot be attached, so it cannot be closed from here. With CDP frames connected
     // every tab closes over CDP (Target.closeTarget needs no attach).
     const cdp = this.frames?.connected ?? false;
-    return tabs.map((t) => ({ id: t.targetId, title: t.title, url: t.url, active: t.active, faviconUrl: t.faviconUrl, asleep: t.asleep || undefined, closeable: cdp || t.own || !t.asleep ? undefined : false }));
+    return tabs.map((t) => ({ id: t.targetId, title: t.title, url: t.url, active: t.active, faviconUrl: t.faviconUrl, asleep: t.asleep || undefined, pinned: t.pinned || undefined, closeable: cdp || t.own || !t.asleep ? undefined : false }));
   }
 
   async createTab(url?: string): Promise<TabInfo> {

@@ -840,6 +840,15 @@ a.pill { text-decoration: none; }
 .fav-all { margin-left: auto; }
 .fav-retry { align-self: center; }
 .fav-all .fav-circle { color: var(--accent); }
+/* Pinned tabs: Aside's sidebar tiles, one row that scrolls sideways so the short sheet keeps room for the list. */
+/* .tabsheet prefix: `.tabsheet ul` (margin/padding 0) would otherwise win and the row would touch the list. */
+.tabsheet .pin-row { flex: none; display: flex; gap: 6px; margin: 0 -4px 12px; padding: 4px 26px 6px 4px; list-style: none; overflow-x: auto; scrollbar-width: none; overscroll-behavior-x: contain; touch-action: pan-x; -webkit-mask-image: linear-gradient(to right, #000 calc(100% - 24px), transparent); mask-image: linear-gradient(to right, #000 calc(100% - 24px), transparent); }
+.tabsheet .pin-row::-webkit-scrollbar { display: none; }
+.tabsheet .pin-row li { flex: none; display: block; margin: 0; border-radius: 0; background: none; box-shadow: none; }
+.pin-tile { width: 58px; height: 42px; display: grid; place-items: center; border-radius: 14px; background: var(--action); box-shadow: var(--action-shadow); transition: transform 160ms var(--spring), background 140ms; }
+.pin-tile:active { transform: scale(0.94); }
+.pin-tile.current { background: var(--sel); box-shadow: var(--sel-shadow); }
+.pin-tile.asleep .favicon { opacity: 0.5; }
 .bm-failed { display: grid; justify-items: center; gap: 4px; padding: 12px 0; }
 /* Suggestions while typing take the list's place. */
 .side-suggest { list-style: none; margin: 0; padding: 0; }

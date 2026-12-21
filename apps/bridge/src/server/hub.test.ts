@@ -55,6 +55,8 @@ const invalidRequests = [
   ['bookmarks.list', { profileId: 5 }],
   ['bookmarks.list', { profileId: '' }],
   ['bookmarks.list', { profileId: '../Default' }],
+  ['pins.list', { profileId: 5 }],
+  ['pins.list', { profileId: '../Default' }],
   ['agent.sessions', { offset: 0.5 }],
   ['agent.sessions', { limit: Infinity }],
 ] as const;

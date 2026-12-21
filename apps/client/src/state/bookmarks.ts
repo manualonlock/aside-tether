@@ -1,4 +1,4 @@
-import type { BookmarkNode } from '@aside-tether/protocol';
+import type { BookmarkNode, PinnedTab } from '@aside-tether/protocol';
 
 /**
  * Pure bookmark-browser logic (no preact, no DOM, type-only imports: `node --test` runs it).
@@ -42,6 +42,17 @@ export class BookmarkMemory {
 
   setRoots(profileId: string | null, roots: BookmarkNode[]): void {
     this.byProfile.set(profileId ?? '', { ...this.get(profileId), roots });
+  }
+
+  private pinsByProfile = new Map<string, PinnedTab[]>();
+
+  /** The profile's pinned tiles as last read (null = never read), so the row shows at once on the next open. */
+  pins(profileId: string | null): PinnedTab[] | null {
+    return this.pinsByProfile.get(profileId ?? '') ?? null;
+  }
+
+  setPins(profileId: string | null, pins: PinnedTab[]): void {
+    this.pinsByProfile.set(profileId ?? '', pins);
   }
 }
 

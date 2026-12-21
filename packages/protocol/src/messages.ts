@@ -64,6 +64,8 @@ export interface TabInfo {
   asleep?: boolean;
   /** false: the bridge cannot close this tab (REPL without a CDP frames connection: a sleeping tab it did not open). Missing = it can try. */
   closeable?: boolean;
+  /** Pinned in the browser (Aside's sidebar tiles). Missing = not pinned, or the driver cannot tell (CDP). */
+  pinned?: boolean;
 }
 
 /** An address-bar suggestion from the browser profile's history or bookmarks, best first. */
@@ -82,6 +84,14 @@ export interface BookmarkNode {
   title: string;
   url?: string;
   children?: BookmarkNode[];
+}
+
+/** One of Aside's pinned tiles (synced per account): what it opens, whether or not a tab of it is open now. */
+export interface PinnedTab {
+  title: string;
+  url: string;
+  /** The page's icon from the profile's favicon store (`data:` URL), when it has one. */
+  iconUrl?: string;
 }
 
 export interface PageState {
@@ -685,6 +695,12 @@ export interface RequestMap {
    * profile or its bookmarks cannot be read. `profileId` in the reply: the profile read, null = last used.
    */
   'bookmarks.list': [{ profileId?: string }, { profileId: string | null; roots: BookmarkNode[] }];
+  /**
+   * The profile's pinned tiles (Aside's sidebar row), in order, read-only. Aside opens a pin's tab
+   * only when it is clicked, so a pin may have no tab; the open ones are the tabs with `pinned`.
+   * `profileId` as for `bookmarks.list`; `pins` is empty when the profile cannot be read.
+   */
+  'pins.list': [{ profileId?: string }, { profileId: string | null; pins: PinnedTab[] }];
   'tabs.list': [{}, TabInfo[]];
   /**
    * `tabId` is the tab now streamed: a sleeping tab is reopened under a new id. `streamId: null`:
@@ -910,6 +926,7 @@ const REQUEST_TYPES: ReadonlySet<string> = new Set<RequestType>([
   'nav',
   'nav.suggest',
   'bookmarks.list',
+  'pins.list',
   'tabs.list',
   'tabs.activate',
   'tabs.create',

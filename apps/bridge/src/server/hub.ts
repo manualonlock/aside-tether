@@ -787,6 +787,17 @@ export class Hub {
       const profileId = p.profileId ?? (this.driver?.kind === 'cdp' ? null : this.browserProfileId);
       return { profileId, roots: this.suggester.bookmarkTree(profileId) };
     },
+    'pins.list': async (_s, p) => {
+      if (p.profileId !== undefined) {
+        try {
+          validateRunOptions({ profileId: p.profileId });
+        } catch (e) {
+          throw new RequestError('bad_request', (e as OptionError).message);
+        }
+      }
+      const profileId = p.profileId ?? (this.driver?.kind === 'cdp' ? null : this.browserProfileId);
+      return { profileId, pins: this.suggester.pinnedTabs(profileId) };
+    },
     'tabs.list': async () => (this.tabs = await this.mustDriver().listTabs()),
     'tabs.activate': async (s, p) => {
       const d = this.mustDriver();
