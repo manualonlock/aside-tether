@@ -1,7 +1,7 @@
 import type { AgentOptions, AgentSessionSummary, AnyRoutine, AsideRoutineSummary, RoutineRun, RoutineSummary } from '@aside-tether/protocol';
 import { useEffect, useLayoutEffect, useRef, useState } from 'preact/hooks';
 import type { BridgeConnection } from '../net/connection.ts';
-import { findModel, optionsForProfile, profileLabel, type RunPrefs } from '../state/options.ts';
+import { findModel, optionsForProfile, profileLabel, retargetPrefs, type RunPrefs } from '../state/options.ts';
 import {
   blankForm,
   duration,
@@ -100,6 +100,8 @@ function useRoutinesFetch<T>(conn: BridgeConnection, load: () => Promise<T>, onE
     };
     fetch();
     const off = conn.on('routines.changed', fetch);
+    // Aside's own routines are per account: another account's list after a switch.
+    const offAccount = conn.on('agent.account', fetch);
     // A change pushed while the socket was down or the page asleep is never replayed: catch up on return.
     const offState = conn.onState((s) => s === 'open' && fetch());
     const onVisible = () => document.visibilityState === 'visible' && fetch();
@@ -108,6 +110,7 @@ function useRoutinesFetch<T>(conn: BridgeConnection, load: () => Promise<T>, onE
     return () => {
       alive = false;
       off();
+      offAccount();
       offState();
       document.removeEventListener('visibilitychange', onVisible);
       clearInterval(t);
@@ -396,9 +399,12 @@ function RoutineEditor({ conn, opts, prefs: sessionPrefs, edit, routine, copyOf,
   const [prefs, setPrefs] = useState<RunPrefs>(() =>
     routine
       ? routinePrefs(routine, sessionPrefs)
-      : seed
-        ? seedPrefs(seed.meta, sessionPrefs, opts?.defaultModel)
-        : unpinDefault({ ...sessionPrefs, ...(copyOf?.profileId ? { profileId: copyOf.profileId } : {}), skills: [] }, opts?.defaultModel),
+      : retargetPrefs(
+          seed
+            ? seedPrefs(seed.meta, sessionPrefs, opts?.defaultModel)
+            : unpinDefault({ ...sessionPrefs, ...(copyOf?.profileId ? { profileId: copyOf.profileId } : {}), skills: [] }, opts?.defaultModel),
+          opts,
+        ),
   );
   // Models and skills of the routine's profile's Aside account.
   const runOpts = optionsForProfile(opts, prefs.profileId);
@@ -534,7 +540,12 @@ function RoutineEditor({ conn, opts, prefs: sessionPrefs, edit, routine, copyOf,
         {nextLine}
       </p>
 
-      <RunOptions opts={runOpts} prefs={prefs} onChange={(patch) => setPrefs((p) => ({ ...p, ...patch }))} />
+      <RunOptions
+        opts={runOpts}
+        prefs={prefs}
+        // Another account's profile: a model that account lacks is dropped.
+        onChange={(patch) => setPrefs((p) => (patch.profileId !== undefined && patch.profileId !== p.profileId ? retargetPrefs({ ...p, ...patch }, opts) : { ...p, ...patch }))}
+      />
 
       <button type="button" class="routine-toggle" role="switch" aria-checked={form.continueSession} onClick={() => set({ continueSession: !form.continueSession })}>
         <span>Continue one session</span>

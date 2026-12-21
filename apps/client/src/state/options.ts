@@ -27,7 +27,8 @@ export function useAgentOptions(conn: BridgeConnection, state: ConnState): Agent
       offAccount();
       // This connection's skills and models lists no longer count: none is counted or sent until the next one
       // lists them (B-039, B-073).
-      setOpts((o) => (o ? { ...o, skills: [], models: [] } : o));
+      // Every account's lists too: a profile of another account would show them through optionsForProfile.
+      setOpts((o) => (o ? { ...o, skills: [], models: [], ...(o.accounts ? { accounts: o.accounts.map((a) => ({ ...a, skills: [], models: [] })) } : {}) } : o));
     };
   }, [conn, state]);
   return opts;
@@ -50,6 +51,16 @@ export function optionsForProfile(opts: AgentOptions | null, profileId: string |
   const account = accountId === undefined ? undefined : opts.accounts.find((a) => a.accountId === accountId);
   if (!account || account.accountId === opts.accountId) return opts;
   return { ...opts, accountId: account.accountId, models: account.models, defaultModel: account.defaultModel, skills: account.skills };
+}
+
+/**
+ * Prefs moved to a profile of another Aside account: a model that account does not list is dropped
+ * (Aside then picks the account's default), since it would fail every run there. One account: unchanged.
+ */
+export function retargetPrefs(prefs: RunPrefs, opts: AgentOptions | null): RunPrefs {
+  const scoped = optionsForProfile(opts, prefs.profileId);
+  if (!scoped?.accounts || !prefs.model || scoped.models.some((m) => m.ref === prefs.model)) return prefs;
+  return { ...prefs, model: null, fast: false };
 }
 
 /** Profiles by Aside account, in the bridge's order (the current account first); one group without accounts. */

@@ -176,7 +176,8 @@ export class AsideAgent extends EventEmitter<{ event: [AgentEvent]; state: [] }>
       const answer = run.stdout.trim();
       if (answer) this.push(run, 'answer', { text: answer });
       this.runs.delete(id);
-      const dbStatus = run.sessionId ? this.readStoreStatus(run.sessionId) : null;
+      // The open state.db is the bridge's account: a run in another account is not in it.
+      const dbStatus = run.sessionId && run.account === this.account ? this.readStoreStatus(run.sessionId) : null;
       const stopped = run.cancelRequested || run.stopConfirmed || run.stopsPending > 0 || dbStatus === 'interrupted';
       this.push(run, 'done', { exitCode: code ?? -1, ...(stopped ? { stopped: true } : {}) });
     });
@@ -264,9 +265,14 @@ export class AsideAgent extends EventEmitter<{ event: [AgentEvent]; state: [] }>
     return [...this.runs.values()].some((r) => r.sessionId === sessionId);
   }
 
-  /** Session is in the running set. A live owned run answers at once; otherwise Aside's set is refreshed first. */
-  async isSessionRunning(sessionId: string): Promise<boolean> {
+  /**
+   * Session is in the running set. A live owned run answers at once; otherwise Aside's set is refreshed first.
+   * `account`: the session's account when the hub knows it; one other than the bridge's is asked through the CLI.
+   */
+  async isSessionRunning(sessionId: string, account?: string | null): Promise<boolean> {
     if ([...this.runs.values()].some((r) => r.alive && r.sessionId === sessionId)) return true;
+    const acc = this.accountOf(sessionId, account);
+    if (acc !== this.account) return (await this.runningIn(acc).catch(() => [] as string[])).includes(sessionId);
     // Never decide on a sample taken before a Stop that completed meanwhile: re-read (bounded).
     for (let attempt = 0; attempt < 3; attempt++) {
       const epoch = this.stopEpoch;
@@ -280,14 +286,20 @@ export class AsideAgent extends EventEmitter<{ event: [AgentEvent]; state: [] }>
     return false;
   }
 
-  steer(sessionId: string, prompt: string): Promise<string> {
+  steer(sessionId: string, prompt: string, account?: string | null): Promise<string> {
     if (this.closed) return Promise.reject(new Error('bridge is shutting down'));
-    return this.cli(this.sessionCmd('steer', this.accountOf(sessionId), sessionId, '--', prompt));
+    return this.cli(this.sessionCmd('steer', this.accountOf(sessionId, account), sessionId, '--', prompt));
   }
 
-  queue(sessionId: string, prompt: string): Promise<string> {
+  queue(sessionId: string, prompt: string, account?: string | null): Promise<string> {
     if (this.closed) return Promise.reject(new Error('bridge is shutting down'));
-    return this.cli(this.sessionCmd('queue', this.accountOf(sessionId), sessionId, '--', prompt));
+    return this.cli(this.sessionCmd('queue', this.accountOf(sessionId, account), sessionId, '--', prompt));
+  }
+
+  /** Running sessions of another account (`session list --account`): its state.db is not the open one. */
+  private async runningIn(account: string | null): Promise<string[]> {
+    const out = JSON.parse(await this.cli(this.sessionCmd('list', account, '--json'), FALLBACK_TIMEOUT_MS, undefined, true)) as { sessions?: { id?: unknown; status?: unknown }[] };
+    return (out.sessions ?? []).filter((s): s is { id: string; status: string } => typeof s?.id === 'string' && LIVE.has(s.status as string)).map((s) => s.id);
   }
 
   /** `session <cmd> [--account u<id>] ...rest`: the flag goes before the arguments and the `--` before a prompt. */
@@ -295,12 +307,12 @@ export class AsideAgent extends EventEmitter<{ event: [AgentEvent]; state: [] }>
     return ['session', cmd, ...(account ? ['--account', account] : []), ...rest];
   }
 
-  async stop(sessionId: string): Promise<string> {
+  async stop(sessionId: string, account?: string | null): Promise<string> {
     // Per run and per request: a failing Stop never erases another Stop that succeeded or is still pending.
     const affected = [...this.runs.values()].filter((r) => r.sessionId === sessionId);
     for (const r of affected) r.stopsPending++;
     try {
-      const out = await this.cli(this.sessionCmd('stop', this.accountOf(sessionId), sessionId));
+      const out = await this.cli(this.sessionCmd('stop', this.accountOf(sessionId, account), sessionId));
       for (const r of affected) r.stopConfirmed = true;
       void this.enforceStop(sessionId, affected);
       return out;
@@ -344,7 +356,9 @@ export class AsideAgent extends EventEmitter<{ event: [AgentEvent]; state: [] }>
     while (alive() && Date.now() < until) {
       await new Promise((r) => setTimeout(r, STOP_WATCH_POLL_MS).unref());
       if (!alive()) return;
-      const running = await this.refreshExternalRunningIds().catch(() => [] as string[]);
+      // The session's own account: the bridge may have moved to another one since the Stop.
+      const acc = this.accountOf(sessionId);
+      const running = await (acc === this.account ? this.refreshExternalRunningIds() : this.runningIn(acc)).catch(() => [] as string[]);
       if (!alive() || !running.includes(sessionId)) continue;
       await this.cli(this.sessionCmd('stop', this.accountOf(sessionId), sessionId)).catch(() => {});
     }
@@ -354,16 +368,16 @@ export class AsideAgent extends EventEmitter<{ event: [AgentEvent]; state: [] }>
    * Human-in-the-loop return: the user solved the CAPTCHA/2FA/payment step on the phone.
    * A live run is steered; a finished one (the agent stopped to ask) is resumed.
    */
-  async handback(sessionId: string, note?: string): Promise<string | null> {
+  async handback(sessionId: string, note?: string, account?: string | null): Promise<string | null> {
     const prompt = `The user has completed the manual step in the browser${note ? `: ${note}` : ''}. Check the current page state and continue the task.`;
-    const running = await this.isSessionRunning(sessionId);
+    const running = await this.isSessionRunning(sessionId, account);
     // Re-checked synchronously right before acting: shutdown or another handback's run may have appeared during the lookup.
     if (this.closed) throw new Error('bridge is shutting down');
     if (running || this.isRunning(sessionId)) {
-      await this.steer(sessionId, prompt);
+      await this.steer(sessionId, prompt, account);
       return null;
     }
-    return this.run({ prompt, sessionId });
+    return this.run({ prompt, sessionId, ...(account !== undefined ? { account } : {}) });
   }
 
   /** Session list, newest first. Aside's state.db when readable (has profile/model), else the CLI. */
@@ -384,8 +398,8 @@ export class AsideAgent extends EventEmitter<{ event: [AgentEvent]; state: [] }>
     return { items: all.slice(offset, offset + limit), hasMore: all.length > offset + limit };
   }
 
-  async inspect(sessionId: string): Promise<{ session: AgentSessionSummary; answer: string | null }> {
-    const out = JSON.parse(await this.cli(this.sessionCmd('inspect', this.accountOf(sessionId), sessionId, '--json'))) as any;
+  async inspect(sessionId: string, account?: string | null): Promise<{ session: AgentSessionSummary; answer: string | null }> {
+    const out = JSON.parse(await this.cli(this.sessionCmd('inspect', this.accountOf(sessionId, account), sessionId, '--json'))) as any;
     const s = out.session ?? out;
     return {
       session: { id: s.id, title: s.title ?? '', status: s.status ?? 'idle', createdAt: s.createdAt ?? '', updatedAt: s.updatedAt ?? '' },

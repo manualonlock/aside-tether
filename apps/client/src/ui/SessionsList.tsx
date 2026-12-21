@@ -61,6 +61,9 @@ export function SessionsList({ conn, opts, runState, runningIds, stopping, onSto
     void load(0);
   }, [filter]);
 
+  // The bridge moved to another Aside account: "All" now lists that account's sessions.
+  useEffect(() => conn.on('agent.account', () => void load(0)), [conn]);
+
   return (
     <div class="sessions">
       <button class="new-session" onClick={onNew}>

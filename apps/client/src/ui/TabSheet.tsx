@@ -1,7 +1,7 @@
 import type { AgentOptions, BookmarkNode, TabInfo, UrlSuggestion } from '@aside-tether/protocol';
 import { useEffect, useRef, useState } from 'preact/hooks';
 import { bookmarkShortcuts, bookmarksProfile, type BookmarkMemory, type TabSheetMode } from '../state/bookmarks.ts';
-import { profileLabel } from '../state/options.ts';
+import { profileGroups, profileLabel } from '../state/options.ts';
 import { CLOSE_HINT, closeAction, newTabTarget, profileButton } from '../state/tab-sheet.ts';
 import { rowLabel, suggestRows, type SuggestRow } from '../state/url-bar.ts';
 import { BookmarkList } from './BookmarkList.tsx';
@@ -341,16 +341,22 @@ export function TabSheet({
 
         {showProfiles && (
           <div class="side-dock">
-            <div class="segmented" role="radiogroup" aria-label="Browser profile">
-              {opts!.profiles.map((p) => {
-                const b = profileButton(p, profileId, pendingProfileId, busy);
-                return (
-                  <button key={p.id} role="radio" aria-checked={b.checked} class={b.checked ? 'on' : ''} disabled={b.disabled} onClick={() => b.sends && onProfile(p.id)}>
-                    {profileLabel(opts, p.id)}
-                  </button>
-                );
-              })}
-            </div>
+            {/* Several Aside accounts: one row per account, so six profiles are not squeezed into one. */}
+            {profileGroups(opts!.profiles).map((g, _i, groups) => (
+              <div key={g.accountId ?? 'none'} class={groups.length > 1 ? 'profile-group' : undefined}>
+                {groups.length > 1 && <span class="profile-account">{g.name || 'Account'}</span>}
+                <div class="segmented" role="radiogroup" aria-label={groups.length > 1 ? `Browser profile in ${g.name || 'this account'}` : 'Browser profile'}>
+                  {g.profiles.map((p) => {
+                    const b = profileButton(p, profileId, pendingProfileId, busy);
+                    return (
+                      <button key={p.id} role="radio" aria-checked={b.checked} class={b.checked ? 'on' : ''} disabled={b.disabled} onClick={() => b.sends && onProfile(p.id)}>
+                        {profileLabel(opts, p.id)}
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+            ))}
           </div>
         )}
       </section>

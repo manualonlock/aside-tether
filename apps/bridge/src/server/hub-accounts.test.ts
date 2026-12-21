@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { mkdirSync, writeFileSync } from 'node:fs';
+import { DatabaseSync } from 'node:sqlite';
 import { join } from 'node:path';
 import { test, type TestContext } from 'node:test';
 import type { ServerMessage } from '@aside-tether/protocol';
@@ -95,8 +96,55 @@ test('a new session in another account runs with its --account and moves the bri
   const args = run.mock.calls[0]!.arguments[0] as { account?: string | null; profileId?: string };
   assert.equal(args.account, 'u0');
   assert.equal(args.profileId, 'h1');
-  assert.ok(messages.some((m) => m.t === 'agent.account' && m.accountId === 0));
+  // The browser follows the run's profile; the bridge's account follows the browser.
+  await waitFor(t, () => messages.some((m) => m.t === 'agent.account' && m.accountId === 0), 'the bridge moves to the Personal account', waitMs);
 
   await hub.handlers['agent.run'](session, { prompt: 'again', profileId: 'w2' });
   assert.equal((run.mock.calls[1]!.arguments[0] as { account?: string | null }).account, null, 'the current account needs no flag');
+});
+
+/** An account's state.db with one session bound to a profile. */
+function seedSession(home: string, id: string, profileId: string): void {
+  const db = new DatabaseSync(join(home, 'state.db'));
+  db.exec(`CREATE TABLE sessions (
+    id TEXT PRIMARY KEY, title TEXT NOT NULL DEFAULT '', status TEXT NOT NULL DEFAULT 'idle',
+    model TEXT, browser_binding TEXT, active_tab_target_id TEXT, trigger TEXT,
+    ephemeral INTEGER NOT NULL DEFAULT 0, incognito INTEGER NOT NULL DEFAULT 0, archived_at INTEGER, parent_id TEXT, suspension TEXT,
+    created_at INTEGER NOT NULL DEFAULT 1764000000, updated_at INTEGER NOT NULL DEFAULT 1764000000)`);
+  db.prepare('INSERT INTO sessions (id, title, browser_binding, trigger) VALUES (?, ?, ?, ?)').run(id, 'home task', JSON.stringify({ profileId }), '{"source":"cli"}');
+  db.close();
+}
+
+test("another account's sessions: listed by its profile, and follow-ups, Stop and history reach that account", { timeout: 10_000 }, async (t) => {
+  const { fake, hub, session, ready } = setup(t);
+  seedSession(join(fake.dir, 'u', '0'), 'homeSession01', 'h1');
+  const run = t.mock.method(hub.agent, 'run', () => 'test-run');
+  const stop = t.mock.method(hub.agent, 'stop', async () => '');
+  hub.start();
+  await waitFor(t, () => ready() === 1, 'driver ready on the Work profile', waitMs);
+
+  const page = await hub.handlers['agent.sessions'](session, { profileId: 'h1' });
+  assert.deepEqual(page.items.map((s) => s.id), ['homeSession01'], "the Personal profile's chip lists Personal's sessions");
+
+  await hub.handlers['agent.run'](session, { prompt: 'more', sessionId: 'homeSession01' });
+  assert.equal((run.mock.calls[0]!.arguments[0] as { account?: string | null }).account, 'u0', 'a follow-up resumes in its account');
+
+  await hub.handlers['agent.stop'](session, { sessionId: 'homeSession01' });
+  assert.deepEqual(stop.mock.calls[0]!.arguments, ['homeSession01', 'u0']);
+
+  const history = await hub.handlers['agent.history'](session, { sessionId: 'homeSession01' });
+  assert.equal(history.session?.profileId, 'h1', "the meta comes from the session's own account");
+});
+
+test('a profile switch that is already done brings the bridge back to the browser account', { timeout: 10_000 }, async (t) => {
+  const { hub, session, ready, messages } = setup(t);
+  hub.start();
+  await waitFor(t, () => ready() === 1, 'driver ready on the Work profile', waitMs);
+  // As if a run in another account had moved the scope (CDP) and the browser never followed.
+  (hub as unknown as { useAccount: (l: unknown, p: string) => void }).useAccount((hub as unknown as { profiles: { cached: () => unknown } }).profiles.cached(), 'h1');
+  assert.equal((await hub.handlers['agent.options'](session, {})).accountId, 0);
+  await hub.handlers['browser.profile'](session, { profileId: 'w1' });
+  assert.equal((await hub.handlers['agent.options'](session, {})).accountId, 1);
+  // u/0 (the default guess) -> Work at start, -> Personal, -> Work again.
+  assert.deepEqual(messages.filter((m) => m.t === 'agent.account').map((m) => (m as { accountId: number | null }).accountId), [1, 0, 1]);
 });

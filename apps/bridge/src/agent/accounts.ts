@@ -68,8 +68,8 @@ function parseProfiles(stdout: string): ProfileInfo[] {
 /**
  * Browser profiles of every signed-in account: the current account's first, then the others by id.
  * With one account (or a CLI without `account list`) it is the plain `host profiles` list, unchanged.
- * A profile listed by two accounts counts for the first. An account that fails to list is left out,
- * unless it is the current one: that error is thrown, as before.
+ * A profile listed by two accounts counts for the first that has it connected. An account that fails
+ * to list is left out; when every account fails, the current one's error is thrown, as before.
  */
 export async function listAllProfiles(exec: ExecFile, bin: string): Promise<ProfileListing> {
   const list = await exec(bin, ['account', 'list', '--json'], { timeout: 15_000, env: CLI_ENV })
@@ -86,20 +86,21 @@ export async function listAllProfiles(exec: ExecFile, bin: string): Promise<Prof
       return parseProfiles((await exec(bin, args, { timeout: 15_000, env: CLI_ENV })).stdout);
     }),
   );
-  const seen = new Set<string>();
+  if (results.every((r) => r.status === 'rejected')) throw (results[0] as PromiseRejectedResult).reason;
+  const at = new Map<string, number>();
   const profiles: ProfileInfo[] = [];
   const listed: AsideAccount[] = [];
   results.forEach((r, i) => {
     const account = ordered[i]!;
-    if (r.status === 'rejected') {
-      if (account.id === list.currentId) throw r.reason;
-      return;
-    }
+    if (r.status === 'rejected') return;
     listed.push(account);
     for (const p of r.value) {
-      if (seen.has(p.id)) continue;
-      seen.add(p.id);
-      profiles.push({ ...p, accountId: account.id, accountName: account.name });
+      const tagged = { ...p, accountId: account.id, accountName: account.name };
+      const seen = at.get(p.id);
+      if (seen === undefined) {
+        at.set(p.id, profiles.length);
+        profiles.push(tagged);
+      } else if (!profiles[seen]!.connected && p.connected) profiles[seen] = tagged;
     }
   });
   return { currentAccountId: list.currentId, accounts: listed, profiles };

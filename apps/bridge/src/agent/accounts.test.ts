@@ -85,7 +85,7 @@ test('profiles: every signed-in account, current first, tagged with its account;
   assert.equal(profileDisplayLabel(listing.profiles[2]!), 'Personal — Personal');
 });
 
-test('profiles: another account that fails is left out; the current one failing is an error, as before', async () => {
+test('profiles: an account that fails is left out; only every account failing is an error, as before', async () => {
   const other = fakeExec({
     'account list --json': JSON.stringify(ACCOUNTS),
     'host profiles --json': profiles(['w1', 'Work']),
@@ -100,7 +100,23 @@ test('profiles: another account that fails is left out; the current one failing 
     'host profiles --json': 'Error: Not logged in',
     'host profiles --account u0 --json': profiles(['h1', 'Home']),
   });
-  await assert.rejects(listAllProfiles(current.exec, 'aside'), /Not logged in/);
+  assert.deepEqual((await listAllProfiles(current.exec, 'aside')).profiles.map((p) => p.id), ['h1'], "the other account's profiles still show");
+
+  const all = fakeExec({
+    'account list --json': JSON.stringify(ACCOUNTS),
+    'host profiles --json': 'Error: Not logged in',
+    'host profiles --account u0 --json': 'Error: Not logged in either',
+  });
+  await assert.rejects(listAllProfiles(all.exec, 'aside'), /Not logged in/);
+});
+
+test('profiles: a profile two accounts list counts for the one that has it connected', async () => {
+  const { exec } = fakeExec({
+    'account list --json': JSON.stringify(ACCOUNTS),
+    'host profiles --json': profiles(['p1', 'Shared', false]),
+    'host profiles --account u0 --json': profiles(['p1', 'Shared', true]),
+  });
+  assert.deepEqual((await listAllProfiles(exec, 'aside')).profiles, [{ id: 'p1', label: 'Shared', connected: true, accountId: 0, accountName: 'Personal' }]);
 });
 
 test('agent: a session in another account runs and is steered and stopped through that account', async (t) => {
@@ -143,4 +159,8 @@ test('agent: a session in another account runs and is steered and stopped throug
   agent.run({ prompt: 'new', profileId: 'p9' });
   await second;
   assert.equal(calls()[5], 'exec --account u3:p9 -- new', "a new run without its own account is in the bridge's");
+  // A session of another account that this bridge did not start: the hub names its account.
+  await agent.steer('sessForeign01', 'y', 'u0');
+  assert.equal(await agent.isSessionRunning('sessForeign01', 'u0'), false);
+  assert.deepEqual(calls().slice(6), ['session steer --account u0 sessForeign01 -- y', 'session list --account u0 --json']);
 });

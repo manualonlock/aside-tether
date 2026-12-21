@@ -824,6 +824,7 @@ a.pill { text-decoration: none; }
 .side-dock { padding-top: 10px; margin-top: 6px; border-top: 1px solid var(--line); }
 .side-dock .segmented { margin: 0; }
 .side-dock .segmented button { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.side-dock .profile-group + .profile-group { margin-top: 8px; }
 .sidebar .bookmarks .crumb { padding: 4px 12px 8px; }
 .sidebar .agent-tab { margin: 0 2px 12px; }
 @keyframes sidebar-in { from { transform: translateX(calc(-100% - 24px)) scale(0.98); opacity: 0.6; } }

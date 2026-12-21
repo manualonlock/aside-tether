@@ -2,7 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import type { AgentOptions, ModelInfo } from '@aside-tether/protocol';
 import type { BridgeConnection, ConnState } from '../net/connection.ts';
-import { effortForModel, formatRunCaption, optionsForProfile, parseRunPrefs, profileGroups, profileLabel, sessionToRunMeta, withSkills } from './options.ts';
+import { effortForModel, formatRunCaption, optionsForProfile, parseRunPrefs, profileGroups, profileLabel, retargetPrefs, sessionToRunMeta, withSkills } from './options.ts';
 
 const model = (thinkingLevels: string[]): ModelInfo => ({ ref: 'p/m', provider: 'p', modelId: 'm', name: 'M', thinkingLevels, fastMode: false }) as unknown as ModelInfo;
 
@@ -329,4 +329,13 @@ test("accounts: a skills update reaches its account, and the top level only for 
   const own = withSkills(multi, [accSkill('w2')], 1);
   assert.deepEqual(own.skills.map((s) => s.name), ['w2']);
   assert.deepEqual(withSkills(multi, [accSkill('x')]).skills.map((s) => s.name), ['x'], 'no account: the top level, as before');
+});
+
+test("accounts: a routine moved to another account's profile drops a model that account lacks", () => {
+  const prefs = { profileId: 'h1', model: codex.ref, effort: 'high', fast: true, skills: [] };
+  assert.deepEqual(retargetPrefs(prefs, multi), { ...prefs, model: null, fast: false });
+  const ok = { ...prefs, model: claude.ref };
+  assert.equal(retargetPrefs(ok, multi), ok, 'a model the account lists stays');
+  const single = { ...multi, accounts: undefined };
+  assert.equal(retargetPrefs(prefs, single), prefs, 'one account: unchanged');
 });

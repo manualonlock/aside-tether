@@ -4,6 +4,7 @@ import {
   FrameFlags,
   encodeFrame,
   type AgentSessionSummary,
+  type SessionMeta,
   type Capabilities,
   type ClientEvent,
   type DialogInfo,
@@ -24,9 +25,10 @@ import {
 } from '@aside-tether/protocol';
 import { promisify } from 'node:util';
 import { homedir } from 'node:os';
-import { dirname, join } from 'node:path';
+import { basename, dirname, join } from 'node:path';
 import { gzip } from 'node:zlib';
 import { accountArg, accountHome, type ProfileListing } from '../agent/accounts.ts';
+import { SessionStore } from '../agent/session-store.ts';
 import { AsideAgent } from '../agent/aside-agent.ts';
 import { AsideRoutines } from '../agent/aside-routines.ts';
 import { RoutineError, RoutineScheduler, RoutineSkipped, validateDraft } from '../routines/scheduler.ts';
@@ -137,6 +139,8 @@ interface AccountScope {
   skills: SkillWatcher;
   history: SessionHistory;
   asideRoutines: AsideRoutines;
+  /** The account's state.db (read-only): its sessions' list, profile and model. */
+  sessions: SessionStore;
   started: boolean;
 }
 
@@ -181,6 +185,8 @@ export class Hub {
   private scope: AccountScope;
   /** start() ran: scopes made from now on watch their skills at once. */
   private started = false;
+  /** `--account` the agent was last given (null: the CLI's current account). */
+  private agentAccount: string | null = null;
 
   private streamId = 0;
   private seq = 0;
@@ -306,6 +312,7 @@ export class Hub {
       skills: new SkillWatcher(home),
       history: new SessionHistory(home, (m) => this.log(m)),
       asideRoutines: new AsideRoutines(home),
+      sessions: new SessionStore(home),
       started: false,
     };
     scope.skills.on('change', (skills) => {
@@ -331,7 +338,8 @@ export class Hub {
    */
   private homeOf(accountId: number | null, currentId: number | null): string {
     if (accountId === null) return this.cfg.asideHome;
-    if (this.cfg.asideHomeDefault) return accountHome(dirname(this.cfg.asideHome), accountId);
+    // The default guess, or a TETHER_ASIDE_HOME that is itself an account dir (`.../u/<id>`): its siblings.
+    if (this.cfg.asideHomeDefault || /^\d+$/.test(basename(this.cfg.asideHome))) return accountHome(dirname(this.cfg.asideHome), accountId);
     return accountId === currentId ? this.cfg.asideHome : accountHome(join(homedir(), '.aside', 'u'), accountId);
   }
 
@@ -343,31 +351,58 @@ export class Hub {
 
   /**
    * Make a profile's account the active one: sessions, models, skills and Aside routines follow it.
-   * Unknown accounts (profile list unreadable) leave everything as it is.
+   * Every listed account gets its scope, so its sessions can be found by id.
    */
-  private async followAccount(profileId: string | null | undefined): Promise<void> {
-    const listing = await this.profiles.listing().catch(() => null);
-    if (listing && !this.closing) this.useAccount(listing, profileId);
-  }
-
   private useAccount(listing: ProfileListing, profileId: string | null | undefined): void {
+    for (const a of listing.accounts) this.scopeAt(a.id, this.homeOf(a.id, listing.currentAccountId));
     const { accountId, arg, home } = this.accountOf(listing, profileId);
     const scope = this.scopeAt(accountId, home);
-    if (scope === this.scope) return;
+    // The first scope (the configured dir) can already be this account's while the agent has no flag yet.
+    if (scope === this.scope && arg === this.agentAccount) return;
+    const moved = scope !== this.scope;
     this.scope = scope;
     this.startScope(scope);
+    this.agentAccount = arg;
     this.agent.setAccount({ account: arg, asideHome: home });
+    if (!moved) return;
     this.log(`aside account -> ${accountId === null ? 'current' : `u${accountId}`} (${home})`);
     // Phones load the new account's models, skills and sessions.
     this.broadcast({ t: 'agent.account', accountId: accountId ?? null });
     this.triggerAgentStateRefresh();
   }
 
-  /** The account scope that has this session's folder (the active one first); the active one when none has. */
+  /** The browser's account again (after a profile switch that did not happen, or the list came late). */
+  private followBrowserAccount(): void {
+    const listing = this.profiles.cached();
+    if (listing && !this.closing && this.driver?.kind !== 'cdp') this.useAccount(listing, this.browserProfileId);
+  }
+
+  /** The account a session is in: its row in an account's state.db or its folder (the active account first); null when none has it. */
+  private scopeOfSession(sessionId: string): AccountScope | null {
+    const has = (scope: AccountScope) => {
+      try {
+        if (scope.sessions.available && scope.sessions.get(sessionId)) return true;
+      } catch {
+        /* locked or older db: the folder still tells */
+      }
+      return !!scope.history.sessionDir(sessionId);
+    };
+    if (has(this.scope)) return this.scope;
+    for (const scope of this.scopes.values()) if (scope !== this.scope && has(scope)) return scope;
+    return null;
+  }
+
+  /** `--account` for a session's CLI calls; undefined when its account is not known (the agent decides). */
+  private sessionAccount(sessionId: string): string | null | undefined {
+    const scope = this.scopeOfSession(sessionId);
+    const listing = this.profiles.cached();
+    if (!scope || scope.accountId === null || !listing) return undefined;
+    return accountArg(scope.accountId, listing.currentAccountId);
+  }
+
+  /** The account scope that has this session (the active one first); the active one when none has. */
   historyFor(sessionId: string): SessionHistory {
-    if (this.scope.history.sessionDir(sessionId)) return this.scope.history;
-    for (const scope of this.scopes.values()) if (scope !== this.scope && scope.history.sessionDir(sessionId)) return scope.history;
-    return this.scope.history;
+    return (this.scopeOfSession(sessionId) ?? this.scope).history;
   }
 
   /** A session image (`GET /media/...`), in whichever account the session is. */
@@ -386,7 +421,12 @@ export class Hub {
     if (this.cfg.rtc && !this.rtcFactory) void this.initRtc();
     this.started = true;
     for (const scope of this.scopes.values()) this.startScope(scope);
-    this.routines.start();
+    // Routines due at start run in their profile's Aside account: the first profile list (it says
+    // which account a profile is in) comes first, for at most 5 s.
+    const firstList = this.profiles.listing().catch(() => null);
+    void Promise.race([firstList, new Promise((r) => setTimeout(r, 5000).unref())]).then(() => {
+      if (!this.closing) this.routines.start();
+    });
     void this.connectLoop();
     // What each phone actually got: the numbers for comparing codecs and networks (M4a phase 3).
     this.statsTimer = setInterval(() => this.logVideoStats(STATS_EVERY_MS), STATS_EVERY_MS);
@@ -444,6 +484,7 @@ export class Hub {
       scope.skills.stop();
       scope.asideRoutines.close();
       scope.history.close();
+      scope.sessions.close();
     }
     this.screenshots.clear();
     this.uploads.clear();
@@ -833,13 +874,15 @@ export class Hub {
         const metaModel = isNew ? (p.model ?? (defModel ? `${defModel.provider}/${defModel.modelId}` : undefined)) : undefined;
         const metaEffort = isNew ? (p.effort ?? defModel?.thinkingLevel) : undefined;
         const metaSpeed = isNew ? (p.speed ?? (defModel?.fastMode ? 'fast' : undefined)) : undefined;
-        // Its account's sessions, models and skills are what the phones see next (before the browser has
-        // switched, and also on the CDP driver, which does not switch).
-        if (listing) this.useAccount(listing, metaProfile);
+        // Its account's sessions, models and skills are what the phones see next: now on the CDP driver
+        // (it does not switch profiles), else once the browser is on the profile (connectLoop).
+        if (listing && (this.cfg.driver === 'cdp' || this.driver?.kind === 'cdp')) this.useAccount(listing, metaProfile);
+        // A follow-up goes to the account the session is in.
+        const resumeAccount = isNew ? undefined : this.sessionAccount(p.sessionId!);
         const runId = await this.sendWithUploads(isNew ? [] : staged, isNew ? [] : files, () =>
           this.agent.run({
             ...opts,
-            ...(account ? { account: account.arg } : {}),
+            ...(account ? { account: account.arg } : resumeAccount !== undefined ? { account: resumeAccount } : {}),
             sessionId: p.sessionId,
             prompt: buildPrompt(p.prompt, { skills: p.skills, tabs, files }),
             display: p.prompt,
@@ -867,14 +910,15 @@ export class Hub {
       this.runOnce(s, `agent.steer:${typeof p.sessionId === 'string' ? p.sessionId : ''}`, p.idempotencyKey, async () => {
         validateSessionId(p.sessionId);
         validatePrompt(p.prompt);
-        if (!(await this.agent.isSessionRunning(p.sessionId))) {
+        const account = this.sessionAccount(p.sessionId);
+        if (!(await this.agent.isSessionRunning(p.sessionId, account))) {
           this.emitAgentStateIfChanged();
           throw new RequestError('agent_failed', NOT_RUNNING_MSG);
         }
         const tabs = this.resolveTabRefs(p.tabRefs);
         const staged = this.resolveUploads(p.uploads);
         const files = staged.length ? this.copyUploads(p.sessionId, staged) : [];
-        await this.sendWithUploads(staged, files, () => this.agent.steer(p.sessionId, buildPrompt(p.prompt, { tabs, files })));
+        await this.sendWithUploads(staged, files, () => this.agent.steer(p.sessionId, buildPrompt(p.prompt, { tabs, files }), account));
         this.triggerAgentStateRefresh();
         return {};
       }),
@@ -883,14 +927,15 @@ export class Hub {
       this.runOnce(s, `agent.queue:${typeof p.sessionId === 'string' ? p.sessionId : ''}`, p.idempotencyKey, async () => {
         validateSessionId(p.sessionId);
         validatePrompt(p.prompt);
-        if (!(await this.agent.isSessionRunning(p.sessionId))) {
+        const account = this.sessionAccount(p.sessionId);
+        if (!(await this.agent.isSessionRunning(p.sessionId, account))) {
           this.emitAgentStateIfChanged();
           throw new RequestError('agent_failed', NOT_RUNNING_MSG);
         }
         const tabs = this.resolveTabRefs(p.tabRefs);
         const staged = this.resolveUploads(p.uploads);
         const files = staged.length ? this.copyUploads(p.sessionId, staged) : [];
-        await this.sendWithUploads(staged, files, () => this.agent.queue(p.sessionId, buildPrompt(p.prompt, { tabs, files })));
+        await this.sendWithUploads(staged, files, () => this.agent.queue(p.sessionId, buildPrompt(p.prompt, { tabs, files }), account));
         this.triggerAgentStateRefresh();
         return {};
       }),
@@ -902,36 +947,48 @@ export class Hub {
         return {};
       }
       validateSessionId(p.sessionId);
-      await this.agent.stop(p.sessionId);
+      await this.agent.stop(p.sessionId, this.sessionAccount(p.sessionId));
       this.triggerAgentStateRefresh();
       return {};
     },
     'agent.handback': async (_s, p) => {
       validateSessionId(p.sessionId);
       if (p.note !== undefined && typeof p.note !== 'string') throw new RequestError('bad_request', 'note must be a string');
-      const runId = await this.agent.handback(p.sessionId, p.note);
+      const runId = await this.agent.handback(p.sessionId, p.note, this.sessionAccount(p.sessionId));
       this.triggerAgentStateRefresh();
       return { runId };
     },
     'agent.sessions': async (_s, p) => {
       validatePageNumber('limit', p.limit);
       validatePageNumber('offset', p.offset);
+      // A profile of another account: that account's sessions (its own state.db).
+      const listing = p.profileId ? this.profiles.cached() : null;
+      const own = listing && typeof p.profileId === 'string' ? this.accountOf(listing, p.profileId) : null;
+      const scope = own ? this.scopeAt(own.accountId, own.home) : this.scope;
+      if (scope !== this.scope && scope.sessions.available) {
+        const limit = Math.min(100, Math.max(1, p.limit ?? 30));
+        const offset = Math.max(0, p.offset ?? 0);
+        return this.withRoutines(scope.sessions.list({ profileId: p.profileId, limit, offset }), scope.asideRoutines);
+      }
       return this.withRoutines(await this.agent.sessions({ profileId: p.profileId, limit: p.limit, offset: p.offset }));
     },
     'agent.inspect': async (_s, p) => {
       validateSessionId(p.sessionId);
-      return this.agent.inspect(p.sessionId);
+      return this.agent.inspect(p.sessionId, this.sessionAccount(p.sessionId));
     },
     'agent.history': async (_s, p) => {
       validateSessionId(p.sessionId);
       validatePageNumber('before', p.before);
       validatePageNumber('limit', p.limit);
-      const page = this.historyFor(p.sessionId).page(p.sessionId, { before: p.before, limit: p.limit });
-      const session = this.agent.sessionMeta(p.sessionId);
+      const owner = this.scopeOfSession(p.sessionId);
+      const page = (owner ?? this.scope).history.page(p.sessionId, { before: p.before, limit: p.limit });
+      const session = owner && owner !== this.scope ? sessionMetaIn(owner.sessions, p.sessionId) : this.agent.sessionMeta(p.sessionId);
       return session ? { ...page, session } : page;
     },
     'agent.options': async () => {
       const listing = await this.profiles.listing().catch(() => null);
+      // Asked before the browser connected: the configured dir may not be the account's yet.
+      if (listing && this.scope.accountId === null) this.useAccount(listing, this.browserProfileId);
       const profiles = listing?.profiles ?? [];
       // Several accounts: each one's models and skills, for the profile a new session is in.
       const accounts = listing && profiles.some((p) => p.accountId !== undefined)
@@ -1000,10 +1057,10 @@ export class Hub {
   });
 
   /** Tag the sessions that a routine (Tether's or Aside's) started, for the "Routine · name" chip on their cards. */
-  private withRoutines<T extends { items: AgentSessionSummary[] }>(page: T): T {
+  private withRoutines<T extends { items: AgentSessionSummary[] }>(page: T, asideRoutines: AsideRoutines = this.asideRoutines): T {
     const own = this.routines.sessionRoutines();
     const rest = page.items.filter((s) => !own.has(s.id)).map((s) => s.id);
-    const aside = rest.length ? this.asideRoutines.routinesOf(rest) : new Map<string, { id: string; name: string }>();
+    const aside = rest.length ? asideRoutines.routinesOf(rest) : new Map<string, { id: string; name: string }>();
     return {
       ...page,
       items: page.items.map((s) => {
@@ -1026,15 +1083,17 @@ export class Hub {
     const opts = resume ? {} : { profileId: r.profileId, model: r.model, effort: r.effort, speed: r.speed };
     const profile = resume ? undefined : (r.profileId ?? this.cfg.asideProfile ?? undefined);
     // The routine's profile's Aside account (last profile list); the phones stay on the account they show.
-    const listing = resume ? null : this.profiles.cached();
-    const account = listing ? this.accountOf(listing, profile) : null;
+    // A resumed session goes to the account it is in, else to the routine's profile's.
+    const listing = this.profiles.cached();
+    const account = listing ? this.accountOf(listing, resume ? (r.profileId ?? this.cfg.asideProfile) : profile) : null;
+    const resumeAccount = resume ? this.sessionAccount(resume) : undefined;
     const defModel = !resume && !r.model ? readDefaultModel(account?.home ?? this.scope.home) : null;
     const model = resume ? undefined : (r.model ?? (defModel ? `${defModel.provider}/${defModel.modelId}` : undefined));
     const effort = resume ? undefined : (r.effort ?? defModel?.thinkingLevel);
     const speed = resume ? undefined : (r.speed ?? (defModel?.fastMode ? 'fast' : undefined));
     const runId = this.agent.run({
       ...opts,
-      ...(account ? { account: account.arg } : {}),
+      ...(resumeAccount !== undefined ? { account: resumeAccount } : account ? { account: account.arg } : {}),
       sessionId: resume,
       prompt: buildPrompt(r.prompt, {}),
       display: r.prompt,
@@ -1215,7 +1274,10 @@ export class Hub {
     }
     if (order < this.acceptedProfileOrder) throw new RequestError('driver_unavailable', 'profile switch superseded');
     this.acceptedProfileOrder = order;
-    if (profileId === this.browserProfileId && this.driverStatus === 'ready') return;
+    if (profileId === this.browserProfileId && this.driverStatus === 'ready') {
+      this.followBrowserAccount();
+      return;
+    }
 
     const changed = profileId !== this.browserProfileId;
     if (changed) {
@@ -1443,9 +1505,10 @@ export class Hub {
       try {
         // The profile's Aside account: the REPL reaches a profile of another account through it, and
         // sessions, models and skills follow the account the browser is on.
-        const listing = await this.profiles.listing().catch(() => null);
+        const listing = (await this.profiles.listing().catch(() => null)) ?? this.profiles.cached();
         if (this.closing) return;
-        if (listing && generation === this.profileGeneration) this.useAccount(listing, target);
+        if (generation !== this.profileGeneration) continue;
+        if (listing) this.useAccount(listing, target);
         const d = await connectDriver(this.cfg, this.log, target, listing ? this.accountOf(listing, target).arg : null);
         if (this.closing || generation !== this.profileGeneration) {
           await d.close().catch(() => {});
@@ -2296,5 +2359,16 @@ function attachPics(root: DomNode, pics: Map<number, DomPic>): void {
       const pic = pics.get(n.i);
       if (pic) n.pic = pic;
     } else if (n.c) stack.push(...n.c);
+  }
+}
+
+/** Profile and model of a session in an account's state.db (another account than the agent's), or null. */
+function sessionMetaIn(store: SessionStore, sessionId: string): SessionMeta | null {
+  try {
+    const s = store.available ? store.get(sessionId) : null;
+    if (!s || (!s.profileId && !s.model)) return null;
+    return { ...(s.profileId ? { profileId: s.profileId } : {}), ...(s.model ? { model: s.model } : {}) };
+  } catch {
+    return null;
   }
 }
