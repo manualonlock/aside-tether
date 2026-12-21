@@ -23,6 +23,8 @@ aside-tether pair
 
 `aside-tether stop` stops every bridge started with this state dir (`~/.aside-tether`, or `TETHER_HOME`): the login service and every `aside-tether start`, whatever its port. `aside-tether uninstall` stops them the same way before it removes the state dir. Each line of the output names the PID and port of one bridge; if a bridge is still running afterwards, the command says which one and exits with 1.
 
+`aside-tether bug "what went wrong"` reports a bug as a GitHub issue. It adds the version, the OS, the bridge settings and the bridge's last log lines, removes the pairing token, host names, e-mail addresses and your home directory, and prints the whole report; nothing is sent before you say yes. How it is sent: first through your GitHub CLI (`gh`), under your GitHub account; if `gh` is missing, signed out or GitHub refuses, a link opens the issue form in your browser with everything filled in, and you press Create there. `--web` goes straight to the form, `--print` only prints the report, `--no-logs` leaves the log out, and `--yes` files without asking (needed when there is no terminal to ask on). On the phone the same report is under Menu → Report a bug: it is filed through the laptop's `gh`, or opens as the filled-in form on the phone. Screenshots can go with it: `--attach=FILE` (repeatable) on the laptop, "Add screenshot" on the phone; PNG, JPEG, GIF or WebP, up to 4 of 10 MB each. Nothing in a picture is removed, so look at what it shows. `gh` 2.99 or newer adds them to the issue as a comment when your account has push access to the repository (a GitHub limit); otherwise the issue is filed without them and you add them on its page by hand.
+
 ## Development
 
 From a clone of this repository, with the same requirements:

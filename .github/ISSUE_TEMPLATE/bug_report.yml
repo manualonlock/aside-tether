@@ -1,0 +1,48 @@
+# `aside-tether bug` and the phone's "Report a bug" fill this form in: through its name (the labels
+# below are applied for every reporter) or through a link with one query parameter per field id.
+# Keep `name` and the ids in step with apps/bridge/src/bug-report.ts.
+name: Bug report
+description: Something in Aside Tether does not work. `aside-tether bug "what went wrong"` fills this in for you.
+labels:
+  - bug
+body:
+  - type: markdown
+    attributes:
+      value: |
+        One problem per issue. This page is public: leave out pairing links, tokens and private addresses.
+
+  - type: textarea
+    id: what-happened
+    attributes:
+      label: What happened
+      description: What went wrong, and what you expected instead.
+    validations:
+      required: true
+
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      description: The shortest way to see it again, if you know one.
+
+  - type: input
+    id: version
+    attributes:
+      label: Version
+      description: The output of `aside-tether --version`.
+      placeholder: 0.6.0
+    validations:
+      required: true
+
+  - type: textarea
+    id: environment
+    attributes:
+      label: Environment
+      description: macOS and Node.js versions, how the bridge runs (driver, frames, Tailscale), and the phone and its browser.
+
+  - type: textarea
+    id: logs
+    attributes:
+      label: Logs
+      description: The bridge's last log lines around the problem, without the pairing token.
+      render: shell

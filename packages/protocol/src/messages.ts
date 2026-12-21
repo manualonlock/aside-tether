@@ -527,6 +527,63 @@ export interface UploadInfo {
   mime: string;
 }
 
+/** What the phone says about itself in a bug report. Free text: the bridge cuts and redacts it. */
+export interface BugReportClient {
+  userAgent?: string;
+  /** Viewport and pixel ratio, e.g. "411x702 @2.6x". */
+  screen?: string;
+  /** Home-screen app or a browser tab. */
+  display?: string;
+  connection?: string;
+  driver?: string;
+  view?: string;
+  video?: string;
+}
+
+/** `POST /bug-report`: the bridge answers a `BugReportPreview` and sends nothing anywhere yet. */
+export interface BugReportRequest {
+  description: string;
+  steps?: string;
+  /** The bridge's recent log lines go in the report (default true). */
+  includeLogs?: boolean;
+  client?: BugReportClient;
+  /** How many pictures the phone wants to send with it (`POST /bug-report/<id>/attachments/<n>`). */
+  attachments?: number;
+}
+
+/** The finished, redacted report: exactly the text that is filed for this `id`. */
+export interface BugReportPreview {
+  id: string;
+  title: string;
+  /** Markdown, as it will read on GitHub. */
+  body: string;
+  /**
+   * `gh`: the bridge can file it as `login` (`POST /bug-report/<id>/submit`). `link`: the Mac has no
+   * signed-in `gh`; `url` opens the issue form filled in, to submit under the viewer's own account.
+   */
+  via: 'gh' | 'link';
+  login?: string;
+  url: string;
+  /** The report did not fit in `url` in full: the form opens with less (older log lines first, then the end of the texts). */
+  shortened: boolean;
+  /**
+   * Set when pictures were announced. True: the bridge takes them and `gh` attaches them to the issue.
+   * False: it cannot (`attachWhy`), so they are not uploaded and the user adds them on GitHub by hand.
+   */
+  attachable?: boolean;
+  attachWhy?: string;
+}
+
+/** `POST /bug-report/<id>/submit`: the issue that was created. */
+export interface BugReportFiled {
+  url: string;
+  number: number;
+  /** Pictures `gh` attached to the issue. */
+  attached?: number;
+  /** The issue exists, but its pictures did not all get there: why. */
+  attachError?: string;
+}
+
 export interface ScreenshotResult {
   /** Ephemeral id on this bridge: fetch the PNG from `GET /screenshots/<id>` with the Bearer token. */
   id: string;

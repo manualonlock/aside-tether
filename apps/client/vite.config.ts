@@ -14,6 +14,7 @@ export default defineConfig({
       '/media': { target: bridge },
       '/screenshots': { target: bridge },
       '/res': { target: bridge },
+      '/bug-report': { target: bridge },
     },
   },
   build: { target: 'es2022', sourcemap: true },

@@ -1,5 +1,6 @@
 import { dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { runBug } from './bug.ts';
 import { CLI_USAGE, CliError, PAIR_USAGE, parseCommand, USAGE } from './cli.ts';
 import { runConfig, runSetup, runStop, runUninstall, runUpdate } from './commands.ts';
 import { findPackageRoot, readPackageVersion } from './install.ts';
@@ -52,5 +53,7 @@ export async function runCli(argv: string[] = process.argv.slice(2)): Promise<nu
       return runUpdate(parsed);
     case 'uninstall':
       return runUninstall(parsed);
+    case 'bug':
+      return runBug(parsed);
   }
 }

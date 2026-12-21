@@ -1,6 +1,6 @@
 /**
  * CLI argument parsing for both the `aside-tether` CLI (`setup`, `start`, `pair`, `config`,
- * `update`, `uninstall`) and direct bridge runs (`npm start -- --frames=cdp`).
+ * `update`, `uninstall`, `bug`) and direct bridge runs (`npm start -- --frames=cdp`).
  * Each bridge flag overrides one TETHER_* env variable, so precedence is:
  *   flag > env (.env) > ~/.aside-tether/config.json > default.
  */
@@ -47,6 +47,7 @@ Commands:
   config      View or change profile, capture mode, Tailscale, or autostart
   update      Update aside-tether to the latest version (keeps config & token)
   uninstall   Stop every bridge started with this state dir, remove installed files & token
+  bug         Report a bug as a GitHub issue (shows the whole report first; --web for the browser form)
 
 Options:
   -h, --help     Show help
@@ -63,6 +64,43 @@ Options:
   --port=N                Port of the running bridge, when it was started with \`aside-tether start --port=N\`
                           (default: TETHER_PORT, else the saved port, else 8787)
   -h, --help              Show this help`;
+
+export const BUG_USAGE = `Usage: aside-tether bug [description] [options]
+
+Report a bug as a GitHub issue in manualonlock/aside-tether.
+
+The report holds your description, the version, the OS, the bridge settings and the last bridge log
+lines. The pairing token, host names, e-mail addresses and your home directory are removed. The whole
+report is printed first, and nothing is sent before you say yes.
+
+How it is sent: first through your GitHub CLI (\`gh\`), under your GitHub account. If \`gh\` is missing,
+signed out or GitHub refuses, a link opens the issue form in your browser with everything filled in,
+and you press Create there.
+
+Options:
+  --steps=TEXT            Steps to reproduce
+  --no-logs               Leave the bridge log lines out
+  --attach=FILE           Add a screenshot (PNG, JPEG, GIF or WebP, 10 MB at most); repeat for up to 4.
+                          Nothing in a picture is removed: look at what it shows. gh 2.99 or newer
+                          attaches it if your account has push access; otherwise you add it by hand.
+  --web                   Open the filled-in issue form in the browser instead of filing with gh
+  --print                 Print the report and exit; nothing is sent
+  -y, --yes               File without asking (needed when there is no terminal to ask on)
+  -h, --help              Show this help`;
+
+export interface BugCommand {
+  command: 'bug';
+  description: string;
+  steps?: string;
+  /** Pictures to go with the report (--attach, repeatable). */
+  attach: string[];
+  /** False with --no-logs. */
+  logs: boolean;
+  web: boolean;
+  print: boolean;
+  yes: boolean;
+  help: boolean;
+}
 
 export interface Cli {
   /** TETHER_* values set by flags; they win over the environment. */
@@ -109,6 +147,7 @@ export type ParsedCommand =
   | ConfigCommand
   | { command: 'update'; yes: boolean; help: boolean }
   | { command: 'uninstall'; yes: boolean; help: boolean }
+  | BugCommand
   | { command: 'help' }
   | { command: 'version' };
 
@@ -188,6 +227,8 @@ export function parseCommand(argv: string[]): ParsedCommand {
       return parseSimpleYesArgs('update', rest);
     case 'uninstall':
       return parseSimpleYesArgs('uninstall', rest);
+    case 'bug':
+      return parseBugArgs(rest);
     default:
       throw new CliError(`Unknown command: "${first}"`);
   }
@@ -304,6 +345,43 @@ function parsePairArgs(argv: string[]): { command: 'pair'; copy: boolean; port?:
     command: 'pair',
     copy: !!values.copy,
     ...(values.port !== undefined ? { port: parseIntRange('--port', values.port, 1, 65535) } : {}),
+    help: !!values.help,
+  };
+}
+
+function parseBugArgs(argv: string[]): BugCommand {
+  let values;
+  let positionals: string[];
+  try {
+    ({ values, positionals } = parseArgs({
+      args: argv,
+      strict: true,
+      // The description, quoted or not: `aside-tether bug the picture freezes`.
+      allowPositionals: true,
+      allowNegative: true,
+      options: {
+        steps: { type: 'string' },
+        attach: { type: 'string', multiple: true },
+        logs: { type: 'boolean' },
+        web: { type: 'boolean' },
+        print: { type: 'boolean' },
+        yes: { type: 'boolean', short: 'y' },
+        help: { type: 'boolean', short: 'h' },
+      },
+    }));
+  } catch (e) {
+    throw new CliError((e as Error).message);
+  }
+  if (values.web && values.yes) throw new CliError('--web and --yes cannot be used together: the browser form is submitted by hand');
+  return {
+    command: 'bug',
+    description: positionals.join(' '),
+    ...(values.steps !== undefined ? { steps: values.steps } : {}),
+    attach: values.attach ?? [],
+    logs: values.logs !== false,
+    web: !!values.web,
+    print: !!values.print,
+    yes: !!values.yes,
     help: !!values.help,
   };
 }

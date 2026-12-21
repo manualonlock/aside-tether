@@ -13,6 +13,7 @@ import { chooseCodec, chooseTransport, deviceDecodesH264, deviceDoesRtc, effecti
 import { loadLastTab, saveLastTab, startTab } from './state/last-tab.ts';
 import { afterActivate, applied, asking, autoStart, bump, choose, failed, initialView, profileSeen, reduceDialogs, retryAfterClose, sessionAnchor, startFor, started, stopped, switchRefused, unasked, type StartKind, type ViewIntent } from './state/view.ts';
 import { ChatSheet } from './ui/ChatSheet.tsx';
+import { BugReportSheet } from './ui/BugReportSheet.tsx';
 import { DialogModal } from './ui/DialogModal.tsx';
 import { PairScreen } from './ui/PairScreen.tsx';
 import { Portal } from './ui/RunOptions.tsx';
@@ -189,6 +190,7 @@ function Remote({ token, notice, trying, onWelcome, onUnauthorized, onUnpair }: 
   const [bookmarkMemory] = useState(() => new BookmarkMemory());
   const [showSettings, setShowSettings] = useState(false);
   const [screenshotVp, setScreenshotVp] = useState<ScreenshotViewport | null>(null);
+  const [showBugReport, setShowBugReport] = useState(false);
   const [showFps, setShowFps] = useState(loadShowFps);
   const [tabsHold, setTabsHold] = useState(loadTabsHold);
   const chooseTabsHold = (on: boolean) => {
@@ -862,8 +864,29 @@ function Remote({ token, notice, trying, onWelcome, onUnauthorized, onUnpair }: 
           onDisplay={chooseDisplay}
           view={viewSetting(viewPref, driver.dom, display, htmlBlockedFor(htmlBlocked, streamTab))}
           onView={chooseView}
+          onReportBug={() => {
+            setShowSettings(false);
+            setShowBugReport(true);
+          }}
           onUnpair={onUnpair}
           onDismiss={() => setShowSettings(false)}
+        />
+      )}
+      {showBugReport && (
+        <BugReportSheet
+          client={{
+            userAgent: navigator.userAgent,
+            screen: `${window.innerWidth}x${window.innerHeight} @${Math.round((window.devicePixelRatio || 1) * 100) / 100}x`,
+            display: matchMedia('(display-mode: standalone)').matches || (navigator as { standalone?: boolean }).standalone ? 'home-screen app' : 'browser tab',
+            connection: conState,
+            driver: `${driver.kind ?? 'none'}, ${driver.status}${driver.detail ? ` (${driver.detail})` : ''}`,
+            view: `${viewPref}, ${display} layout`,
+            video: streamStats(conState === 'open', streamTab, stats) ?? `${videoPref.transport}, ${codec}, not streaming`,
+          }}
+          onPrepare={(input) => conn.bugReport(input)}
+          onAttach={(id, index, file) => conn.uploadBugAttachment(id, index, file)}
+          onSubmit={(id) => conn.submitBugReport(id)}
+          onClose={() => setShowBugReport(false)}
         />
       )}
       {screenshotVp && (

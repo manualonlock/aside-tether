@@ -11,6 +11,7 @@ import { ClientSession } from './client-session.ts';
 import type { Hub } from './hub.ts';
 import { ResourceError } from './resources.ts';
 import { UploadError } from '../agent/uploads.ts';
+import { AttachmentError, IssueError, MAX_ATTACHMENT_BYTES, MAX_ATTACHMENTS, type BugReports, type ClientFacts, type LogRing } from '../bug-report.ts';
 
 const MIME: Record<string, string> = {
   '.html': 'text/html; charset=utf-8',
@@ -24,8 +25,17 @@ const MIME: Record<string, string> = {
   '.woff2': 'font/woff2',
 };
 
+export interface BridgeServerOptions {
+  /** Bug reports from the phone (`/bug-report`); without it the route answers 404. */
+  bugReports?: BugReports;
+  /** This bridge's recent log lines, for `aside-tether bug` on the same Mac. */
+  logRing?: LogRing;
+  /** How this bridge runs, in one line (`describeSetup`): what it was started with, not what is saved. */
+  setup?: string;
+}
+
 /** Serves the built PWA (apps/client/dist) and upgrades /ws. */
-export function createBridgeServer(hub: Hub, log: (m: string) => void): Server {
+export function createBridgeServer(hub: Hub, log: (m: string) => void, opts: BridgeServerOptions = {}): Server {
   const wss = new WebSocketServer({
     noServer: true,
     // JPEG is already compressed; deflate would only add latency and CPU.
@@ -50,6 +60,7 @@ export function createBridgeServer(hub: Hub, log: (m: string) => void): Server {
       // Async routes: a rejection after the first await never reaches the catch below.
       if (req.url?.startsWith('/res/')) return void serveResource(hub, req, res, log).catch((e) => failed(res, e));
       if (req.url === '/upload' || req.url?.startsWith('/upload/')) return void handleUpload(hub, req, res, log).catch((e) => failed(res, e));
+      if (req.url === '/bug-report' || req.url?.startsWith('/bug-report/')) return void handleBugReport(hub, opts, req, res, log).catch((e) => failed(res, e));
       serveStatic(hub.cfg.clientDist, req, res);
     } catch (e) {
       failed(res, e);
@@ -330,6 +341,123 @@ function compressed(file: string, stat: Stats, encoding: 'br' | 'gzip'): Promise
   body.catch(() => compressedCache.get(key)?.body === body && compressedCache.delete(key));
   while (compressedCache.size > COMPRESSED_CACHE_ENTRIES) compressedCache.delete(compressedCache.keys().next().value!);
   return body;
+}
+
+/** A bug report's JSON is a description and a few facts about the phone. */
+const MAX_BUG_REPORT_BYTES = 32 * 1024;
+
+/**
+ * Bug reports from a paired phone, in two steps so that nothing is filed that was not shown first.
+ * All with `Authorization: Bearer <token>`:
+ *  - `POST /bug-report` `{ description, steps?, includeLogs?, client? }` answers the finished, redacted
+ *    report (`PreparedReport`: its text, an id, and whether the bridge can file it with `gh`).
+ *  - `POST /bug-report/<id>/attachments/<n>` with a picture's bytes as the body keeps picture `n` (from 0)
+ *    for that report, when its preview said `attachable`.
+ *  - `POST /bug-report/<id>/submit` files that report and answers `{ url, number, attached?, attachError? }`.
+ *  - `GET /bug-report/logs` answers `{ lines, setup? }`, this bridge's recent log lines and how it runs
+ *    (`aside-tether bug`).
+ */
+async function handleBugReport(hub: Hub, opts: BridgeServerOptions, req: IncomingMessage, res: ServerResponse, log: (m: string) => void): Promise<void> {
+  const auth = checkUpgrade(req, hub.cfg);
+  const bearer = /^Bearer (.+)$/.exec(req.headers.authorization ?? '')?.[1];
+  if (!auth.ok || !tokenMatches(bearer, hub.cfg.token)) {
+    req.resume();
+    return json(res, 401, { error: 'unauthorized' });
+  }
+  const parts = new URL(req.url ?? '/', 'http://x').pathname.split('/').slice(2);
+  if (req.method === 'GET' && parts.length === 1 && parts[0] === 'logs') {
+    return json(res, 200, { lines: opts.logRing?.recent() ?? [], ...(opts.setup ? { setup: opts.setup } : {}) });
+  }
+  const reports = opts.bugReports;
+  if (!reports) {
+    req.resume();
+    return json(res, 404, { error: 'not found' });
+  }
+  if (req.method !== 'POST') {
+    req.resume();
+    return json(res, 405, { error: 'method not allowed' });
+  }
+  if (parts.length === 2 && parts[0] && parts[1] === 'submit') {
+    req.resume();
+    try {
+      const issue = await reports.submit(decodeURIComponent(parts[0]));
+      log(`bug report filed: ${issue.url}${issue.attached ? ` with ${issue.attached} picture(s)` : ''}${issue.attachError ? `; pictures not attached: ${issue.attachError}` : ''}`);
+      return json(res, 200, issue);
+    } catch (e) {
+      const maybeCreated = e instanceof IssueError && e.maybeCreated;
+      log(`bug report not filed: ${(e as Error).message}`);
+      return json(res, e instanceof IssueError && !maybeCreated && /expired/.test(e.message) ? 410 : 502, { error: (e as Error).message, maybeCreated });
+    }
+  }
+  if (parts.length === 3 && parts[0] && parts[1] === 'attachments' && /^\d$/.test(parts[2] ?? '')) {
+    // The rest of the body is read and dropped, so that the phone gets to read the answer.
+    const tooBig = (): void => {
+      json(res, 413, { error: 'A picture can be 10 MB at most.' });
+      req.resume();
+    };
+    if (Number(req.headers['content-length'] ?? 0) > MAX_ATTACHMENT_BYTES) return tooBig();
+    const chunks: Buffer[] = [];
+    let size = 0;
+    for await (const chunk of req as AsyncIterable<Buffer>) {
+      size += chunk.length;
+      if (size > MAX_ATTACHMENT_BYTES) return tooBig();
+      chunks.push(chunk);
+    }
+    try {
+      reports.addAttachment(decodeURIComponent(parts[0]), Number(parts[2]), Buffer.concat(chunks));
+      return json(res, 200, {});
+    } catch (e) {
+      if (!(e instanceof AttachmentError)) throw e;
+      return json(res, e.gone ? 410 : 400, { error: e.message });
+    }
+  }
+  if (parts.length !== 0) {
+    req.resume();
+    return json(res, 404, { error: 'not found' });
+  }
+  let raw: Record<string, unknown>;
+  try {
+    const chunks: Buffer[] = [];
+    let size = 0;
+    for await (const chunk of req as AsyncIterable<Buffer>) {
+      size += chunk.length;
+      if (size > MAX_BUG_REPORT_BYTES) {
+        res.setHeader('Connection', 'close');
+        json(res, 413, { error: 'the report is too long' });
+        return void req.resume();
+      }
+      chunks.push(chunk);
+    }
+    const parsed: unknown = JSON.parse(Buffer.concat(chunks).toString('utf8'));
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) throw new Error('not an object');
+    raw = parsed as Record<string, unknown>;
+  } catch {
+    return json(res, 400, { error: 'bad request' });
+  }
+  const description = typeof raw.description === 'string' ? raw.description : '';
+  if (!description.trim()) return json(res, 400, { error: 'Describe what went wrong first.' });
+  const prepared = await reports.prepare({
+    description,
+    ...(typeof raw.steps === 'string' ? { steps: raw.steps } : {}),
+    includeLogs: raw.includeLogs !== false,
+    client: clientFacts(raw.client),
+    filedFrom: 'the phone app',
+    ...(typeof raw.attachments === 'number' && raw.attachments > 0 ? { attachments: Math.min(raw.attachments, MAX_ATTACHMENTS) } : {}),
+  });
+  json(res, 200, prepared);
+}
+
+const CLIENT_FACTS = ['userAgent', 'screen', 'display', 'connection', 'driver', 'view', 'video'] as const satisfies readonly (keyof ClientFacts)[];
+
+/** Only the known facts, only short strings: the rest of what a client sends is not put in an issue. */
+function clientFacts(value: unknown): ClientFacts {
+  const facts: ClientFacts = {};
+  if (!value || typeof value !== 'object') return facts;
+  for (const key of CLIENT_FACTS) {
+    const v = (value as Record<string, unknown>)[key];
+    if (typeof v === 'string' && v.trim()) facts[key] = v.slice(0, 300);
+  }
+  return facts;
 }
 
 function pipeFile(path: string, res: ServerResponse): void {

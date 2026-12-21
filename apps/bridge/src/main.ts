@@ -1,14 +1,19 @@
 import { execFile } from 'node:child_process';
 import { realpathSync } from 'node:fs';
 import { homedir } from 'node:os';
+import { dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
+import { BugReports, describeSetup, LogRing, osFacts, utcStamp } from './bug-report.ts';
 import { CliError, describeVideo, parseCli, USAGE, type Cli } from './cli.ts';
 import { claimPidFile, pruneDeadPidFiles, verifyBridgePid } from './commands.ts';
 import { loadConfig } from './config.ts';
+import { findPackageRoot, readPackageVersion } from './install.ts';
 import { runLaunchWizard } from './launch.ts';
+import { LAUNCHD_LABEL } from './launchd.ts';
 import { renderQr } from './pair.ts';
 import { ensureTailscaleServe, localOrigin, pairingBase, pairingUrl, urlHost } from './pairing.ts';
+import { checkTailscale } from './preflight.ts';
 import { listPidFiles, mergeEnvWithSaved, pidFilePath, readSavedConfig, removePidFile } from './saved-config.ts';
 import { createBridgeServer } from './server/http.ts';
 import { Hub } from './server/hub.ts';
@@ -38,7 +43,7 @@ async function ownBridgeHoldsPort(port: number, env: NodeJS.ProcessEnv): Promise
   return false;
 }
 
-export function startBridge(cli: Cli, env: NodeJS.ProcessEnv = process.env, log: (m: string) => void = defaultLog): void {
+export function startBridge(cli: Cli, env: NodeJS.ProcessEnv = process.env, logTo: (m: string) => void = defaultLog): void {
   if (cli.help) {
     console.log(USAGE);
     process.exit(0);
@@ -46,8 +51,31 @@ export function startBridge(cli: Cli, env: NodeJS.ProcessEnv = process.env, log:
   const saved = readSavedConfig({ env });
   const cfg = loadConfig({ ...env, ...cli.env }, { savedConfig: saved });
   const useTailscale = cli.tailscaleSet ? cli.tailscale : (saved?.tailscale ?? false);
+  // The last lines also stay in memory, for bug reports: a foreground bridge writes no log file.
+  const logRing = new LogRing();
+  const log = (m: string): void => {
+    logRing.push(`[${utcStamp(Date.now())}] ${m}`);
+    logTo(m);
+  };
+  const exec = promisify(execFile);
+  const bugReports = new BugReports({
+    version: readPackageVersion(findPackageRoot(dirname(fileURLToPath(import.meta.url)))),
+    stateDir: cfg.stateDir,
+    secrets: [cfg.token],
+    exec,
+    ring: logRing,
+    environment: async () => {
+      const [os, tailscale] = await Promise.all([osFacts(exec), checkTailscale(exec)]);
+      return {
+        os,
+        setup: describeSetup(cfg),
+        runsAs: env.XPC_SERVICE_NAME === LAUNCHD_LABEL ? 'login service' : 'foreground',
+        tailscale: tailscale.running ? 'running' : 'not running',
+      };
+    },
+  });
   const hub = new Hub(cfg, log);
-  const server = createBridgeServer(hub, log);
+  const server = createBridgeServer(hub, log, { bugReports, logRing, setup: describeSetup(cfg) });
 
   const onListenError = (error: NodeJS.ErrnoException): void => {
     const fail = (message: string): never => {

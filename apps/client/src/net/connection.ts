@@ -1,5 +1,8 @@
 import {
   BinKind,
+  type BugReportFiled,
+  type BugReportPreview,
+  type BugReportRequest,
   CloseCode,
   MAX_CLIENT_MESSAGE_BYTES,
   PROTOCOL_VERSION,
@@ -210,6 +213,64 @@ export class BridgeConnection {
       signal?.addEventListener('abort', () => xhr.abort(), { once: true });
       xhr.send(file);
     });
+  }
+
+  /**
+   * Build a bug report on the bridge (`POST /bug-report`): the bridge adds its version, setup and log
+   * lines, redacts the lot and answers the text to show. Nothing is sent to GitHub by this call.
+   */
+  bugReport(input: BugReportRequest): Promise<BugReportPreview> {
+    return this.postJson<BugReportPreview>('/bug-report', input, 70_000);
+  }
+
+  /** File the report the user just read (`POST /bug-report/<id>/submit`), under the Mac's `gh` account. */
+  submitBugReport(id: string): Promise<BugReportFiled> {
+    // Filing and attaching four pictures can take the laptop five minutes.
+    return this.postJson<BugReportFiled>(`/bug-report/${encodeURIComponent(id)}/submit`, undefined, 320_000);
+  }
+
+  /**
+   * Hand picture `index` of a report to the bridge (`POST /bug-report/<id>/attachments/<n>`), to be
+   * attached when the report is filed. Only for a report whose preview said `attachable`.
+   */
+  async uploadBugAttachment(id: string, index: number, file: Blob): Promise<void> {
+    await this.postJson(`/bug-report/${encodeURIComponent(id)}/attachments/${index}`, file, 120_000);
+  }
+
+  /**
+   * A failure carries `status`, the bridge's HTTP status; none when no answer came at all (the phone
+   * was offline, the app went to the background, the laptop sleeps, or `timeoutMs` passed).
+   */
+  private async postJson<T>(path: string, body?: unknown, timeoutMs = 70_000): Promise<T> {
+    const raw = typeof Blob !== 'undefined' && body instanceof Blob;
+    let r: Response;
+    try {
+      r = await fetch(path, {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${this.token}`, ...(body === undefined ? {} : { 'Content-Type': raw ? body.type || 'application/octet-stream' : 'application/json' }) },
+        ...(body === undefined ? {} : { body: raw ? body : JSON.stringify(body) }),
+        // A laptop that fell asleep answers nothing, and the sheet must not wait for it forever.
+        signal: AbortSignal.timeout(timeoutMs),
+      });
+    } catch {
+      throw new Error('The bridge did not answer. Check the connection and try again.');
+    }
+    let data: unknown = null;
+    try {
+      data = await r.json();
+    } catch {
+      /* not JSON: the status says enough */
+    }
+    if (r.ok && data) return data as T;
+    const answer = (data ?? {}) as { error?: unknown; maybeCreated?: unknown };
+    // A bridge from before bug reports has no such route: its static handler answers 405 to a POST.
+    const tooOld = r.status === 404 || r.status === 405 || r.ok;
+    const message = tooOld
+      ? 'This bridge is too old for bug reports. Update it on the Mac: aside-tether update'
+      : typeof answer.error === 'string'
+        ? answer.error
+        : `The bridge answered ${r.status}.`;
+    throw Object.assign(new Error(message), { maybeCreated: answer.maybeCreated === true, status: r.status });
   }
 
   /** Drop an uploaded file the user removed before sending (best effort). */

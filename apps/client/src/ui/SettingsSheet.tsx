@@ -34,6 +34,8 @@ interface Props {
   /** Picture or HTML (M16); HTML is locked with a hint when the bridge or display cannot do it. Blocked for this tab: Picture, a note and "Try HTML again". */
   view: ViewSetting;
   onView: (v: ViewPref) => void;
+  /** "Report a bug": the menu closes and the report form opens. */
+  onReportBug: () => void;
   /** "Unpair this phone", after the second tap. */
   onUnpair: () => void;
   /** Called once the sheet has slid away. */
@@ -46,7 +48,7 @@ const CLOSE_MS = 220;
 const UNPAIR_CONFIRM_MS = 3000;
 const reducedMotion = () => typeof matchMedia === 'function' && matchMedia('(prefers-reduced-motion: reduce)').matches;
 
-export function SettingsSheet({ canScreenshot, onScreenshot, video, stats, theme, onTheme, tabsHold, onTabsHold, showFps, onVideoCodec, onVideoTransport, onShowFps, sharpness, dpr, onSharpness, display, onDisplay, view, onView, onUnpair, onDismiss }: Props) {
+export function SettingsSheet({ canScreenshot, onScreenshot, video, stats, theme, onTheme, tabsHold, onTabsHold, showFps, onVideoCodec, onVideoTransport, onShowFps, sharpness, dpr, onSharpness, display, onDisplay, view, onView, onReportBug, onUnpair, onDismiss }: Props) {
   const sheetRef = useRef<HTMLElement>(null);
   const [closing, setClosing] = useState(false);
   /** Pulled down by this many px while the finger is on the handle; null = not dragging. */
@@ -286,6 +288,12 @@ export function SettingsSheet({ canScreenshot, onScreenshot, video, stats, theme
             <small>Codec, frame rate, latency and bitrate over the page.</small>
           </span>
           <span class={`switch ${showFps ? 'on' : ''}`} aria-hidden="true" />
+        </button>
+        <button class="setting setting-row" onClick={onReportBug}>
+          <span class="setting-text">
+            <span>Report a bug</span>
+            <small>Describe what went wrong. You see the whole report before it is sent.</small>
+          </span>
         </button>
         <button class="setting setting-row unpair" onClick={tapUnpair}>
           <span class="setting-text">
