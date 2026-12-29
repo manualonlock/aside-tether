@@ -407,6 +407,24 @@ export interface RunMeta {
   files?: { name: string; size: number; mime: string }[];
 }
 
+/** Why a queued message is not sent by itself (see `QueuedMessage.held`). */
+export type QueueHold = 'stopped' | 'failed' | 'restart' | 'unsent';
+
+/** A message waiting in the bridge for its session's current run to end (`agent.queue`). */
+export interface QueuedMessage {
+  id: string;
+  sessionId: string;
+  /** The message as the user typed it. */
+  text: string;
+  /** Bridge clock, ms. */
+  at: number;
+  /**
+   * Set: it stays queued until the user sends it or writes to the session again. `stopped`/`failed`: how
+   * the run it waited for ended. `restart`: the bridge restarted. `unsent`: Aside did not confirm it.
+   */
+  held?: QueueHold;
+}
+
 export type AgentEventKind =
   /** A CLI run started; `text` is the prompt. */
   | 'started'
@@ -735,6 +753,11 @@ export interface RequestMap {
       /** Ids from `POST /upload`: copied into the session's `attachments/` folder and named in the prompt. */
       uploads?: string[];
       /**
+       * New session only: the session it carries on from. Its recent turns go into the prompt as context.
+       * This is how a chat moves to another model: Aside's CLI keeps an existing session's model.
+       */
+      continueFrom?: string;
+      /**
        * Optional, 8-128 of `[A-Za-z0-9_-]`, new per message. A resend with the same key (after a lost
        * reply) gets the first run's reply for ~10 min instead of starting a second run.
        */
@@ -744,7 +767,12 @@ export interface RequestMap {
   ];
   /** `idempotencyKey`: as for agent.run; a resend with the same key for the same session is answered once, not sent to Aside again. */
   'agent.steer': [{ sessionId: string; prompt: string; tabRefs?: string[]; uploads?: string[]; idempotencyKey?: string }, {}];
-  'agent.queue': [{ sessionId: string; prompt: string; tabRefs?: string[]; uploads?: string[]; idempotencyKey?: string }, {}];
+  /** The bridge keeps the message and sends it as a follow-up once the session's run ended (`agent.queued` lists them). */
+  'agent.queue': [{ sessionId: string; prompt: string; tabRefs?: string[]; uploads?: string[]; idempotencyKey?: string }, { queuedId: string }];
+  /** Send a queued message now: a running session is steered with it, an idle one resumed. `not_found`: it was sent or removed. */
+  'agent.queueSend': [{ queuedId: string }, { runId: string | null }];
+  /** Drop a queued message; one that is gone already is a no-op. */
+  'agent.queueRemove': [{ queuedId: string }, {}];
   /** `runId` instead of `sessionId`: stop a run of this bridge, also before its session id is known. */
   'agent.stop': [{ sessionId: string; runId?: undefined } | { runId: string; sessionId?: undefined }, {}];
   /** Human finished the manual step (2FA, CAPTCHA...): continue the session. */
@@ -866,6 +894,8 @@ export type ServerMessage =
   | { t: 'agent.event'; event: AgentEvent }
   /** Authoritative running sessions (Aside status ∪ live bridge runs) and alive CLI runs in this bridge. */
   | { t: 'agent.state'; runningSessionIds: string[]; activeRunIds: string[]; pendingApprovals?: PendingApproval[] }
+  /** Every message waiting in the bridge, in sending order. Sent on connect and on every change. */
+  | { t: 'agent.queued'; items: QueuedMessage[] }
   /** Sent on connect and whenever the browser driver changes; capabilities supersede the ones in `welcome`. */
   | {
       t: 'driver.state';
@@ -935,6 +965,8 @@ const REQUEST_TYPES: ReadonlySet<string> = new Set<RequestType>([
   'agent.run',
   'agent.steer',
   'agent.queue',
+  'agent.queueSend',
+  'agent.queueRemove',
   'agent.stop',
   'agent.handback',
   'agent.sessions',

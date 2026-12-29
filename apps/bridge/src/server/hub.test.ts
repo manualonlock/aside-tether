@@ -41,6 +41,9 @@ const invalidRequests = [
   ['browser.profile', { profileId: null }],
   ['agent.steer', { sessionId }],
   ['agent.queue', { sessionId, prompt: '  ' }],
+  ['agent.queueRemove', {}],
+  ['agent.run', { sessionId, prompt: 'x', continueFrom: sessionId }],
+  ['agent.run', { prompt: 'x', continueFrom: '-invalid' }],
   ['agent.stop', {}],
   ['agent.inspect', { sessionId: '-invalid' }],
   ['agent.handback', {}],
@@ -65,7 +68,7 @@ for (const [type, params] of invalidRequests) {
   test(`rejects invalid parameters before dispatching ${type} ${inspect(params)}`, async (t) => {
     const hub = testHub(t);
     const dispatch = () => assert.fail('Invalid request reached its dispatcher');
-    for (const method of ['run', 'steer', 'queue', 'stop', 'inspect', 'handback', 'sessions'] as const) {
+    for (const method of ['run', 'steer', 'stop', 'inspect', 'handback', 'sessions'] as const) {
       t.mock.method(hub.agent, method, dispatch);
     }
     t.mock.method(hub.history, 'page', dispatch);
@@ -176,7 +179,7 @@ test('B-033 an agent.run with a key failing with an odd error (non-string or thr
   assert.deepEqual(rejections, [], 'no unhandled rejection (it would end the bridge)');
 });
 
-for (const kind of ['queue', 'steer'] as const) {
+for (const kind of ['steer'] as const) {
   test(`B-048 agent.${kind} with a key already seen answers with the first result instead of sending it to Aside again`, async (t) => {
     const hub = testHub(t);
     t.mock.method(hub.agent, 'isSessionRunning', async () => true);
@@ -298,7 +301,7 @@ test('agent.run refuses an upload id the bridge does not have', async (t) => {
   assert.equal(run.mock.callCount(), 0);
 });
 
-for (const mode of ['steer', 'queue'] as const) {
+for (const mode of ['steer'] as const) {
   test(`a rejected ${mode} keeps its staged files for the retry and removes only its own copies (B-009)`, async (t) => {
     const hub = testHub(t);
     const dir = join(hub.cfg.asideHome, 'sessions', `2026-12-06_${sessionId}`);
@@ -340,7 +343,7 @@ async function withStagingLocked<T>(stagedPath: string, body: () => T | Promise<
   }
 }
 
-for (const mode of ['steer', 'queue'] as const) {
+for (const mode of ['steer'] as const) {
   test(`a ${mode} Aside took stays a success when dropping its staged files fails; the ids are spent`, async (t) => {
     const hub = testHub(t);
     const dir = join(hub.cfg.asideHome, 'sessions', `2026-12-06_${sessionId}`);

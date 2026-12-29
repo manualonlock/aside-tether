@@ -256,6 +256,8 @@ export interface RunRetry {
   key: string;
   kind: Sendable['kind'];
   sessionId: string | null;
+  /** A new session that carried on this one (see `Sendable`). */
+  from?: string;
 }
 
 /** An unsent draft and its @tab refs, with the selection they were typed for. */
@@ -362,7 +364,8 @@ export function afterRunStarted(cur: ChatSel, atSend: ChatSel, runId: string): C
 export type SendMode = 'run' | 'steer' | 'queue';
 
 export type Sendable =
-  | { kind: 'new'; prompt: string; tabRefs: string[] | undefined; uploads?: string[] }
+  /** `from`: the session it carries on, on another model (the bridge puts its conversation into the prompt). */
+  | { kind: 'new'; prompt: string; tabRefs: string[] | undefined; uploads?: string[]; from?: string }
   | { kind: 'resume' | 'steer' | 'queue'; sessionId: string; prompt: string; tabRefs: string[] | undefined; uploads?: string[] };
 
 /** `files`: a picked file is still uploading or failed (remove or retry it first). */
@@ -370,8 +373,11 @@ export type BlockReason = 'offline' | 'busy' | 'starting' | 'files';
 
 export type SendPlan = { kind: 'none' } | { kind: 'blocked'; reason: BlockReason } | Sendable;
 
-/** What a submit would send. `none` and `blocked` send nothing and must leave the draft alone. */
-export function planSend(c: Composer, runs: RunLike[], ctx: { online: boolean; busy: boolean; live?: ReadonlySet<string> }, mode: SendMode): SendPlan {
+/**
+ * What a submit would send. `none` and `blocked` send nothing and must leave the draft alone.
+ * `ctx.move`: the user picked another model for this chat, so its next message starts a new session from it.
+ */
+export function planSend(c: Composer, runs: RunLike[], ctx: { online: boolean; busy: boolean; live?: ReadonlySet<string>; move?: boolean }, mode: SendMode): SendPlan {
   const files = c.files ?? [];
   const prompt = c.draft.trim() || (files.length ? filesOnlyPrompt(files.length) : '');
   if (!prompt) return { kind: 'none' };
@@ -383,6 +389,7 @@ export function planSend(c: Composer, runs: RunLike[], ctx: { online: boolean; b
   const tabRefs = c.refs.length ? c.refs : undefined;
   const up = files.length ? { uploads: files.map((f) => f.uploadId!) } : {};
   if (v.sessionId === null) return { kind: 'new', prompt, tabRefs, ...up };
+  if (ctx.move && !v.running) return { kind: 'new', prompt, tabRefs, ...up, from: v.sessionId };
   return { kind: v.running ? (mode === 'queue' ? 'queue' : 'steer') : 'resume', sessionId: v.sessionId, prompt, tabRefs, ...up };
 }
 
@@ -403,7 +410,7 @@ export function newRunKey(): string {
 function replay(plan: Sendable, retry: RunRetry): Sendable {
   const { prompt, tabRefs, uploads } = plan;
   const up = uploads ? { uploads } : {};
-  if (retry.kind === 'new' || retry.sessionId === null) return { kind: 'new', prompt, tabRefs, ...up };
+  if (retry.kind === 'new' || retry.sessionId === null) return { kind: 'new', prompt, tabRefs, ...up, ...(retry.from ? { from: retry.from } : {}) };
   return { kind: retry.kind, sessionId: retry.sessionId, prompt, tabRefs, ...up };
 }
 
@@ -428,13 +435,13 @@ export function createSender() {
     },
     /** `live`: sessions running per agent.state (see `resolveChat`). */
     /** `runKey`: the request's idempotency key; a send of the same draft whose reply was lost is replayed as is (B-034, B-048). */
-    async submit(c: Composer, runs: RunLike[], online: boolean, mode: SendMode, request: (plan: Sendable, runKey: string | undefined) => Promise<{ runId?: string }>, live?: ReadonlySet<string>): Promise<SendResult> {
-      const planned = planSend(c, runs, { online, busy, live }, mode);
+    async submit(c: Composer, runs: RunLike[], online: boolean, mode: SendMode, request: (plan: Sendable, runKey: string | undefined) => Promise<{ runId?: string }>, live?: ReadonlySet<string>, move?: boolean): Promise<SendResult> {
+      const planned = planSend(c, runs, { online, busy, live, move }, mode);
       if (planned.kind === 'none') return { status: 'none' };
       if (planned.kind === 'blocked') return { status: 'blocked', reason: planned.reason };
       const plan = c.retry ? replay(planned, c.retry) : planned;
       busy = true; // before the first await: a second submit in the same tick is refused
-      const retry: RunRetry = { key: c.retry?.key ?? newRunKey(), kind: plan.kind, sessionId: plan.kind === 'new' ? null : plan.sessionId };
+      const retry: RunRetry = { key: c.retry?.key ?? newRunKey(), kind: plan.kind, sessionId: plan.kind === 'new' ? null : plan.sessionId, ...(plan.kind === 'new' && plan.from ? { from: plan.from } : {}) };
       try {
         const r = await request(plan, retry.key);
         return { status: 'sent', kind: plan.kind, runId: r.runId };

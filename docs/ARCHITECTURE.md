@@ -56,7 +56,9 @@ Both drivers act on the **real** tab, so mobile emulation also changes that tab'
 ## Agent and human-in-the-loop
 
 - `agent.run` spawns `aside exec --profile … -- "<prompt>"`, or `aside session resume <id> -- "<prompt>"`. Each stderr line (thinking, tool calls, session id) streams as an `agent.event{kind:'log'}`. Stdout becomes the `answer`. The last 500 events are replayed to a phone that reconnects.
-- Steer, queue and stop map to `aside session steer|queue|stop`.
+- Steer and stop map to `aside session steer|stop`.
+- **Queue** is the bridge's own (`agent/message-queue.ts`, saved as `queue-<port>.json` in the state dir), because `aside session queue` can neither take a message back nor send it early. When a session's run ends well, its next message goes out as `aside session resume`; after a Stop, a failed run or a bridge restart the messages wait for the user.
+- **Another model** for an existing chat: the CLI ignores `--model` when it resumes, so the next message starts a new session with the chosen model and the earlier conversation in its context block (`agent.run continueFrom`).
 - **Handover**: collapse the chat sheet and the canvas underneath becomes fully interactive. Solve the CAPTCHA, 2FA or payment step, then tap **Hand back**. The bridge steers a run that is still going, or resumes a stopped one, with "the user completed the manual step… continue".
 - The CLI is always called with an argv array and `--` before the prompt, so the text a user types can never become a flag or shell syntax.
 

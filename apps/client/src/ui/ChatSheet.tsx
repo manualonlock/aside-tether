@@ -1,4 +1,4 @@
-import type { AgentEvent, AgentOptions, AgentSessionSummary, HistoryImage, SessionMeta, TabInfo } from '@aside-tether/protocol';
+import type { AgentEvent, AgentOptions, AgentSessionSummary, HistoryImage, QueuedMessage, SessionMeta, TabInfo } from '@aside-tether/protocol';
 import { Fragment } from 'preact';
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'preact/hooks';
 import type { BridgeConnection } from '../net/connection.ts';
@@ -7,17 +7,20 @@ import { LATEST, LATEST_SETTLE_MS, compose, createSender, patchFile, type Attach
 import { applyPage, beginLoad, failLoad, reconcile, type HistoryState } from '../state/history.ts';
 import { HANDBACK_NOTE_MAX, handBackOffered, handBackParams, singleFlight } from '../state/handback.ts';
 import { beginStop, isStopping, nextStopExpiry, pruneStops, settleStop, trackUserStop, type PendingStops } from '../state/stopping.ts';
-import { newRunParams, profileLabel, sessionToRunMeta, type RunPrefs } from '../state/options.ts';
+import { enterSends, touchKeyboard } from '../state/enter-key.ts';
+import { newRunParams, optionsForProfile, sessionToRunMeta, type RunPrefs } from '../state/options.ts';
 import { addReceipt, liveReceipts, liveRunOf, receiptsFor, type Receipt } from '../state/receipts.ts';
 import { HistoryTurns, ImageViewer, Markdown, Steps, UserMessage } from './History.tsx';
+import { shortModelName, shownModel } from '../state/run-pickers.ts';
+import { QueuedMessages } from './QueuedMessages.tsx';
 import { NewSessionIntro, Portal, RunControls, type Suggestion } from './RunOptions.tsx';
 import { SessionsList } from './SessionsList.tsx';
 import { RoutinesView } from './RoutinesView.tsx';
 import { editorBack, loadSessionsMode, routineSeed, saveSessionsMode, type RoutineNav, type SessionsMode } from '../state/routines.ts';
 import { TabPicker } from './TabPicker.tsx';
-import { IconArrowUp, IconBack, IconChat, IconClock, IconHandBack, IconList, IconPaperclip, IconPlus, IconStop } from './icons.tsx';
+import { IconArrowUp, IconBack, IconChat, IconClock, IconClose, IconHandBack, IconList, IconPaperclip, IconPlus, IconStop } from './icons.tsx';
 import { FileCards, TabCards } from './tabs.tsx';
-import { dragHeight, openHeight, releaseHeight, TAP_SLOP, type Bounds, type SheetHeight } from '../state/sheet.ts';
+import { dragHeight, flickSpeed, openHeight, releaseHeight, clampHeight, TAP_SLOP, type Bounds, type SheetHeight } from '../state/sheet.ts';
 import { dragDelta, sheetKey, type SheetAxis } from '../state/layout.ts';
 import { useLandscape } from './use-landscape.ts';
 
@@ -41,6 +44,8 @@ interface Props {
   events: AgentEvent[];
   /** The bridge's last agent.state (null until the first one). */
   runState: RunState | null;
+  /** Messages the bridge holds until their session's run ends, of every session. */
+  queued: readonly QueuedMessage[];
   online: boolean;
   opts: AgentOptions | null;
   prefs: RunPrefs;
@@ -60,7 +65,7 @@ interface Props {
  *
  * What the chat talks to is `composer.sel` (see `ChatSel` in state/chat.ts).
  */
-export function ChatSheet({ conn, events, runState, online, opts, prefs, onPrefs, tabs, lastInputAt, onOpenSession, onError }: Props) {
+export function ChatSheet({ conn, events, runState, queued, online, opts, prefs, onPrefs, tabs, lastInputAt, onOpenSession, onError }: Props) {
   /** Sideways phone: the sheet is a panel on the right and `height` is its width (M16). */
   const axis: SheetAxis = useLandscape() ? 'side' : 'bottom';
   /** Open height in px, or null when collapsed (see state/sheet.ts). */
@@ -159,7 +164,9 @@ export function ChatSheet({ conn, events, runState, online, opts, prefs, onPrefs
   const [handBackNote, setHandBackNote] = useState('');
   /** When this phone last handed each session back: Hand back then waits for new page input. */
   const [handedBack, setHandedBack] = useState<ReadonlyMap<string, number>>(() => new Map());
-  /** Sent steers and queued messages, echoed in their live run card until it ends. */
+  /** Chats whose next message goes to another model, in a new session: the choice, by session id. */
+  const [moves, setMoves] = useState<ReadonlyMap<string, RunPrefs>>(() => new Map());
+  /** Sent steers, echoed in their live run card until it ends. */
   const [receipts, setReceipts] = useState<readonly Receipt[]>([]);
   /** Stop presses waiting for the bridge to confirm: their button shows "Stopping…" (see state/stopping.ts). */
   const [stops, setStops] = useState<PendingStops>(() => new Map());
@@ -171,7 +178,10 @@ export function ChatSheet({ conn, events, runState, online, opts, prefs, onPrefs
   /** Scroll anchoring: keep the view still when older turns are prepended, else stick to the bottom. */
   const scrollFix = useRef<{ mode: 'bottom' } | { mode: 'keep'; fromBottom: number } | null>(null);
   const [picking, setPicking] = useState(false);
-  const drag = useRef<{ x: number; y: number; startH: SheetHeight; startPx: number; b: Bounds; moved: boolean } | null>(null);
+  const drag = useRef<{ x: number; y: number; startH: SheetHeight; startPx: number; b: Bounds; moved: boolean; samples: { t: number; d: number }[]; toEnd: boolean } | null>(null);
+  /** The size the finger asked for, written to the sheet once per frame. */
+  const dragFrame = useRef<{ raf: number; h: number } | null>(null);
+  const promptEl = useRef<HTMLTextAreaElement>(null);
 
   const runs = useMemo(() => groupRuns(events, runState?.detached), [events, runState]);
   const live = runState?.runningSessionIds;
@@ -202,6 +212,26 @@ export function ChatSheet({ conn, events, runState, online, opts, prefs, onPrefs
     sessionRuns.some((r) => !r.done && isStopping(stops, r.runId, true, stopNow));
   const firstRunMeta = sessionRuns.find((r) => r.meta?.profileId || r.meta?.model)?.meta;
   const sessionMeta = sessionToRunMeta(hist?.session ?? (opened?.id === sessionId ? opened.session : undefined)) ?? firstRunMeta;
+  /** The session's own model, or the one picked for its next message. Aside's CLI cannot change it in place. */
+  const sessionPrefs: RunPrefs = { profileId: sessionMeta?.profileId ?? null, model: sessionMeta?.model ?? null, effort: sessionMeta?.effort ?? null, fast: sessionMeta?.speed === 'fast', skills: [] };
+  const sessionOpts = optionsForProfile(opts, sessionPrefs.profileId);
+  const canMove = !isNew && !!sessionId && !running && !!sessionPrefs.model && items.length > 0;
+  const move = canMove ? moves.get(sessionId!) : undefined;
+  const setMove = (sid: string, to: RunPrefs | null) => {
+    setMoves((m) => {
+      const next = new Map(m);
+      if (to) next.set(sid, to);
+      else next.delete(sid);
+      return next;
+    });
+    // A send whose reply was lost is replayed as it was: with another model it is a new message.
+    setComposer(({ retry: _old, ...c }) => c);
+  };
+  const pickForSession = (patch: Partial<RunPrefs>) => {
+    const to = { ...(move ?? sessionPrefs), ...patch };
+    const same = to.model === sessionPrefs.model && to.effort === sessionPrefs.effort && to.fast === sessionPrefs.fast;
+    setMove(sessionId!, same ? null : to);
+  };
   const lastItem = items[items.length - 1];
   const lastAnswer = lastItem ? (lastItem.kind === 'turn' ? lastItem.turn.answer : lastItem.run.answer) : null;
   const showHandBack = handBackOffered({ sessionId, running, lastInputAt, lastActivity, lastAnswer, handedBackAt: sessionId ? handedBack.get(sessionId) : undefined });
@@ -396,6 +426,14 @@ export function ChatSheet({ conn, events, runState, online, opts, prefs, onPrefs
       setHandBackNote((n) => (n === note ? '' : n));
     });
   };
+  // Browsers without `field-sizing` (Safari before 26.2): the prompt grows with its lines from here.
+  useLayoutEffect(() => {
+    const el = promptEl.current;
+    if (!el || (typeof CSS !== 'undefined' && CSS.supports?.('field-sizing', 'content'))) return;
+    el.style.height = 'auto';
+    if (el.scrollHeight) el.style.height = `${el.scrollHeight}px`;
+  }, [draft, view, height === null]);
+
   // The note is for the session it was typed for.
   useEffect(() => setHandBackNote(''), [sessionId]);
 
@@ -408,15 +446,15 @@ export function ChatSheet({ conn, events, runState, online, opts, prefs, onPrefs
       if (plan.kind === 'new') {
         return conn.request('agent.run', {
           prompt: plan.prompt,
-          ...newRunParams(prefs, opts),
+          ...(plan.from ? { ...newRunParams(move ?? sessionPrefs, sessionOpts), continueFrom: plan.from } : newRunParams(prefs, opts)),
           tabRefs: plan.tabRefs,
           uploads: plan.uploads,
           idempotencyKey: runKey,
         });
       }
       if (plan.kind === 'resume') return conn.request('agent.run', { prompt: plan.prompt, sessionId: plan.sessionId, tabRefs: plan.tabRefs, uploads: plan.uploads, idempotencyKey: runKey });
-      return conn.request(plan.kind === 'steer' ? 'agent.steer' : 'agent.queue', { sessionId: plan.sessionId, prompt: plan.prompt, tabRefs: plan.tabRefs, uploads: plan.uploads, idempotencyKey: runKey });
-    }, live);
+      return conn.request(plan.kind === 'steer' ? 'agent.steer' : 'agent.queue', { sessionId: plan.sessionId, prompt: plan.prompt, tabRefs: plan.tabRefs, uploads: plan.uploads, idempotencyKey: runKey }).then(() => ({}));
+    }, live, !!move);
     setBusy(sender.busy);
     const res = await pending;
     setBusy(sender.busy);
@@ -427,7 +465,15 @@ export function ChatSheet({ conn, events, runState, online, opts, prefs, onPrefs
     // A rejection keeps draft, refs and selection, and shows the bridge's error in the composer.
     setComposer((cur) => settleSend(cur, sent, res, runs));
     if (res.status === 'sent' && out.plan) setReceipts((l) => addReceipt(l, out.plan!, out.runId, Date.now()));
+    if (res.status === 'sent' && out.plan?.kind === 'new' && out.plan.from) setMove(out.plan.from, null);
     if (height === null) expand();
+  };
+
+  /** "Send now" on a queued message: a running session is steered with it, an idle one goes on with it. */
+  const sendQueued = async (m: QueuedMessage) => {
+    const runId = liveRunOf(runs, m.sessionId);
+    const r = await call(conn.request('agent.queueSend', { queuedId: m.id }));
+    if (r?.runId === null) setReceipts((l) => addReceipt(l, { kind: 'steer', sessionId: m.sessionId, prompt: m.text, tabRefs: undefined }, runId, Date.now()));
   };
 
   const openSession = async (s: AgentSessionSummary) => {
@@ -472,23 +518,58 @@ export function ChatSheet({ conn, events, runState, online, opts, prefs, onPrefs
     (e.currentTarget as HTMLElement).setPointerCapture(e.pointerId);
     const r = sheetEl.current?.getBoundingClientRect();
     const startPx = (axis === 'side' ? r?.width : r?.height) ?? 0;
-    drag.current = { x: e.clientX, y: e.clientY, startH: height, startPx, b: bounds(), moved: false };
+    drag.current = { x: e.clientX, y: e.clientY, startH: height, startPx, b: bounds(), moved: false, samples: [], toEnd: false };
   };
+  // Not through state: a render of the whole chat per finger move is what made the sheet lag behind it.
+  const paintDrag = (h: number) => {
+    const el = sheetEl.current;
+    if (el) el.style[axis === 'side' ? 'width' : 'height'] = `${h}px`;
+    // A chat read at its end stays at its end while the sheet shrinks.
+    if (drag.current?.toEnd && logRef.current) logRef.current.scrollTop = logRef.current.scrollHeight;
+  };
+  const endDragFrame = () => {
+    if (dragFrame.current) cancelAnimationFrame(dragFrame.current.raf);
+    dragFrame.current = null;
+  };
+  useEffect(() => endDragFrame, []);
   const onHandleMove = (e: PointerEvent) => {
     const d = drag.current;
     if (!d) return;
     const dy = dragDelta(axis, d, { x: e.clientX, y: e.clientY });
-    if (!d.moved && Math.abs(dy) < TAP_SLOP) return;
-    if (!d.moved) setDragging(true);
-    d.moved = true;
-    setHeight(dragHeight(d.startPx, dy, d.b));
+    d.samples.push({ t: e.timeStamp, d: dy });
+    if (d.samples.length > 12) d.samples.shift();
+    if (!d.moved) {
+      if (Math.abs(dy) < TAP_SLOP) return;
+      // The drag starts here, so the sheet does not jump by the slop.
+      Object.assign(d, { x: e.clientX, y: e.clientY, moved: true, samples: [{ t: e.timeStamp, d: 0 }] });
+      const log = logRef.current;
+      d.toEnd = !!log?.clientHeight && log.scrollHeight - log.scrollTop - log.clientHeight < 40;
+      setDragging(true);
+      setHeight(clampHeight(d.startPx, d.b));
+      return;
+    }
+    const h = dragHeight(d.startPx, dy, d.b);
+    if (dragFrame.current) dragFrame.current.h = h;
+    else
+      dragFrame.current = {
+        h,
+        raf: requestAnimationFrame(() => {
+          const f = dragFrame.current;
+          dragFrame.current = null;
+          if (f) paintDrag(f.h);
+        }),
+      };
   };
   const onHandleUp = (e: PointerEvent) => {
     const d = drag.current;
     drag.current = null;
+    endDragFrame();
     if (!d) return;
     setDragging(false);
-    const next = releaseHeight(d.startH, dragDelta(axis, d, { x: e.clientX, y: e.clientY }), d.startPx, lastOpen.current[axis], d.b, d.moved);
+    const speed = e.type === 'pointercancel' ? 0 : flickSpeed(d.samples, e.timeStamp);
+    const next = releaseHeight(d.startH, dragDelta(axis, d, { x: e.clientX, y: e.clientY }), d.startPx, lastOpen.current[axis], d.b, d.moved, speed);
+    // The style was written past Preact: an unchanged state would leave the drag's last size on the sheet.
+    if (d.moved && sheetEl.current) sheetEl.current.style[axis === 'side' ? 'width' : 'height'] = next === null ? '' : `${next}px`;
     if (d.moved && next !== null) {
       lastOpen.current[axis] = next;
       saveLastOpen(axis, next);
@@ -685,7 +766,7 @@ export function ChatSheet({ conn, events, runState, online, opts, prefs, onPrefs
                     <pre>{r.logs.slice(-80).join('\n')}</pre>
                   </Steps>
                 )}
-                <Receipts items={receiptsFor(shownReceipts, { runId: r.runId }, 'steered')} />
+                <Receipts items={receiptsFor(shownReceipts, { runId: r.runId })} />
                 {r.answer && <Markdown conn={conn} text={r.answer} class="bubble agent md" onImage={setViewing} actions={r.done} />}
                 {runOutcome(r, userStopped) === 'stopped' && !r.answer && <p class="bubble agent muted">Stopped.</p>}
                 {runOutcome(r, userStopped) === 'failed' && <p class="bubble agent err">Run failed. Check the steps above.</p>}
@@ -694,7 +775,6 @@ export function ChatSheet({ conn, events, runState, online, opts, prefs, onPrefs
                     {w}
                   </p>
                 ))}
-                <Receipts items={receiptsFor(shownReceipts, { runId: r.runId }, 'queued')} />
               </article>
             );
           })}
@@ -735,11 +815,24 @@ export function ChatSheet({ conn, events, runState, online, opts, prefs, onPrefs
               {composer.error}
             </p>
           )}
+          <QueuedMessages items={sessionId ? queued.filter((m) => m.sessionId === sessionId) : []} disabled={!online} onSend={(m) => void sendQueued(m)} onRemove={(m) => void call(conn.request('agent.queueRemove', { queuedId: m.id }))} />
+          {move && (
+            <p class="move-note small" role="status">
+              <span>
+                The next message starts a new session on {shortModelName(shownModel(sessionOpts, move).name)} with this chat as context. Aside can't change the model of an existing session.
+              </span>
+              <button type="button" class="queued-x" aria-label="Keep this session and its model" onClick={() => setMove(sessionId!, null)}>
+                <IconClose size={16} />
+              </button>
+            </p>
+          )}
           <div class="composer-card">
             <TabCards tabs={refTabs} open={tabs} onRemove={(id) => setRefs((r) => r.filter((x) => x !== id))} />
             <FileCards files={files} onRemove={removeFile} onRetry={startUpload} />
             <textarea
+              ref={promptEl}
               rows={1}
+              {...{ enterKeyHint: touchKeyboard() ? 'enter' : 'send' /* not in preact's textarea types */ }}
               value={draft}
               placeholder={starting ? 'Starting…' : running ? 'Steer the agent…' : isNew ? 'What should Aside do?' : sessionId ? 'Follow up…' : 'Ask Aside to do something…'}
               onFocus={() => height === null && expand()}
@@ -752,7 +845,7 @@ export function ChatSheet({ conn, events, runState, online, opts, prefs, onPrefs
                 } else setDraft(v);
               }}
               onKeyDown={(e) => {
-                if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) {
+                if (enterSends(e, touchKeyboard())) {
                   e.preventDefault();
                   void send(running ? 'steer' : 'run');
                 }
@@ -782,6 +875,7 @@ export function ChatSheet({ conn, events, runState, online, opts, prefs, onPrefs
                 </button>
               )}
               {isNew && <RunControls opts={opts} prefs={prefs} onChange={onPrefs} />}
+              {canMove && sessionOpts && <RunControls opts={sessionOpts} prefs={move ?? sessionPrefs} onChange={pickForSession} skills={false} compact />}
               <span class="spacer" />
               {running && (
                 <button type="button" class="pill small ghost" disabled={!online || busy || starting || !canSend || filesPending} onClick={() => send('queue')}>
@@ -809,13 +903,13 @@ export function ChatSheet({ conn, events, runState, online, opts, prefs, onPrefs
 /** Files per message (the bridge's limit too). */
 const MAX_FILES = 10;
 
-/** Sent steers and queued messages: small user bubbles marked "steered" / "queued". */
+/** Sent steers: small user bubbles marked "steered". */
 function Receipts({ items }: { items: Receipt[] }) {
   return (
     <>
       {items.map((x) => (
         <p key={x.id} class="bubble user receipt">
-          <small class="receipt-tag">{x.kind}</small>
+          <small class="receipt-tag">steered</small>
           {x.text}
         </p>
       ))}

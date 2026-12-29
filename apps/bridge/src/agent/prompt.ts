@@ -25,9 +25,10 @@ export function validateRunOptions(o: { model?: string; effort?: string; speed?:
  */
 export function buildPrompt(
   prompt: string,
-  ctx: { skills?: string[]; tabs?: Pick<TabInfo, 'id' | 'title' | 'url'>[]; files?: { name: string; rel: string; abs?: string; size: number; mime: string }[] },
+  ctx: { skills?: string[]; tabs?: Pick<TabInfo, 'id' | 'title' | 'url'>[]; files?: { name: string; rel: string; abs?: string; size: number; mime: string }[]; earlier?: string[] },
 ): string {
   const lines: string[] = [];
+  if (ctx.earlier?.length) lines.push(EARLIER, ...ctx.earlier);
   if (ctx.skills?.length) lines.push(`Use these Aside skills for this task: ${ctx.skills.join(', ')}.`);
   if (ctx.tabs?.length) {
     lines.push('The user is referring to these open browser tabs (attach by targetId when needed):');
@@ -39,6 +40,41 @@ export function buildPrompt(
   }
   if (!lines.length) return prompt;
   return `[Context from Aside Tether]\n${lines.join('\n')}\n[/Context]\n\n${prompt}`;
+}
+
+const EARLIER = 'This session carries on an earlier one that ran on another model. Its latest messages, oldest first (pages may have changed since):';
+const CONTEXT = /^\[Context from [^\]\n]+\]\n([\s\S]*?)\n\[\/Context\]\n*/;
+/** Caps of the earlier conversation in the prompt, in characters. */
+const EARLIER_USER_MAX = 2_000;
+const EARLIER_ANSWER_MAX = 4_000;
+const EARLIER_MAX = 24_000;
+
+/**
+ * An earlier session's turns as `> ` lines for `buildPrompt` (the prefix keeps them from reading as tab,
+ * file or end-of-context lines). The newest messages win when it is too long. A first turn that itself
+ * carried on a session keeps those lines, so a second move to another model loses nothing.
+ */
+export function earlierLines(turns: { user: string | null; answer: string | null }[]): string[] {
+  const blocks: string[][] = [];
+  const say = (who: string, text: string, max: number) => {
+    const t = text.trim();
+    if (t) blocks.push(`${who}: ${t.length > max ? `${t.slice(0, max)}… [cut]` : t}`.split('\n').map((l) => `> ${l}`));
+  };
+  for (const t of turns) {
+    const ctx = CONTEXT.exec(t.user ?? '');
+    const before = ctx?.[1]!.split('\n').filter((l) => l.startsWith('> '));
+    if (before?.length) blocks.push(before);
+    say('User', (t.user ?? '').slice(ctx?.[0].length ?? 0), EARLIER_USER_MAX);
+    say('Agent', t.answer ?? '', EARLIER_ANSWER_MAX);
+  }
+  const out: string[][] = [];
+  let left = EARLIER_MAX;
+  for (const b of blocks.reverse()) {
+    left -= b.join('\n').length;
+    if (left < 0 && out.length) break;
+    out.unshift(b);
+  }
+  return out.flat();
 }
 
 function formatSize(n: number): string {

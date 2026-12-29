@@ -1029,3 +1029,82 @@ test('B-061 a page dialog raised while a run-option picker is open is outside th
   assert.ok(app.sockets[0]!.sent.map((d) => JSON.parse(d)).some((m) => m.t === 'dialog.respond' && m.dialogId === 'd1' && m.accept === true));
   assert.equal(doc.querySelector('.page-dialog'), null);
 });
+
+/** The app on a finished session of one model, with the requests of a type it sent. */
+async function openChatApp(t: TestContext) {
+  const app = mountApp(t, '#token=t');
+  Object.assign(globalThis, { getComputedStyle: () => ({ getPropertyValue: () => '64px', paddingBottom: '0px', maxHeight: '700px' }) });
+  const ws = app.sockets[0]!;
+  ws.accept();
+  const sent = (type: string) => ws.sent.map((d) => JSON.parse(d)).filter((m) => m.t === type);
+  const flush = () => act(async () => { await new Promise((r) => setTimeout(r, 5)); });
+  const reply = async (type: string, data: unknown) => {
+    ws.receive({ t: 'result', id: sent(type).at(-1).id, ok: true, data });
+    await flush();
+  };
+  const models = [
+    { ref: 'claude-code/claude-opus-5-5', provider: 'claude-code', id: 'claude-opus-5-5', name: 'Claude Opus 5.5', thinkingLevels: ['medium', 'high'], fastMode: false },
+    { ref: 'openai-codex/gpt-6.2-sol', provider: 'openai-codex', id: 'gpt-6.2-sol', name: 'GPT-6.2 Sol', thinkingLevels: ['medium', 'high'], fastMode: false },
+  ];
+  await reply('agent.options', { profiles: [{ id: 'p1', label: 'Home', connected: true }], browserProfileId: 'p1', defaultProfileId: 'p1', skills: [], defaultModel: { provider: 'claude-code', modelId: 'claude-opus-5-5' }, models });
+  const event = (seq: number, kind: string, extra: object = {}) => ws.receive({ t: 'agent.event', event: { runId: 'r1', sessionId: 'sess00000001', seq, ts: seq, kind, ...extra } });
+  event(1, 'started', { text: 'Find tea' });
+  await act(async () => { await new Promise((r) => setTimeout(r, 350)); }); // follow-latest settles
+  await reply('agent.history', { turns: [{ index: 0, startedAt: 1, user: 'Find tea', attachments: [], notes: [], steps: 0, answer: null, images: [] }], hasMore: false, session: { profileId: 'p1', model: { provider: 'claude-code', modelId: 'claude-opus-5-5', thinkingLevel: 'medium' } } });
+  const el = (sel: string) => app.root.querySelector(sel) as unknown as { click(): void; textContent: string; value: string; dispatchEvent(e: unknown): void } | null;
+  const type = (text: string) => act(() => {
+    const box = el('.composer textarea')!;
+    box.value = text;
+    box.dispatchEvent(new (document.defaultView as unknown as { Event: typeof Event }).Event('input', { bubbles: true }));
+  });
+  return { app, ws, sent, flush, reply, event, el, type, end: () => event(2, 'done', { exitCode: 0 }), click: async (sel: string) => { act(() => el(sel)!.click()); await flush(); } };
+}
+
+test('queued messages of the open chat are listed above the composer, with Send now and remove', async (t) => {
+  const c = await openChatApp(t);
+  c.ws.receive({ t: 'agent.queued', items: [
+    { id: 'q1', sessionId: 'sess00000001', text: 'Then buy it', at: 1 },
+    { id: 'q2', sessionId: 'sess00000001', text: 'And milk', at: 2, held: 'stopped' },
+    { id: 'q3', sessionId: 'another00001', text: 'Elsewhere', at: 3 },
+  ] });
+  const rows = () => [...c.app.root.querySelectorAll('.queued li')].map((li) => li.querySelector('.queued-text')!.textContent);
+  assert.deepEqual(rows(), ['Then buy itQueued', 'And milkPaused: the run was stopped']);
+  await c.click('.queued li .pill');
+  assert.equal(c.sent('agent.queueSend')[0].queuedId, 'q1');
+  c.ws.receive({ t: 'agent.queued', items: [{ id: 'q2', sessionId: 'sess00000001', text: 'And milk', at: 2 }] });
+  await c.reply('agent.queueSend', { runId: null });
+  assert.equal(c.el('.receipt')?.textContent, 'steeredThen buy it', 'a steered message shows in the run');
+  await c.click('.queued li .queued-x');
+  assert.equal(c.sent('agent.queueRemove')[0].queuedId, 'q2');
+  c.ws.receive({ t: 'agent.queued', items: [] });
+  assert.equal(c.el('.queued'), null);
+});
+
+test('another model in an existing chat: the next message starts a new session that carries this one on', async (t) => {
+  const c = await openChatApp(t);
+  assert.equal(c.el('.composer .run-chip.model'), null, 'not while the run goes on');
+  c.end();
+  await c.flush();
+  assert.equal(c.el('.composer .run-chip.model')?.textContent, 'Opus 5.5', "the session's own model");
+  const pick = async (name: string) => {
+    await c.click('.composer .run-chip.model');
+    const row = [...document.querySelectorAll('.picker .pick-row')].find((b) => b.textContent?.includes(name)) as HTMLElement;
+    act(() => row.click());
+    await c.flush();
+  };
+  await pick('GPT-6.2 Sol');
+  assert.match(c.el('.move-note')?.textContent ?? '', /new session on GPT-6\.2 Sol/);
+  await c.click('.move-note button');
+  assert.equal(c.el('.move-note'), null, 'the choice can be taken back');
+  await pick('GPT-6.2 Sol');
+  c.type('Buy it');
+  await act(async () => c.el('.composer')!.dispatchEvent(new (document.defaultView as unknown as { Event: typeof Event }).Event('submit', { bubbles: true, cancelable: true })));
+  const run = c.sent('agent.run').at(-1);
+  assert.deepEqual(
+    { prompt: run.prompt, sessionId: run.sessionId, continueFrom: run.continueFrom, model: run.model, profileId: run.profileId },
+    { prompt: 'Buy it', sessionId: undefined, continueFrom: 'sess00000001', model: 'openai-codex/gpt-6.2-sol', profileId: 'p1' },
+  );
+  await c.reply('agent.run', { runId: 'r2' });
+  assert.equal(c.el('.move-note'), null);
+  assert.equal(c.el('.composer textarea')?.value, '');
+});

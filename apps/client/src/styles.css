@@ -407,6 +407,17 @@ textarea.field { height: auto; min-height: 88px; max-height: 40dvh; padding: 10p
 .send:active:not(:disabled) { transform: scale(0.94); }
 .send:disabled { opacity: 0.25; }
 
+/* Messages waiting for the run to end, and the note of a chat that moves to another model: above the card. */
+.queued { list-style: none; margin: 0; padding: 0; display: grid; gap: 4px; flex: none; max-height: 30dvh; overflow-y: auto; scrollbar-width: none; }
+.queued li, .move-note { display: flex; align-items: center; gap: 6px; padding: 6px 4px 6px 14px; border-radius: 18px; background: var(--chip); }
+.queued-text { flex: 1; min-width: 0; display: grid; }
+.queued-text > span { font-size: 14px; line-height: 1.35; overflow-wrap: anywhere; display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow: hidden; }
+.queued-text small { font-size: 12px; color: var(--muted); }
+.queued-x { width: 36px; height: 36px; border-radius: 50%; display: grid; place-items: center; flex: none; color: var(--muted); }
+.queued-x:disabled, .queued .pill:disabled { opacity: 0.4; }
+.move-note { margin: 0; color: var(--muted); }
+.move-note > span { flex: 1; min-width: 0; }
+
 /* Tab references: Aside-style cards (icon tile, title, host) and page icons. */
 .favicon { display: block; flex: none; border-radius: 4px; object-fit: contain; }
 .favicon.letter { display: grid; place-items: center; background: var(--accent-soft); color: var(--accent); font-weight: 500; line-height: 1; }
