@@ -29,7 +29,7 @@ fs.appendFileSync(path.join(home, 'cli.log'), JSON.stringify(args) + '\\n');
 if (args[1] === 'steer' && fs.existsSync(path.join(home, 'refuse'))) { console.error('refused'); process.exit(1); }
 if (args[1] === 'steer' || args[1] === 'stop' || args[1] === 'list') process.exit(0);
 const n = fs.readFileSync(path.join(home, 'cli.log'), 'utf8').split('\\n').filter((l) => l.includes('"resume"') || l.startsWith('["exec"')).length;
-setInterval(() => { try { process.exit(Number(fs.readFileSync(path.join(home, 'end-' + n), 'utf8'))); } catch {} }, 10);
+setInterval(() => { try { process.exit(JSON.parse(fs.readFileSync(path.join(home, 'end-' + n), 'utf8'))); } catch {} }, 10);
 `,
     { mode: 0o700 },
   );
@@ -39,7 +39,8 @@ setInterval(() => { try { process.exit(Number(fs.readFileSync(path.join(home, 'e
     db.close();
     rmSync(home, { recursive: true, force: true });
   });
-  const calls = () => (existsSync(join(home, 'cli.log')) ? readFileSync(join(home, 'cli.log'), 'utf8').trim().split('\n').map((l) => JSON.parse(l) as string[]) : []);
+  // Whole lines only: the fake CLI may be writing its line right now.
+  const calls = () => (existsSync(join(home, 'cli.log')) ? readFileSync(join(home, 'cli.log'), 'utf8').split('\n').slice(0, -1).map((l) => JSON.parse(l) as string[]) : []);
   let ended = 0;
   return {
     hub,
