@@ -25,7 +25,7 @@ interface Run {
 /** Upper bound for a running-set `session list --json` fallback; a stubborn child is SIGKILLed after a grace. */
 const FALLBACK_TIMEOUT_MS = 5_000;
 const KILL_GRACE_MS = 1_000;
-/** Upper bound for every other CLI call (steer, queue, stop, list, inspect). */
+/** Upper bound for every other CLI call (steer, stop, list, inspect). */
 const CLI_TIMEOUT_MS = 30_000;
 /** After a successful Stop, how long a still-alive run is watched for a turn that started late (Aside drops a Stop before it). */
 const STOP_WATCH_MS = 10_000;
@@ -48,7 +48,7 @@ export class AsideAgent extends EventEmitter<{ event: [AgentEvent]; state: [] }>
   private profile: string | null;
   /** `--account` for CLI calls (u<id>) while the bridge works in an Aside account other than the CLI's current one. */
   private account: string | null;
-  /** Account of each session this bridge started or resumed, so Stop/steer/queue reach it after the bridge moved to another account. */
+  /** Account of each session this bridge started or resumed, so Stop and steer reach it after the bridge moved to another account. */
   private sessionAccounts = new Map<string, string | null>();
   private runs = new Map<string, Run>();
   private history: AgentEvent[] = [];
@@ -67,7 +67,7 @@ export class AsideAgent extends EventEmitter<{ event: [AgentEvent]; state: [] }>
   /** stopEpoch at the start of the newest applied successful read, and per session the epoch its last Stop completed at. */
   private externalReadEpoch = 0;
   private sessionStopEpoch = new Map<string, number>();
-  /** Cancels of every CLI call in flight (lookups, steer, queue, stop, list, inspect): shutdown runs them all. */
+  /** Cancels of every CLI call in flight (lookups, steer, stop, list, inspect): shutdown runs them all. */
   private fallbackCancels = new Set<() => void>();
   /** Cancelled CLI children that have not exited yet (SIGTERM sent, SIGKILL scheduled): shutdown waits for them. */
   private terminating = new Set<Promise<void>>();
@@ -289,11 +289,6 @@ export class AsideAgent extends EventEmitter<{ event: [AgentEvent]; state: [] }>
   steer(sessionId: string, prompt: string, account?: string | null): Promise<string> {
     if (this.closed) return Promise.reject(new Error('bridge is shutting down'));
     return this.cli(this.sessionCmd('steer', this.accountOf(sessionId, account), sessionId, '--', prompt));
-  }
-
-  queue(sessionId: string, prompt: string, account?: string | null): Promise<string> {
-    if (this.closed) return Promise.reject(new Error('bridge is shutting down'));
-    return this.cli(this.sessionCmd('queue', this.accountOf(sessionId, account), sessionId, '--', prompt));
   }
 
   /** Running sessions of another account (`session list --account`): its state.db is not the open one. */
@@ -535,7 +530,7 @@ export class AsideAgent extends EventEmitter<{ event: [AgentEvent]; state: [] }>
         killTimer = setTimeout(() => child.kill('SIGKILL'), KILL_GRACE_MS);
         killTimer.unref();
         this.trackTermination(child);
-        // Command name only: steer/queue args carry the user's prompt.
+        // Command name only: steer args carry the user's prompt.
         reject(new Error(`aside ${args.slice(0, 2).join(' ')} ${reason}`));
       };
       const onAbort = () => cancel('cancelled');

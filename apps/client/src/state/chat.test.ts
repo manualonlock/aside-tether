@@ -807,3 +807,18 @@ for (const mode of ['queue', 'steer'] as const) {
     assert.equal(p.keys[1], p.keys[0], 'the resend carries the same key: the bridge answers with the first result');
   });
 }
+
+test('a chat moved to another model sends its next message as a new session from it, also on a replay', async () => {
+  const c: Composer = { sel: { kind: 'session', id: 'S' }, draft: 'go on', refs: [] };
+  const idle = [{ runId: 'a', sessionId: 'S', done: true }];
+  const ctx = { online: true, busy: false, move: true };
+  assert.deepEqual(planSend(c, idle, ctx, 'run'), { kind: 'new', prompt: 'go on', tabRefs: undefined, from: 'S' });
+  assert.equal(planSend(c, [{ runId: 'a', sessionId: 'S', done: false }], ctx, 'steer').kind, 'steer', 'a running session is steered as it is');
+  const sender = createSender();
+  const lostReply = await sender.submit(c, idle, true, 'run', async () => { throw new Error('agent.run timed out'); }, undefined, true);
+  assert.ok(lostReply.status === 'failed' && lostReply.retry);
+  let plan: unknown;
+  const again = await sender.submit({ ...c, retry: lostReply.retry }, idle, true, 'run', async (p) => ((plan = p), { runId: 'n' }), undefined, true);
+  assert.deepEqual(plan, { kind: 'new', prompt: 'go on', tabRefs: undefined, from: 'S' });
+  assert.deepEqual(settleSend(c, c, again, idle).sel, { kind: 'run', runId: 'n' }, 'the chat follows the new session');
+});

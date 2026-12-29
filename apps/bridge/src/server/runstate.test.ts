@@ -351,8 +351,8 @@ test('(e) steer/queue on idle session reject without invoking CLI; running sessi
   const calls = readFileSync(logPath, 'utf8').trim().split('\n').map((l) => JSON.parse(l) as string[]);
   assert.deepEqual(calls, [
     ['session', 'steer', 'sessRun000003', '--', 'mid-run steer'],
-    ['session', 'queue', 'sessRun000003', '--', 'mid-run queue'],
   ]);
+  assert.deepEqual(hub.queue.list().map((m) => [m.sessionId, m.text]), [['sessRun000003', 'mid-run queue']], 'the bridge keeps a queued message, Aside does not get it');
 });
 
 test('(f) CLI fallback when state.db is absent uses session list --json and retains last known set on error', { timeout: 5000 }, async (t) => {

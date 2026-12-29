@@ -16,6 +16,7 @@ import {
   type RequestParams,
   type RequestResult,
   type RequestType,
+  type RunMeta,
   type ScreenshotClip,
   type ServerMessage,
   type TabInfo,
@@ -33,12 +34,13 @@ import { AsideAgent } from '../agent/aside-agent.ts';
 import { AsideRoutines } from '../agent/aside-routines.ts';
 import { RoutineError, RoutineScheduler, RoutineSkipped, validateDraft } from '../routines/scheduler.ts';
 import { RoutineStore, type Routine } from '../routines/store.ts';
+import { MAX_QUEUED, MessageQueue, type QueueItem } from '../agent/message-queue.ts';
 import { ModelCatalog, ProfileCatalog, SkillWatcher, readDefaultModel } from '../agent/catalog.ts';
 import { SessionHistory } from '../agent/history.ts';
 import { UploadError, UploadStore, takenIn, type Delivered, type Staged } from '../agent/uploads.ts';
 import { MAX_QUERY, UrlSuggester } from '../browser/suggest.ts';
 import { MAX_SHOT_BYTES } from '../browser/dom-pics.ts';
-import { OptionError, buildPrompt, validateRunOptions } from '../agent/prompt.ts';
+import { OptionError, buildPrompt, earlierLines, validateRunOptions } from '../agent/prompt.ts';
 import type { Config } from '../config.ts';
 import type { BrowserDriver, DomTap, DomTapResult, RawDom, RawFrame, RawPic } from '../browser/driver.ts';
 import { connectDriver } from '../browser/select.ts';
@@ -150,6 +152,10 @@ export class Hub {
   readonly suggester: UrlSuggester;
   /** Tether's own routines (M17) and Aside's, read-only. */
   readonly routines: RoutineScheduler;
+  /** Messages waiting for their session's run to end (`agent.queue`). */
+  readonly queue: MessageQueue;
+  private pumping = false;
+  private pumpAgain = false;
   readonly screenshots = new ScreenshotStore();
   /** Files the phone uploaded for its next message (`POST /upload`). */
   readonly uploads = new UploadStore();
@@ -263,12 +269,22 @@ export class Hub {
       log,
     });
     this.routines.on('changed', () => this.broadcast({ t: 'routines.changed' }));
+    // Per port: bridges that share a state dir must not send each other's messages.
+    this.queue = new MessageQueue(cfg.stateDir ? join(cfg.stateDir, `queue-${cfg.port}.json`) : null, log);
+    this.queue.on('changed', () => {
+      this.broadcast({ t: 'agent.queued', items: this.queue.list() });
+      this.syncAgentPoll();
+    });
     this.agent.on('event', (event) => {
       if (event.kind === 'session' && event.sessionId) this.deliverLateUploads(event.runId, event.sessionId);
       if (event.kind === 'done') this.finishLateUploads(event.runId, event.sessionId);
       this.broadcast({ t: 'agent.event', event });
       this.routines.onAgentEvent(event);
       if (event.kind === 'session' || event.kind === 'done') this.triggerAgentStateRefresh();
+      if (event.kind === 'done' && event.sessionId) {
+        if (event.stopped || event.exitCode !== 0) this.queue.hold(event.sessionId, event.stopped ? 'stopped' : 'failed');
+        void this.pumpQueue();
+      }
     });
     this.agent.on('state', () => this.triggerAgentStateRefresh());
     this.browserProfileId = cfg.asideProfile;
@@ -543,6 +559,7 @@ export class Hub {
     if (this.page) out.push({ t: 'page.state', page: this.page });
     for (const dialog of this.dialogs.values()) out.push({ t: 'dialog.open', dialog });
     for (const event of this.agent.replay()) out.push({ t: 'agent.event', event });
+    out.push({ t: 'agent.queued', items: this.queue.list() });
     if (s && !this.agent.tryRefreshExternalSync() && !this.agent.externalFresh(AGENT_STATE_FRESH_MS)) {
       this.awaitingAgentState.add(s);
       return out;
@@ -563,6 +580,7 @@ export class Hub {
       for (const s of this.awaitingAgentState) s.send(msg);
       this.awaitingAgentState.clear();
     }
+    void this.pumpQueue();
   }
 
   broadcast(msg: ServerMessage): void {
@@ -863,6 +881,10 @@ export class Hub {
         validatePrompt(p.prompt);
         const isNew = p.sessionId === undefined;
         if (!isNew) validateSessionId(p.sessionId);
+        if (p.continueFrom !== undefined) {
+          validateSessionId(p.continueFrom);
+          if (!isNew) throw new RequestError('bad_request', 'continueFrom is for a new session');
+        }
         const opts = isNew ? { profileId: p.profileId, model: p.model, effort: p.effort, speed: p.speed } : {};
         try {
           validateRunOptions({ ...opts, skills: p.skills });
@@ -873,6 +895,7 @@ export class Hub {
         if (p.sessionId !== undefined && this.agent.isRunning(p.sessionId)) {
           throw new RequestError('agent_failed', 'session is already running');
         }
+        const earlier = p.continueFrom === undefined ? undefined : this.earlierConversation(p.continueFrom);
         const tabs = this.resolveTabRefs(p.tabRefs);
         const staged = this.resolveUploads(p.uploads);
         // A follow-up's files go into its folder now; a new session's once Aside has named it.
@@ -895,7 +918,7 @@ export class Hub {
             ...opts,
             ...(account ? { account: account.arg } : resumeAccount !== undefined ? { account: resumeAccount } : {}),
             sessionId: p.sessionId,
-            prompt: buildPrompt(p.prompt, { skills: p.skills, tabs, files }),
+            prompt: buildPrompt(p.prompt, { skills: p.skills, tabs, files, earlier }),
             display: p.prompt,
             meta: {
               ...(metaProfile ? { profileId: metaProfile } : {}),
@@ -903,12 +926,12 @@ export class Hub {
               ...(metaEffort ? { effort: metaEffort } : {}),
               ...(metaSpeed ? { speed: metaSpeed } : {}),
               skills: p.skills,
-              tabRefs: tabs.length ? tabs.map(({ id, title, url }) => ({ id, title, url })) : undefined,
-              files: files.length ? files.map(({ name, size, mime }) => ({ name, size, mime })) : undefined,
+              ...attachedMeta(tabs, files),
             },
           }),
         );
         if (isNew && staged.length) this.lateUploads.set(runId, { files: staged, planned: files });
+        if (!isNew) this.queue.release(p.sessionId!);
         this.triggerAgentStateRefresh();
         // Tabs follow the profile the agent works in, so the user can watch and take over.
         if (profile && this.cfg.driver !== 'cdp' && this.driver?.kind !== 'cdp') {
@@ -930,10 +953,11 @@ export class Hub {
         const staged = this.resolveUploads(p.uploads);
         const files = staged.length ? this.copyUploads(p.sessionId, staged) : [];
         await this.sendWithUploads(staged, files, () => this.agent.steer(p.sessionId, buildPrompt(p.prompt, { tabs, files }), account));
+        this.queue.release(p.sessionId);
         this.triggerAgentStateRefresh();
         return {};
       }),
-    // A resend with the same key (after a lost reply) gets the first answer: Aside gets the message once (B-048).
+    // A resend with the same key (after a lost reply) gets the first answer: the message is queued once (B-048).
     'agent.queue': (s, p) =>
       this.runOnce(s, `agent.queue:${typeof p.sessionId === 'string' ? p.sessionId : ''}`, p.idempotencyKey, async () => {
         validateSessionId(p.sessionId);
@@ -945,11 +969,40 @@ export class Hub {
         }
         const tabs = this.resolveTabRefs(p.tabRefs);
         const staged = this.resolveUploads(p.uploads);
+        if (this.queue.count(p.sessionId) >= MAX_QUEUED) throw new RequestError('bad_request', `At most ${MAX_QUEUED} messages can wait in one session`);
         const files = staged.length ? this.copyUploads(p.sessionId, staged) : [];
-        await this.sendWithUploads(staged, files, () => this.agent.queue(p.sessionId, buildPrompt(p.prompt, { tabs, files }), account));
-        this.triggerAgentStateRefresh();
-        return {};
+        const { id } = await this.sendWithUploads(staged, files, () =>
+          this.queue.add({ sessionId: p.sessionId, text: p.prompt, prompt: buildPrompt(p.prompt, { tabs, files }), meta: attachedMeta(tabs, files) }),
+        );
+        this.queue.release(p.sessionId);
+        // The run may have ended while the files were copied.
+        void this.pumpQueue();
+        return { queuedId: id };
       }),
+    'agent.queueSend': async (_s, p) => {
+      const taken = typeof p.queuedId === 'string' ? this.queue.take(p.queuedId) : null;
+      if (!taken) throw new RequestError('not_found', 'That message was already sent or removed.');
+      const { item, undo } = taken;
+      let runId: string | null = null;
+      try {
+        const account = this.sessionAccount(item.sessionId);
+        const running = await this.agent.isSessionRunning(item.sessionId, account);
+        if (running || this.agent.isRunning(item.sessionId)) await this.agent.steer(item.sessionId, item.prompt, account);
+        else runId = this.sendQueued(item, account);
+      } catch (e) {
+        // Back in its place, waiting for the user: after a timeout Aside may have it, so it never goes out again by itself.
+        undo('unsent');
+        throw e;
+      }
+      this.queue.release(item.sessionId);
+      this.triggerAgentStateRefresh();
+      return { runId };
+    },
+    'agent.queueRemove': async (_s, p) => {
+      if (typeof p.queuedId !== 'string') throw new RequestError('bad_request', 'invalid queuedId');
+      this.queue.remove(p.queuedId);
+      return {};
+    },
     'agent.stop': async (_s, p) => {
       if (p.runId !== undefined) {
         validateRunId(p.runId);
@@ -958,6 +1011,8 @@ export class Hub {
         return {};
       }
       validateSessionId(p.sessionId);
+      // First: the run may end before the CLI answers, and Stop must not set off the next queued message.
+      this.queue.hold(p.sessionId, 'stopped');
       await this.agent.stop(p.sessionId, this.sessionAccount(p.sessionId));
       this.triggerAgentStateRefresh();
       return {};
@@ -966,6 +1021,7 @@ export class Hub {
       validateSessionId(p.sessionId);
       if (p.note !== undefined && typeof p.note !== 'string') throw new RequestError('bad_request', 'note must be a string');
       const runId = await this.agent.handback(p.sessionId, p.note, this.sessionAccount(p.sessionId));
+      this.queue.release(p.sessionId);
       this.triggerAgentStateRefresh();
       return { runId };
     },
@@ -1112,6 +1168,63 @@ export class Hub {
     });
     this.triggerAgentStateRefresh();
     return runId;
+  }
+
+  /** An earlier session's recent turns, for a new session that carries it on (`agent.run continueFrom`). */
+  private earlierConversation(sessionId: string): string[] {
+    const lines = earlierLines(this.historyFor(sessionId).page(sessionId, { limit: 20 }).turns);
+    if (!lines.length) throw new RequestError('not_found', "The conversation could not be read, so it can't be carried on in a new session.");
+    return lines;
+  }
+
+  /** A queued message as its session's next run. */
+  private sendQueued(item: QueueItem, account: string | null | undefined): string {
+    if (this.closing) throw new Error('bridge is shutting down');
+    return this.agent.run({ prompt: item.prompt, display: item.text, sessionId: item.sessionId, meta: item.meta, ...(account !== undefined ? { account } : {}) });
+  }
+
+  /** Sends each session's next queued message once that session no longer runs. One pass at a time. */
+  private async pumpQueue(): Promise<void> {
+    if (this.pumping) {
+      this.pumpAgain = true;
+      return;
+    }
+    this.pumping = true;
+    try {
+      do {
+        this.pumpAgain = false;
+        for (const sid of this.queue.waiting()) await this.sendNextQueued(sid).catch((e) => this.log(`queue: ${(e as Error).message}`));
+      } while (this.pumpAgain && !this.closing);
+    } finally {
+      this.pumping = false;
+    }
+  }
+
+  private async sendNextQueued(sessionId: string): Promise<void> {
+    if (this.closing || this.agent.isRunning(sessionId)) return;
+    const account = this.sessionAccount(sessionId);
+    if (await this.agent.isSessionRunning(sessionId, account)) return;
+    // Changed during the lookup: a run of ours started, or the message was sent, removed or held.
+    const next = this.queue.first(sessionId);
+    if (this.closing || this.agent.isRunning(sessionId) || !next || next.held) return;
+    // A run outside this bridge has no `done` here: Aside's own status tells how it ended.
+    const ended = this.sessionStatus(sessionId);
+    if (ended === 'errored' || ended === 'interrupted' || ended === 'aborted') return this.queue.hold(sessionId, ended === 'errored' ? 'failed' : 'stopped');
+    const { item, undo } = this.queue.take(next.id)!;
+    try {
+      this.sendQueued(item, account);
+    } catch (e) {
+      undo('unsent');
+      throw e;
+    }
+  }
+
+  private sessionStatus(sessionId: string): string | null {
+    try {
+      return this.scopeOfSession(sessionId)?.sessions.status(sessionId) ?? null;
+    } catch {
+      return null;
+    }
   }
 
   /** Resolve tab ids the phone referenced against the current tab list (unknown ids are dropped). */
@@ -2212,7 +2325,8 @@ export class Hub {
 
   private syncAgentPoll(): void {
     const hasAuthed = this.hasAuthedClient();
-    if (this.closing || !hasAuthed) {
+    // A queued message is sent when its run ends, also with no phone connected.
+    if (this.closing || (!hasAuthed && !this.queue.waiting().length)) {
       if (this.agentPollTimer) {
         clearInterval(this.agentPollTimer);
         this.agentPollTimer = null;
@@ -2225,7 +2339,7 @@ export class Hub {
     if (!this.agentPollTimer) {
       this.agentPollAbort = new AbortController();
       this.agentPollTimer = setInterval(() => {
-        void this.refreshAgentState();
+        void (this.hasAuthedClient() ? this.refreshAgentState() : this.pumpQueue());
       }, AGENT_STATE_POLL_MS);
       this.agentPollTimer.unref();
     }
@@ -2255,6 +2369,12 @@ export class Hub {
     return this.driver;
   }
 }
+
+/** The tabs and files of a message, for its run card. */
+const attachedMeta = (tabs: TabInfo[], files: Delivered[]): Pick<RunMeta, 'tabRefs' | 'files'> => ({
+  tabRefs: tabs.length ? tabs.map(({ id, title, url }) => ({ id, title, url })) : undefined,
+  files: files.length ? files.map(({ name, size, mime }) => ({ name, size, mime })) : undefined,
+});
 
 const isInt = (v: unknown): v is number => typeof v === 'number' && Number.isInteger(v);
 /** A scroll position in CSS px a page can have. */

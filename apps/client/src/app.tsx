@@ -1,4 +1,4 @@
-import type { AgentEvent, AgentSessionSummary, DialogInfo, DriverKind, PageState, ScreenshotViewport, TabInfo, VideoCodec, ViewMode, Viewport } from '@aside-tether/protocol';
+import type { AgentEvent, AgentSessionSummary, DialogInfo, DriverKind, PageState, QueuedMessage, ScreenshotViewport, TabInfo, VideoCodec, ViewMode, Viewport } from '@aside-tether/protocol';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'preact/hooks';
 import { BridgeConnection, connMessage, unauthorizedMessage, type ConnState } from './net/connection.ts';
 import { appendAgentEvent, applyAgentState, approvalBanner, approvalKey, type RunState } from './state/agent-events.ts';
@@ -170,6 +170,7 @@ function Remote({ token, notice, trying, onWelcome, onUnauthorized, onUnpair }: 
   // agent.state is judged against the events received before it, so both are tracked eagerly.
   const eventsRef = useRef<AgentEvent[]>([]);
   const [runState, setRunState] = useState<RunState | null>(null);
+  const [queued, setQueued] = useState<QueuedMessage[]>([]);
   /** Prompt set (approvalKey) the user hid; a new prompt shows the banner again. */
   const [dismissedApproval, setDismissedApproval] = useState<string | null>(null);
   const runStateRef = useRef<RunState | null>(null);
@@ -488,6 +489,7 @@ function Remote({ token, notice, trying, onWelcome, onUnauthorized, onUnpair }: 
       conn.on('dialog.open', (m) => setDialogs((d) => reduceDialogs(d, { type: 'open', dialog: m.dialog }))),
       conn.on('dialog.closed', (m) => setDialogs((d) => reduceDialogs(d, { type: 'closed', dialogId: m.dialogId }))),
       conn.on('agent.event', (m) => setEvents((eventsRef.current = appendAgentEvent(eventsRef.current, m.event)))),
+      conn.on('agent.queued', (m) => setQueued(m.items)),
       conn.on('agent.state', (m) => setRunState((runStateRef.current = applyAgentState(runStateRef.current, eventsRef.current, m, Date.now())))),
       conn.on('error', (m) => notify(m.error.message)),
       conn.on('dom.state', (m) => {
@@ -798,6 +800,7 @@ function Remote({ token, notice, trying, onWelcome, onUnauthorized, onUnpair }: 
         conn={conn}
         events={events}
         runState={runState}
+        queued={queued}
         online={conState === 'open'}
         opts={chatOpts}
         prefs={prefs}

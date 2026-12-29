@@ -338,7 +338,7 @@ test('T4 CLI timeout and cancel errors never contain the prompt', { timeout: 150
   // Children die on the first SIGTERM here: the message must still say "timed out", not "exited null".
   const { agent } = hungAgent(t, [], { cliTimeoutMs: 300 });
   const prompt = 'private words --and "flags"';
-  for (const call of ['steer', 'queue'] as const) {
+  for (const call of ['steer', 'stop'] as const) {
     const res = await settledWithin(agent[call]('testSession01', prompt), 3000);
     assert.ok(typeof res === 'object' && 'error' in res, `${call} must be rejected`);
     assert.equal(res.error.message, `aside session ${call} timed out`);

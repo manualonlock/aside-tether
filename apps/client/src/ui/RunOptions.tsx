@@ -177,9 +177,10 @@ function SkillsSheet({ opts, prefs, onChange, onClose }: { opts: AgentOptions; p
 
 /**
  * Model · effort · fast · skills as chips (T3 Code style): inside the composer's toolbar for a new
- * session, or as the routine editor's run settings (`form`). Each chip opens its picker.
+ * session, or as the routine editor's run settings (`form`). Each chip opens its picker. `compact`:
+ * the effort is only its icon, so the model name fits next to an existing chat's other tools.
  */
-export function RunControls({ opts, prefs, onChange, skills: withSkills = true, form = false }: { opts: AgentOptions | null; prefs: RunPrefs; onChange: Change; skills?: boolean; form?: boolean }) {
+export function RunControls({ opts, prefs, onChange, skills: withSkills = true, form = false, compact = false }: { opts: AgentOptions | null; prefs: RunPrefs; onChange: Change; skills?: boolean; form?: boolean; compact?: boolean }) {
   const [sheet, setSheet] = useState<Sheet>(null);
   if (!opts) return <span class="muted small">Loading options…</span>;
   const shown = shownModel(opts, prefs);
@@ -200,7 +201,7 @@ export function RunControls({ opts, prefs, onChange, skills: withSkills = true, 
       </button>
       <button type="button" class={`run-chip effort${effort === 'ultrabrowse' ? ' on' : ''}`} aria-label={`Effort: ${effortLabel(effort)}`} onClick={() => open('effort')}>
         {effort === 'ultrabrowse' ? <IconCompass size={16} /> : <IconGauge size={16} />}
-        <span class="run-chip-text">{effortLabel(effort, !form)}</span>
+        {!compact && <span class="run-chip-text">{effortLabel(effort, !form)}</span>}
         {form && <IconChevronDown size={14} />}
       </button>
       {fastOffered && (
